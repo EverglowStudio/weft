@@ -2,6 +2,10 @@
 #![cfg(not(target_arch = "wasm32"))]
 
 use super::*;
+use sea_orm::{
+    Statement,
+    sea_query::{ExplainStatement, SqliteQueryBuilder},
+};
 use serde_json::{Value, json};
 
 const AUTHORED: &str = "trove:authored";

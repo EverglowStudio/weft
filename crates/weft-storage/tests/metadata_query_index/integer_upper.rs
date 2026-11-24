@@ -26,12 +26,7 @@ fn shuffle_case(query: &ItemQuery, ids: &[String], seed: u64) -> (ItemQuery, Vec
     query.order = vec![ItemQueryOrder::Shuffle { seed }];
     // Membership comes from named fixture facts, independently of the driver.
     let mut ids = ids.to_vec();
-    ids.sort_by_cached_key(|id| {
-        (
-            Md5::digest(format!("weft-item-shuffle-v1:{seed:016x}:{id}")),
-            id.clone(),
-        )
-    });
+    ids.sort_by_cached_key(|id| (shuffle::key(seed, id), id.clone()));
     (query, ids)
 }
 

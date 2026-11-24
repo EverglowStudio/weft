@@ -58,7 +58,6 @@ pub struct Store {
     pub(crate) connection: DatabaseConnection,
     pub(crate) body_cache: std::sync::Mutex<crate::items::BodyCache>,
     pub(crate) item_cache: std::sync::Mutex<crate::items::ItemCache>,
-    pub(crate) query_page_cache: std::sync::Mutex<crate::items::QueryPageCache>,
     // Field drop order releases the SQLite connection before closing the OPFS handle.
     #[cfg(target_arch = "wasm32")]
     _lease: crate::browser::Lease,
@@ -76,11 +75,7 @@ impl Store {
             return Err(StoreError::InvalidDatabase);
         }
         #[cfg(target_arch = "wasm32")]
-        let lease = {
-            // Register before acquiring OPFS so a registration failure owns no lease.
-            shuffle::register_auto_extension()?;
-            crate::browser::Lease::acquire().await?
-        };
+        let lease = crate::browser::Lease::acquire().await?;
         let url = url.to_owned();
         #[cfg(not(target_arch = "wasm32"))]
         let url = if sqlite && !url.contains('?') && !url.contains(":memory:") {
@@ -116,14 +111,12 @@ impl Store {
                     options.create_if_missing(false)
                 }
             });
-            shuffle::configure(&mut options);
         }
         let connection = db!(Database::connect(options))?;
         let store = Self {
             connection,
             body_cache: Default::default(),
             item_cache: Default::default(),
-            query_page_cache: Default::default(),
             #[cfg(target_arch = "wasm32")]
             _lease: lease,
         };

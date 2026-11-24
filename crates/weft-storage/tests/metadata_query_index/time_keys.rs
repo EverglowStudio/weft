@@ -51,13 +51,13 @@ async fn item_pages(
                 if let Some(last) = page.entries.last() {
                     assert_ne!(after, page.through);
                     let cursor: Value = serde_json::from_str(&page.through).unwrap();
-                    assert_eq!(cursor["version"], json!(5));
+                    assert_eq!(cursor["version"], json!(6));
                     assert_eq!(
                         cursor["keys"][0],
                         json!({"kind": "time", "value": values[&last.item.id]})
                     );
                     let mut old = cursor;
-                    old["version"] = json!(4);
+                    old["version"] = json!(5);
                     assert_eq!(
                         store
                             .item_query_at(key, point, &q, &old.to_string(), 1)
@@ -115,13 +115,13 @@ async fn assertion_pages(
             if let Some(entry) = page.entries.first() {
                 assert_ne!(request.after, page.through);
                 let cursor: Value = serde_json::from_str(&page.through).unwrap();
-                assert_eq!(cursor["version"], json!(3));
+                assert_eq!(cursor["version"], json!(4));
                 assert_eq!(
                     cursor["position"]["position"]["keys"][0],
                     json!({"kind": "integer", "value": values[&(entry.unit_id.clone(), entry.edge.id.clone())]})
                 );
                 let mut old = cursor;
-                old["version"] = json!(2);
+                old["version"] = json!(3);
                 let obsolete = ItemAssertionRequest {
                     after: old.to_string(),
                     ..request.clone()
@@ -169,9 +169,9 @@ async fn physical_times(
         other => panic!("unsupported fixture backend: {other:?}"),
     };
     let table = if history {
-        "weft_item_time_history"
+        "weft_item_eav_date_history"
     } else {
-        "weft_item_time"
+        "weft_item_eav_date"
     };
     let mut select = Query::select();
     select
@@ -303,17 +303,17 @@ pub(super) async fn native_signed_retained_contract(store: &Store) {
         physical_times(store, &key, false).await,
         expected_rows(&items, &assertions)
     );
-    // The wider Property domain remains binary and includes unsigned values.
+    // Native integer keys preserve the full signed and unsigned domain.
     for (name, value) in [
         ("min", i128::from(i64::MIN)),
         ("unsigned", i128::from(u64::MAX)),
     ] {
         let property = Query::select()
-            .column(Alias::new("value_key"))
-            .from(Alias::new("weft_item_property"))
+            .columns(["value_hi", "value_int"].map(Alias::new))
+            .from(Alias::new("weft_item_eav_int"))
             .and_where(physical::scope(&key))
             .and_where(physical::owner(&key, "item", &made.created_items[name]))
-            .and_where(Expr::col(Alias::new("value_kind")).eq("integer"))
+            .and_where(Expr::col(Alias::new("value_hi")).gte(0_i64))
             .to_owned();
         let row = store
             .connection()
@@ -321,10 +321,9 @@ pub(super) async fn native_signed_retained_contract(store: &Store) {
             .await
             .unwrap()
             .unwrap();
-        assert_eq!(
-            row.try_get::<Vec<u8>>("", "value_key").unwrap(),
-            format!("{:017x}", value + (1_i128 << 63)).into_bytes()
-        );
+        let hi = row.try_get::<i64>("", "value_hi").unwrap();
+        let n = row.try_get::<i64>("", "value_int").unwrap();
+        assert_eq!(i128::from(n) + i128::from(hi) * (1_i128 << 63), value);
     }
     let mut base = query(ItemQueryScope::All);
     query_filter(&mut base).types = vec!["time-work".into()];

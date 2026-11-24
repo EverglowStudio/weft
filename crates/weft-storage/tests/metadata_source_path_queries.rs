@@ -27,7 +27,7 @@ async fn sqlite_source_directory_hash_lookup_retained_and_capacity() {
 async fn sqlite_source_candidates_probe_hash_or_namespace_before_unit_selection() {
     let store = Store::open("sqlite::memory:").await.unwrap();
     let f = source_path_support::seed(&store, "candidate-plan").await;
-    let hash = source_path_support::directory_hash(&f, "namespace-a", &[], "absent");
+    let hash = source_path_support::directory_hash(&f, "namespace-a", &[], "abc");
     let namespace = f.request(Some(f.position("namespace-a", &[])));
     let prefix = ItemSourceChildrenRequest {
         identity: Some(ItemSourceChildIdentity::DirectoryPrefix {
@@ -37,18 +37,23 @@ async fn sqlite_source_candidates_probe_hash_or_namespace_before_unit_selection(
         limit: 128,
         ..namespace.clone()
     };
+    let absent = source_path_support::directory_hash(&f, "namespace-a", &[], "absent");
+    let miss = store
+        .item_source_children_explain(&f.key, &absent)
+        .await
+        .unwrap();
+    assert!(
+        miss.iter()
+            .any(|line| line.contains("SEARCH hash_route USING PRIMARY KEY")
+                && line.contains("address=?")),
+        "{miss:#?}"
+    );
     for (request, alias, index, keys) in [
         (
             &hash,
             "component_value",
-            "weft_item_property_lookup",
-            &[
-                "space_id=?",
-                "path_id=?",
-                "value_kind=?",
-                "value_hash=?",
-                "owner_kind=?",
-            ][..],
+            "USING PRIMARY KEY",
+            &["space_id=?", "path_id=?", "value_key=?", "owner_kind=?"][..],
         ),
         (
             &namespace,
@@ -103,7 +108,10 @@ async fn sqlite_source_candidates_probe_hash_or_namespace_before_unit_selection(
     }
     assert!(
         store
-            .item_source_children(&f.key, &hash)
+            .item_source_children(
+                &f.key,
+                &source_path_support::directory_hash(&f, "namespace-a", &[], "absent")
+            )
             .await
             .unwrap()
             .entries

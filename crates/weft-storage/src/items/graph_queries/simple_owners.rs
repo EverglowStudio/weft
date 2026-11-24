@@ -60,7 +60,7 @@ pub(super) fn matching(
     // deduplicate owners outside that scan. Neither step caps the matching set.
     let raw = Query::select()
         .columns(["space_id", "owner_kind", "owner_key"].map(Alias::new))
-        .from(input.table_as(QueryTable::Property, "range_property"))
+        .from(input.table_as(QueryTable::Integer, "range_property"))
         .cond_where(input.scope(key, "range_property"))
         .and_where(
             col("range_property", "owner_kind").eq(Expr::Constant(OwnerKind::Item.as_i64().into())),
@@ -131,13 +131,13 @@ pub(super) fn matching(
         let condition = filters::property_condition(&alias, property, input.dictionary_space(key))?;
         if Some(index) == equality {
             select
-                .cross_join(input.table_as(QueryTable::Property, &alias))
+                .cross_join(input.table_as(filters::property_table(property)?, &alias))
                 .cond_where(input.owner_match(&alias, &owner))
                 .cond_where(condition);
         } else {
             let witness = Query::select()
                 .expr(Expr::Constant(1_i32.into()))
-                .from(input.table_as(QueryTable::Property, &alias))
+                .from(input.table_as(filters::property_table(property)?, &alias))
                 .cond_where(input.owner_match(&alias, &owner))
                 .cond_where(condition)
                 .to_owned();
@@ -218,7 +218,9 @@ mod tests {
                     _ => unreachable!(),
                 };
                 assert!(
-                    sql.starts_with("SELECT \"i\".\"item_id\", \"i\".\"local_id\" FROM"),
+                    sql.starts_with(
+                        "SELECT \"i\".\"item_id\", \"i\".\"local_id\", \"i\".\"shuffle_key\" FROM"
+                    ),
                     "{sql}"
                 );
                 let raw = sql.split_once("MATERIALIZED (").unwrap().1;
@@ -230,20 +232,20 @@ mod tests {
                 assert!(sql.contains("FROM \"simple_range_rows\""), "{sql}");
                 assert_eq!(sql.matches("\"weft_item_type\" AS").count(), 1, "{sql}");
                 assert_eq!(
-                    sql.matches("\"range_property\".\"value_data\"").count(),
+                    sql.matches("\"range_property\".\"value_int\"").count(),
                     1,
                     "{sql}"
                 );
                 // The contradictory scalar bounds are separate witnesses: an
                 // array such as [10, 100] may satisfy both. The Eq is one join.
                 assert_eq!(sql.matches("EXISTS(").count(), 1, "{sql}");
-                assert_eq!(sql.matches("\"weft_item_property\" AS").count(), 3, "{sql}");
-                assert_eq!(sql.matches("\"value_data\"").count(), 3, "{sql}");
+                assert_eq!(sql.matches("\"weft_item_eav_").count(), 3, "{sql}");
+                assert_eq!(sql.matches("\"value_int\"").count(), 2, "{sql}");
                 assert!(values.0.iter().any(|value| matches!(
                     value,
-                    sea_orm::Value::Bytes(Some(bytes)) if bytes.as_slice() == "x".repeat(129).as_bytes()
+                    sea_orm::Value::Bytes(Some(bytes)) if bytes.as_slice() == "x".repeat(65).as_bytes()
                 )));
-                for forbidden in ["LIMIT", "OFFSET", "ORDER BY", "UNION", "weft_item_time"] {
+                for forbidden in ["LIMIT", "OFFSET", "ORDER BY", "UNION", "weft_item_eav_date"] {
                     assert!(!sql.contains(forbidden), "{forbidden}: {sql}");
                 }
                 require_bindings(backend, &select).unwrap();
@@ -270,7 +272,10 @@ mod tests {
             let normalized = normalize::query(&query).unwrap();
             assert!(matching(&input, &key(), &normalized).unwrap().is_none());
             let mut canonical = eligible_item_select(&input, &key(), &query).unwrap();
-            canonical.column((Alias::new("i"), Alias::new("local_id")));
+            prefer_shuffle_cover(&input, &mut canonical);
+            canonical.columns(
+                ["local_id", "shuffle_key"].map(|name| (Alias::new("i"), Alias::new(name))),
+            );
             let combined = combined_matching(&input, &key(), &query).unwrap();
             assert_eq!(
                 combined.build(SqliteQueryBuilder),

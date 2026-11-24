@@ -6,7 +6,7 @@ pub(super) fn binding(
     plan: &plan::Plan,
     context: &impl Serialize,
 ) -> ItemResult<String> {
-    let bytes = serde_json::to_vec(&(
+    query_dsl::fingerprint(&(
         CURSOR_VERSION,
         key,
         plan.assertion_identity
@@ -14,8 +14,6 @@ pub(super) fn binding(
             .ok_or(ItemError::InvalidPage)?,
         context,
     ))
-    .map_err(|_| ItemError::InvalidPage)?;
-    Ok(blake3::hash(&bytes).to_hex().to_string())
 }
 
 fn raw(selection: &ItemAssertionSelection) -> ItemResult<validate::Budget> {
@@ -76,31 +74,26 @@ impl ItemAssertionDateGroupRequest {
 async fn plan(
     tx: &DatabaseTransaction,
     key: &ItemSpaceKey,
-    point: &ItemReadPoint,
+    input: &QuerySource,
     selection: &ItemAssertionSelection,
     selector: Option<&ItemGroupSelector>,
-) -> ItemResult<(QuerySource, plan::Plan, Option<ItemGroupSelector>)> {
-    let input = QuerySource::resolve(tx, key, point).await?;
-    if input.version() != &selection.expected {
-        return Err(ItemError::StaleVersion);
-    }
-    let plan = plan::Plan::assertions(&input, key, selection, selector)?;
+) -> ItemResult<(plan::Plan, Option<ItemGroupSelector>)> {
+    let plan = plan::Plan::assertions(input, key, selection, selector)?;
     let selector = selector
         .map(|s| validate::selector(&plan.unit_key.selector(s)?))
         .transpose()?;
-    plan.admit(tx, key, &input).await?;
-    Ok((input, plan, selector))
+    plan.admit(tx, key, input).await?;
+    Ok((plan, selector))
 }
 
 impl Store {
-    pub async fn item_selection_assertion_count(
-        &self,
-        key: &ItemSpaceKey,
-        request: &ItemAssertionCountRequest,
-    ) -> ItemResult<DateCount> {
-        self.item_selection_assertion_count_at(key, &ItemReadPoint::Current, request)
-            .await
+    query_dsl::current_item_reads! {
+    item_selection_assertion_count => item_selection_assertion_count_at(ItemAssertionCountRequest) -> DateCount;
+    item_assertion_groups => item_assertion_groups_at(ItemAssertionGroupRequest) -> ItemGroupPage;
+    item_assertion_group_lookup => item_assertion_group_lookup_at(ItemAssertionGroupLookupRequest) -> ItemGroupLookupResult;
+    item_assertion_date_groups => item_assertion_date_groups_at(ItemAssertionDateGroupRequest) -> ItemSelectionDateGroupPage;
     }
+
     pub async fn item_selection_assertion_count_at(
         &self,
         key: &ItemSpaceKey,
@@ -108,32 +101,19 @@ impl Store {
         request: &ItemAssertionCountRequest,
     ) -> ItemResult<DateCount> {
         request.validate()?;
-        let tx = self.item_query_snapshot().await?;
-        let result = async {
-            let (_, plan, _) = plan(&tx, key, point, &request.selection, None).await?;
-            let select = assertions::count(&plan, request.mode);
-            graph_queries::require_bindings(tx.get_database_backend(), &select)?;
-            let row = db!(tx.query_one(&select))?.ok_or(ItemError::Schema)?;
-            let value =
-                u64::try_from(row.try_get::<i64>("", "n")?).map_err(|_| ItemError::Schema)?;
-            let exact = match request.mode {
-                DateCountMode::Exact => true,
-                DateCountMode::Threshold { threshold } => value <= u64::from(threshold),
-            };
-            Ok(DateCount { value, exact })
-        }
-        .await;
-        queries::finish_read(tx, result).await
+        self.read_item_query(
+            key,
+            point,
+            Some(&request.selection.expected),
+            async |tx, input| {
+                let (plan, _) = plan(tx, key, input, &request.selection, None).await?;
+                let select = assertions::count(&plan, request.mode);
+                query_dsl::count(tx, &select, request.mode).await
+            },
+        )
+        .await
     }
 
-    pub async fn item_assertion_groups(
-        &self,
-        key: &ItemSpaceKey,
-        request: &ItemAssertionGroupRequest,
-    ) -> ItemResult<ItemGroupPage> {
-        self.item_assertion_groups_at(key, &ItemReadPoint::Current, request)
-            .await
-    }
     pub async fn item_assertion_groups_at(
         &self,
         key: &ItemSpaceKey,
@@ -141,73 +121,49 @@ impl Store {
         request: &ItemAssertionGroupRequest,
     ) -> ItemResult<ItemGroupPage> {
         request.validate()?;
-        let tx = self.item_query_snapshot().await?;
-        let result = async {
-            let (input, plan, selector) =
-                plan(&tx, key, point, &request.selection, Some(&request.selector)).await?;
-            let selector = selector.ok_or(ItemError::InvalidPage)?;
-            let binding = queries::read_point_binding(
-                point,
-                &binding(
+        self.read_item_query(
+            key,
+            point,
+            Some(&request.selection.expected),
+            async |tx, input| {
+                let (plan, selector) =
+                    plan(tx, key, input, &request.selection, Some(&request.selector)).await?;
+                let selector = selector.ok_or(ItemError::InvalidPage)?;
+                let binding = queries::read_point_binding(
+                    point,
+                    &binding(
+                        key,
+                        &plan,
+                        &("assertion_groups", &selector, request.direction),
+                    )?,
+                )?;
+                let mut cursor = Cursor::new(&request.after, binding, input.version().clone())?;
+                let after = match &cursor.position {
+                    Position::Start => None,
+                    Position::Group { key } => Some(key),
+                    _ => return Err(ItemError::InvalidPage),
+                };
+                let mut select = groups::select(
+                    input,
                     key,
                     &plan,
-                    &("assertion_groups", &selector, request.direction),
-                )?,
-            )?;
-            let mut cursor = Cursor::new(&request.after, binding, input.version().clone())?;
-            let after = match &cursor.position {
-                Position::Start => None,
-                Position::Group { key } => Some(key),
-                _ => return Err(ItemError::InvalidPage),
-            };
-            let mut select = groups::select(
-                &input,
-                key,
-                &plan,
-                &selector,
-                request.direction,
-                after,
-                tx.get_database_backend(),
-                request.limit,
-            )?;
-            if cursor.done {
-                select.and_where(Expr::val(false));
-            }
-            graph_queries::require_bindings(tx.get_database_backend(), &select)?;
-            let rows = db!(tx.query_all(&select))?;
-            let mut has_more = rows.len() > request.limit as usize;
-            let (mut entries, mut bytes) = (Vec::new(), 0);
-            for row in rows.into_iter().take(request.limit as usize) {
-                let value = groups::Key::row(&row)?.value()?;
-                if !fits(&value, &mut bytes, entries.is_empty())? {
-                    has_more = true;
-                    break;
+                    &selector,
+                    request.direction,
+                    after,
+                    tx.get_database_backend(),
+                    request.limit,
+                )?;
+                if cursor.done {
+                    select.and_where(Expr::val(false));
                 }
-                cursor.position = Position::Group {
-                    key: groups::Position::row(&row)?,
-                };
-                entries.push(value);
-            }
-            cursor.done = !has_more;
-            bounded(ItemGroupPage {
-                entries,
-                through: cursor.encode()?,
-                has_more,
-                version: cursor.stamp,
-            })
-        }
-        .await;
-        queries::finish_read(tx, result).await
+                graph_queries::require_bindings(tx.get_database_backend(), &select)?;
+                let rows = db!(tx.query_all(&select))?;
+                cursor.groups(rows, request.limit)
+            },
+        )
+        .await
     }
 
-    pub async fn item_assertion_group_lookup(
-        &self,
-        key: &ItemSpaceKey,
-        request: &ItemAssertionGroupLookupRequest,
-    ) -> ItemResult<ItemGroupLookupResult> {
-        self.item_assertion_group_lookup_at(key, &ItemReadPoint::Current, request)
-            .await
-    }
     pub async fn item_assertion_group_lookup_at(
         &self,
         key: &ItemSpaceKey,
@@ -215,45 +171,28 @@ impl Store {
         request: &ItemAssertionGroupLookupRequest,
     ) -> ItemResult<ItemGroupLookupResult> {
         request.validate()?;
-        let tx = self.item_query_snapshot().await?;
-        let result = async {
-            let (input, plan, selector) =
-                plan(&tx, key, point, &request.selection, Some(&request.selector)).await?;
-            let select = groups::lookup(
-                &input,
-                key,
-                &plan,
-                &selector.ok_or(ItemError::InvalidPage)?,
-                &request.value_kind,
-                unhex(&request.value_hash)?,
-                tx.get_database_backend(),
-            )?;
-            graph_queries::require_bindings(tx.get_database_backend(), &select)?;
-            let rows = db!(tx.query_all(&select))?;
-            if rows.len() > MAX_ITEM_PAGE as usize {
-                return Err(ItemError::Capacity);
-            }
-            let entries = rows
-                .iter()
-                .map(|row| groups::Key::row(row)?.value())
-                .collect::<ItemResult<Vec<_>>>()?;
-            bounded(ItemGroupLookupResult {
-                entries,
-                version: input.version().clone(),
-            })
-        }
-        .await;
-        queries::finish_read(tx, result).await
+        self.read_item_query(
+            key,
+            point,
+            Some(&request.selection.expected),
+            async |tx, input| {
+                let (plan, selector) =
+                    plan(tx, key, input, &request.selection, Some(&request.selector)).await?;
+                groups::lookup(
+                    tx,
+                    input,
+                    key,
+                    &plan,
+                    &selector.ok_or(ItemError::InvalidPage)?,
+                    &request.value_kind,
+                    &request.value_hash,
+                )
+                .await
+            },
+        )
+        .await
     }
 
-    pub async fn item_assertion_date_groups(
-        &self,
-        key: &ItemSpaceKey,
-        request: &ItemAssertionDateGroupRequest,
-    ) -> ItemResult<ItemSelectionDateGroupPage> {
-        self.item_assertion_date_groups_at(key, &ItemReadPoint::Current, request)
-            .await
-    }
     pub async fn item_assertion_date_groups_at(
         &self,
         key: &ItemSpaceKey,
@@ -261,35 +200,40 @@ impl Store {
         request: &ItemAssertionDateGroupRequest,
     ) -> ItemResult<ItemSelectionDateGroupPage> {
         request.validate()?;
-        let tx = self.item_query_snapshot().await?;
-        let result = async {
-            let (input, plan, _) = plan(&tx, key, point, &request.selection, None).await?;
-            let binding =
-                queries::read_point_binding(point, &binding(key, &plan, &"assertion_calendar")?)?;
-            let page = ItemSelectionDateGroupRequest {
-                scope: request.selection.scope.clone(),
-                granularity: request.granularity,
-                parent: request.parent,
-                direction: request.direction,
-                after: request.after.clone(),
-                limit: request.limit,
-                expected: request.selection.expected.clone(),
-            };
-            bounded(
-                plan.date
-                    .as_ref()
-                    .ok_or(ItemError::InvalidPage)?
-                    .calendar_groups(
-                        &tx,
-                        None, // The date plan was built from the constrained assertion witnesses.
-                        &binding,
-                        &page,
-                        input.version().clone(),
-                    )
-                    .await?,
-            )
-        }
-        .await;
-        queries::finish_read(tx, result).await
+        self.read_item_query(
+            key,
+            point,
+            Some(&request.selection.expected),
+            async |tx, input| {
+                let (plan, _) = plan(tx, key, input, &request.selection, None).await?;
+                let binding = queries::read_point_binding(
+                    point,
+                    &binding(key, &plan, &"assertion_calendar")?,
+                )?;
+                let page = ItemSelectionDateGroupRequest {
+                    scope: request.selection.scope.clone(),
+                    granularity: request.granularity,
+                    parent: request.parent,
+                    direction: request.direction,
+                    after: request.after.clone(),
+                    limit: request.limit,
+                    expected: request.selection.expected.clone(),
+                };
+                bounded(
+                    plan.date
+                        .as_ref()
+                        .ok_or(ItemError::InvalidPage)?
+                        .calendar_groups(
+                            tx,
+                            None, // The date plan was built from the constrained assertion witnesses.
+                            &binding,
+                            &page,
+                            input.version().clone(),
+                        )
+                        .await?,
+                )
+            },
+        )
+        .await
     }
 }

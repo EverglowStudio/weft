@@ -14,8 +14,8 @@ async fn values(
 ) -> Vec<(i64, i64, i64)> {
     let col = |alias: &str, name: &str| Expr::col((Alias::new(alias), Alias::new(name)));
     let value = match table {
-        "weft_item_time" | "weft_item_time_history" => col("p", "time_key"),
-        "weft_item_property" | "weft_item_property_history" => Expr::val(1_i64).cast_as("bigint"),
+        "weft_item_eav_date" | "weft_item_eav_date_history" => col("p", "time_key"),
+        "weft_item_eav_int" | "weft_item_eav_int_history" => Expr::val(1_i64).cast_as("bigint"),
         _ => unreachable!("unexpected projection table"),
     };
     let query = Query::select()
@@ -146,8 +146,8 @@ async fn additive_contract(store: &Store) {
         .unwrap();
     let old = ItemReadPoint::Retained(pin.clone());
     let stable = r#"["stable"]"#;
-    let prop = values(store, &key, "weft_item_property", stable).await;
-    let time = values(store, &key, "weft_item_time", stable).await;
+    let prop = values(store, &key, "weft_item_eav_int", stable).await;
+    let time = values(store, &key, "weft_item_eav_date", stable).await;
     assert_eq!(prop.iter().map(|r| r.0).collect::<Vec<_>>(), [0, 1]);
     assert_eq!(time.iter().map(|r| r.2).collect::<Vec<_>>(), [31, 42]);
     let edits = [
@@ -166,12 +166,12 @@ async fn additive_contract(store: &Store) {
             .receipt
             .duplicate
     );
+    assert_eq!(values(store, &key, "weft_item_eav_int", stable).await, prop);
     assert_eq!(
-        values(store, &key, "weft_item_property", stable).await,
-        prop
+        values(store, &key, "weft_item_eav_date", stable).await,
+        time
     );
-    assert_eq!(values(store, &key, "weft_item_time", stable).await, time);
-    for table in ["weft_item_property_history", "weft_item_time_history"] {
+    for table in ["weft_item_eav_int_history", "weft_item_eav_date_history"] {
         assert!(values(store, &key, table, stable).await.is_empty());
     }
     for (parent, id, kept) in [(None, one, 31), (Some(one.as_str()), overlap, 42)] {
@@ -212,11 +212,11 @@ async fn additive_contract(store: &Store) {
     }
     let ticks = r#"["facts","nested","ticks"]"#;
     assert_eq!(
-        values(store, &key, "weft_item_time", ticks).await,
+        values(store, &key, "weft_item_eav_date", ticks).await,
         [(0, head, -7), (1, head, -7)]
     );
     assert_eq!(
-        values(store, &key, "weft_item_property", ticks).await,
+        values(store, &key, "weft_item_eav_int", ticks).await,
         [(0, head, 1), (0, head, 1), (1, head, 1), (1, head, 1)]
     );
     store.item_release_retained(&pin).await.unwrap();

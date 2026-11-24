@@ -26,10 +26,11 @@ const MAX_REBUILD_ENDPOINTS: usize = 4096;
 const BULK_INSERT_ROWS: usize = 500;
 const BATCH_IN_LIMIT: usize = 4096;
 
-const ITEM_COLUMNS_SQLITE: [&str; 17] = [
+const ITEM_COLUMNS_SQLITE: [&str; 18] = [
     "local_id",
     "space_id",
     "item_id",
+    "shuffle_key",
     "doc_id",
     "created_by",
     "kind",
@@ -46,9 +47,10 @@ const ITEM_COLUMNS_SQLITE: [&str; 17] = [
     "body_ref",
 ];
 
-const ITEM_COLUMNS_PG: [&str; 16] = [
+const ITEM_COLUMNS_PG: [&str; 17] = [
     "space_id",
     "item_id",
+    "shuffle_key",
     "doc_id",
     "created_by",
     "kind",
@@ -577,6 +579,7 @@ async fn flush_new_items(
                         local_id.into(),
                         space_id.into(),
                         item.item_id.to_vec().into(),
+                        crate::repository::shuffle::base(&item.item_id).into(),
                         item.doc_id.clone().into(),
                         item.created_by.clone().into(),
                         item.kind.into(),
@@ -608,6 +611,7 @@ async fn flush_new_items(
                     values.extend([
                         space_id.into(),
                         item.item_id.to_vec().into(),
+                        crate::repository::shuffle::base(&item.item_id).into(),
                         item.doc_id.clone().into(),
                         item.created_by.clone().into(),
                         item.kind.into(),
@@ -1526,6 +1530,7 @@ pub(super) async fn project_for_rebuild(
                 let model = item::ActiveModel {
                     space_id: Set(space_id),
                     item_id: Set(pk.1.clone()),
+                    shuffle_key: Set(crate::repository::shuffle::base(&pk.1)),
                     doc_id: Set(candidate.id.clone()),
                     created_by: Set(created_by),
                     kind: Set(crdt::kind_name(value.summary.kind).into()),

@@ -3,7 +3,7 @@ use super::{
     ItemError, ItemProperties, ItemResult, ItemScalar, ItemSpaceKey,
     apply_timing::{Phase, RebuildPhase, RebuildTimer, Timer, timed},
     bulk_insert::{INDEX_LADDER, InsertLadder, build_insert},
-    crdt, physical_keys,
+    crdt, eav, physical_keys,
     physical_keys::OwnerKey,
     query_source::QueryTable,
     retained_inputs,
@@ -11,12 +11,9 @@ use super::{
 use crate::repository::db;
 use sea_orm::{
     ConnectionTrait, DatabaseTransaction, DbBackend,
-    sea_query::{Alias, ColumnDef, Cond, Expr, ExprTrait, Func, Index, Query, Table},
+    sea_query::{Alias, ColumnDef, Cond, Expr, ExprTrait, Index, Query, Table},
 };
-use std::{
-    borrow::Cow,
-    collections::{BTreeMap, BTreeSet},
-};
+use std::collections::BTreeSet;
 
 pub(super) mod auxiliary;
 
@@ -27,27 +24,18 @@ pub(super) const TYPE_COLUMNS: [&str; 5] = [
     "type_id",
     "valid_from",
 ];
-pub(super) const PROPERTY_COLUMNS: [&str; 10] = [
-    "space_id",
-    "owner_kind",
-    "owner_key",
-    "entry_id",
-    "path_id",
-    "value_kind",
-    "value_key",
-    "value_hash",
-    "value_data",
-    "valid_from",
-];
-pub(super) const REBUILD_INDEX_NAMES: [&str; 5] = [
+pub(super) use eav::{EncodedPropertyRow, encode_indexed_values};
+pub(super) const REBUILD_INDEX_NAMES: [&str; 9] = [
     "weft_item_type_lookup",
-    "weft_item_property_lookup",
+    "weft_item_eav_int_owner",
+    "weft_item_eav_real_owner",
+    "weft_item_eav_str_owner",
     auxiliary::REBUILD_INDEX_NAMES[0],
     auxiliary::REBUILD_INDEX_NAMES[1],
     auxiliary::REBUILD_INDEX_NAMES[2],
+    "weft_item_eav_int_address",
+    "weft_item_eav_real_address",
 ];
-const BINARY_PROPERTY_COLUMNS: [&str; 4] = ["entry_id", "value_key", "value_hash", "value_data"];
-const VALUE_PREFIX_BYTES: usize = 64;
 // At most 10,240 parameters per statement, within SQLite and PostgreSQL limits.
 const INSERT_ROWS: usize = 1024;
 const SORT_BUFFER_ROWS: usize = INSERT_ROWS * 8;
@@ -55,203 +43,123 @@ const SORT_BUFFER_ROWS: usize = INSERT_ROWS * 8;
 static TYPE_INSERT: InsertLadder<6> = InsertLadder::new(INDEX_LADDER, |rows| {
     build_insert("weft_item_type", TYPE_COLUMNS, rows)
 });
-static PROPERTY_INSERT: InsertLadder<6> = InsertLadder::new(INDEX_LADDER, |rows| {
-    build_insert("weft_item_property", PROPERTY_COLUMNS, rows)
-});
-
 struct TypeRow {
     owner_kind: i64,
     owner_key: i64,
     type_id: i64,
 }
 
-struct PropertyRow {
-    owner_kind: i64,
-    owner_key: i64,
-    entry_id: [u8; 32],
-    path_id: i64,
-    value_kind: &'static str,
-    value_hash: [u8; 32],
-    value_data: Vec<u8>,
-}
-
-impl PropertyRow {
-    fn value_prefix(&self) -> &[u8] {
-        &self.value_data[..self.value_data.len().min(VALUE_PREFIX_BYTES)]
-    }
-}
-
 pub(super) async fn create_schema(tx: &DatabaseTransaction) -> ItemResult<()> {
     auxiliary::create_schema(tx).await?;
-    // Byte ordering must be identical on SQLite and databases with a locale collation.
-    let collation = if tx.get_database_backend() == DbBackend::Postgres {
-        "COLLATE \"C\""
-    } else {
-        "COLLATE BINARY"
-    };
-    for (table, columns) in [
-        ("weft_item_type", TYPE_COLUMNS.as_slice()),
-        ("weft_item_property", PROPERTY_COLUMNS.as_slice()),
+    for table in [
+        QueryTable::ValueRoute,
+        QueryTable::Type,
+        QueryTable::Integer,
+        QueryTable::Real,
+        QueryTable::String,
     ] {
         let mut create = Table::create();
-        create.table(Alias::new(table));
-        let mut primary = Index::create();
-        for column in columns {
-            let mut definition = ColumnDef::new(Alias::new(*column));
-            if *column == "valid_from" {
-                definition.big_integer().default(0);
-            } else if matches!(
-                *column,
-                "space_id" | "owner_kind" | "owner_key" | "type_id" | "path_id"
-            ) {
-                definition.big_integer();
-            } else if BINARY_PROPERTY_COLUMNS.contains(column) {
-                definition.blob();
-            } else {
-                definition.text().extra(collation);
+        create.table(Alias::new(table.name()));
+        for &name in table.columns() {
+            let mut column = ColumnDef::new(Alias::new(name));
+            match name {
+                "value_key" | "value_rest" | "hint" => {
+                    column.blob();
+                }
+                "value_real" => {
+                    column.double();
+                }
+                _ => {
+                    column.big_integer();
+                }
             }
-            if *column == "owner_kind" {
-                definition.check(Expr::col(Alias::new(*column)).is_in([0_i64, 1_i64]));
-            } else if *column == "owner_key" {
-                definition.check(Expr::col(Alias::new(*column)).gt(0_i64));
+            match name {
+                "owner_kind" => {
+                    column.check(Expr::col(Alias::new(name)).is_in([0_i64, 1_i64]));
+                }
+                "owner_key" => {
+                    column.check(Expr::col(Alias::new(name)).gt(0_i64));
+                }
+                "valid_from" => {
+                    column.default(0_i64);
+                }
+                _ => {}
             }
-            create.col(definition.not_null());
+            create.col(column.not_null());
         }
-        // Full paths/values are deliberately absent from every B-tree, including the PK.
-        for column in &columns[..4] {
-            primary.col(Alias::new(*column));
+        if table == QueryTable::String {
+            create.col(eav::leaf_column(tx.get_database_backend()));
         }
-        create.primary_key(&mut primary);
-        if table == "weft_item_type" && tx.get_database_backend() == DbBackend::Sqlite {
+        let mut pk = Index::create();
+        for &column in table.primary() {
+            pk.col(Alias::new(column));
+        }
+        create.primary_key(&mut pk);
+        if tx.get_database_backend() == DbBackend::Sqlite {
             create.extra("WITHOUT ROWID");
         }
         db!(tx.execute(&create))?;
     }
-    create_type_property_indexes(tx).await
+    create_scalar_indexes(tx).await
 }
 
-async fn create_type_property_indexes(tx: &DatabaseTransaction) -> ItemResult<()> {
-    for (name, table, columns) in [
-        (
-            "weft_item_type_lookup",
-            "weft_item_type",
-            vec!["space_id", "type_id", "owner_kind", "owner_key"],
-        ),
-        (
-            "weft_item_property_lookup",
-            "weft_item_property",
-            vec![
-                "space_id",
-                "path_id",
-                "value_kind",
-                "value_hash",
-                "owner_kind",
-                "owner_key",
-            ],
-        ),
-    ] {
+async fn create_scalar_indexes(tx: &DatabaseTransaction) -> ItemResult<()> {
+    for (table, index) in [
+        QueryTable::Type,
+        QueryTable::Integer,
+        QueryTable::Real,
+        QueryTable::String,
+    ]
+    .into_iter()
+    .zip(REBUILD_INDEX_NAMES)
+    {
+        let mut statement = Index::create();
+        statement.name(index).table(Alias::new(table.name()));
+        for &column in table.indexes()[0] {
+            statement.col(Alias::new(column));
+        }
+        db!(tx.execute(&statement))?;
+    }
+    for table in [QueryTable::Integer, QueryTable::Real] {
         let mut index = Index::create();
-        index.name(name).table(Alias::new(table));
-        for column in columns {
+        index
+            .name(format!("{}_address", table.name()))
+            .table(Alias::new(table.name()));
+        for &column in table.indexes()[1] {
             index.col(Alias::new(column));
         }
         db!(tx.execute(&index))?;
     }
-    // Both primary keys begin with (space, owner kind, owner key), covering owner deletion.
+    leaf_index(tx, QueryTable::String.name()).await
+}
+
+pub(super) async fn leaf_index(tx: &DatabaseTransaction, table: &str) -> ItemResult<()> {
+    let mut index = Index::create();
+    index
+        .name(format!("{table}_path_leaf"))
+        .table(Alias::new(table));
+    for &key in eav::LEAF {
+        if key == "leaf_key" && tx.get_database_backend() == DbBackend::Postgres {
+            // PG18 expands virtual columns on read but cannot index them directly.
+            index.col(super::path_leaf::index_key(
+                DbBackend::Postgres,
+                eav::text_bytes(DbBackend::Postgres, ""),
+            ));
+        } else {
+            index.col(Alias::new(key));
+        }
+    }
+    db!(tx.execute(&index))?;
     Ok(())
 }
 
 pub(super) async fn create_rebuild_indexes(tx: &DatabaseTransaction) -> ItemResult<()> {
     auxiliary::create_rebuild_indexes(tx).await?;
-    create_type_property_indexes(tx).await
-}
-
-pub(super) struct EncodedPropertyRow {
-    pub path: String,
-    pub entry_id: Vec<u8>,
-    pub value_kind: String,
-    pub value_key: Vec<u8>,
-    pub value_hash: Vec<u8>,
-    pub value_data: Vec<u8>,
-}
-
-pub(super) fn encode_indexed_values(
-    properties: &ItemProperties,
-    indexed: &BTreeSet<String>,
-) -> ItemResult<(Vec<EncodedPropertyRow>, BTreeMap<String, i64>)> {
-    let mut rows = BTreeSet::new();
-    let mut times = BTreeMap::new();
-    for (name, value) in properties {
-        if indexed.contains(name) {
-            collect(&mut vec![name.clone()], value, &mut rows, &mut times)?;
-        }
-    }
-    let mut encoded = Vec::with_capacity(rows.len());
-    for (path, kind, value) in rows {
-        let entry_id = entry_id_hash(&path, kind, &value)?.to_vec();
-        encoded.push(EncodedPropertyRow {
-            path,
-            entry_id,
-            value_kind: kind.to_owned(),
-            value_key: key_prefix(&value).to_vec(),
-            value_hash: value_hash(&value),
-            value_data: value.into_bytes(),
-        });
-    }
-    Ok((encoded, times))
+    create_scalar_indexes(tx).await
 }
 
 pub(super) async fn validate_schema(conn: &impl ConnectionTrait) -> ItemResult<()> {
-    auxiliary::validate_schema(conn).await?;
-    for (table, columns) in [
-        ("weft_item_type", TYPE_COLUMNS.as_slice()),
-        ("weft_item_property", PROPERTY_COLUMNS.as_slice()),
-    ] {
-        let mut query = Query::select();
-        query.from(Alias::new(table)).limit(0);
-        for column in columns {
-            query.column(Alias::new(*column));
-        }
-        db!(conn.query_all(&query)).map_err(|_| ItemError::Schema)?;
-    }
-    // An empty old Item layout has no space version row. Check the declared
-    // binary columns as well, without reading property payloads or changing DDL.
-    let mut query = Query::select();
-    let (name, data_type) = if conn.get_database_backend() == DbBackend::Sqlite {
-        query
-            .column(Alias::new("name"))
-            .expr_as(Expr::col(Alias::new("type")), Alias::new("data_type"))
-            .from_function(
-                Func::cust(Alias::new("pragma_table_info")).arg("weft_item_property"),
-                Alias::new("columns"),
-            );
-        ("name", "blob")
-    } else {
-        query
-            .expr_as(Expr::col(Alias::new("column_name")), Alias::new("name"))
-            .column(Alias::new("data_type"))
-            .from((Alias::new("information_schema"), Alias::new("columns")))
-            .and_where(
-                Expr::col(Alias::new("table_schema")).eq(Func::cust(Alias::new("current_schema"))),
-            )
-            .and_where(Expr::col(Alias::new("table_name")).eq("weft_item_property"));
-        ("column_name", "bytea")
-    };
-    query.and_where(Expr::col(Alias::new(name)).is_in(BINARY_PROPERTY_COLUMNS));
-    let rows = db!(conn.query_all(&query)).map_err(|_| ItemError::Schema)?;
-    if rows.len() != BINARY_PROPERTY_COLUMNS.len() {
-        return Err(ItemError::Schema);
-    }
-    for row in rows {
-        if !row
-            .try_get::<String>("", "data_type")
-            .map_err(|_| ItemError::Schema)?
-            .eq_ignore_ascii_case(data_type)
-        {
-            return Err(ItemError::Schema);
-        }
-    }
-    Ok(())
+    auxiliary::validate_schema(conn).await
 }
 
 pub(super) async fn clear(
@@ -260,14 +168,22 @@ pub(super) async fn clear(
     all: bool,
 ) -> ItemResult<()> {
     auxiliary::clear(tx, key, all).await?;
-    for (table, phase) in [
-        ("weft_item_type", RebuildPhase::ClearTypes),
-        ("weft_item_property", RebuildPhase::ClearProperties),
+    for table in [
+        QueryTable::ValueRoute,
+        QueryTable::Type,
+        QueryTable::Integer,
+        QueryTable::Real,
+        QueryTable::String,
     ] {
+        let phase = if table == QueryTable::Type {
+            RebuildPhase::ClearTypes
+        } else {
+            RebuildPhase::ClearProperties
+        };
         let mut query = Query::delete();
-        query.from_table(Alias::new(table));
+        query.from_table(Alias::new(table.name()));
         if !all {
-            query.cond_where(physical_keys::scope(key, table));
+            query.cond_where(physical_keys::scope(key, table.name()));
         }
         RebuildTimer::start(phase).finish(db!(tx.execute(&query)))?;
     }
@@ -285,7 +201,7 @@ pub(super) struct Batch<'a> {
     has_retainers: bool,
     dictionary: physical_keys::Dictionary<'a>,
     types: Vec<TypeRow>,
-    properties: Vec<PropertyRow>,
+    properties: eav::Batch,
     indexed: BTreeSet<String>,
     auxiliary: auxiliary::Batch,
 }
@@ -337,7 +253,7 @@ impl<'a> Batch<'a> {
             key,
             next,
             types: Vec::new(),
-            properties: Vec::new(),
+            properties: eav::Batch::default(),
             indexed,
             auxiliary: auxiliary::Batch::new(space_id, next),
         }
@@ -410,12 +326,26 @@ impl<'a> Batch<'a> {
         if self.has_retainers {
             retained_inputs::capture(self.tx, self.key, table, filter.clone(), self.next).await?;
         }
-        let delete = Query::delete()
+        let mut delete = Query::delete()
             .from_table(Alias::new(table.name()))
             .and_where(Expr::col(Alias::new("space_id")).eq(self.space_id))
             .cond_where(filter)
             .to_owned();
-        timed!(IndexDelete, db!(self.tx.execute(&delete)))?;
+        if table == QueryTable::String {
+            delete.returning(Query::returning().columns(["path_id", "value_key", "value_rest"]));
+            let rows = timed!(IndexDelete, db!(self.tx.query_all(&delete)))?;
+            super::value_lookup::Routes::remove(
+                self.tx,
+                self.key,
+                self.space_id,
+                rows,
+                self.has_retainers,
+                self.next,
+            )
+            .await?;
+        } else {
+            timed!(IndexDelete, db!(self.tx.execute(&delete)))?;
+        }
         Ok(())
     }
 
@@ -480,8 +410,8 @@ impl<'a> Batch<'a> {
         let mut added_refs: Vec<(i64, [u8; 16])> = Vec::new();
         let mut removed_time_paths = Vec::new();
         let mut added_times = Vec::new();
-        let mut removed_entry_ids: Vec<Vec<u8>> = Vec::new();
-        let mut added_prop_rows: Vec<(i64, String, &'static str, String)> = Vec::new();
+        let mut removed_values = Vec::new();
+        let mut added_values = Vec::new();
 
         for prop_name in &diff.properties {
             let old_val = old_properties.get(prop_name);
@@ -510,26 +440,14 @@ impl<'a> Batch<'a> {
                 }
             }
             if self.indexed.contains(prop_name) {
-                let mut old_rows = BTreeSet::new();
-                let mut old_times = BTreeMap::new();
-                if let Some(value) = old_val {
-                    collect(
-                        &mut vec![prop_name.clone()],
-                        value,
-                        &mut old_rows,
-                        &mut old_times,
-                    )?;
-                }
-                let mut new_rows = BTreeSet::new();
-                let mut new_times = BTreeMap::new();
-                if let Some(value) = new_val {
-                    collect(
-                        &mut vec![prop_name.clone()],
-                        value,
-                        &mut new_rows,
-                        &mut new_times,
-                    )?;
-                }
+                let values = |v| match v {
+                    Some(v) => eav::encode(prop_name, v),
+                    None => Ok(Default::default()),
+                };
+                let (old_rows, old_times) = values(old_val)?;
+                let (new_rows, new_times) = values(new_val)?;
+                let old_rows: BTreeSet<_> = old_rows.into_iter().collect();
+                let new_rows: BTreeSet<_> = new_rows.into_iter().collect();
                 for (path, old_t) in &old_times {
                     let new_t = new_times.get(path);
                     if new_t.is_none() || (self.has_retainers && new_t != Some(old_t)) {
@@ -546,12 +464,19 @@ impl<'a> Batch<'a> {
                         ));
                     }
                 }
-                for (path, kind, value) in old_rows.difference(&new_rows) {
-                    removed_entry_ids.push(entry_id_hash(path, kind, value)?.to_vec());
+                for row in old_rows.difference(&new_rows) {
+                    let path = self
+                        .dictionary
+                        .path_id_encoded(&row.path, prop_name)
+                        .await?;
+                    removed_values.push((path, row.value.clone()));
                 }
-                for (path, kind, value) in new_rows.difference(&old_rows) {
-                    let path_id = self.dictionary.path_id_encoded(path, prop_name).await?;
-                    added_prop_rows.push((path_id, path.clone(), *kind, value.clone()));
+                for row in new_rows.difference(&old_rows) {
+                    let path = self
+                        .dictionary
+                        .path_id_encoded(&row.path, prop_name)
+                        .await?;
+                    added_values.push((path, row.value.clone()));
                 }
             }
         }
@@ -601,31 +526,17 @@ impl<'a> Batch<'a> {
                 .push_time(self.tx, owner, path_id, time_key, replace_existing)
                 .await?;
         }
-        for chunk in removed_entry_ids.chunks(INSERT_ROWS) {
-            self.delete_matching(
-                QueryTable::Property,
-                owner,
-                Some(Cond::all().add(Expr::col(Alias::new("entry_id")).is_in(chunk.to_vec()))),
-            )
-            .await?;
+        for (path, value) in removed_values {
+            let condition = value
+                .condition("", super::ItemPropertyOperator::Eq)?
+                .add(Expr::col(Alias::new("path_id")).eq(path));
+            self.delete_matching(value.table(), owner, Some(condition))
+                .await?;
         }
-        let owner_kind = owner.kind().as_i64();
-        let owner_key = owner.key();
-        for (path_id, path, kind, value) in added_prop_rows {
-            let entry_id = entry_id_hash(&path, kind, &value)?;
-            let value_hash = *blake3::hash(value.as_bytes()).as_bytes();
-            self.properties.push(PropertyRow {
-                owner_kind,
-                owner_key,
-                entry_id,
-                path_id,
-                value_kind: kind,
-                value_hash,
-                value_data: value.into_bytes(),
-            });
-            if self.properties.len() >= SORT_BUFFER_ROWS {
-                self.flush_properties().await?;
-            }
+        for (path, value) in added_values {
+            self.properties
+                .push(self.tx, self.space_id, self.next, owner, path, value)
+                .await?;
         }
         Ok(())
     }
@@ -642,65 +553,35 @@ impl<'a> Batch<'a> {
             return Err(ItemError::Schema);
         }
         if replace_existing {
-            for table in [QueryTable::Property, QueryTable::Time] {
+            for table in eav::TABLES.into_iter().chain([QueryTable::Time]) {
                 self.delete_owner(table, owner).await?;
             }
         }
-        let owner_kind = owner.kind().as_i64();
-        let owner_key = owner.key();
         for (name, value) in properties {
             if !self.indexed.contains(name) {
                 continue;
             }
-            match value {
-                serde_json::Value::Object(_) | serde_json::Value::Array(_) => {
-                    let mut rows = BTreeSet::new();
-                    let mut times = BTreeMap::new();
-                    collect(&mut vec![name.clone()], value, &mut rows, &mut times)?;
+            if let Some(atom) = eav::Value::json_atom(value)? {
+                let (path, _) = self.dictionary.single_segment_path(name).await?;
+                if let eav::Value::Int(0, time) = atom {
                     self.auxiliary
-                        .project_times(self.tx, &mut self.dictionary, owner, name, &times)
+                        .push_time(self.tx, owner, path, time, false)
                         .await?;
-                    for (path, kind, encoded) in rows {
-                        let path_id = self.dictionary.path_id_encoded(&path, name).await?;
-                        let entry_id = entry_id_hash(&path, kind, &encoded)?;
-                        let value_hash = *blake3::hash(encoded.as_bytes()).as_bytes();
-                        self.properties.push(PropertyRow {
-                            owner_kind,
-                            owner_key,
-                            entry_id,
-                            path_id,
-                            value_kind: kind,
-                            value_hash,
-                            value_data: encoded.into_bytes(),
-                        });
-                        if self.properties.len() >= SORT_BUFFER_ROWS {
-                            self.flush_properties().await?;
-                        }
-                    }
                 }
-                _ => {
-                    let (kind, encoded) = scalar_key_json(value)?;
-                    let (path_id, path_encoded) = self.dictionary.single_segment_path(name).await?;
-                    if let Some(timestamp) = value.as_i64() {
-                        self.auxiliary
-                            .push_time(self.tx, owner, path_id, timestamp, false)
-                            .await?;
-                    }
-                    let entry_id = entry_id_hash(&path_encoded, kind, &encoded)?;
-                    let value_hash = *blake3::hash(encoded.as_bytes()).as_bytes();
-                    self.properties.push(PropertyRow {
-                        owner_kind,
-                        owner_key,
-                        entry_id,
-                        path_id,
-                        value_kind: kind,
-                        value_hash,
-                        value_data: encoded.into_owned().into_bytes(),
-                    });
-                    if self.properties.len() >= SORT_BUFFER_ROWS {
-                        self.flush_properties().await?;
-                    }
-                }
+                self.properties
+                    .push(self.tx, self.space_id, self.next, owner, path, atom)
+                    .await?;
+                continue;
+            }
+            let (rows, times) = eav::encode(name, value)?;
+            self.auxiliary
+                .project_times(self.tx, &mut self.dictionary, owner, name, &times)
+                .await?;
+            for row in rows {
+                let path = self.dictionary.path_id_encoded(&row.path, name).await?;
+                self.properties
+                    .push(self.tx, self.space_id, self.next, owner, path, row.value)
+                    .await?;
             }
         }
         Ok(())
@@ -738,49 +619,11 @@ impl<'a> Batch<'a> {
             .await
     }
 
-    async fn flush_properties(&mut self) -> ItemResult<()> {
-        if self.properties.is_empty() {
-            return Ok(());
-        }
-        let mut rows = std::mem::take(&mut self.properties);
-        rows.sort_unstable_by(|left, right| {
-            left.path_id
-                .cmp(&right.path_id)
-                .then_with(|| left.value_kind.cmp(right.value_kind))
-                .then_with(|| left.value_prefix().cmp(right.value_prefix()))
-                .then_with(|| left.owner_kind.cmp(&right.owner_kind))
-                .then_with(|| left.owner_key.cmp(&right.owner_key))
-        });
-        let space_id = self.space_id;
-        let next = self.next;
-        PROPERTY_INSERT
-            .execute_owned(
-                self.tx,
-                rows,
-                PROPERTY_COLUMNS.len(),
-                Phase::IndexPropertyInsert,
-                |row, values| {
-                    let value_key = row.value_prefix().to_vec();
-                    values.extend([
-                        space_id.into(),
-                        row.owner_kind.into(),
-                        row.owner_key.into(),
-                        row.entry_id.to_vec().into(),
-                        row.path_id.into(),
-                        row.value_kind.into(),
-                        value_key.into(),
-                        row.value_hash.to_vec().into(),
-                        row.value_data.into(),
-                        next.into(),
-                    ]);
-                },
-            )
-            .await
-    }
-
     pub(super) async fn flush(mut self) -> ItemResult<()> {
         self.flush_types().await?;
-        self.flush_properties().await?;
+        self.properties
+            .flush(self.tx, self.space_id, self.next)
+            .await?;
         self.auxiliary.flush(self.tx).await
     }
 
@@ -788,104 +631,14 @@ impl<'a> Batch<'a> {
         mut self,
     ) -> ItemResult<physical_keys::DictionaryCache> {
         self.flush_types().await?;
-        self.flush_properties().await?;
+        self.properties
+            .flush(self.tx, self.space_id, self.next)
+            .await?;
         self.auxiliary.flush(self.tx).await?;
         Ok(self.dictionary.into_cache())
     }
 }
 
-pub(super) fn value_hash(value: &str) -> Vec<u8> {
-    value_hash_bytes(value.as_bytes())
-}
-
-fn value_hash_bytes(value: &[u8]) -> Vec<u8> {
-    blake3::hash(value).as_bytes().to_vec()
-}
-
-fn entry_id_hash(path: &str, kind: &str, value: &str) -> ItemResult<[u8; 32]> {
-    let mut hasher = blake3::Hasher::new();
-    serde_json::to_writer(&mut hasher, &(path, kind, value)).map_err(|_| ItemError::Schema)?;
-    Ok(*hasher.finalize().as_bytes())
-}
-
-/// A bounded byte prefix narrows ranges without excluding ties. UTF-8 may split mid-character.
-pub(super) fn key_prefix(data: &str) -> &[u8] {
-    &data.as_bytes()[..data.len().min(VALUE_PREFIX_BYTES)]
-}
-
-fn collect(
-    path: &mut Vec<String>,
-    value: &serde_json::Value,
-    rows: &mut BTreeSet<(String, &'static str, String)>,
-    times: &mut BTreeMap<String, i64>,
-) -> ItemResult<()> {
-    let (kind, key) = match value {
-        serde_json::Value::Object(values) => {
-            for (key, value) in values {
-                path.push(key.clone());
-                collect(path, value, rows, times)?;
-                path.pop();
-            }
-            return Ok(());
-        }
-        serde_json::Value::Array(values) => {
-            for value in values {
-                collect(path, value, rows, times)?;
-            }
-            return Ok(());
-        }
-        _ => scalar_key_json(value)?,
-    };
-    let path = serde_json::to_string(path).map_err(|_| ItemError::Schema)?;
-    // Time is the earliest exact signed value at this path. Keep it native
-    // through projection writes; Property retains its wider binary encoding.
-    if let Some(value) = value.as_i64() {
-        times
-            .entry(path.clone())
-            .and_modify(|old| *old = std::cmp::min(*old, value))
-            .or_insert(value);
-    }
-    rows.insert((path, kind, key.into_owned()));
-    Ok(())
-}
-
-fn scalar_key_json(value: &serde_json::Value) -> ItemResult<(&'static str, Cow<'_, str>)> {
-    match value {
-        serde_json::Value::Null => Ok(("null", Cow::Borrowed(""))),
-        serde_json::Value::Bool(flag) => Ok(("bool", Cow::Borrowed(if *flag { "1" } else { "0" }))),
-        serde_json::Value::String(text) => Ok(("string", Cow::Borrowed(text.as_str()))),
-        serde_json::Value::Number(number) => {
-            if let Some(signed) = number.as_i64() {
-                Ok((
-                    "integer",
-                    Cow::Owned(format!("{:017x}", i128::from(signed) + (1_i128 << 63))),
-                ))
-            } else if let Some(unsigned) = number.as_u64() {
-                Ok((
-                    "integer",
-                    Cow::Owned(format!("{:017x}", i128::from(unsigned) + (1_i128 << 63))),
-                ))
-            } else {
-                let float = number.as_f64().ok_or(ItemError::Schema)?;
-                if !float.is_finite() {
-                    return Err(ItemError::InvalidPage);
-                }
-                let bits = if float == 0.0 {
-                    0.0_f64.to_bits()
-                } else {
-                    float.to_bits()
-                };
-                let ordered = if bits >> 63 == 0 {
-                    bits ^ (1_u64 << 63)
-                } else {
-                    !bits
-                };
-                Ok(("float", Cow::Owned(format!("{ordered:016x}"))))
-            }
-        }
-        _ => Err(ItemError::Schema),
-    }
-}
 /// Fixed-width integer/float keys preserve numeric order without a SQL numeric cast.
 /// Signed and unsigned integers share the range [-2^63, 2^64-1]; floats are separate.
 pub(super) fn scalar_key(value: &ItemScalar) -> ItemResult<(String, String)> {

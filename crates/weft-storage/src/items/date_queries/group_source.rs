@@ -6,7 +6,8 @@ use super::*;
     reason = "Each SQL builder holds one correlated group value at a time."
 )]
 pub(in crate::items) enum GroupValue {
-    Scalar { kind: Expr, hash: Expr, data: Expr },
+    Scalar { kind: Expr, data: Expr },
+    Known(ItemGroupKey),
     Target { id: Expr },
     Missing,
 }
@@ -16,34 +17,15 @@ pub(in crate::items) struct GroupCorrelation {
     pub value: GroupValue,
 }
 
-fn steps(selector: &ItemGroupSelector) -> &[DateRelationStep] {
-    match selector {
-        ItemGroupSelector::Property {
-            source: DateSourceSelector::Related { steps, .. },
-            ..
-        }
-        | ItemGroupSelector::Target { steps } => steps,
-        _ => &[],
-    }
-}
-
-fn common(a: &[DateRelationStep], b: &[DateRelationStep]) -> usize {
-    a.iter()
-        .zip(b)
-        .take_while(|(a, b)| a.relation == b.relation && a.direction == b.direction)
-        .count()
-}
+use query_dsl::{BoundPath, Graph, Witness, common_prefix};
 
 pub(super) fn matches(selector: &ItemGroupSelector, source: &DateSourceSelector) -> bool {
+    let Some((group, _)) = selector.traversal() else {
+        return false;
+    };
     match source {
-        DateSourceSelector::Unit => matches!(
-            selector,
-            ItemGroupSelector::Property {
-                source: DateSourceSelector::Unit,
-                ..
-            }
-        ),
-        DateSourceSelector::Related { steps: date, .. } => common(steps(selector), date) > 0,
+        DateSourceSelector::Unit => group.is_empty(),
+        DateSourceSelector::Related { steps, .. } => common_prefix(group, steps) > 0,
         _ => false,
     }
 }
@@ -51,14 +33,7 @@ pub(super) fn matches(selector: &ItemGroupSelector, source: &DateSourceSelector)
 impl GroupCorrelation {
     pub fn constraint(group: &ItemGroupConstraint) -> ItemResult<Self> {
         let value = match &group.key {
-            ItemGroupKey::Scalar { value } => {
-                let (kind, data) = graph_index::scalar_key(value)?;
-                GroupValue::Scalar {
-                    kind: Expr::val(kind),
-                    hash: Expr::val(graph_index::value_hash(&data)),
-                    data: Expr::val(data.into_bytes()),
-                }
-            }
+            ItemGroupKey::Scalar { .. } => GroupValue::Known(group.key.clone()),
             ItemGroupKey::Target { id } => GroupValue::Target {
                 id: Expr::val(physical_keys::uuid_bytes(id)?),
             },
@@ -69,38 +44,31 @@ impl GroupCorrelation {
             value,
         })
     }
-    fn condition(&self, input: &QuerySource, kind: &str, owner: &str) -> ItemResult<Expr> {
+    fn condition(&self, input: &QuerySource, witness: &Witness) -> ItemResult<Expr> {
+        let owner = witness.owner();
         match (&self.selector, &self.value) {
             (ItemGroupSelector::Target { .. }, GroupValue::Target { id }) => {
-                Ok(col(owner, "item_id").eq(id.clone()))
+                Ok(owner.uuid().eq(id.clone()))
             }
             (ItemGroupSelector::Target { .. }, GroupValue::Missing) => Ok(Expr::val(false)),
-            (ItemGroupSelector::Property { path, .. }, value) => {
-                let owner_ref = if kind == "item" {
-                    OwnerRef::item(owner)
-                } else {
-                    OwnerRef::edge(owner)
-                };
-                let mut property = Query::select();
-                property
-                    .expr(Expr::val(1))
-                    .from(input.table_as(QueryTable::Property, "source_group_property"))
-                    .cond_where(input.owner_match("source_group_property", &owner_ref))
+            (ItemGroupSelector::Property { path, .. }, GroupValue::Known(key)) => {
+                query_dsl::property_group(input, &owner, path, key)
+            }
+            (ItemGroupSelector::Property { path, .. }, GroupValue::Missing) => {
+                query_dsl::property_group(input, &owner, path, &ItemGroupKey::Missing)
+            }
+            (ItemGroupSelector::Property { path, .. }, GroupValue::Scalar { kind, data }) => {
+                let alias = "source_group_property";
+                let mut q = Query::select();
+                q.expr(Expr::val(1))
+                    .from(query_dsl::scalars(input, alias))
+                    .cond_where(input.owner_match(alias, &owner))
                     .and_where(
-                        col("source_group_property", "path_id")
-                            .eq(physical_keys::path_expr(col(owner, "space_id"), path)?),
-                    );
-                match value {
-                    GroupValue::Scalar { kind, hash, data } => {
-                        property
-                            .and_where(col("source_group_property", "value_kind").eq(kind.clone()))
-                            .and_where(col("source_group_property", "value_hash").eq(hash.clone()))
-                            .and_where(col("source_group_property", "value_data").eq(data.clone()));
-                        Ok(Expr::exists(property))
-                    }
-                    GroupValue::Missing => Ok(Expr::exists(property).not()),
-                    _ => Err(ItemError::InvalidPage),
-                }
+                        col(alias, "path_id").eq(physical_keys::path_expr(owner.space(), path)?),
+                    )
+                    .and_where(col(alias, "value_kind").eq(kind.clone()))
+                    .and_where(col(alias, "value_data").eq(data.clone()));
+                Ok(Expr::exists(q))
             }
             _ => Err(ItemError::InvalidPage),
         }
@@ -116,74 +84,29 @@ impl GroupCorrelation {
         if !matches(&self.selector, source) {
             return Ok(());
         }
-        let DateSourceSelector::Related { steps: dates, .. } = source else {
-            query.and_where(self.condition(input, "item", "source_start")?);
-            return Ok(());
+        let dates = match source {
+            DateSourceSelector::Related { steps, .. } => steps.as_slice(),
+            _ => &[],
         };
-        let groups = steps(&self.selector);
-        let count = common(groups, dates);
-        // Matching relation/direction alone is not evidence. Conjoin every
-        // group predicate on the same edge/target aliases as the date path;
-        // any divergent suffix is followed from that exact common target.
-        for (index, group) in groups.iter().take(count).enumerate() {
-            query
-                .cond_where(graph_queries::date_edge_predicate(
-                    input,
-                    &group.edge_predicate,
-                    key,
-                    &format!("source_e{index}"),
-                )?)
-                .cond_where(graph_queries::date_item_predicate(
-                    input,
-                    &group.target_predicate,
-                    key,
-                    &format!("source_t{index}"),
-                )?);
-        }
-        let owner = match &self.selector {
-            ItemGroupSelector::Property {
-                source: DateSourceSelector::Related { owner, .. },
-                ..
-            } => *owner,
-            _ => DateSourceOwner::Target,
-        };
+        let (groups, owner) = self.selector.traversal().ok_or(ItemError::InvalidPage)?;
+        let count = common_prefix(groups, dates);
+        let graph = Graph::new(input, key, false);
+        let path = BoundPath::new("source_start", "source", dates.len());
+        path.qualify(graph, query, &groups[..count])?;
         if count == groups.len() {
-            let (kind, alias) = match owner {
-                DateSourceOwner::Target => ("item", format!("source_t{}", count - 1)),
-                DateSourceOwner::Edge => ("edge", format!("source_e{}", count - 1)),
-            };
-            query.and_where(self.condition(input, kind, &alias)?);
+            query.and_where(self.condition(input, &path.owner(count, owner)?)?);
         } else {
-            let mut tail = Query::select();
-            tail.expr(Expr::val(1))
-                .from(input.table_as(QueryTable::Item, "group_start"))
-                .cond_where(input.scope(key, "group_start"))
-                .and_where(
-                    col("group_start", "item_id")
-                        .eq(col(&format!("source_t{}", count - 1), "item_id")),
-                )
-                .and_where(col("group_start", "alive").eq(true));
-            let (target, edge) = selection::follow(
-                input,
-                &mut tail,
-                key,
-                "group_start",
-                &groups[count..],
-                "group_tail",
-            )?;
-            if matches!(
+            let (mut tail, path) =
+                path.branch(graph, count, groups, "group_start", "group_tail")?;
+            let absent = matches!(
                 (&self.selector, &self.value),
                 (ItemGroupSelector::Target { .. }, GroupValue::Missing)
-            ) {
-                query.and_where(Expr::exists(tail).not());
-            } else {
-                let (kind, alias) = match owner {
-                    DateSourceOwner::Target => ("item", target),
-                    DateSourceOwner::Edge => ("edge", edge),
-                };
-                tail.and_where(self.condition(input, kind, &alias)?);
-                query.and_where(Expr::exists(tail));
+            );
+            if !absent {
+                tail.and_where(self.condition(input, &path.owner(groups.len(), owner)?)?);
             }
+            let exists = Expr::exists(tail);
+            query.and_where(if absent { exists.not() } else { exists });
         }
         Ok(())
     }

@@ -33,6 +33,13 @@ impl UnitKey {
             query.expr_as(col(alias, &name), Alias::new(name));
         }
     }
+    /// Date relations retain the local Item key alongside the public identity.
+    pub fn project_date(&self, query: &mut SelectStatement, alias: &str, owners: bool) {
+        self.project(query, alias, owners);
+        if matches!(self, Self::Item) {
+            query.expr_as(col(alias, "unit_key"), "unit_key");
+        }
+    }
     pub fn equal(&self, left: &str, right: &str) -> Cond {
         self.keys().iter().fold(Cond::all(), |c, name| {
             c.add(col(left, name).eq(col(right, name)))

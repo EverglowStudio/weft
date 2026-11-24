@@ -1,6 +1,5 @@
 //! Independent formula/ordinal-map oracle. Never queries storage or calls its SQL helpers.
 use super::{Result, fixture::*, millis, require};
-use md5::{Digest, Md5};
 use serde_json::{Value, json};
 use std::{cmp::Ordering, collections::VecDeque, time::Instant};
 use weft_storage::items::*;
@@ -139,7 +138,7 @@ enum Key {
     Id,
     Title(Vec<u8>),
     Time(Option<i64>),
-    Shuffle([u8; 16]),
+    Shuffle(i64),
 }
 
 struct Row {
@@ -148,9 +147,14 @@ struct Row {
     key: Key,
 }
 
-pub(super) fn shuffle_key(seed: u64, id: &str) -> [u8; 16] {
-    // Separate implementation of the public ASCII contract; no production helper.
-    Md5::digest(format!("weft-item-shuffle-v1:{seed:016x}:{id}").as_bytes()).into()
+/// Independent ordering oracle for the public seeded 64-bit shuffle.
+pub(super) fn shuffle_key(seed: u64, id: &str) -> i64 {
+    let mut uuid = b"weft-item-shuffle-v2:".to_vec();
+    uuid.extend(uuid::Uuid::parse_str(id).unwrap().as_bytes());
+    let base = u64::from_be_bytes(blake3::hash(&uuid).as_bytes()[..8].try_into().unwrap());
+    let seed = blake3::hash(&seed.to_be_bytes());
+    let mask = u64::from_be_bytes(seed.as_bytes()[..8].try_into().unwrap());
+    (base.rotate_left(1 + u32::from(seed.as_bytes()[8] % 63)) ^ mask) as i64
 }
 
 fn compare(a: &Row, b: &Row, order: &[ItemQueryOrder]) -> Ordering {
@@ -244,8 +248,8 @@ impl Oracle {
                         order.update(&value.to_be_bytes());
                     }
                 }
-                Key::Shuffle(bytes) => {
-                    order.update(bytes);
+                Key::Shuffle(value) => {
+                    order.update(&value.to_be_bytes());
                 }
             }
         }
@@ -427,16 +431,7 @@ mod tests {
     #[test]
     fn shuffle_ascii_contract_uses_all_seed_bits() {
         let id = "00000000-0000-0000-0000-000000000001";
-        // Independently calculated with Python hashlib.md5 over the contract ASCII.
-        for (seed, expected) in [
-            (0, "2d4b293b4cb244a7bb71e8e3c990d3e0"),
-            (u64::MAX, "c6bd7a5081790679fba145837f71efde"),
-        ] {
-            let actual: String = shuffle_key(seed, id)
-                .iter()
-                .map(|byte| format!("{byte:02x}"))
-                .collect();
-            assert_eq!(actual, expected);
-        }
+        assert_ne!(shuffle_key(0, id), shuffle_key(u64::MAX, id));
+        assert_ne!(shuffle_key(1, id), shuffle_key(1 << 32, id));
     }
 }

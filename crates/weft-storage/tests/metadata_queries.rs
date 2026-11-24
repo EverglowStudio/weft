@@ -345,39 +345,38 @@ async fn scalar_contract(store: &Store) {
             name
         );
     }
-    let markers = Query::select()
-        .column(Alias::new("owner_key"))
-        .from(Alias::new("weft_item_property"))
-        .and_where(item_support::physical::scope(&key))
-        .and_where(Expr::col(Alias::new("value_kind")).is_in(["object", "array"]))
-        .to_owned();
-    assert!(
-        store
-            .connection()
-            .query_all(&markers)
-            .await
-            .unwrap()
-            .is_empty()
-    );
-    for (owner, path, kind) in [
-        (&created.created_items["null"], "value", "null"),
-        (&created.created_items["string-empty"], "value", "string"),
+    // Empty containers produce presence only. Null and the empty string
+    // occupy distinct native domains, without a sentinel hash.
+    for (owner, table, columns) in [
+        (
+            &created.created_items["null"],
+            "weft_item_eav_int",
+            ["value_hi", "value_int"],
+        ),
+        (
+            &created.created_items["string-empty"],
+            "weft_item_eav_str",
+            ["value_key", "value_rest"],
+        ),
     ] {
         let select = Query::select()
-            .columns(["value_key", "value_data"].map(Alias::new))
-            .from(Alias::new("weft_item_property"))
+            .columns(columns.map(Alias::new))
+            .from(Alias::new(table))
             .and_where(item_support::physical::scope(&key))
             .and_where(item_support::physical::owner(&key, "item", owner))
-            .and_where(
-                item_support::physical::column("weft_item_property", "path")
-                    .eq(serde_json::to_string(&[path]).unwrap()),
-            )
-            .and_where(Expr::col(Alias::new("value_kind")).eq(kind))
+            .and_where(item_support::physical::column(table, "path").eq(r#"["value"]"#))
             .to_owned();
         let rows = store.connection().query_all(&select).await.unwrap();
         assert_eq!(rows.len(), 1);
-        for column in ["value_key", "value_data"] {
-            assert!(rows[0].try_get::<Vec<u8>>("", column).unwrap().is_empty());
+        if table.ends_with("_int") {
+            assert_eq!(rows[0].try_get::<i64>("", "value_hi").unwrap(), -2);
+            assert_eq!(rows[0].try_get::<i64>("", "value_int").unwrap(), 0);
+        } else {
+            assert!(
+                columns
+                    .iter()
+                    .all(|c| rows[0].try_get::<Vec<u8>>("", c).unwrap().is_empty())
+            );
         }
     }
     // Choose the last two UUIDs so nonmatching rows precede every filtered result.
@@ -922,17 +921,30 @@ async fn index_rows(store: &Store, key: &ItemSpaceKey) -> Vec<Vec<SqlValue>> {
             vec!["owner_kind", "owner_id", "property_name"],
         ),
         (
-            "weft_item_property",
+            "weft_item_eav_int",
             vec![
                 "owner_kind",
                 "owner_id",
-                "entry_id",
                 "path_key",
                 "path",
-                "value_kind",
+                "value_hi",
+                "value_int",
+            ],
+        ),
+        (
+            "weft_item_eav_real",
+            vec!["owner_kind", "owner_id", "path_key", "path", "value_real"],
+        ),
+        (
+            "weft_item_eav_str",
+            vec![
+                "owner_kind",
+                "owner_id",
+                "path_key",
+                "path",
                 "value_key",
-                "value_hash",
-                "value_data",
+                "value_rest",
+                "slot",
             ],
         ),
     ] {
@@ -953,16 +965,12 @@ async fn index_rows(store: &Store, key: &ItemSpaceKey) -> Vec<Vec<SqlValue>> {
             values.extend(columns.iter().map(|column| {
                 if matches!(
                     *column,
-                    "owner_id"
-                        | "target_id"
-                        | "entry_id"
-                        | "path_key"
-                        | "value_key"
-                        | "value_hash"
-                        | "value_data"
+                    "owner_id" | "target_id" | "path_key" | "value_key" | "value_rest"
                 ) {
                     SqlValue::from(row.try_get::<Vec<u8>>("", column).unwrap())
-                } else if *column == "owner_kind" {
+                } else if *column == "value_real" {
+                    SqlValue::from(row.try_get::<f64>("", column).unwrap())
+                } else if matches!(*column, "value_hi" | "value_int" | "slot" | "owner_kind") {
                     SqlValue::from(row.try_get::<i64>("", column).unwrap())
                 } else {
                     SqlValue::from(row.try_get::<String>("", column).unwrap())
@@ -1406,28 +1414,26 @@ async fn long_property_contract(store: &Store) {
         created.created_edges["matching"]
     );
     let select = Query::select()
-        .columns(["entry_id", "value_key", "value_hash", "value_data"].map(Alias::new))
+        .columns(["value_key", "value_rest"].map(Alias::new))
         .expr_as(
-            item_support::physical::column("weft_item_property", "path"),
+            item_support::physical::column("weft_item_eav_str", "path"),
             Alias::new("path"),
         )
         .expr_as(
-            item_support::physical::column("weft_item_property", "path_key"),
+            item_support::physical::column("weft_item_eav_str", "path_key"),
             Alias::new("path_key"),
         )
-        .from(Alias::new("weft_item_property"))
+        .from(Alias::new("weft_item_eav_str"))
         .and_where(item_support::physical::scope(&key))
-        .and_where(Expr::col(Alias::new("value_kind")).eq("string"))
         .to_owned();
     let rows = store.connection().query_all(&select).await.unwrap();
     assert!(!rows.is_empty());
     for row in rows {
         assert!(row.try_get::<String>("", "path").unwrap().len() > 6000);
-        for column in ["entry_id", "path_key", "value_hash"] {
-            assert_eq!(row.try_get::<Vec<u8>>("", column).unwrap().len(), 32);
-        }
+        assert_eq!(row.try_get::<Vec<u8>>("", "path_key").unwrap().len(), 32);
         let prefix = row.try_get::<Vec<u8>>("", "value_key").unwrap();
-        let data = row.try_get::<Vec<u8>>("", "value_data").unwrap();
+        let mut data = prefix.clone();
+        data.extend(row.try_get::<Vec<u8>>("", "value_rest").unwrap());
         assert_eq!(prefix.len(), 64);
         assert!(std::str::from_utf8(&prefix).is_err());
         assert_eq!(prefix.as_slice(), &data[..64]);
@@ -1753,20 +1759,16 @@ async fn candidate_query_contract(store: &Store) {
     // integer_upper contracts retain the 4096/4097 overflow result proofs.
     assert!(created.created_items.len() <= 4096);
     for (query, expected, driver) in [
-        (
-            &equality,
-            vec![2, 4, 6, 8],
-            Some("weft_item_property_lookup"),
-        ),
-        (&unique, vec![4], Some("weft_item_property_lookup")),
+        (&equality, vec![2, 4, 6, 8], Some("USING PRIMARY KEY")),
+        (&unique, vec![4], Some("USING PRIMARY KEY")),
         (&typed, vec![0, 2, 4, 6, 8, 10], None),
         (
             &range,
             vec![0, 2, 4, 6, 8, 10],
-            Some("weft_item_time_order"),
+            Some("weft_item_eav_date_order"),
         ),
         (&untyped_range, (0..12).collect(), None),
-        (&roots, vec![2, 6, 8], Some("weft_item_property_lookup")),
+        (&roots, vec![2, 6, 8], Some("USING PRIMARY KEY")),
         (&typed_roots, vec![0, 2, 6, 8, 10], None),
     ] {
         let mut expected: Vec<_> = expected
@@ -1783,7 +1785,7 @@ async fn candidate_query_contract(store: &Store) {
         let first = store.item_query(&key, query, "", 1).await.unwrap();
         assert_eq!(first.entries[0].item.id, expected[0]);
         let cursor: Value = serde_json::from_str(&first.through).unwrap();
-        assert_eq!(cursor["version"], 5);
+        assert_eq!(cursor["version"], 6);
         assert_eq!(cursor["id"], expected[0]);
         assert_eq!(cursor["keys"], json!([{"kind": "id"}]));
         // A local-key point lookup hides the residual UUID bound in SQLite's
@@ -1802,7 +1804,7 @@ async fn candidate_query_contract(store: &Store) {
         );
         assert!(!rest.has_more);
         let final_cursor: Value = serde_json::from_str(&rest.through).unwrap();
-        assert_eq!(final_cursor["version"], 5);
+        assert_eq!(final_cursor["version"], 6);
         assert_eq!(final_cursor["id"], expected.last().unwrap().as_str());
         assert_eq!(final_cursor["keys"], json!([{"kind": "id"}]));
         let mut inspected = query.clone();
@@ -1829,7 +1831,7 @@ async fn candidate_query_contract(store: &Store) {
             if store.connection().get_database_backend() != DbBackend::Sqlite {
                 continue;
             }
-            let bounded_range = driver == Some("weft_item_time_order");
+            let bounded_range = driver == Some("weft_item_eav_date_order");
             assert!(
                 !plan.iter().any(|line| {
                     (line.contains("MATERIALIZE")
@@ -1882,7 +1884,7 @@ async fn candidate_query_contract(store: &Store) {
             }
             let item_position = if let Some(index) = driver {
                 let (alias, index) = if bounded_lower {
-                    ("range_property", "weft_item_property_value_prefix")
+                    ("range_property", "USING PRIMARY KEY")
                 } else {
                     ("candidate", index)
                 };
@@ -1899,19 +1901,29 @@ async fn candidate_query_contract(store: &Store) {
                     );
                 }
                 if bounded_lower {
-                    assert!(plan[driver_position].contains("value_kind=?"), "{plan:?}");
+                    assert!(
+                        plan[driver_position].contains("(value_hi,value_int)>(?,?)"),
+                        "{plan:?}"
+                    );
                     if !bounded_range {
                         assert!(
                             plan.iter().any(|line| {
                                 line.contains("SEARCH range_fallback ")
-                                    && line.contains("weft_item_property_lookup")
-                                    && line.contains("value_hash=?")
+                                    && line.contains("USING PRIMARY KEY")
+                                    && (line.contains("value_int=?")
+                                        || line.contains("value_key=?"))
                             }),
                             "complete equality fallback: {plan:?}"
                         );
                     }
                 } else if !bounded_range {
-                    for bound in ["owner_kind=?", "value_kind=?", "value_hash=?"] {
+                    assert!(
+                        plan[driver_position].contains("value_key=?")
+                            || (plan[driver_position].contains("value_hi=?")
+                                && plan[driver_position].contains("value_int=?")),
+                        "{plan:?}"
+                    );
+                    for bound in ["owner_kind=?"] {
                         assert!(
                             plan[driver_position].contains(bound),
                             "missing {bound}: {plan:?}"
@@ -2014,7 +2026,7 @@ async fn candidate_query_contract(store: &Store) {
                             || (line.contains("weft_item_property_item_owner_path")
                                 && line.contains("space_id=?")
                                 && line.contains("path_id=?")
-                                && line.contains("value_kind=?"))),
+                                && line.contains("value_hi=?"))),
                     "{plan:?}"
                 );
                 assert!(!line.contains("weft_item_property_reference"), "{plan:?}");

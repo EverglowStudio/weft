@@ -2,18 +2,18 @@
 use super::*;
 
 pub(super) fn length(value: Expr) -> Expr {
-    Func::cust(Alias::new("length")).arg(value).into()
+    Func::cust("length").arg(value).into()
 }
 
 pub(super) fn slice(value: Expr, start: Expr, length: Option<Expr>) -> Expr {
     let mut args = vec![value, start];
     args.extend(length);
-    Func::cust(Alias::new("substr")).args(args).into()
+    Func::cust("substr").args(args).into()
 }
 
 pub(super) fn find(value: Expr, needle: &[u8], backend: DbBackend) -> ItemResult<Expr> {
     Ok(match backend {
-        DbBackend::Sqlite => Func::cust(Alias::new("instr"))
+        DbBackend::Sqlite => Func::cust("instr")
             .args([value, Expr::val(needle.to_vec())])
             .into(),
         // The ordinary bytea function takes (haystack, needle). PostgreSQL's
@@ -28,8 +28,8 @@ pub(super) fn find(value: Expr, needle: &[u8], backend: DbBackend) -> ItemResult
 
 pub(super) fn text(value: Expr, backend: DbBackend) -> ItemResult<Expr> {
     Ok(match backend {
-        DbBackend::Sqlite => value.cast_as(Alias::new("blob")),
-        DbBackend::Postgres => Func::cust(Alias::new("convert_to"))
+        DbBackend::Sqlite => value.cast_as("blob"),
+        DbBackend::Postgres => Func::cust("convert_to")
             .args([value, Expr::val("UTF8")])
             .into(),
         _ => return Err(ItemError::Schema),
@@ -57,11 +57,9 @@ pub(super) fn minimum_uuid(value: Expr, backend: DbBackend) -> ItemResult<Expr> 
         // PostgreSQL has no MIN(bytea). Fixed-width hexadecimal in C collation
         // has the same order as the complete UUID bytes, without truncation.
         DbBackend::Postgres => {
-            let hex: Expr = Func::cust(Alias::new("encode"))
-                .args([value, Expr::val("hex")])
-                .into();
+            let hex: Expr = Func::cust("encode").args([value, Expr::val("hex")]).into();
             let minimum = Expr::cust_with_expr("$1 COLLATE \"C\"", hex).min();
-            Func::cust(Alias::new("decode"))
+            Func::cust("decode")
                 .args([minimum, Expr::val("hex")])
                 .into()
         }
@@ -99,13 +97,13 @@ pub(super) fn valid(value: Expr, backend: DbBackend) -> ItemResult<Cond> {
         .finally(Expr::val(Vec::<u8>::new()))
         .into();
     let utf8: Expr = match backend {
-        DbBackend::Sqlite => safe.cast_as(Alias::new("text")),
-        DbBackend::Postgres => Func::cust(Alias::new("convert_from"))
+        DbBackend::Sqlite => safe.cast_as("text"),
+        DbBackend::Postgres => Func::cust("convert_from")
             .args([safe, Expr::val("UTF8")])
             .into(),
         _ => return Err(ItemError::Schema),
     };
-    let removed: Expr = Func::cust(Alias::new("replace"))
+    let removed: Expr = Func::cust("replace")
         .args([utf8, Expr::val("/"), Expr::val("")])
         .into();
     result = result.add(
@@ -116,13 +114,17 @@ pub(super) fn valid(value: Expr, backend: DbBackend) -> ItemResult<Cond> {
     Ok(result)
 }
 
-pub(super) fn prefix(query: &mut SelectStatement, prefix: &str) -> ItemResult<()> {
+pub(super) fn prefix(
+    query: &mut SelectStatement,
+    prefix: &str,
+    backend: DbBackend,
+) -> ItemResult<()> {
     if prefix.is_empty() {
         return Ok(());
     }
     // This is a candidate range only. The complete byte prefix is always
     // checked below, including bytes beyond the existing 64-byte value_key.
-    let key = graph_index::key_prefix(prefix).to_vec();
+    let key = prefix.as_bytes()[..prefix.len().min(64)].to_vec();
     if key.len() == 64 {
         query.and_where(col("path_value", "value_key").eq(key));
     } else {
@@ -135,10 +137,10 @@ pub(super) fn prefix(query: &mut SelectStatement, prefix: &str) -> ItemResult<()
     }
     let n = i32::try_from(prefix.len()).map_err(|_| ItemError::Capacity)?;
     query
-        .and_where(length(col("path_value", "value_data")).gt(n))
+        .and_where(length(eav::text_bytes(backend, "path_value")).gt(n))
         .and_where(
             slice(
-                col("path_value", "value_data"),
+                eav::text_bytes(backend, "path_value"),
                 Expr::val(1_i32),
                 Some(Expr::val(n)),
             )

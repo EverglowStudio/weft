@@ -73,7 +73,10 @@ pub(super) enum QueryTable {
     Item,
     Edge,
     Type,
-    Property,
+    ValueRoute,
+    Integer,
+    Real,
+    String,
     Presence,
     Reference,
     Time,
@@ -81,11 +84,14 @@ pub(super) enum QueryTable {
 }
 
 impl QueryTable {
-    pub(super) const ALL: [Self; 8] = [
+    pub(super) const ALL: [Self; 11] = [
         Self::Item,
         Self::Edge,
         Self::Type,
-        Self::Property,
+        Self::ValueRoute,
+        Self::Integer,
+        Self::Real,
+        Self::String,
         Self::Presence,
         Self::Reference,
         Self::Time,
@@ -97,10 +103,13 @@ impl QueryTable {
             Self::Item => "weft_item",
             Self::Edge => "weft_item_edge",
             Self::Type => "weft_item_type",
-            Self::Property => "weft_item_property",
+            Self::ValueRoute => super::value_lookup::NAME,
+            Self::Integer => "weft_item_eav_int",
+            Self::Real => "weft_item_eav_real",
+            Self::String => "weft_item_eav_str",
             Self::Presence => "weft_item_presence",
-            Self::Reference => "weft_item_reference",
-            Self::Time => "weft_item_time",
+            Self::Reference => "weft_item_eav_ref",
+            Self::Time => "weft_item_eav_date",
             Self::Definition => "weft_item_definition",
         }
     }
@@ -116,6 +125,7 @@ impl QueryTable {
                 "local_id",
                 "space_id",
                 "item_id",
+                "shuffle_key",
                 "doc_id",
                 "created_by",
                 "kind",
@@ -157,18 +167,10 @@ impl QueryTable {
                 "type_id",
                 "valid_from",
             ],
-            Self::Property => &[
-                "space_id",
-                "owner_kind",
-                "owner_key",
-                "entry_id",
-                "path_id",
-                "value_kind",
-                "value_key",
-                "value_hash",
-                "value_data",
-                "valid_from",
-            ],
+            Self::ValueRoute => &super::value_lookup::COLUMNS,
+            Self::Integer => &super::eav::INT,
+            Self::Real => &super::eav::REAL,
+            Self::String => &super::eav::STR,
             Self::Presence => &[
                 "space_id",
                 "owner_kind",
@@ -211,7 +213,30 @@ impl QueryTable {
             Self::Item | Self::Definition => &["space_id", "item_id"],
             Self::Edge => &["space_id", "edge_id"],
             Self::Type => &["space_id", "owner_kind", "owner_key", "type_id"],
-            Self::Property => &["space_id", "owner_kind", "owner_key", "entry_id"],
+            Self::ValueRoute => &super::value_lookup::KEYS,
+            Self::Integer => &[
+                "space_id",
+                "path_id",
+                "value_hi",
+                "value_int",
+                "owner_kind",
+                "owner_key",
+            ],
+            Self::Real => &[
+                "space_id",
+                "path_id",
+                "value_real",
+                "owner_kind",
+                "owner_key",
+            ],
+            Self::String => &[
+                "space_id",
+                "path_id",
+                "value_key",
+                "owner_kind",
+                "owner_key",
+                "slot",
+            ],
             Self::Presence => &["space_id", "owner_kind", "owner_key", "property_id"],
             Self::Reference => &[
                 "space_id",
@@ -229,9 +254,10 @@ impl QueryTable {
         match self {
             Self::Item => &[
                 &["space_id", "alive", "title_sort", "item_id"],
-                &["space_id", "alive", "item_id"],
+                &["space_id", "alive", "item_id", "local_id", "shuffle_key"],
                 &["file_hash", "space_id", "item_id"],
                 &["space_id", "local_id"],
+                &["space_id", "alive", "local_id", "shuffle_key", "item_id"],
             ],
             Self::Edge => &[
                 super::schema::CHILDREN_KEYS,
@@ -240,14 +266,10 @@ impl QueryTable {
                 &["space_id", "local_id"],
             ],
             Self::Type => &[&["space_id", "type_id", "owner_kind", "owner_key"]],
-            Self::Property => &[&[
-                "space_id",
-                "path_id",
-                "value_kind",
-                "value_hash",
-                "owner_kind",
-                "owner_key",
-            ]],
+            Self::ValueRoute => &[],
+            Self::Integer => &[super::eav::OWNER, super::eav::INT_ADDRESS],
+            Self::Real => &[super::eav::OWNER, super::eav::REAL_ADDRESS],
+            Self::String => &[super::eav::OWNER],
             Self::Presence => &[&["space_id", "property_id", "owner_kind", "owner_key"]],
             Self::Reference => &[&[
                 "space_id",
@@ -396,7 +418,9 @@ impl QuerySource {
             for column in table.columns() {
                 // The local key is stable across upserts and tombstones too.
                 // Expose the current PK directly so owner joins remain point lookups.
-                let value = if table.primary().contains(column) || *column == "local_id" {
+                let value = if table.primary().contains(column)
+                    || matches!(*column, "local_id" | "shuffle_key")
+                {
                     current(column)
                 } else {
                     // Choose the row, not the first non-null field: historical
@@ -438,7 +462,14 @@ impl QuerySource {
         let head = input.version.change_head as i64;
         let arm = |name: &str| {
             Query::select()
-                .columns(table.columns().iter().map(|column| Alias::new(*column)))
+                .columns(
+                    table
+                        .columns()
+                        .iter()
+                        .copied()
+                        .chain((table == QueryTable::String).then_some("leaf_key"))
+                        .map(Alias::new),
+                )
                 .from(Alias::new(name))
                 .and_where(Expr::col(Alias::new("space_id")).eq(self.space(&input.space)))
                 .and_where(Expr::col(Alias::new("valid_from")).lte(head))
@@ -494,7 +525,7 @@ mod indexed_tests {
     use super::*;
     use crate::{
         Store,
-        items::{graph_index, path_leaf, physical_keys},
+        items::{path_leaf, physical_keys},
     };
     use sea_orm::{
         Statement,
@@ -582,7 +613,7 @@ mod indexed_tests {
                 .unwrap(),
             )
             .to_owned();
-        let raw = input.indexed_select(QueryTable::Property, "p", raw);
+        let raw = input.indexed_select(QueryTable::String, "p", raw);
         let rows = CommonTableExpression::new()
             .table_name(Alias::new("filename_rows"))
             .materialized(true)
@@ -625,21 +656,20 @@ mod indexed_tests {
             (13, false, format!("future/{name}")),
             (14, true, format!("future-history/{name}")),
         ] {
-            let mut columns: Vec<_> = QueryTable::Property
+            let mut columns: Vec<_> = QueryTable::String
                 .columns()
                 .iter()
                 .map(|name| Alias::new(*name))
                 .collect();
+            let (prefix, suffix) = value.as_bytes().split_at(value.len().min(64));
             let mut values: Vec<Expr> = vec![
                 space_id.into(),
+                path_id.into(),
+                prefix.to_vec().into(),
                 0_i64.into(),
                 owner.into(),
-                vec![owner as u8].into(),
-                path_id.into(),
-                "string".into(),
-                graph_index::key_prefix(&value).to_vec().into(),
-                graph_index::value_hash(&value).into(),
-                value.into_bytes().into(),
+                0_i64.into(),
+                suffix.to_vec().into(),
                 if owner >= 13 { 2_i64 } else { 0_i64 }.into(),
             ];
             if history {
@@ -656,9 +686,9 @@ mod indexed_tests {
                 ]);
             }
             let table = if history {
-                QueryTable::Property.history()
+                QueryTable::String.history()
             } else {
-                QueryTable::Property.name().into()
+                QueryTable::String.name().into()
             };
             let insert = Query::insert()
                 .into_table(Alias::new(table))
@@ -702,13 +732,13 @@ mod indexed_tests {
                 .map(|row| row.try_get("", "detail").unwrap())
                 .collect();
             for index in [
-                "weft_item_property_path_leaf",
-                "weft_item_property_history_path_leaf",
+                "weft_item_eav_str_path_leaf",
+                "weft_item_eav_str_history_path_leaf",
             ] {
                 assert!(
                     details.iter().any(|line| line.starts_with("SEARCH p ")
                         && line.contains(index)
-                        && line.contains("<expr>")),
+                        && line.contains("leaf_key")),
                     "{details:?}"
                 );
             }

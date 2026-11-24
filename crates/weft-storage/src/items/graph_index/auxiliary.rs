@@ -28,27 +28,27 @@ pub(in crate::items) const TIMES: [&str; 6] = [
 ];
 pub(super) const REBUILD_INDEX_NAMES: [&str; 3] = [
     "weft_item_presence_lookup",
-    "weft_item_reference_lookup",
-    "weft_item_time_order",
+    "weft_item_eav_ref_lookup",
+    "weft_item_eav_date_order",
 ];
 const TABLES: [(&str, &[&str]); 3] = [
     ("weft_item_presence", &PRESENCE),
-    ("weft_item_reference", &REFERENCES),
-    ("weft_item_time", &TIMES),
+    ("weft_item_eav_ref", &REFERENCES),
+    ("weft_item_eav_date", &TIMES),
 ];
 
 static PRESENCE_INSERT: InsertLadder<6> = InsertLadder::new(INDEX_LADDER, |rows| {
     build_insert("weft_item_presence", PRESENCE, rows)
 });
 static REFERENCE_INSERT: InsertLadder<6> = InsertLadder::new(INDEX_LADDER, |rows| {
-    build_insert("weft_item_reference", REFERENCES, rows)
+    build_insert("weft_item_eav_ref", REFERENCES, rows)
 });
 static TIME_INSERT: InsertLadder<6> = InsertLadder::new(INDEX_LADDER, |rows| {
-    build_insert("weft_item_time", TIMES, rows)
+    build_insert("weft_item_eav_date", TIMES, rows)
 });
 static TIME_UPSERT: InsertLadder<6> = InsertLadder::new(INDEX_LADDER, |rows| {
     build_upsert(
-        "weft_item_time",
+        "weft_item_eav_date",
         TIMES,
         ["space_id", "owner_kind", "owner_key", "path_id"],
         ["time_key", "valid_from"],
@@ -114,8 +114,8 @@ pub(super) async fn create_rebuild_indexes(tx: &DatabaseTransaction) -> ItemResu
             &["space_id", "property_id", "owner_kind", "owner_key"][..],
         ),
         (
-            "weft_item_reference_lookup",
-            "weft_item_reference",
+            "weft_item_eav_ref_lookup",
+            "weft_item_eav_ref",
             &[
                 "space_id",
                 "property_id",
@@ -125,8 +125,8 @@ pub(super) async fn create_rebuild_indexes(tx: &DatabaseTransaction) -> ItemResu
             ][..],
         ),
         (
-            "weft_item_time_order",
-            "weft_item_time",
+            "weft_item_eav_date_order",
+            "weft_item_eav_date",
             &["space_id", "owner_kind", "path_id", "time_key", "owner_key"][..],
         ),
     ] {
@@ -148,46 +148,6 @@ pub(super) async fn validate_schema(conn: &impl ConnectionTrait) -> ItemResult<(
             .limit(0)
             .to_owned();
         db!(conn.query_all(&query)).map_err(|_| ItemError::Schema)?;
-    }
-    // Empty SQL11 stores have no space version row. Reject their binary Time
-    // columns, including a mismatched history table, without reading payloads.
-    for table in ["weft_item_time", "weft_item_time_history"] {
-        let mut query = Query::select();
-        let expected = match conn.get_database_backend() {
-            DbBackend::Sqlite => {
-                query
-                    .expr_as(Expr::col(Alias::new("type")), Alias::new("data_type"))
-                    .from_function(
-                        Func::cust(Alias::new("pragma_table_info")).arg(table),
-                        Alias::new("columns"),
-                    )
-                    .and_where(Expr::col(Alias::new("name")).eq("time_key"));
-                "integer"
-            }
-            DbBackend::Postgres => {
-                query
-                    .column(Alias::new("data_type"))
-                    .from((Alias::new("information_schema"), Alias::new("columns")))
-                    .and_where(
-                        Expr::col(Alias::new("table_schema"))
-                            .eq(Func::cust(Alias::new("current_schema"))),
-                    )
-                    .and_where(Expr::col(Alias::new("table_name")).eq(table))
-                    .and_where(Expr::col(Alias::new("column_name")).eq("time_key"));
-                "bigint"
-            }
-            _ => return Err(ItemError::Schema),
-        };
-        let row = db!(conn.query_one(&query))
-            .map_err(|_| ItemError::Schema)?
-            .ok_or(ItemError::Schema)?;
-        if !row
-            .try_get::<String>("", "data_type")
-            .map_err(|_| ItemError::Schema)?
-            .eq_ignore_ascii_case(expected)
-        {
-            return Err(ItemError::Schema);
-        }
     }
     Ok(())
 }

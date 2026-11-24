@@ -434,7 +434,7 @@ async fn full_path_or_contract(store: &Store) {
         )
         .await
         .unwrap();
-    for (prefix, source_predicate) in super::plan_tests::full_path_candidates() {
+    for (_prefix, source_predicate) in super::plan_tests::full_path_candidates() {
         for (point, version, expected_sources) in [
             (
                 ItemReadPoint::Current,
@@ -491,25 +491,22 @@ async fn full_path_or_contract(store: &Store) {
                     .await
                     .unwrap();
                 hydration_seeks(&plan, matches!(point, ItemReadPoint::Retained(_)));
-                let current_index = if prefix {
-                    "weft_item_property_value_prefix"
-                } else {
-                    "weft_item_property_lookup"
-                };
-                let history_index = if prefix {
-                    "weft_item_property_history_value_prefix"
-                } else {
-                    "weft_item_property_history_query_0"
-                };
-                for index in std::iter::once(current_index)
-                    .chain(matches!(point, ItemReadPoint::Retained(_)).then_some(history_index))
-                {
+                let probes = plan.iter().filter(|line| {
+                    line.starts_with("SEARCH filename_value ")
+                        && line.contains("path_id=?")
+                        && line.contains("value_key")
+                });
+                let seeks: Vec<_> = probes.collect();
+                assert!(
+                    seeks.iter().any(|line| line.contains("USING PRIMARY KEY")),
+                    "{plan:#?}"
+                );
+                if matches!(point, ItemReadPoint::Retained(_)) {
                     assert!(
-                        plan.iter()
-                            .any(|line| line.starts_with("SEARCH filename_value ")
-                                && line.contains(index)
-                                && line.contains("path_id=?")),
-                        "{source_predicate:?}: {plan:#?}"
+                        seeks
+                            .iter()
+                            .any(|line| line.contains("weft_item_eav_str_history")),
+                        "{plan:#?}"
                     );
                 }
                 for alias in ["i", "source_path_t0", "path_unit"] {

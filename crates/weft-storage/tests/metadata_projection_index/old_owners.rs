@@ -63,7 +63,14 @@ async fn empty_uuid_owner_layout(url: &str, table: &str) {
     let keys: &[&str] = match owner {
         "weft_item" => &["space_id", "item_id"],
         "weft_item_edge" => &["space_id", "edge_id"],
-        "weft_item_property" => &["space_id", "owner_kind", "owner_id", "entry_id"],
+        "weft_item_eav_int" => &[
+            "space_id",
+            "path_id",
+            "value_hi",
+            "value_int",
+            "owner_kind",
+            "owner_id",
+        ],
         _ => unreachable!(),
     };
     for name in keys {
@@ -107,8 +114,8 @@ async fn sqlite_empty_uuid_owner_layouts_are_rejected_without_migration() {
     for table in [
         "weft_item",
         "weft_item_edge",
-        "weft_item_property",
-        "weft_item_property_history",
+        "weft_item_eav_int",
+        "weft_item_eav_int_history",
     ] {
         let dir = tempfile::tempdir().unwrap();
         let url = format!(
@@ -125,5 +132,5 @@ async fn sqlite_empty_uuid_owner_layouts_are_rejected_without_migration() {
 async fn postgres_empty_uuid_owner_layout_is_rejected_without_migration() {
     let url = std::env::var("WEFT_TEST_DATABASE_URL").expect("isolated PostgreSQL fixture");
     assert!(url.starts_with("postgres://") || url.starts_with("postgresql://"));
-    empty_uuid_owner_layout(&url, "weft_item_property").await;
+    empty_uuid_owner_layout(&url, "weft_item_eav_int").await;
 }

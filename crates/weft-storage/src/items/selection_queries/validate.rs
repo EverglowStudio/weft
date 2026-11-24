@@ -184,7 +184,7 @@ pub(in crate::items) fn path(value: &[String]) -> ItemResult<()> {
     Ok(())
 }
 
-pub(super) fn predicate(value: &ItemPredicate) -> ItemResult<ItemPredicate> {
+pub(in crate::items) fn predicate(value: &ItemPredicate) -> ItemResult<ItemPredicate> {
     Ok(ItemQuery {
         scope: ItemQueryScope::All,
         predicate: value.clone(),
@@ -224,31 +224,17 @@ pub(in crate::items) fn steps(value: &[DateRelationStep]) -> ItemResult<Vec<Date
 }
 
 pub(super) fn selector(value: &ItemGroupSelector) -> ItemResult<ItemGroupSelector> {
-    Ok(match value {
-        ItemGroupSelector::Property { source, path } => ItemGroupSelector::Property {
-            source: match source {
-                DateSourceSelector::Unit => DateSourceSelector::Unit,
-                DateSourceSelector::AssertionOwner { owner } => {
-                    DateSourceSelector::AssertionOwner { owner: *owner }
-                }
-                DateSourceSelector::AssertionRelated {
-                    from,
-                    steps: path,
-                    owner,
-                } => DateSourceSelector::AssertionRelated {
-                    from: *from,
-                    steps: steps(path)?,
-                    owner: *owner,
-                },
-                DateSourceSelector::Related { steps: path, owner } => DateSourceSelector::Related {
-                    steps: steps(path)?,
-                    owner: *owner,
-                },
-            },
-            path: path.clone(),
-        },
-        ItemGroupSelector::Target { steps: value } => ItemGroupSelector::Target {
-            steps: steps(value)?,
-        },
-    })
+    let mut selector = value.clone();
+    let path = match &mut selector {
+        ItemGroupSelector::Target { steps } => steps,
+        ItemGroupSelector::Property {
+            source:
+                DateSourceSelector::Related { steps, .. }
+                | DateSourceSelector::AssertionRelated { steps, .. },
+            ..
+        } => steps,
+        _ => return Ok(selector),
+    };
+    *path = steps(path)?;
+    Ok(selector)
 }

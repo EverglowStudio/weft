@@ -820,6 +820,79 @@ pub(super) async fn plans(store: &Store, fixture: &mut Fixture, page_size: u32) 
     )
 }
 
+/// A fresh SQLite pool per measured query resets the Store and pager caches.
+/// Opening/validating the schema and closing the pool are outside query time.
+/// The OS file cache is shared; this requires no privileged cache eviction.
+async fn sample_query<T>(
+    store: &Store,
+    fixture: &Fixture,
+    cold: bool,
+    run: impl AsyncFnOnce(&Store) -> Result<T>,
+) -> Result<(T, f64)> {
+    let reopened = if cold {
+        Some(Store::open_existing(&fixture.database_url()).await?)
+    } else {
+        None
+    };
+    let sample = reopened.as_ref().unwrap_or(store);
+    let started = Instant::now();
+    let result = run(sample).await;
+    let elapsed = millis(started);
+    if let Some(reopened) = reopened {
+        reopened.close().await?;
+    }
+    Ok((result?, elapsed))
+}
+
+fn cache_condition(cold: bool) -> &'static str {
+    if cold {
+        "Fresh Store/SQLite connection for each timed call; OS caches retained"
+    } else {
+        "Reused Store/SQLite connection and OS caches after an untimed production request"
+    }
+}
+
+async fn parent_samples(store: &Store, fixture: &mut Fixture, options: &Options) -> Result<Value> {
+    // The frozen fixture includes both a parallel edge and a second parent.
+    let index = (WORK_START..fixture.manifest.count)
+        .find(|n| {
+            directory_parents(*n)
+                .into_iter()
+                .collect::<std::collections::BTreeSet<_>>()
+                .len()
+                > 1
+        })
+        .ok_or("fixture has no multiply-parented work")?;
+    let child = fixture.id(index)?;
+    let mut expected = directory_parents(index)
+        .into_iter()
+        .map(|n| fixture.id(n))
+        .collect::<Result<Vec<_>>>()?;
+    expected.sort();
+    expected.dedup();
+    let cold = options.phase == "sample-cold";
+    let mut samples = Vec::new();
+    for n in 0..options.warmup + options.samples {
+        let (parents, elapsed) = sample_query(store, fixture, cold, async |sample| {
+            Ok(sample
+                .item_parent_ids(&space(), &child, Some(DIRECTORY_RELATION), None, 128)
+                .await?)
+        })
+        .await?;
+        require(
+            parents == expected,
+            "reverse adjacency differed from fixture membership",
+        )?;
+        if n >= options.warmup {
+            samples.push(elapsed);
+        }
+    }
+    Ok(
+        json!({"queries": [{"query":"multi_parent_reverse", "samples_ms":samples,
+        "cache_condition":cache_condition(cold), "parent_count":expected.len(), "child_id":child}]}),
+    )
+}
+
 /// Measure one declared production query without editing or traversing the library.
 pub(super) async fn sample_case(
     store: &Store,
@@ -828,6 +901,10 @@ pub(super) async fn sample_case(
 ) -> Result<Value> {
     let state = fixture.state(store).await?;
     let name = options.case.as_deref().ok_or("sample case missing")?;
+    if name == "multi_parent_reverse" {
+        return parent_samples(store, fixture, options).await;
+    }
+    let cold = options.phase == "sample-cold";
     // This diagnostic adds no new fixture data or full-suite case. Its broad
     // equality exercises the bounded planning probe with a Title driver.
     let case = if name == "nested_title" {
@@ -870,11 +947,12 @@ pub(super) async fn sample_case(
             .await?;
         let mut samples = Vec::new();
         for index in 0..options.warmup + options.samples {
-            let started = Instant::now();
-            let actual = store
-                .item_query(&space(), &case.query, &after, options.page_size)
-                .await?;
-            let elapsed = millis(started);
+            let (actual, elapsed) = sample_query(store, fixture, cold, async |sample| {
+                Ok(sample
+                    .item_query(&space(), &case.query, &after, options.page_size)
+                    .await?)
+            })
+            .await?;
             oracle.validate(&actual, offset, options.page_size)?;
             if index >= options.warmup {
                 samples.push(elapsed);
@@ -884,7 +962,7 @@ pub(super) async fn sample_case(
             "warmup": options.warmup, "returned": (oracle.len()-offset).min(options.page_size as usize),
             "has_more": oracle.len() > offset+options.page_size as usize, "filter": case.query,
             "oracle": oracle.report(), "plan": plan,
-            "cache_condition": "Warm Store/OS after oracle and one untimed production page; one-case diagnostic"}));
+            "cache_condition": cache_condition(cold)}));
     }
     require(
         fixture.state(store).await? == state,

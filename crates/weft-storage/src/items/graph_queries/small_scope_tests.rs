@@ -1,6 +1,7 @@
 //! Real Store contracts for complete small-scope admission and public pages.
 use super::*;
-use md5::{Digest, Md5};
+#[path = "../../../tests/item_support/shuffle.rs"]
+mod shuffle;
 use serde_json::json;
 
 fn create(name: &str, kind: &str, title: &str) -> ItemMutation {
@@ -1092,12 +1093,7 @@ async fn shuffle_relation_pages(
     let [ItemQueryOrder::Shuffle { seed }] = query.order.as_slice() else {
         unreachable!()
     };
-    expected.sort_by_cached_key(|id| {
-        (
-            Md5::digest(format!("weft-item-shuffle-v1:{seed:016x}:{id}")),
-            id.clone(),
-        )
-    });
+    expected.sort_by_cached_key(|id| (shuffle::key(*seed, id), id.clone()));
     let mut after = String::new();
     let mut first_cursor = String::new();
     // Inspect the real async planner on first, continuation and exhausted pages.

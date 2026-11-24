@@ -5,6 +5,10 @@ use sea_orm::{
     ActiveValue::NotSet, ColumnTrait, EntityTrait, IntoActiveModel, QueryFilter, Set,
     TransactionTrait, sea_query::Table,
 };
+use sea_orm::{
+    Statement,
+    sea_query::{ExplainStatement, PostgresQueryBuilder, SqliteQueryBuilder},
+};
 use std::{collections::BTreeMap, time::Instant};
 
 async fn explain(tx: &DatabaseTransaction, select: SelectStatement) -> String {
@@ -460,8 +464,13 @@ async fn contract(store: &Store, url: &str) {
     let relation = namespace_relation(&tx, &input, &key, "namespace")
         .await
         .unwrap();
-    let namespace =
-        witnesses::namespace_ids(&input, &key, &super::plan_tests::request(), relation).unwrap();
+    let namespace = witnesses::Witnesses {
+        input: &input,
+        key: &key,
+        request: &super::plan_tests::request(),
+    }
+    .namespace_ids(relation)
+    .unwrap();
     assert_eq!(tx.query_all(&namespace).await.unwrap().len(), 1);
     let namespace_plan = explain(&tx, namespace).await;
     let forward = queries::select_query(

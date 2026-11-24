@@ -1,9 +1,5 @@
-//! Shared real-Store contracts; projection edits below only simulate collisions.
+//! Source directory hash, shared-prefix and scoped capacity contracts.
 use super::*;
-use sea_orm::{
-    ConnectionTrait,
-    sea_query::{Alias, Expr, ExprTrait, Query},
-};
 
 pub fn directory_hash(
     f: &Fixture,
@@ -21,7 +17,7 @@ pub fn directory_hash(
     }
 }
 
-pub(super) fn directory_prefix(
+pub fn directory_prefix(
     f: &Fixture,
     namespace: &str,
     parent: &[&str],
@@ -544,27 +540,13 @@ pub async fn hash_retained(store: &Store) {
     }
 }
 
-pub const COLLISION: &str = "forced-component-collision";
+// All components have the same 64-byte physical string key. Public digests
+// distinguish complete values; a prefix query must deduplicate after scoping.
+pub const COLLISION_PREFIX: &str =
+    "collision-012345678901234567890123456789012345678901234567890123456789";
 
-/// A test-only projection seam simulates full BLAKE3 collisions. The complete
-/// member bytes, raw paths and live graph remain independent real Store data.
-async fn force_collisions(store: &Store, f: &Fixture) {
-    let update = Query::update()
-        .table(Alias::new("weft_item_property"))
-        .value(
-            Alias::new("value_hash"),
-            blake3::hash(COLLISION.as_bytes()).as_bytes().to_vec(),
-        )
-        .and_where(crate::physical::scope(&f.key))
-        .and_where(Expr::col(Alias::new("owner_kind")).eq(crate::physical::owner_kind("item")))
-        .and_where(
-            crate::physical::column("weft_item_property", "path")
-                .eq(serde_json::to_string(&["directory_components"]).unwrap()),
-        )
-        .and_where(Expr::col(Alias::new("value_kind")).eq("string"))
-        .to_owned();
-    let result = store.connection().execute(&update).await.unwrap();
-    assert!(result.rows_affected() >= 128);
+fn component(n: usize) -> String {
+    format!("{COLLISION_PREFIX}-{n:03}")
 }
 
 pub async fn hash_collisions(store: &Store, label: &str) -> Fixture {
@@ -603,7 +585,7 @@ pub async fn hash_collisions(store: &Store, label: &str) -> Fixture {
     for batch in 0..9 {
         let mut mutations = vec![];
         for n in (batch * 16)..std::cmp::min((batch + 1) * 16, 129) {
-            let component = format!("collision-{n:03}");
+            let component = component(n);
             mutations.extend(source(
                 &f,
                 &component,
@@ -613,43 +595,52 @@ pub async fn hash_collisions(store: &Store, label: &str) -> Fixture {
         }
         mutate(store, &mut f, &format!("collision-{batch}"), &mutations).await;
     }
-    force_collisions(store, &f).await;
     f
 }
 
 pub async fn hash_capacity(store: &Store) {
+    collision_capacity(store, None).await;
+}
+
+/// The native library contract injects a complete digest collision into both
+/// projection and lookup. External callers retain the identical 64-byte
+/// prefix case using production BLAKE3.
+pub async fn collision_capacity(store: &Store, handle: Option<&str>) {
     let mut f = hash_collisions(store, "store").await;
-    for request in [
-        directory_hash(&f, "namespace-a", &[], COLLISION),
-        directory_prefix(&f, "namespace-a", &[], "collision-"),
-    ] {
-        assert!(matches!(
-            store.item_source_children(&f.key, &request).await,
-            Err(ItemError::Capacity)
-        ));
+    let request = |f: &Fixture| match handle {
+        Some(handle) => directory_hash(f, "namespace-a", &[], handle),
+        None => directory_prefix(f, "namespace-a", &[], COLLISION_PREFIX),
+    };
+    let before = request(&f);
+    assert!(matches!(
+        store.item_source_children(&f.key, &before).await,
+        Err(ItemError::Capacity)
+    ));
+    if handle.is_none() {
+        lookup(store, &f, "namespace-a", &[], &component(128), true).await;
     }
     // 129 live Sources now witness 128 directories. The limit applies after
     // complete-component deduplication, not to candidate rows or occurrences.
     let changes = [
         set(
             &f,
-            "collision-128",
+            &component(128),
             "relative_path",
-            json!("collision-000/leaf"),
+            json!(format!("{}/leaf", component(0))),
         ),
         set(
             &f,
-            "collision-128",
+            &component(128),
             "directory_components",
-            json!(["collision-000"]),
+            json!([component(0)]),
         ),
     ];
     mutate(store, &mut f, "collapse-one-directory", &changes).await;
-    force_collisions(store, &f).await;
-    for request in [
-        directory_hash(&f, "namespace-a", &[], COLLISION),
-        directory_prefix(&f, "namespace-a", &[], "collision-"),
-    ] {
+    if handle.is_none() {
+        lookup(store, &f, "namespace-a", &[], &component(128), false).await;
+    }
+    {
+        let request = request(&f);
         let page = store.item_source_children(&f.key, &request).await.unwrap();
         assert_eq!(page.entries.len(), 128);
         assert!(!page.has_more);
@@ -658,7 +649,7 @@ pub async fn hash_capacity(store: &Store) {
             assert_eq!(
                 entry,
                 &ItemSourceChild::Directory {
-                    position: f.position("namespace-a", &[&format!("collision-{n:03}")])
+                    position: f.position("namespace-a", &[&component(n)])
                 }
             );
         }
@@ -669,13 +660,13 @@ pub async fn hash_capacity(store: &Store) {
     mutate(store, &mut f, "collision-delete-file", &changes).await;
     assert!(
         store
-            .item_source_children(&f.key, &directory_hash(&f, "namespace-a", &[], COLLISION))
+            .item_source_children(&f.key, &request(&f))
             .await
             .unwrap()
             .entries
             .is_empty()
     );
-    prefix_lookup(store, &f, "namespace-a", &[], "collision-", &[]).await;
+    prefix_lookup(store, &f, "namespace-a", &[], COLLISION_PREFIX, &[]).await;
     // Exact serialized envelope boundary, independent of Item property budgets.
     let mut bounded = ItemSourceChildrenPage {
         entries: vec![ItemSourceChild::Directory {

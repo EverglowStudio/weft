@@ -74,7 +74,7 @@ async fn assert_source(
         backend
             .build(&ordered)
             .sql
-            .contains("weft_item_time_history"),
+            .contains("weft_item_eav_date_history"),
         uses_history
     );
     tx.commit().await.unwrap();

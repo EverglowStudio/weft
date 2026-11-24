@@ -35,7 +35,7 @@ impl Position {
         Ok(result)
     }
 
-    fn validate(&self) -> ItemResult<()> {
+    pub(super) fn validate(&self) -> ItemResult<()> {
         crdt::node_id(&self.namespace_id).map_err(|_| ItemError::InvalidPage)?;
         crdt::node_id(&self.anchor_source).map_err(|_| ItemError::InvalidPage)?;
         match self.kind {
@@ -60,7 +60,7 @@ impl Position {
         let mut anchor = Query::select();
         anchor
             .expr(col("anchor", "component"))
-            .from_as(Alias::new("source_children"), Alias::new("anchor"))
+            .from_as("source_children", "anchor")
             .and_where(
                 col("anchor", "namespace_id").eq(physical_keys::uuid_bytes(&self.namespace_id)?),
             )
@@ -86,69 +86,25 @@ impl Position {
                 physical_keys::uuid_bytes(id)
             }
         };
-        let keys = [
-            (col(alias, "component"), self.component()?),
-            (col(alias, "child_kind"), Expr::val(self.kind)),
-            (
-                col(alias, "namespace_id"),
-                Expr::val(physical_keys::uuid_bytes(&self.namespace_id)?),
-            ),
-            (
-                col(alias, "source_id"),
-                Expr::val(trailing(&self.source_id)?),
-            ),
-            (col(alias, "path_id"), Expr::val(trailing(&self.path_id)?)),
-            (col(alias, "edge_id"), Expr::val(trailing(&self.edge_id)?)),
+        let columns = [
+            "component",
+            "child_kind",
+            "namespace_id",
+            "source_id",
+            "path_id",
+            "edge_id",
         ];
-        let mut result = Cond::any();
-        let mut equal = Cond::all();
-        for (key, value) in keys {
-            result = result.add(equal.clone().add(key.clone().gt(value.clone())));
-            equal = equal.add(key.eq(value));
-        }
-        Ok(result)
+        let values = [
+            self.component()?,
+            Expr::val(self.kind),
+            Expr::val(physical_keys::uuid_bytes(&self.namespace_id)?),
+            Expr::val(trailing(&self.source_id)?),
+            Expr::val(trailing(&self.path_id)?),
+            Expr::val(trailing(&self.edge_id)?),
+        ];
+        Ok(Cond::all()
+            .add(Expr::tuple(columns.map(|name| col(alias, name))).gt(Expr::tuple(values))))
     }
 }
 
-#[derive(Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub(super) struct Cursor {
-    format: u8,
-    binding: String,
-    pub stamp: ItemReadVersion,
-    pub position: Option<Position>,
-    pub done: bool,
-}
-
-impl Cursor {
-    pub fn new(after: &str, binding: String, stamp: ItemReadVersion) -> ItemResult<Self> {
-        if after.is_empty() {
-            return Ok(Self {
-                format: 2,
-                binding,
-                stamp,
-                position: None,
-                done: false,
-            });
-        }
-        if after.len() > MAX_CURSOR {
-            return Err(ItemError::InvalidPage);
-        }
-        let value: Self = serde_json::from_str(after).map_err(|_| ItemError::InvalidPage)?;
-        if value.format != 2 || value.binding != binding || value.stamp != stamp {
-            return Err(ItemError::StaleVersion);
-        }
-        if let Some(position) = &value.position {
-            position.validate()?;
-        }
-        Ok(value)
-    }
-
-    pub fn encode(&self) -> ItemResult<String> {
-        let value = serde_json::to_string(self).map_err(|_| ItemError::InvalidPage)?;
-        if value.len() > MAX_CURSOR {
-            return Err(ItemError::Capacity);
-        }
-        Ok(value)
-    }
-}
+pub(super) type Cursor = query_dsl::PageCursor<Option<Position>, 3>;

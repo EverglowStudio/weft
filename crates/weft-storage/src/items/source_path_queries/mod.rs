@@ -13,29 +13,27 @@ mod validate;
 mod witnesses;
 
 use super::{
-    crdt, date_queries, graph_index, graph_queries, queries,
+    crdt, date_queries, graph_queries, queries,
     query_source::{OwnerRef, QuerySource, QueryTable},
     selection_queries::{plan, validate as selection_validate},
     *,
 };
 use crate::{Store, repository::db};
 use sea_orm::{
-    ConnectionTrait, DatabaseTransaction, DbBackend, QueryResult, Statement,
+    ConnectionTrait, DatabaseTransaction, DbBackend, QueryResult,
     sea_query::{
-        Alias, Cond, ExplainStatement, Expr, ExprTrait, Func, JoinType, Order,
-        PostgresQueryBuilder, Query, SelectStatement, SqliteQueryBuilder, WithClause,
+        Alias, Cond, Expr, ExprTrait, Func, JoinType, Order, Query, SelectStatement, WithClause,
     },
 };
 use serde::{Deserialize, Serialize};
 
-const MAX_CURSOR: usize = 4096;
+use query_dsl::MAX_CURSOR;
 
-fn col(table: &str, column: &str) -> Expr {
-    Expr::col((Alias::new(table), Alias::new(column)))
-}
+use query_dsl::col;
 
 struct Prepared {
     select: SelectStatement,
+    hash_probe: Option<SelectStatement>,
     cursor: cursor::Cursor,
 }
 
@@ -48,10 +46,10 @@ async fn namespace_relation(
     relation: &str,
 ) -> ItemResult<Option<i64>> {
     let lookup = Query::select()
-        .column(Alias::new("name_id"))
-        .from(Alias::new("weft_item_name"))
-        .and_where(Expr::col(Alias::new("space_id")).eq(input.dictionary_space(key)))
-        .and_where(Expr::col(Alias::new("name")).eq(relation))
+        .column("name_id")
+        .from("weft_item_name")
+        .and_where(Expr::col("space_id").eq(input.dictionary_space(key)))
+        .and_where(Expr::col("name").eq(relation))
         .to_owned();
     db!(tx.query_one(&lookup))?
         .map(|row| row.try_get("", "name_id"))
@@ -61,16 +59,12 @@ async fn namespace_relation(
 
 async fn prepare(
     tx: &DatabaseTransaction,
+    input: &QuerySource,
     key: &ItemSpaceKey,
     point: &ItemReadPoint,
     request: &ItemSourceChildrenRequest,
 ) -> ItemResult<Prepared> {
-    let request = validate::request(request)?;
-    let input = QuerySource::resolve(tx, key, point).await?;
-    if input.version() != &request.expected {
-        return Err(ItemError::StaleVersion);
-    }
-    let mut plan = selection::plan(&input, key, &request)?;
+    let mut plan = selection::plan(input, key, request)?;
     plan.add_steps(&request.source_steps)?;
     plan.add_index(&request.path);
     if let Some(
@@ -90,12 +84,12 @@ async fn prepare(
         plan.add_order(validate::predicate_query(source_predicate));
         plan.add_order(validate::predicate_query(file_predicate));
     }
-    plan.admit(tx, key, &input).await?;
+    plan.admit(tx, key, input).await?;
     // Page size is deliberately not an identity; a caller may change it on resume.
     let context = queries::read_point_binding(
         point,
         &(
-            "source_children_v2",
+            "source_children_v3",
             &request.scope,
             &request.source_steps,
             &request.namespace_relation,
@@ -109,32 +103,55 @@ async fn prepare(
     )?;
     let binding = plan.binding(key, &context)?;
     let cursor = cursor::Cursor::new(&request.after, binding, input.version().clone())?;
+    if let Some(position) = &cursor.position {
+        position.validate()?;
+    }
     let namespace_relation = if request.position.is_none() {
-        namespace_relation(tx, &input, key, &request.namespace_relation).await?
+        namespace_relation(tx, input, key, &request.namespace_relation).await?
     } else {
         None
     };
+    let mut hash_probe = None;
+    let components = if let Some(ItemSourceChildIdentity::DirectoryHash {
+        value_hash,
+        component_path,
+    }) = &request.identity
+    {
+        let hash = validate::component_hash(value_hash)?;
+        hash_probe = Some(value_lookup::probe(
+            input,
+            key,
+            component_path,
+            "string",
+            &hash,
+        )?);
+        query_dsl::hash_values(tx, input, key, component_path, "string", &hash).await?
+    } else {
+        Vec::new()
+    };
     let select = sql::select(
-        &input,
+        input,
         key,
         &plan,
-        &request,
+        request,
         &cursor,
         namespace_relation,
         tx.get_database_backend(),
+        &components,
     )?;
     graph_queries::require_bindings(tx.get_database_backend(), &select)?;
-    Ok(Prepared { select, cursor })
+    Ok(Prepared {
+        select,
+        hash_probe,
+        cursor,
+    })
 }
 
 impl Store {
-    pub async fn item_source_children(
-        &self,
-        key: &ItemSpaceKey,
-        request: &ItemSourceChildrenRequest,
-    ) -> ItemResult<ItemSourceChildrenPage> {
-        self.item_source_children_at(key, &ItemReadPoint::Current, request)
-            .await
+    query_dsl::current_item_reads! {
+    item_source_children => item_source_children_at(ItemSourceChildrenRequest) -> ItemSourceChildrenPage;
+    /// Explain exactly the production page/lookup plan, including its anchor.
+    item_source_children_explain => item_source_children_explain_at(ItemSourceChildrenRequest) -> Vec<String>;
     }
 
     /// Admission, source witnesses, resume anchors and hydration all use point.
@@ -144,12 +161,11 @@ impl Store {
         point: &ItemReadPoint,
         request: &ItemSourceChildrenRequest,
     ) -> ItemResult<ItemSourceChildrenPage> {
-        request.validate()?;
-        let tx = self.item_query_snapshot().await?;
-        let result = async {
-            let mut prepared = prepare(&tx, key, point, request).await?;
+        let request = validate::request(request)?;
+        self.read_item_query(key, point, Some(&request.expected), async |tx, input| {
+            let mut prepared = prepare(tx, input, key, point, &request).await?;
             let rows = db!(tx.query_all(&prepared.select))?;
-            if matches!(
+            let (entries, through, has_more) = if matches!(
                 request.identity,
                 Some(
                     ItemSourceChildIdentity::DirectoryHash { .. }
@@ -157,63 +173,36 @@ impl Store {
                         | ItemSourceChildIdentity::Files { .. }
                 )
             ) {
-                // SQL has already qualified and deduplicated complete
-                // components/occurrences. Never return a partial bucket.
+                // Exact identity reads must return all matching occurrences.
                 if rows.len() > MAX_ITEM_PAGE as usize {
                     return Err(ItemError::Capacity);
                 }
-                let result = ItemSourceChildrenPage {
-                    entries: rows
-                        .iter()
-                        .map(|row| sql::entry(row, request))
+                (
+                    rows.iter()
+                        .map(|row| sql::entry(row, &request))
                         .collect::<ItemResult<_>>()?,
-                    through: String::new(),
-                    has_more: false,
-                    version: prepared.cursor.stamp,
-                };
-                result.validate()?;
-                return Ok(result);
-            }
-            let mut has_more = rows.len() > request.limit as usize;
-            let mut entries = Vec::new();
-            // Reserve cursor/envelope overhead; never split a path component.
-            let mut bytes = 16 * 1024;
-            for row in rows.into_iter().take(request.limit as usize) {
-                let entry = sql::entry(&row, request)?;
-                let size = transport::bounded_json(&entry, MAX_ITEM_PAGE_BYTES)?.len() + 1;
-                if bytes + size > MAX_ITEM_PAGE_BYTES {
-                    if entries.is_empty() {
-                        return Err(ItemError::Capacity);
-                    }
-                    has_more = true;
-                    break;
-                }
-                bytes += size;
-                prepared.cursor.position = Some(cursor::Position::row(&row)?);
-                entries.push(entry);
-            }
-            prepared.cursor.done = !has_more;
+                    String::new(),
+                    false,
+                )
+            } else {
+                let entries = prepared.cursor.page(
+                    rows,
+                    request.limit,
+                    |row| sql::entry(row, &request),
+                    |row, _| Ok(Some(cursor::Position::row(row)?)),
+                )?;
+                (entries, prepared.cursor.encode()?, !prepared.cursor.done)
+            };
             let result = ItemSourceChildrenPage {
                 entries,
-                through: prepared.cursor.encode()?,
+                through,
                 has_more,
                 version: prepared.cursor.stamp,
             };
             result.validate()?;
             Ok(result)
-        }
-        .await;
-        queries::finish_read(tx, result).await
-    }
-
-    /// Explain exactly the production page/lookup plan, including its anchor.
-    pub async fn item_source_children_explain(
-        &self,
-        key: &ItemSpaceKey,
-        request: &ItemSourceChildrenRequest,
-    ) -> ItemResult<Vec<String>> {
-        self.item_source_children_explain_at(key, &ItemReadPoint::Current, request)
-            .await
+        })
+        .await
     }
 
     pub async fn item_source_children_explain_at(
@@ -222,27 +211,17 @@ impl Store {
         point: &ItemReadPoint,
         request: &ItemSourceChildrenRequest,
     ) -> ItemResult<Vec<String>> {
-        request.validate()?;
-        let tx = self.item_query_snapshot().await?;
-        let result = async {
-            let prepared = prepare(&tx, key, point, request).await?;
-            let backend = tx.get_database_backend();
-            let explain = ExplainStatement::new().statement(prepared.select);
-            let ((sql, values), column) = match backend {
-                DbBackend::Sqlite => (explain.query_plan().build(SqliteQueryBuilder), "detail"),
-                DbBackend::Postgres => (explain.build(PostgresQueryBuilder), "QUERY PLAN"),
-                _ => return Err(ItemError::Schema),
-            };
-            let rows =
-                db!(tx.query_all_raw(Statement::from_sql_and_values(backend, sql, values.0)))?;
-            let result = rows
-                .into_iter()
-                .map(|row| row.try_get("", column).map_err(ItemError::from))
-                .collect::<ItemResult<Vec<String>>>()?;
+        let request = validate::request(request)?;
+        self.read_item_query(key, point, Some(&request.expected), async |tx, input| {
+            let prepared = prepare(tx, input, key, point, &request).await?;
+            let mut result = Vec::new();
+            if let Some(probe) = prepared.hash_probe {
+                result.extend(query_dsl::explain(tx, &probe).await?);
+            }
+            result.extend(query_dsl::explain(tx, &prepared.select).await?);
             transport::bounded_json(&result, MAX_ITEM_PAGE_BYTES)?;
             Ok(result)
-        }
-        .await;
-        queries::finish_read(tx, result).await
+        })
+        .await
     }
 }

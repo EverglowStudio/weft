@@ -16,7 +16,6 @@ web-time = "1"
 base64 = "0.22"
 blake3 = "1"
 quick_cache = { version = "=0.6.24", default-features = false }
-md-5 = { version = "=0.11.0", default-features = false }
 # Dates never consult the host's timezone database. The direct tzdb pin also
 # supplies the TZif digest used by date-query cursors on every backend.
 jiff = { version = "=0.2.37", default-features = false, features = ["std", "tzdb-bundle-always"] }
@@ -33,8 +32,6 @@ uuid = { version = "1", features = ["v7", "js"] }
 getrandom = { version = "0.2", features = ["js"] }
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
-# Keep the raw handle's SQLite ABI aligned with SQLx when updating either dependency.
-libsqlite3-sys = { version = "=0.36.0", default-features = false }
 sqlx = { version = "=0.9.0", default-features = false, features = ["sqlite", "runtime-tokio"] }
 sea-orm = { version = "=2.0.2", default-features = false, features = ["macros", "sqlx-sqlite", "runtime-tokio", "sqlite-use-returning-for-3_35"] }
 tokio = { workspace = true }
@@ -51,3 +48,6 @@ js-sys = "0.3"
 sha2 = "0.10"
 tokio = { workspace = true, features = ["rt-multi-thread", "time"] }
 tempfile = "3"
+
+[target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]
+libsqlite3-sys = { version = "=0.36.0", default-features = false }

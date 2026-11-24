@@ -158,6 +158,7 @@ pub(super) mod item {
         pub local_id: i64,
         pub space_id: i64,
         pub item_id: Vec<u8>,
+        pub shuffle_key: i64,
         pub doc_id: String,
         pub created_by: String,
         pub kind: String,

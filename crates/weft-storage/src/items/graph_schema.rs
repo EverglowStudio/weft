@@ -821,6 +821,31 @@ async fn property_users(
     Ok(())
 }
 
+fn reference_page(
+    space_id: i64,
+    property_id: i64,
+    targets: &[Vec<u8>],
+    after: Option<Expr>,
+) -> SelectStatement {
+    let mut q = Query::select();
+    let order = ["target_id", "owner_kind", "owner_key"];
+    q.columns(order.map(Alias::new))
+        .from_as(Alias::new("weft_item_eav_ref"), Alias::new("r"));
+    q.and_where(col("r", "space_id").eq(space_id))
+        .and_where(col("r", "property_id").eq(property_id))
+        .and_where(col("r", "target_id").is_in(targets.iter().cloned()))
+        .limit(MAX_ITEM_PAGE as u64);
+    // Seek in lookup-index order even when one target has many users.
+    // Both the returned page and the input parameter set stay bounded.
+    for column in order {
+        q.order_by((Alias::new("r"), Alias::new(column)), Order::Asc);
+    }
+    if let Some(after) = after {
+        q.and_where(Expr::tuple(order.map(|name| col("r", name))).gt(after));
+    }
+    q
+}
+
 async fn reference_users(
     tx: &DatabaseTransaction,
     key: &ItemSpaceKey,
@@ -867,22 +892,7 @@ async fn reference_users(
         for targets in targets.chunks(chunk_size) {
             let mut after = None;
             loop {
-                let mut q = Query::select();
-                let order = ["target_id", "owner_kind", "owner_key"];
-                q.columns(order.map(Alias::new))
-                    .from_as(Alias::new("weft_item_reference"), Alias::new("r"));
-                q.and_where(col("r", "space_id").eq(space_id))
-                    .and_where(col("r", "property_id").eq(property_id))
-                    .and_where(col("r", "target_id").is_in(targets.iter().cloned()))
-                    .limit(MAX_ITEM_PAGE as u64);
-                // Seek in lookup-index order even when one target has many users.
-                // Both the returned page and the input parameter set stay bounded.
-                for column in order {
-                    q.order_by((Alias::new("r"), Alias::new(column)), Order::Asc);
-                }
-                if let Some(after) = after {
-                    q.and_where(Expr::tuple(order.map(|name| col("r", name))).gt(after));
-                }
+                let q = reference_page(space_id, property_id, targets, after);
                 let rows = db!(tx.query_all(&q))?;
                 let Some(last) = rows.last() else {
                     break;
@@ -1378,5 +1388,51 @@ impl Store {
             through,
             has_more,
         })
+    }
+}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod reference_plans {
+    use super::*;
+    use sea_orm::TransactionTrait;
+
+    async fn contract(url: &str) {
+        if url.starts_with("postgres") {
+            Store::migrate(url).await.unwrap();
+        }
+        let store = Store::open(url).await.unwrap();
+        let tx = store.connection.begin().await.unwrap();
+        let target = uuid::Uuid::now_v7().as_bytes().to_vec();
+        let query = reference_page(
+            1,
+            7,
+            &[target.clone()],
+            Some(Expr::tuple([
+                Expr::val(target),
+                Expr::val(0_i64),
+                Expr::val(11_i64),
+            ])),
+        );
+        let plan = query_dsl::explain(&tx, &query).await.unwrap().join("\n");
+        assert!(plan.contains("weft_item_eav_ref_lookup"), "{plan}");
+        assert!(
+            plan.contains("property_id") && plan.contains("target_id"),
+            "{plan}"
+        );
+        println!("{plan}");
+        tx.rollback().await.unwrap();
+        store.close().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn sqlite_reference_dependencies_seek_reverse_index() {
+        contract("sqlite::memory:").await;
+    }
+
+    #[cfg(feature = "postgres")]
+    #[tokio::test]
+    #[ignore = "requires an isolated WEFT_TEST_DATABASE_URL PostgreSQL database"]
+    async fn postgres_reference_dependencies_seek_reverse_index() {
+        contract(&std::env::var("WEFT_TEST_DATABASE_URL").unwrap()).await;
     }
 }

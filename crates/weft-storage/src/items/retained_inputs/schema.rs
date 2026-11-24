@@ -12,10 +12,9 @@ pub(super) fn binary(name: &str) -> bool {
             | "target_id"
             | "title_sort"
             | "position"
-            | "entry_id"
             | "value_key"
-            | "value_hash"
-            | "value_data"
+            | "value_rest"
+            | "hint"
     )
 }
 
@@ -40,6 +39,12 @@ pub(super) fn integer(name: &str) -> bool {
             | "history_bytes"
             | "history_rows"
             | "change_head"
+            | "slot"
+            | "address"
+            | "occurrences"
+            | "value_hi"
+            | "value_int"
+            | "shuffle_key"
             | "time_key"
     )
 }
@@ -64,6 +69,8 @@ pub(in crate::items) async fn create_schema(tx: &DatabaseTransaction) -> ItemRes
             column.blob();
         } else if integer(name) {
             column.big_integer();
+        } else if name == "value_real" {
+            column.double();
         } else if boolean(name) {
             column.boolean();
         } else {
@@ -159,6 +166,9 @@ pub(in crate::items) async fn create_schema(tx: &DatabaseTransaction) -> ItemRes
         {
             create.col(make_column(column));
         }
+        if table == QueryTable::String {
+            create.col(crate::items::eav::leaf_column(tx.get_database_backend()));
+        }
         let mut primary = Index::create();
         for column in table
             .primary()
@@ -183,6 +193,9 @@ pub(in crate::items) async fn create_schema(tx: &DatabaseTransaction) -> ItemRes
                 index.col(Alias::new(column));
             }
             db!(tx.execute(&index))?;
+        }
+        if table == QueryTable::String {
+            crate::items::graph_index::leaf_index(tx, &history).await?;
         }
         let retirement = Index::create()
             .name(format!("{history}_retirement"))
@@ -219,7 +232,7 @@ pub(in crate::items) async fn validate_schema(conn: &impl ConnectionTrait) -> It
                 );
             }
             db!(conn.query_all(&select)).map_err(|_| ItemError::Schema)?;
-            validate_owner_columns(conn, table, &name).await?;
+            validate_column_layout(conn, table, &name).await?;
         }
     }
     for (table, columns) in [
@@ -254,64 +267,56 @@ pub(in crate::items) async fn validate_schema(conn: &impl ConnectionTrait) -> It
     Ok(())
 }
 
-/// Column existence alone cannot reject an empty table with old owner types.
-/// Inspect only the owner-layout columns, for both current and historical rows.
-async fn validate_owner_columns(
+/// Check native key types in an empty store as well as a populated one. The
+/// live and retained copies of each queryable key have the same SQL domain.
+async fn validate_column_layout(
     conn: &impl ConnectionTrait,
     table: QueryTable,
     name: &str,
 ) -> ItemResult<()> {
+    use QueryTable::*;
     let columns: &[&str] = match table {
-        QueryTable::Item => &["local_id"],
-        QueryTable::Edge => &["local_id", "parent_key", "child_key"],
-        QueryTable::Type
-        | QueryTable::Property
-        | QueryTable::Presence
-        | QueryTable::Reference
-        | QueryTable::Time => &["owner_kind", "owner_key"],
-        QueryTable::Definition => return Ok(()),
+        Item => &["local_id", "shuffle_key"],
+        Edge => &["local_id", "parent_key", "child_key"],
+        Type | Presence => &["owner_kind", "owner_key"],
+        ValueRoute | Integer | Real | Time | Reference | String => table.columns(),
+        Definition => return Ok(()),
     };
-    let mut query = Query::select();
-    let expected = match conn.get_database_backend() {
+    let backend = conn.get_database_backend();
+    let sql = match backend {
         DbBackend::Sqlite => {
-            query
-                .expr_as(field("layout_columns", "type"), Alias::new("data_type"))
-                .from_function(
-                    Func::cust(Alias::new("pragma_table_info")).arg(name),
-                    Alias::new("layout_columns"),
-                )
-                .and_where(field("layout_columns", "name").is_in(columns.iter().copied()));
-            "integer"
+            "SELECT name, lower(type) AS kind, [notnull] AS required FROM pragma_table_xinfo(?)"
         }
         DbBackend::Postgres => {
-            query
-                .column((Alias::new("layout_columns"), Alias::new("data_type")))
-                .from_as(
-                    (Alias::new("information_schema"), Alias::new("columns")),
-                    Alias::new("layout_columns"),
-                )
-                .and_where(
-                    field("layout_columns", "table_schema")
-                        .eq(Func::cust(Alias::new("current_schema"))),
-                )
-                .and_where(field("layout_columns", "table_name").eq(name))
-                .and_where(field("layout_columns", "column_name").is_in(columns.iter().copied()));
-            "bigint"
+            "SELECT column_name::text AS name, data_type::text AS kind, is_nullable='NO' AS required
+            FROM information_schema.columns WHERE table_schema=current_schema() AND table_name=$1"
         }
         _ => return Err(ItemError::Schema),
     };
-    let rows = db!(conn.query_all(&query)).map_err(|_| ItemError::Schema)?;
-    if rows.len() != columns.len() {
-        return Err(ItemError::Schema);
-    }
+    let statement = sea_orm::Statement::from_sql_and_values(backend, sql, [name.into()]);
+    let rows = db!(conn.query_all_raw(statement)).map_err(|_| ItemError::Schema)?;
+    let mut verified = 0;
     for row in rows {
-        if !row
-            .try_get::<String>("", "data_type")
-            .map_err(|_| ItemError::Schema)?
-            .eq_ignore_ascii_case(expected)
-        {
+        let column: std::string::String = row.try_get("", "name")?;
+        if !columns.contains(&column.as_str()) {
+            continue;
+        }
+        let expected = match (column.as_str(), backend) {
+            ("value_key" | "value_rest" | "target_id" | "hint", DbBackend::Postgres) => "bytea",
+            ("value_key" | "value_rest" | "target_id" | "hint", _) => "blob",
+            ("value_real", DbBackend::Postgres) => "double precision",
+            ("value_real", _) => "double",
+            (_, DbBackend::Postgres) => "bigint",
+            _ => "integer",
+        };
+        let actual: std::string::String = row.try_get("", "kind")?;
+        if actual != expected || !row.try_get::<bool>("", "required")? {
             return Err(ItemError::Schema);
         }
+        verified += 1;
+    }
+    if verified != columns.len() {
+        return Err(ItemError::Schema);
     }
     Ok(())
 }

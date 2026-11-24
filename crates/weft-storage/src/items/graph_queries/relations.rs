@@ -503,7 +503,7 @@ mod probe_tests {
                     "JOIN",
                     "EXISTS",
                     "\"weft_item\"",
-                    "weft_item_property",
+                    "weft_item_eav_int",
                 ] {
                     assert!(!sql.contains(forbidden), "{forbidden}: {sql}");
                 }
@@ -586,7 +586,7 @@ mod probe_tests {
                     "ORDER BY",
                     "JOIN",
                     "EXISTS",
-                    "weft_item_property",
+                    "weft_item_eav_int",
                 ] {
                     assert!(!sql.contains(forbidden), "{forbidden}: {sql}");
                 }

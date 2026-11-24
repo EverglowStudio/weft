@@ -108,9 +108,9 @@ pub(super) fn select(
     with.cte(plan::cte("selection_assertions", ids));
     let mut select = Query::select();
     select
-        .from_as(Alias::new("selection_assertions"), Alias::new("a"))
-        .expr_as(col("a", "unit_id"), Alias::new("unit_id"))
-        .expr_as(col("a", "date_priority"), Alias::new("date_priority"));
+        .from_as("selection_assertions", "a")
+        .expr_as(col("a", "unit_id"), "unit_id")
+        .expr_as(col("a", "date_priority"), "date_priority");
     // Hydrate the admitted assertion identities before touching the large Item
     // and Edge tables. SQLite may otherwise put both broad tables before `a`.
     let ordered = backend == DbBackend::Sqlite;
@@ -146,7 +146,7 @@ pub(super) fn select(
     }
     select.expr_as(
         physical_keys::name_value(col("e", "relation_id")),
-        Alias::new("edge_relation"),
+        "edge_relation",
     );
     let mut prefix = Cond::all();
     let mut resume = Cond::any();
@@ -201,29 +201,15 @@ pub(super) fn select(
         }
     }
     select
-        .order_by((Alias::new("a"), Alias::new("unit_id")), Order::Asc)
-        .order_by((Alias::new("a"), Alias::new("edge_id")), Order::Asc)
+        .order_by(("a", "unit_id"), Order::Asc)
+        .order_by(("a", "edge_id"), Order::Asc)
         .limit(u64::from(request.limit) + 1);
     if let Some(after) = after {
-        select.cond_where(
-            resume.add(
-                prefix.add(
-                    Cond::any()
-                        .add(col("a", "unit_id").gt(physical_keys::uuid_bytes(&after.unit_id)?))
-                        .add(
-                            Cond::all()
-                                .add(
-                                    col("a", "unit_id")
-                                        .eq(physical_keys::uuid_bytes(&after.unit_id)?),
-                                )
-                                .add(
-                                    col("a", "edge_id")
-                                        .gt(physical_keys::uuid_bytes(&after.edge_id)?),
-                                ),
-                        ),
-                ),
-            ),
-        );
+        let tie = Expr::tuple([col("a", "unit_id"), col("a", "edge_id")]).gt(Expr::tuple([
+            Expr::val(physical_keys::uuid_bytes(&after.unit_id)?),
+            Expr::val(physical_keys::uuid_bytes(&after.edge_id)?),
+        ]));
+        select.cond_where(resume.add(prefix.add(tie)));
     }
     Ok(select.with_cte(with).to_owned())
 }
@@ -257,8 +243,8 @@ pub(super) fn candidates(
         true,
     )?;
     groups::path_constraints(input, &mut ids, &plan.scope.groups, steps, "assertion")?;
-    ids.expr_as(col(&terminal, "edge_id"), Alias::new("assertion_edge_id"))
-        .expr_as(col(&target, "item_id"), Alias::new("assertion_target_id"));
+    ids.expr_as(col(&terminal, "edge_id"), "assertion_edge_id")
+        .expr_as(col(&target, "item_id"), "assertion_target_id");
     for index in 0..steps.len() {
         if index + 1 < steps.len() {
             ids.expr_as(
@@ -277,16 +263,16 @@ mod ordered_tests;
 pub(super) fn pairs(plan: &plan::Plan) -> SelectStatement {
     let mut query = plan::units();
     query
-        .expr_as(col("u", "assertion_edge_id"), Alias::new("edge_id"))
-        .expr_as(col("u", "assertion_target_id"), Alias::new("item_id"));
+        .expr_as(col("u", "assertion_edge_id"), "edge_id")
+        .expr_as(col("u", "assertion_target_id"), "item_id");
     let priority = if plan.date.is_some() {
         col("u", "date_priority").min()
     } else {
         Expr::val(Option::<i32>::None)
     };
-    query.expr_as(priority, Alias::new("date_priority"));
+    query.expr_as(priority, "date_priority");
     for c in ["unit_id", "assertion_edge_id", "assertion_target_id"] {
-        query.group_by_col((Alias::new("u"), Alias::new(c)));
+        query.group_by_col(("u", Alias::new(c)));
     }
     query
 }
@@ -294,15 +280,15 @@ pub(super) fn pairs(plan: &plan::Plan) -> SelectStatement {
 pub(super) fn count(plan: &plan::Plan, mode: DateCountMode) -> SelectStatement {
     let mut pairs = plan::units();
     pairs
-        .expr_as(col("u", "assertion_edge_id"), Alias::new("edge_id"))
+        .expr_as(col("u", "assertion_edge_id"), "edge_id")
         .distinct();
     if let DateCountMode::Threshold { threshold } = mode {
         pairs.limit(u64::from(threshold) + 1);
     }
     plan.finish(
         Query::select()
-            .expr_as(Expr::val(1).count(), Alias::new("n"))
-            .from_subquery(pairs, Alias::new("pairs"))
+            .expr_as(Expr::val(1).count(), "n")
+            .from_subquery(pairs, "pairs")
             .to_owned(),
     )
 }

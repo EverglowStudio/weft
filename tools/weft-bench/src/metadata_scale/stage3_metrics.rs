@@ -91,7 +91,8 @@ impl Layer<Registry> for ShardLoadCollector {
     }
 
     fn on_event(&self, event: &Event<'_>, _: Context<'_, Registry>) {
-        if event.metadata().target() != SHARD_LOAD_TARGET || *event.metadata().level() != Level::DEBUG
+        if event.metadata().target() != SHARD_LOAD_TARGET
+            || *event.metadata().level() != Level::DEBUG
         {
             return;
         }
@@ -163,8 +164,14 @@ async fn sqlite_stats_reset(store: &Store) -> Result<SqliteStats> {
         let total_changes = ffi::sqlite3_total_changes64(raw);
         (write_rc, spill_rc, total_changes)
     };
-    require(write_rc == ffi::SQLITE_OK, "sqlite3_db_status CACHE_WRITE failed")?;
-    require(spill_rc == ffi::SQLITE_OK, "sqlite3_db_status CACHE_SPILL failed")?;
+    require(
+        write_rc == ffi::SQLITE_OK,
+        "sqlite3_db_status CACHE_WRITE failed",
+    )?;
+    require(
+        spill_rc == ffi::SQLITE_OK,
+        "sqlite3_db_status CACHE_SPILL failed",
+    )?;
     Ok(SqliteStats {
         cache_write_pages: cache_write,
         cache_spill_pages: cache_spill,
@@ -261,9 +268,7 @@ async fn measure_f_page(
     async {
         for (cmd_id, mutations) in &batches {
             let batch_started = Instant::now();
-            let result = source
-                .item_mutate(&key, cmd_id, None, mutations)
-                .await?;
+            let result = source.item_mutate(&key, cmd_id, None, mutations).await?;
             require(
                 result.receipt.applied && result.receipt.durable,
                 "f-page local batch failed to apply",
@@ -286,7 +291,10 @@ async fn measure_f_page(
     let page = source
         .item_page(&key, Some(&before_state.epoch), before_state.head, 8)
         .await?;
-    require(page.entries.len() == 4, "f-page expected 4 exported batches")?;
+    require(
+        page.entries.len() == 4,
+        "f-page expected 4 exported batches",
+    )?;
     let mut wire_chunks = Vec::new();
     let mut wire_bytes = 0usize;
     for entry in &page.entries {
@@ -519,10 +527,8 @@ async fn measure_cold_shard_open(
     let frozen_entry_ids: Vec<String> = edited_entry_shard_probes.keys().cloned().collect();
     let frozen_item_set: BTreeSet<String> = frozen_item_ids.iter().cloned().collect();
     let frozen_entry_set: BTreeSet<String> = frozen_entry_ids.iter().cloned().collect();
-    let expected_doc_ids: BTreeSet<String> = frozen_item_set
-        .union(&frozen_entry_set)
-        .cloned()
-        .collect();
+    let expected_doc_ids: BTreeSet<String> =
+        frozen_item_set.union(&frozen_entry_set).cloned().collect();
 
     let mut probe_mutations = Vec::with_capacity(expected_doc_ids.len());
     for item_id in edited_item_shard_probes.values() {
@@ -992,7 +998,10 @@ pub(super) async fn run_replay_seed() -> Result<()> {
     src_conn.close().await?;
 
     std::fs::create_dir_all(&data_root)?;
-    std::fs::copy(source_root.join("fixture.json"), data_root.join("fixture.json"))?;
+    std::fs::copy(
+        source_root.join("fixture.json"),
+        data_root.join("fixture.json"),
+    )?;
     std::fs::copy(
         source_root.join("identities.bin"),
         data_root.join("identities.bin"),
@@ -1530,9 +1539,7 @@ async fn measure_single_prop_update_10k(
     let started = Instant::now();
     async {
         for (cmd_id, mutations) in &batches {
-            let result = store
-                .item_mutate(&key, cmd_id, None, mutations)
-                .await?;
+            let result = store.item_mutate(&key, cmd_id, None, mutations).await?;
             require(
                 result.receipt.applied && result.receipt.durable,
                 "prop10k batch failed",
@@ -1568,10 +1575,13 @@ async fn measure_single_prop_update_10k(
     let tracked_tables = [
         "weft_item",
         "weft_item_type",
-        "weft_item_property",
+        "weft_item_eav_int",
+        "weft_item_eav_real",
+        "weft_item_eav_str",
+        "weft_item_value_route",
         "weft_item_presence",
-        "weft_item_reference",
-        "weft_item_time",
+        "weft_item_eav_ref",
+        "weft_item_eav_date",
         "weft_item_schema_issue",
     ];
     for tbl in tracked_tables {
@@ -1588,9 +1598,7 @@ async fn measure_single_prop_update_10k(
         }
     }
     for (cmd_id, mutations) in &batches {
-        let result = row_store
-            .item_mutate(&key, cmd_id, None, mutations)
-            .await?;
+        let result = row_store.item_mutate(&key, cmd_id, None, mutations).await?;
         require(
             result.receipt.applied && result.receipt.durable,
             "prop10k trigger-pass batch failed",
@@ -1645,11 +1653,7 @@ async fn measure_single_prop_update_10k(
     }))
 }
 
-pub(super) async fn run(
-    store: &Store,
-    fixture: &mut Fixture,
-    options: &Options,
-) -> Result<Value> {
+pub(super) async fn run(store: &Store, fixture: &mut Fixture, options: &Options) -> Result<Value> {
     require(
         options.count == 10_000,
         "stage3-metrics requires the F-10k seed",

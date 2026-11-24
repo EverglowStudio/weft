@@ -501,7 +501,7 @@ fn single_unit_path_selects_native_time_without_rank_or_distinct() {
                 for required in [
                     "date_selected",
                     "date_constraint_0_selected",
-                    "weft_item_time",
+                    "weft_item_eav_date",
                 ] {
                     assert!(sql.contains(required), "{required}: {sql}");
                 }
@@ -571,7 +571,8 @@ fn single_unit_path_keeps_completed_page_and_correlated_point_lookups() {
     ] {
         assert!(sql.contains("FROM \"date_units\" AS \"du\" CROSS JOIN"));
         assert!(sql.contains("FROM \"date_owners_0\" AS \"do\" CROSS JOIN"));
-        assert!(sql.contains("source_group_property"));
+        assert!(sql.contains("\"group_value\".\"owner_key\""));
+        assert!(sql.contains("\"group_value\".\"path_id\""));
         assert!(!sql.contains("DENSE_RANK"));
     }
 }
@@ -694,7 +695,7 @@ mod unit_unknown {
         page.order_by((Alias::new("u"), Alias::new("unit_id")), Order::Asc)
             .limit(u64::from(limit) + 1);
         ordering.apply(input, &mut page, key, backend)?;
-        let mut with = plan.with_member_page(input, key, filter, page, None)?;
+        let mut with = plan.with_member_page(filter, page, None)?;
 
         // AnyInRange may select several dates, but all have the same priority for
         // a complete unit key. Collapse them before joining the bounded Item page.
@@ -751,11 +752,11 @@ mod unit_unknown {
                 &("members", &request.filter, &order_query.order),
             )?;
             let binding = queries::read_point_binding(point, &binding)?;
-            let mut cursor = member_cursor(&request.after, binding, stamp(&input)?)?;
+            let mut cursor = MemberCursor::new(&request.after, binding, stamp(&input)?)?;
             let ordering = graph_queries::DateOrdering::new(
                 order_query,
                 cursor.binding.clone(),
-                &cursor.order_cursor,
+                &cursor.position,
             )?;
             let select = old_members(
                 &input,
@@ -777,7 +778,7 @@ mod unit_unknown {
             let mut entries = Vec::with_capacity(rows.len());
             for row in rows {
                 let item = queries::summary(&row)?;
-                cursor.order_cursor = ordering.encode(&row, &item)?;
+                cursor.position = ordering.encode(&row, &item)?;
                 let priority: Option<i32> = row.try_get("", "date_priority")?;
                 let (field_used, family) = if let Some(priority) = priority {
                     let index = usize::try_from(priority).map_err(|_| ItemError::Schema)?;
@@ -910,12 +911,7 @@ mod unit_unknown {
         }
     }
 
-    fn unchanged_count_sql(
-        input: &QuerySource,
-        key: &ItemSpaceKey,
-        plan: &selection::Selection,
-        filter: &DateMemberFilter,
-    ) {
+    fn unchanged_count_sql(plan: &selection::Selection, filter: &DateMemberFilter) {
         for mode in [
             DateCountMode::Exact,
             DateCountMode::Threshold { threshold: 2 },
@@ -926,7 +922,7 @@ mod unit_unknown {
                 mode,
             };
             let old = old_count_sql(plan, &request).unwrap();
-            let actual = sql::count(input, key, plan, &request).unwrap();
+            let actual = sql::count(plan, &request).unwrap();
             assert_eq!(
                 actual.to_string(SqliteQueryBuilder),
                 old.to_string(SqliteQueryBuilder)
@@ -1761,7 +1757,7 @@ mod unit_unknown {
                 member.filter = filter;
                 let plan = selection::Selection::new(&input, &key, &member.selection).unwrap();
                 let selected = plan
-                    .bounded_unit_candidates(&input, &key, &member.filter)
+                    .bounded_unit_candidates(&member.filter)
                     .unwrap()
                     .unwrap();
                 for sql in [
@@ -1787,11 +1783,7 @@ mod unit_unknown {
                     assert!(!sql.contains("DISTINCT"));
                 }
                 for excluded in [DateMemberFilter::All, unknown()] {
-                    assert!(
-                        plan.bounded_unit_candidates(&input, &key, &excluded)
-                            .unwrap()
-                            .is_none()
-                    );
+                    assert!(plan.bounded_unit_candidates(&excluded).unwrap().is_none());
                 }
                 let mut strict = plan.clone();
                 strict.value.constraints.push(DateConstraint {
@@ -1801,7 +1793,7 @@ mod unit_unknown {
                 });
                 assert!(
                     strict
-                        .bounded_unit_candidates(&input, &key, &member.filter)
+                        .bounded_unit_candidates(&member.filter)
                         .unwrap()
                         .is_none()
                 );
@@ -1830,7 +1822,7 @@ mod unit_unknown {
         };
         let plan = selection::Selection::new(&input, &key, &member.selection).unwrap();
         assert!(
-            plan.bounded_unit_candidates(&input, &key, &member.filter)
+            plan.bounded_unit_candidates(&member.filter)
                 .unwrap()
                 .is_some()
         );
@@ -1843,13 +1835,7 @@ mod unit_unknown {
         for backend in [DbBackend::Sqlite, DbBackend::Postgres] {
             let page =
                 sql::members(&input, &key, &plan, &member.filter, &ordering, backend, 2).unwrap();
-            let count = sql::count(
-                &input,
-                &key,
-                &plan,
-                &count_request(&member, DateCountMode::Exact),
-            )
-            .unwrap();
+            let count = sql::count(&plan, &count_request(&member, DateCountMode::Exact)).unwrap();
             for statement in [page, count] {
                 graph_queries::require_bindings(backend, &statement).unwrap();
                 let sql = statement.to_string(SqliteQueryBuilder);
@@ -1878,10 +1864,7 @@ mod unit_unknown {
             let mut request = request(civil);
             request.filter = filter;
             let plan = selection::Selection::new(&input, &key, &request.selection).unwrap();
-            let predicate = plan
-                .unit_membership(&input, &key, &request.filter)
-                .unwrap()
-                .unwrap();
+            let predicate = plan.unit_membership(&request.filter).unwrap().unwrap();
             let probe = Query::select().expr(predicate).to_owned();
             for sql in [
                 probe.to_string(SqliteQueryBuilder),
@@ -1940,11 +1923,11 @@ mod unit_unknown {
                 assert!(!sql.contains("\"date_selected\""));
             }
             assert!(
-                plan.unit_membership(&input, &key, &DateMemberFilter::All)
+                plan.unit_membership(&DateMemberFilter::All)
                     .unwrap()
                     .is_none()
             );
-            unchanged_count_sql(&input, &key, &plan, &DateMemberFilter::All);
+            unchanged_count_sql(&plan, &DateMemberFilter::All);
             for filter in [
                 DateMemberFilter::Group {
                     key: DateGroupKey::Month {
@@ -1964,19 +1947,11 @@ mod unit_unknown {
                     end_day: 1,
                 },
             ] {
-                assert!(
-                    plan.unit_membership(&input, &key, &filter)
-                        .unwrap()
-                        .is_none()
-                );
-                unchanged_count_sql(&input, &key, &plan, &filter);
+                assert!(plan.unit_membership(&filter).unwrap().is_none());
+                unchanged_count_sql(&plan, &filter);
                 // Member pages now support these ranges through the complete
                 // local proof, while the single-Unit count strategy is unchanged.
-                assert!(
-                    plan.member_membership(&input, &key, &filter)
-                        .unwrap()
-                        .is_some()
-                );
+                assert!(plan.member_membership(&filter).unwrap().is_some());
                 for backend in [DbBackend::Sqlite, DbBackend::Postgres] {
                     let actual =
                         sql::members(&input, &key, &plan, &filter, &ordering, backend, 2).unwrap();
@@ -2005,7 +1980,7 @@ mod unit_unknown {
                 },
             ] {
                 let count = count_request(&request, mode);
-                let statement = sql::count(&input, &key, &plan, &count).unwrap();
+                let statement = sql::count(&plan, &count).unwrap();
                 for sql in [
                     statement.to_string(SqliteQueryBuilder),
                     statement.to_string(PostgresQueryBuilder),
@@ -2036,70 +2011,40 @@ mod unit_unknown {
                 reduce: request.selection.reduce,
                 filter: DateMemberFilter::All,
             });
-            assert!(
-                excluded
-                    .unit_membership(&input, &key, &request.filter)
-                    .unwrap()
-                    .is_none()
-            );
-            unchanged_count_sql(&input, &key, &excluded, &request.filter);
+            assert!(excluded.unit_membership(&request.filter).unwrap().is_none());
+            unchanged_count_sql(&excluded, &request.filter);
             excluded = plan.clone();
             excluded
                 .value
                 .fields
                 .push(request.selection.fields[0].clone());
-            assert!(
-                excluded
-                    .unit_membership(&input, &key, &request.filter)
-                    .unwrap()
-                    .is_none()
-            );
-            unchanged_count_sql(&input, &key, &excluded, &request.filter);
+            assert!(excluded.unit_membership(&request.filter).unwrap().is_none());
+            unchanged_count_sql(&excluded, &request.filter);
             excluded = plan.clone();
             excluded.value.fields[0].instant_path = Some(vec!["instant".into()]);
             excluded.value.fields[0].civil_path = Some(vec!["civil".into()]);
-            assert!(
-                excluded
-                    .unit_membership(&input, &key, &request.filter)
-                    .unwrap()
-                    .is_none()
-            );
-            unchanged_count_sql(&input, &key, &excluded, &request.filter);
+            assert!(excluded.unit_membership(&request.filter).unwrap().is_none());
+            unchanged_count_sql(&excluded, &request.filter);
             excluded = plan.clone();
             excluded.value.fields[0].source = DateSourceSelector::Related {
                 steps: vec![step.clone()],
                 owner: DateSourceOwner::Target,
             };
-            assert!(
-                excluded
-                    .unit_membership(&input, &key, &request.filter)
-                    .unwrap()
-                    .is_none()
-            );
-            unchanged_count_sql(&input, &key, &excluded, &request.filter);
+            assert!(excluded.unit_membership(&request.filter).unwrap().is_none());
+            unchanged_count_sql(&excluded, &request.filter);
             excluded = plan.clone();
             excluded.value.unit = DateUnitSelector::Ref {
                 path: vec!["ref".into()],
                 target_predicate: ItemPredicate::default(),
             };
-            assert!(
-                excluded
-                    .unit_membership(&input, &key, &request.filter)
-                    .unwrap()
-                    .is_none()
-            );
-            unchanged_count_sql(&input, &key, &excluded, &request.filter);
+            assert!(excluded.unit_membership(&request.filter).unwrap().is_none());
+            unchanged_count_sql(&excluded, &request.filter);
             excluded = plan.clone();
             excluded.unit_key = UnitKey::Assertion {
                 steps: vec![step.clone()],
             };
-            assert!(
-                excluded
-                    .unit_membership(&input, &key, &request.filter)
-                    .unwrap()
-                    .is_none()
-            );
-            unchanged_count_sql(&input, &key, &excluded, &request.filter);
+            assert!(excluded.unit_membership(&request.filter).unwrap().is_none());
+            unchanged_count_sql(&excluded, &request.filter);
             excluded = plan.clone();
             excluded.source_groups.push(ItemGroupConstraint {
                 selector: ItemGroupSelector::Property {
@@ -2108,22 +2053,12 @@ mod unit_unknown {
                 },
                 key: ItemGroupKey::Missing,
             });
-            assert!(
-                excluded
-                    .unit_membership(&input, &key, &request.filter)
-                    .unwrap()
-                    .is_none()
-            );
-            unchanged_count_sql(&input, &key, &excluded, &request.filter);
+            assert!(excluded.unit_membership(&request.filter).unwrap().is_none());
+            unchanged_count_sql(&excluded, &request.filter);
             excluded = plan;
             excluded.calendar_filter = Some(Expr::val(true));
-            assert!(
-                excluded
-                    .unit_membership(&input, &key, &request.filter)
-                    .unwrap()
-                    .is_none()
-            );
-            unchanged_count_sql(&input, &key, &excluded, &request.filter);
+            assert!(excluded.unit_membership(&request.filter).unwrap().is_none());
+            unchanged_count_sql(&excluded, &request.filter);
         }
     }
 }

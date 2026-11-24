@@ -1,5 +1,6 @@
 //! Prevent global unit enumeration from returning ahead of exact candidates.
 use super::*;
+use sea_orm::sea_query::{PostgresQueryBuilder, SqliteQueryBuilder};
 
 const ID: &str = "00000000-0000-4000-8000-000000000001";
 
@@ -51,7 +52,17 @@ fn statement(request: &ItemSourceChildrenRequest, backend: DbBackend) -> SelectS
     let request = validate::request(request).unwrap();
     let plan = selection::plan(&input, &key, &request).unwrap();
     let cursor = cursor::Cursor::new("", "plan-test".into(), request.expected.clone()).unwrap();
-    sql::select(&input, &key, &plan, &request, &cursor, Some(1), backend).unwrap()
+    sql::select(
+        &input,
+        &key,
+        &plan,
+        &request,
+        &cursor,
+        Some(1),
+        backend,
+        &[b"absent".to_vec()],
+    )
+    .unwrap()
 }
 
 fn sql(request: &ItemSourceChildrenRequest, backend: DbBackend) -> String {
@@ -91,7 +102,7 @@ fn hash_candidates_precede_source_and_correlated_unit_qualification() {
     for backend in [DbBackend::Sqlite, DbBackend::Postgres] {
         let sql = sql(&request, backend);
         local_units(&sql);
-        let driver = "FROM \"weft_item_property\" AS \"component_value\"";
+        let driver = "FROM \"weft_item_eav_str\" AS \"component_value\"";
         assert!(sql.contains(driver), "{sql}");
         if backend == DbBackend::Sqlite {
             assert!(
@@ -101,13 +112,7 @@ fn hash_candidates_precede_source_and_correlated_unit_qualification() {
                 "{sql}"
             );
         }
-        for column in [
-            "space_id",
-            "path_id",
-            "value_kind",
-            "value_hash",
-            "owner_kind",
-        ] {
+        for column in ["space_id", "path_id", "owner_kind"] {
             assert!(
                 sql.contains(&format!("\"component_value\".\"{column}\" =")),
                 "{sql}"
@@ -149,7 +154,10 @@ fn namespace_and_prefix_candidates_start_at_reverse_namespace_edges() {
             }
             assert!(sql.contains("\"namespace_e0\".\"child_key\" ="), "{sql}");
             assert!(sql.contains("\"namespace_e0\".\"relation_id\" ="), "{sql}");
-            assert!(!sql.contains("\"component_value\".\"value_key\""), "{sql}");
+            assert!(
+                !sql.contains("\"component_value\".\"value_key\" IN"),
+                "{sql}"
+            );
             assert!(!sql.contains("\"component_value\".\"value_hash\""), "{sql}");
         }
     }
@@ -332,7 +340,7 @@ pub(super) fn full_path_candidates() -> Vec<(bool, ItemPredicate)> {
 
 #[test]
 fn files_full_path_filter_alternatives_drive_native_property_candidates() {
-    for (prefix, source_predicate) in full_path_candidates() {
+    for (_prefix, source_predicate) in full_path_candidates() {
         let mut request = request();
         request.position.as_mut().unwrap().components = vec!["parent".into()];
         request.identity = Some(ItemSourceChildIdentity::Files {
@@ -346,26 +354,20 @@ fn files_full_path_filter_alternatives_drive_native_property_candidates() {
             local_units(&sql);
             let candidates = sql.split("AS \"source_matches\"").next().unwrap();
             assert!(
-                candidates.contains("FROM \"weft_item_property\" AS \"filename_value\""),
+                candidates.contains("FROM \"weft_item_eav_str\" AS \"filename_value\""),
                 "{sql}"
             );
             assert!(
                 candidates.contains("\"filename_rows\" AS MATERIALIZED"),
                 "{sql}"
             );
-            for column in [
-                "space_id",
-                "path_id",
-                "value_kind",
-                "owner_kind",
-                "value_data",
-            ] {
+            for column in ["space_id", "path_id", "owner_kind", "value_rest"] {
                 assert!(
                     candidates.contains(&format!("\"filename_value\".\"{column}\"")),
                     "{sql}"
                 );
             }
-            let key = if prefix { "value_key" } else { "value_hash" };
+            let key = "value_key";
             assert!(
                 candidates.contains(&format!("\"filename_value\".\"{key}\"")),
                 "{sql}"

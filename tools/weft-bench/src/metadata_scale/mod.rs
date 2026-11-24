@@ -60,7 +60,7 @@ pub(super) struct Options {
 
 impl Options {
     fn parse() -> Result<Option<Self>> {
-        let usage = "metadata_scale seed|shard-metrics|stage3-metrics|grow|view-input|view-probe|probe|reopen|audit|plan|sample --data-root 新目录 [--count 1000000] [--seed metadata-graph-v2] [--batch-size 512] [--samples 3] [--warmup 1] [--page-size 128] [--rebuild] [--from-genesis] [--sync-target 新目录] [--apply-timing] [--full-traversal] [--case query_name] [grow: --target-edges T --seed-report PATH --build-report PATH [--max-batches K] [--resume-from PATH]] [view-input: --max-batches K --resume-from PATH] [view-probe: --resume-from PATH]\n批次按实际 mutation 数（2..1024）与完整命令 4MiB 先到者截断。默认完整遍历代表查询；--full-traversal 遍历全部场景，百万随机续页可能重复扫描所有候选，请显式评估成本。重开前须先运行 probe 或 audit 生成独立 oracle 回执。";
+        let usage = "metadata_scale seed|shard-metrics|stage3-metrics|grow|view-input|view-probe|probe|reopen|audit|plan|sample|sample-cold --data-root 新目录 [--count 1000000] [--seed metadata-graph-v2] [--batch-size 512] [--samples 3] [--warmup 1] [--page-size 128] [--rebuild] [--from-genesis] [--sync-target 新目录] [--apply-timing] [--full-traversal] [--case query_name] [grow: --target-edges T --seed-report PATH --build-report PATH [--max-batches K] [--resume-from PATH]] [view-input: --max-batches K --resume-from PATH] [view-probe: --resume-from PATH]\n批次按实际 mutation 数（2..1024）与完整命令 4MiB 先到者截断。默认完整遍历代表查询；--full-traversal 遍历全部场景，百万随机续页可能重复扫描所有候选，请显式评估成本。重开前须先运行 probe 或 audit 生成独立 oracle 回执。";
         let mut args = std::env::args().skip(1);
         let phase = args.next().ok_or(usage)?;
         if matches!(phase.as_str(), "--help" | "-h") {
@@ -84,6 +84,7 @@ impl Options {
                     | "audit"
                     | "plan"
                     | "sample"
+                    | "sample-cold"
             ),
             usage,
         )?;
@@ -183,7 +184,7 @@ impl Options {
         )?;
         require(
             match result.phase.as_str() {
-                "sample" => result.case.is_some(),
+                "sample" | "sample-cold" => result.case.is_some(),
                 "stage3-metrics" => true,
                 _ => result.case.is_none(),
             },
@@ -360,7 +361,9 @@ async fn run_with_options(
                         )
                         .await
                     }
-                    "sample" => probe::sample_case(store, &mut fixture, &options).await,
+                    "sample" | "sample-cold" => {
+                        probe::sample_case(store, &mut fixture, &options).await
+                    }
                     "plan" => probe::plans(store, &mut fixture, options.page_size).await,
                     "probe" => probe::run(store, &mut fixture, &options).await,
                     "reopen" => probe::reopen(store, &mut fixture, options.page_size).await,

@@ -7,6 +7,8 @@ mod item_query_support;
     reason = "This target uses only the physical-key fixture helpers."
 )]
 mod item_support;
+#[path = "item_support/shuffle.rs"]
+mod shuffle;
 use item_query_support::*;
 #[path = "metadata_query_index/bounded_reach.rs"]
 mod bounded_reach;
@@ -19,7 +21,6 @@ mod integer_upper;
 #[path = "metadata_query_index/time_keys.rs"]
 mod time_keys;
 
-use md5::{Digest, Md5};
 use serde_json::{Value, json};
 use std::collections::BTreeSet;
 use weft_storage::{Store, items::*};
@@ -356,9 +357,7 @@ async fn reachable_contract(store: &Store) {
                 ItemQueryOrder::Title { .. } => format!("n{b}").cmp(&format!("n{a}")),
                 ItemQueryOrder::Time { .. } => b.cmp(a),
                 ItemQueryOrder::Shuffle { seed } => {
-                    let digest = |id: &str| {
-                        Md5::digest(format!("weft-item-shuffle-v1:{seed:016x}:{id}")).to_vec()
-                    };
+                    let digest = |id: &str| shuffle::key(*seed, id);
                     digest(a_id).cmp(&digest(b_id))
                 }
             };
@@ -650,9 +649,7 @@ async fn ordering_contract(store: &Store) {
                 },
                 Some(ItemQueryOrder::Shuffle { seed }) => {
                     // Independent from the SQL function, query builder and stored projections.
-                    let digest = |id: &str| {
-                        Md5::digest(format!("weft-item-shuffle-v1:{seed:016x}:{id}")).to_vec()
-                    };
+                    let digest = |id: &str| shuffle::key(*seed, id);
                     digest(&a.0).cmp(&digest(&b.0))
                 }
             };
@@ -1071,6 +1068,24 @@ async fn cursor_and_admission_contract(store: &Store) {
             .entries
             .is_empty()
     );
+    // Long, distinct text values bind both their search prefix and complete
+    // suffix. This exercises the SQL limit independently of scalar AST limits.
+    query_filter(&mut bindings).properties = (0..64)
+        .map(|n| {
+            eq(
+                &["rating"],
+                ItemScalar::String(format!("{}-{n}", "x".repeat(64))),
+            )
+        })
+        .collect();
+    relation_edge_filter(query_relation(&mut bindings, 0)).properties = (64..128)
+        .map(|n| {
+            eq(
+                &["rating"],
+                ItemScalar::String(format!("{}-{n}", "e".repeat(64))),
+            )
+        })
+        .collect();
     let mut predicates = vec![bindings.predicate];
     predicates.extend((0..15).map(|index| ItemPredicate::Scope {
         scope: ItemQueryScope::Reachable {
@@ -1191,6 +1206,13 @@ fn sqlite_plan_position(plan: &[String], operation: &str, alias: &str, case: &st
         .unwrap_or_else(|| panic!("{case}: missing {operation} {alias}: {plan:#?}"))
 }
 
+fn sqlite_local_key_lookup(line: &str) -> bool {
+    line.contains("USING INTEGER PRIMARY KEY (rowid=?)")
+        || line.contains(
+            "USING COVERING INDEX weft_item_shuffle_owner (space_id=? AND alive=? AND local_id=?)",
+        )
+}
+
 fn assert_sqlite_type_candidate(plan: &[String], case: &str) {
     let candidate = sqlite_plan_position(plan, "SEARCH", "candidate", case);
     assert!(
@@ -1202,10 +1224,7 @@ fn assert_sqlite_type_candidate(plan: &[String], case: &str) {
     }
     let item = sqlite_plan_position(plan, "SEARCH", "i", case);
     assert!(candidate < item, "{case}: {plan:#?}");
-    assert!(
-        plan[item].contains("USING INTEGER PRIMARY KEY (rowid=?)"),
-        "{case}: {plan:#?}"
-    );
+    assert!(sqlite_local_key_lookup(&plan[item]), "{case}: {plan:#?}");
 }
 
 fn assert_sqlite_adjacency(plan: &[String], direction: ItemRelationDirection, case: &str) -> usize {
@@ -1347,7 +1366,8 @@ fn assert_sqlite_reverse_candidate(
     );
     for row in [target, item] {
         assert!(
-            plan[row].contains("rowid=?") || plan[row].contains("space_id=? AND local_id=?"),
+            plan[row].contains("rowid=?")
+                || (plan[row].contains("space_id=?") && plan[row].contains("local_id=?")),
             "{case}: missing local-key point lookup: {plan:#?}"
         );
     }
@@ -1541,9 +1561,7 @@ async fn sqlite_relation_query_plan_uses_candidate_adjacency() {
                 Some(ItemQueryOrder::Title { .. }) => a.as_bytes().cmp(b.as_bytes()),
                 Some(ItemQueryOrder::Time { .. }) => time(a).cmp(&time(b)),
                 Some(ItemQueryOrder::Shuffle { seed }) => {
-                    Md5::digest(format!("weft-item-shuffle-v1:{seed:016x}:{}", ids[*a])).cmp(
-                        &Md5::digest(format!("weft-item-shuffle-v1:{seed:016x}:{}", ids[*b])),
-                    )
+                    shuffle::key(*seed, &ids[*a]).cmp(&shuffle::key(*seed, &ids[*b]))
                 }
             };
             primary.then_with(|| ids[*a].cmp(&ids[*b]))
@@ -2043,4 +2061,109 @@ async fn postgres_metadata_query_index_contract() {
     composition::ordered_prefix_contract(&store).await;
     bounded_reach::reachability_contract(&store, false).await;
     store.close().await.unwrap();
+}
+
+async fn native_range_contract(url: &str) {
+    use weft_storage::sea_orm::{ConnectionTrait, DbBackend};
+    if url.starts_with("postgres") {
+        Store::migrate(url).await.unwrap();
+    }
+    let store = Store::open(url).await.unwrap();
+    let key = space("native-range-plans");
+    let prefix = "x".repeat(64);
+    let mut items = vec![definition("reading", true)];
+    for i in 0..500 {
+        items.push(create(
+            &format!("regular-{i}"),
+            "",
+            &[],
+            json!({"reading": [i as f64 + 0.5, i, format!("entry-{i}")] }),
+        ));
+    }
+    items.push(create("boundary", "", &[], json!({"reading": [500.25,501.75, i64::MAX, u64::MAX, format!("{prefix}a"), format!("{prefix}z")] })));
+    let result = store
+        .item_mutate(&key, "values", None, &items)
+        .await
+        .unwrap();
+    for table in [
+        "weft_item_eav_int",
+        "weft_item_eav_real",
+        "weft_item_eav_str",
+    ] {
+        store
+            .connection()
+            .execute_unprepared(&format!("ANALYZE {table}"))
+            .await
+            .unwrap();
+    }
+    for (value, table, field) in [
+        (ItemScalar::Float(500.0), "weft_item_eav_real", "value_real"),
+        (
+            ItemScalar::Integer(i64::MAX),
+            "weft_item_eav_int",
+            "value_hi",
+        ),
+        (
+            ItemScalar::String(format!("{prefix}b")),
+            "weft_item_eav_str",
+            "value_key",
+        ),
+    ] {
+        let q = ItemQuery {
+            scope: ItemQueryScope::All,
+            predicate: ItemFilter {
+                types: vec![],
+                properties: vec![ItemPropertyFilter {
+                    path: vec!["reading".into()],
+                    operator: ItemPropertyOperator::Gt,
+                    value,
+                }],
+            }
+            .into(),
+            order: vec![],
+        };
+        assert_set(
+            &store,
+            &key,
+            &q,
+            vec![result.created_items["boundary"].clone()],
+        )
+        .await;
+        let plan = store
+            .item_query_explain(&key, &q, "", 5)
+            .await
+            .unwrap()
+            .join("\n");
+        println!("{table} {plan}");
+        match store.connection().get_database_backend() {
+            DbBackend::Sqlite => assert!(
+                plan.lines().any(|line| line.contains("USING PRIMARY KEY")
+                    && line.contains(field)
+                    && (line.contains("SEARCH range_value")
+                        || line.contains("SEARCH filename_value"))),
+                "{plan}"
+            ),
+            DbBackend::Postgres => assert!(
+                plan.contains(&format!("{table}_pkey"))
+                    && plan
+                        .lines()
+                        .any(|line| line.contains("Index Cond:") && line.contains(field)),
+                "{plan}"
+            ),
+            _ => unreachable!(),
+        }
+    }
+    store.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn sqlite_native_typed_range_plans() {
+    native_range_contract("sqlite::memory:").await;
+}
+
+#[cfg(feature = "postgres")]
+#[tokio::test]
+#[ignore = "requires an isolated WEFT_TEST_DATABASE_URL PostgreSQL database"]
+async fn postgres_native_typed_range_plans() {
+    native_range_contract(&std::env::var("WEFT_TEST_DATABASE_URL").unwrap()).await;
 }

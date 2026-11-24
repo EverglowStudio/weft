@@ -55,6 +55,72 @@ async fn column_types(connection: &impl ConnectionTrait, table: &str) -> Vec<(St
         .collect()
 }
 
+async fn strict_typed_layout(url: &str) {
+    if url.starts_with("postgres") {
+        Store::migrate(url).await.unwrap();
+    }
+    let store = Store::open(url).await.unwrap();
+    store.close().await.unwrap();
+    let conn = Database::connect(url).await.unwrap();
+    for (break_layout, restore) in [
+        (
+            "ALTER TABLE weft_item RENAME COLUMN shuffle_key TO missing_shuffle",
+            "ALTER TABLE weft_item RENAME COLUMN missing_shuffle TO shuffle_key",
+        ),
+        (
+            "ALTER TABLE weft_item_eav_date RENAME TO missing_eav_date",
+            "ALTER TABLE missing_eav_date RENAME TO weft_item_eav_date",
+        ),
+        (
+            "ALTER TABLE weft_item_eav_real_history RENAME TO missing_real_history",
+            "ALTER TABLE missing_real_history RENAME TO weft_item_eav_real_history",
+        ),
+        (
+            "DROP INDEX weft_item_eav_int_owner",
+            "CREATE INDEX weft_item_eav_int_owner ON weft_item_eav_int(space_id,owner_kind,owner_key,path_id)",
+        ),
+    ] {
+        conn.execute_unprepared(break_layout).await.unwrap();
+        assert!(
+            matches!(Store::open(url).await, Err(StoreError::Schema)),
+            "{break_layout}"
+        );
+        assert!(
+            matches!(Store::open_existing(url).await, Err(StoreError::Schema)),
+            "{break_layout}"
+        );
+        assert!(
+            matches!(Store::check_offline(&conn).await, Err(StoreError::Schema)),
+            "{break_layout}"
+        );
+        conn.execute_unprepared(restore).await.unwrap();
+    }
+    conn.close().await.unwrap();
+    Store::open_existing(url)
+        .await
+        .unwrap()
+        .close()
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn sqlite_typed_empty_layout_all_product_entry_points() {
+    let dir = tempfile::tempdir().unwrap();
+    strict_typed_layout(&format!(
+        "sqlite://{}?mode=rwc",
+        dir.path().join("typed.db").display()
+    ))
+    .await;
+}
+
+#[cfg(feature = "postgres")]
+#[tokio::test]
+#[ignore = "requires a fresh empty isolated WEFT_TEST_DATABASE_URL PostgreSQL database"]
+async fn postgres_typed_empty_layout_all_product_entry_points() {
+    strict_typed_layout(&std::env::var("WEFT_TEST_DATABASE_URL").unwrap()).await;
+}
+
 async fn empty_text_layout_contract(url: &str) {
     Store::migrate(url).await.unwrap();
     let store = Store::open_existing(url).await.unwrap();
@@ -71,41 +137,19 @@ async fn empty_text_layout_contract(url: &str) {
             .unwrap()
             .is_empty()
     );
-    let columns = column_types(store.connection(), "weft_item_property").await;
-    assert_eq!(columns.len(), 10);
-    for (column, data_type) in &columns {
-        let expected = if matches!(
-            column.as_str(),
-            "space_id" | "owner_kind" | "owner_key" | "path_id" | "valid_from"
-        ) {
-            if store.connection().get_database_backend() == DbBackend::Sqlite {
-                "integer"
-            } else {
-                "bigint"
-            }
-        } else if matches!(
-            column.as_str(),
-            "entry_id" | "value_key" | "value_hash" | "value_data"
-        ) {
-            if store.connection().get_database_backend() == DbBackend::Sqlite {
-                "blob"
-            } else {
-                "bytea"
-            }
-        } else {
-            "text"
-        };
-        assert_eq!(data_type, expected, "column {column}");
+    assert!(
+        column_types(store.connection(), "weft_item_property")
+            .await
+            .is_empty()
+    );
+    let columns = column_types(store.connection(), "weft_item_eav_str").await;
+    for name in ["value_key", "value_rest"] {
+        assert!(
+            columns
+                .iter()
+                .any(|(n, t)| n == name && matches!(t.as_str(), "blob" | "bytea"))
+        );
     }
-    store
-        .connection()
-        .execute(
-            &Table::drop()
-                .table(Alias::new("weft_item_property"))
-                .to_owned(),
-        )
-        .await
-        .unwrap();
     // Reproduce the old TEXT layout with every column and its owner/entry PK,
     // but no space row whose version could otherwise reject the database.
     let mut old = Table::create();
@@ -148,6 +192,10 @@ async fn empty_text_layout_contract(url: &str) {
     ));
     assert!(matches!(Store::migrate(url).await, Err(StoreError::Schema)));
     let connection = Database::connect(url).await.unwrap();
+    assert!(matches!(
+        Store::check_offline(&connection).await,
+        Err(StoreError::Schema)
+    ));
     assert_eq!(
         column_types(&connection, "weft_item_property").await,
         before
@@ -188,7 +236,7 @@ async fn empty_binary_time_layout_contract(url: &str, old_table: &str) {
             .unwrap()
             .is_empty()
     );
-    for table in ["weft_item_time", "weft_item_time_history"] {
+    for table in ["weft_item_eav_date", "weft_item_eav_date_history"] {
         let columns = column_types(store.connection(), table).await;
         let expected = if store.connection().get_database_backend() == DbBackend::Sqlite {
             "integer"
@@ -263,7 +311,7 @@ async fn empty_binary_time_layout_contract(url: &str, old_table: &str) {
 
 #[tokio::test]
 async fn sqlite_empty_binary_time_layouts_are_rejected_without_migration() {
-    for table in ["weft_item_time", "weft_item_time_history"] {
+    for table in ["weft_item_eav_date", "weft_item_eav_date_history"] {
         let dir = tempfile::tempdir().unwrap();
         let url = format!("sqlite://{}?mode=rwc", dir.path().join("old.db").display());
         empty_binary_time_layout_contract(&url, table).await;
@@ -276,7 +324,7 @@ async fn sqlite_empty_binary_time_layouts_are_rejected_without_migration() {
 async fn postgres_empty_binary_time_layout_is_rejected_without_migration() {
     let url = std::env::var("WEFT_TEST_DATABASE_URL").expect("isolated PostgreSQL fixture");
     assert!(url.starts_with("postgres://") || url.starts_with("postgresql://"));
-    empty_binary_time_layout_contract(&url, "weft_item_time").await;
+    empty_binary_time_layout_contract(&url, "weft_item_eav_date").await;
 }
 
 #[cfg(feature = "postgres")]
@@ -285,7 +333,7 @@ async fn postgres_empty_binary_time_layout_is_rejected_without_migration() {
 async fn postgres_empty_binary_time_history_layout_is_rejected_without_migration() {
     let url = std::env::var("WEFT_TEST_DATABASE_URL").expect("isolated PostgreSQL fixture");
     assert!(url.starts_with("postgres://") || url.starts_with("postgresql://"));
-    empty_binary_time_layout_contract(&url, "weft_item_time_history").await;
+    empty_binary_time_layout_contract(&url, "weft_item_eav_date_history").await;
 }
 
 async fn assert_index_rows(
@@ -294,19 +342,30 @@ async fn assert_index_rows(
     owners: &[(&str, &str)],
     expected: [usize; 3],
 ) {
-    for (table, expected) in ["weft_item_type", "weft_item_property", "weft_item_presence"]
-        .into_iter()
-        .zip(expected)
-    {
-        for &(kind, id) in owners {
-            let query = Query::select()
-                .column(Alias::new("owner_key"))
-                .from(Alias::new(table))
-                .and_where(item_support::physical::scope(key))
-                .and_where(item_support::physical::owner(key, kind, id))
-                .to_owned();
-            let rows = store.connection().query_all(&query).await.unwrap();
-            assert_eq!(rows.len(), expected, "{table} rows for {kind}");
+    for &(kind, id) in owners {
+        for (tables, count) in [
+            (&["weft_item_type"][..], expected[0]),
+            (
+                &[
+                    "weft_item_eav_int",
+                    "weft_item_eav_real",
+                    "weft_item_eav_str",
+                ][..],
+                expected[1],
+            ),
+            (&["weft_item_presence"][..], expected[2]),
+        ] {
+            let mut actual = 0;
+            for &table in tables {
+                let query = Query::select()
+                    .column(Alias::new("owner_key"))
+                    .from(Alias::new(table))
+                    .and_where(item_support::physical::scope(key))
+                    .and_where(item_support::physical::owner(key, kind, id))
+                    .to_owned();
+                actual += store.connection().query_all(&query).await.unwrap().len();
+            }
+            assert_eq!(actual, count, "{tables:?} rows for {kind}");
         }
     }
 }
@@ -474,24 +533,20 @@ async fn batched_item_and_edge_indexes_are_complete_before_returning() {
             let id = &owners[&format!("owner-{ordinal}")];
             let properties = if ordinal == 3 { 96 } else { 28 };
             assert_index_rows(&store, &key, &[(kind, id)], [24, properties, 3]).await;
-            let query = Query::select()
-                .column(Alias::new("value_kind"))
-                .expr_as(
-                    item_support::physical::column("weft_item_property", "path"),
-                    Alias::new("path"),
-                )
-                .from(Alias::new("weft_item_property"))
+            // Each indexed witness is a member string at the nested path.
+            let select = Query::select()
+                .column(Alias::new("value_key"))
+                .from(Alias::new("weft_item_eav_str"))
                 .and_where(item_support::physical::scope(&key))
                 .and_where(item_support::physical::owner(&key, kind, id))
-                .and_where(Expr::col(Alias::new("value_kind")).is_in(["array", "object"]))
+                .and_where(
+                    item_support::physical::column("weft_item_eav_str", "path")
+                        .eq(r#"["nested","members/~"]"#),
+                )
                 .to_owned();
-            assert!(
-                store
-                    .connection()
-                    .query_all(&query)
-                    .await
-                    .unwrap()
-                    .is_empty()
+            assert_eq!(
+                store.connection().query_all(&select).await.unwrap().len(),
+                properties
             );
             let presence = Query::select()
                 .expr_as(
@@ -659,7 +714,13 @@ async fn later_mutation_failure_rolls_back_batched_projection() {
         [1, 0, 1],
     )
     .await;
-    for table in ["weft_item_type", "weft_item_property", "weft_item_presence"] {
+    for table in [
+        "weft_item_type",
+        "weft_item_eav_int",
+        "weft_item_eav_real",
+        "weft_item_eav_str",
+        "weft_item_presence",
+    ] {
         let query = Query::select()
             .column(Alias::new("owner_key"))
             .from(Alias::new(table))
@@ -871,7 +932,9 @@ async fn stage3_batch_projection_contract(source_url: &str) {
         "weft_item_history",
         "weft_item_edge_history",
         "weft_item_type_history",
-        "weft_item_property_history",
+        "weft_item_eav_int_history",
+        "weft_item_eav_real_history",
+        "weft_item_eav_str_history",
         "weft_item_presence_history",
     ] {
         assert_eq!(
@@ -907,7 +970,7 @@ async fn stage3_batch_projection_contract(source_url: &str) {
         .unwrap();
     assert!(table_count(&source, "weft_item_history").await > 0);
     assert!(table_count(&source, "weft_item_edge_history").await > 0);
-    assert!(table_count(&source, "weft_item_property_history").await > 0);
+    assert!(table_count(&source, "weft_item_eav_str_history").await > 0);
     source.item_release_retained(&retained).await.unwrap();
     source.item_prune_retained(&key, 128).await.unwrap();
 
@@ -918,7 +981,9 @@ async fn stage3_batch_projection_contract(source_url: &str) {
         "weft_item",
         "weft_item_edge",
         "weft_item_type",
-        "weft_item_property",
+        "weft_item_eav_int",
+        "weft_item_eav_real",
+        "weft_item_eav_str",
         "weft_item_presence",
     ] {
         live_counts.push((table, table_count(&source, table).await));
@@ -960,7 +1025,7 @@ async fn postgres_stage3_batch_projection_endpoint_budget_retainer_bypass_and_ge
     stage3_batch_projection_contract(&url).await;
 }
 
-type SnapshotItem = (Vec<u8>, String, String, String, bool, String, String);
+type SnapshotItem = (Vec<u8>, i64, String, String, String, bool, String, String);
 type SnapshotEdge = (
     Vec<u8>,
     String,
@@ -973,23 +1038,21 @@ type SnapshotEdge = (
     String,
     String,
 );
-type SnapshotProperty = (
-    i64,
-    Vec<u8>,
-    Vec<u8>,
-    String,
-    String,
-    Vec<u8>,
-    Vec<u8>,
-    Vec<u8>,
-);
+#[derive(Debug, PartialEq, Eq, Ord, PartialOrd, serde::Serialize)]
+enum ScalarImage {
+    Int(i64, i64, i64),
+    Real(u64, i64),
+    String(Vec<u8>, Vec<u8>, i64),
+}
+type SnapshotProperty = (i64, Vec<u8>, String, ScalarImage);
 
 #[derive(Debug, PartialEq, Eq, serde::Serialize)]
-struct NineTableSnapshot {
+struct ProjectionSnapshot {
     items: Vec<SnapshotItem>,
     edges: Vec<SnapshotEdge>,
     types: Vec<(i64, Vec<u8>, String)>,
     properties: Vec<SnapshotProperty>,
+    value_routes: Vec<(String, i64, Vec<u8>, i64)>,
     presence: Vec<(i64, Vec<u8>, String)>,
     references: Vec<(i64, Vec<u8>, String, Vec<u8>)>,
     times: Vec<(i64, Vec<u8>, String, i64)>,
@@ -997,7 +1060,7 @@ struct NineTableSnapshot {
     issues: Vec<(String, Vec<u8>, Vec<u8>, String)>,
 }
 
-async fn snapshot_nine_tables(store: &Store, key: &ItemSpaceKey) -> NineTableSnapshot {
+async fn snapshot_projections(store: &Store, key: &ItemSpaceKey) -> ProjectionSnapshot {
     use std::collections::HashMap;
 
     let conn = store.connection();
@@ -1047,6 +1110,7 @@ async fn snapshot_nine_tables(store: &Store, key: &ItemSpaceKey) -> NineTableSna
         .columns([
             Alias::new("local_id"),
             Alias::new("item_id"),
+            Alias::new("shuffle_key"),
             Alias::new("doc_id"),
             Alias::new("kind"),
             Alias::new("types"),
@@ -1063,6 +1127,7 @@ async fn snapshot_nine_tables(store: &Store, key: &ItemSpaceKey) -> NineTableSna
         item_ids.insert(local_id, item_id.clone());
         items.push((
             item_id,
+            row.try_get("", "shuffle_key").unwrap(),
             row.try_get("", "doc_id").unwrap(),
             row.try_get("", "kind").unwrap(),
             row.try_get("", "types").unwrap(),
@@ -1118,6 +1183,21 @@ async fn snapshot_nine_tables(store: &Store, key: &ItemSpaceKey) -> NineTableSna
     }
     edges.sort();
 
+    let query = Query::select()
+        .columns(["path_id", "address", "hint", "occurrences"])
+        .from("weft_item_value_route")
+        .and_where(Expr::col("space_id").eq(space_id))
+        .to_owned();
+    let mut value_routes = Vec::new();
+    for row in conn.query_all(&query).await.unwrap() {
+        value_routes.push((
+            paths[&row.try_get("", "path_id").unwrap()].clone(),
+            row.try_get("", "address").unwrap(),
+            row.try_get("", "hint").unwrap(),
+            row.try_get("", "occurrences").unwrap(),
+        ));
+    }
+    value_routes.sort();
     let resolve_owner = |owner_kind: i64, owner_key: i64| -> Vec<u8> {
         if owner_kind == 0 {
             item_ids[&owner_key].clone()
@@ -1149,34 +1229,52 @@ async fn snapshot_nine_tables(store: &Store, key: &ItemSpaceKey) -> NineTableSna
     types.sort();
 
     let mut properties = Vec::new();
-    let prop_query = Query::select()
-        .columns([
-            Alias::new("owner_kind"),
-            Alias::new("owner_key"),
-            Alias::new("entry_id"),
-            Alias::new("path_id"),
-            Alias::new("value_kind"),
-            Alias::new("value_key"),
-            Alias::new("value_hash"),
-            Alias::new("value_data"),
-        ])
-        .from(Alias::new("weft_item_property"))
-        .and_where(Expr::col(Alias::new("space_id")).eq(space_id))
-        .to_owned();
-    for row in conn.query_all(&prop_query).await.unwrap() {
-        let owner_kind: i64 = row.try_get("", "owner_kind").unwrap();
-        let owner_key: i64 = row.try_get("", "owner_key").unwrap();
-        let path_id: i64 = row.try_get("", "path_id").unwrap();
-        properties.push((
-            owner_kind,
-            resolve_owner(owner_kind, owner_key),
-            row.try_get("", "entry_id").unwrap(),
-            paths[&path_id].clone(),
-            row.try_get("", "value_kind").unwrap(),
-            row.try_get("", "value_key").unwrap(),
-            row.try_get("", "value_hash").unwrap(),
-            row.try_get("", "value_data").unwrap(),
-        ));
+    for (table, columns) in [
+        (
+            "weft_item_eav_int",
+            &["value_hi", "value_int", "address"][..],
+        ),
+        ("weft_item_eav_real", &["value_real", "address"][..]),
+        (
+            "weft_item_eav_str",
+            &["value_key", "value_rest", "slot"][..],
+        ),
+    ] {
+        let query = Query::select()
+            .columns(
+                ["owner_kind", "owner_key", "path_id"]
+                    .into_iter()
+                    .chain(columns.iter().copied())
+                    .map(Alias::new),
+            )
+            .from(Alias::new(table))
+            .and_where(Expr::col(Alias::new("space_id")).eq(space_id))
+            .to_owned();
+        for row in conn.query_all(&query).await.unwrap() {
+            let kind: i64 = row.try_get("", "owner_kind").unwrap();
+            let value = match table {
+                "weft_item_eav_int" => ScalarImage::Int(
+                    row.try_get("", "value_hi").unwrap(),
+                    row.try_get("", "value_int").unwrap(),
+                    row.try_get("", "address").unwrap(),
+                ),
+                "weft_item_eav_real" => ScalarImage::Real(
+                    row.try_get::<f64>("", "value_real").unwrap().to_bits(),
+                    row.try_get("", "address").unwrap(),
+                ),
+                _ => ScalarImage::String(
+                    row.try_get("", "value_key").unwrap(),
+                    row.try_get("", "value_rest").unwrap(),
+                    row.try_get("", "slot").unwrap(),
+                ),
+            };
+            properties.push((
+                kind,
+                resolve_owner(kind, row.try_get("", "owner_key").unwrap()),
+                paths[&row.try_get::<i64>("", "path_id").unwrap()].clone(),
+                value,
+            ));
+        }
     }
     properties.sort();
 
@@ -1210,7 +1308,7 @@ async fn snapshot_nine_tables(store: &Store, key: &ItemSpaceKey) -> NineTableSna
             Alias::new("property_id"),
             Alias::new("target_id"),
         ])
-        .from(Alias::new("weft_item_reference"))
+        .from(Alias::new("weft_item_eav_ref"))
         .and_where(Expr::col(Alias::new("space_id")).eq(space_id))
         .to_owned();
     for row in conn.query_all(&ref_query).await.unwrap() {
@@ -1234,7 +1332,7 @@ async fn snapshot_nine_tables(store: &Store, key: &ItemSpaceKey) -> NineTableSna
             Alias::new("path_id"),
             Alias::new("time_key"),
         ])
-        .from(Alias::new("weft_item_time"))
+        .from(Alias::new("weft_item_eav_date"))
         .and_where(Expr::col(Alias::new("space_id")).eq(space_id))
         .to_owned();
     for row in conn.query_all(&time_query).await.unwrap() {
@@ -1295,11 +1393,12 @@ async fn snapshot_nine_tables(store: &Store, key: &ItemSpaceKey) -> NineTableSna
     }
     issues.sort();
 
-    NineTableSnapshot {
+    ProjectionSnapshot {
         items,
         edges,
         types,
         properties,
+        value_routes,
         presence,
         references,
         times,
@@ -1700,10 +1799,13 @@ async fn stage3_partial_projection_contract(source_url: &str) {
             .unwrap();
         for tbl in [
             "weft_item_type",
-            "weft_item_property",
+            "weft_item_eav_int",
+            "weft_item_eav_real",
+            "weft_item_eav_str",
+            "weft_item_value_route",
             "weft_item_presence",
-            "weft_item_reference",
-            "weft_item_time",
+            "weft_item_eav_ref",
+            "weft_item_eav_date",
         ] {
             for op in ["INSERT", "UPDATE", "DELETE"] {
                 let sql = format!(
@@ -1748,7 +1850,7 @@ async fn stage3_partial_projection_contract(source_url: &str) {
             let op: String = row.try_get("", "op").unwrap();
             let cnt: i64 = row.try_get("", "cnt").unwrap();
             assert!(
-                matches!(tbl.as_str(), "weft_item_property" | "weft_item_time"),
+                matches!(tbl.as_str(), "weft_item_eav_int" | "weft_item_eav_date"),
                 "modifying one existing scalar indexed property must not rewrite {tbl}"
             );
             if op != "DELETE" {
@@ -1800,26 +1902,26 @@ async fn stage3_partial_projection_contract(source_url: &str) {
 
     item_support::forward(&source, &peer, &key).await;
 
-    let live_source = snapshot_nine_tables(&source, &key).await;
-    let live_peer = snapshot_nine_tables(&peer, &key).await;
+    let live_source = snapshot_projections(&source, &key).await;
+    let live_peer = snapshot_projections(&peer, &key).await;
     assert_eq!(
         live_source, live_peer,
-        "peer live 9-table projection diverged from source"
+        "peer live typed projection diverged from source"
     );
 
     let checkpoint_state = source.item_rebuild(&key).await.unwrap();
-    let checkpoint = snapshot_nine_tables(&source, &key).await;
+    let checkpoint = snapshot_projections(&source, &key).await;
     assert_eq!(live_source, checkpoint);
     let genesis_state = source.item_rebuild_from_genesis(&key).await.unwrap();
     assert_eq!(checkpoint_state, genesis_state);
-    let rebuilt_source = snapshot_nine_tables(&source, &key).await;
+    let rebuilt_source = snapshot_projections(&source, &key).await;
     let digest =
-        |projection: &NineTableSnapshot| blake3::hash(&serde_json::to_vec(projection).unwrap());
+        |projection: &ProjectionSnapshot| blake3::hash(&serde_json::to_vec(projection).unwrap());
     let checkpoint_digest = digest(&checkpoint);
     let genesis_digest = digest(&rebuilt_source);
     assert_eq!(checkpoint_digest, genesis_digest);
     eprintln!(
-        "nine-table logical projection: checkpoint={checkpoint_digest} genesis={genesis_digest}"
+        "eleven-table logical projection: checkpoint={checkpoint_digest} genesis={genesis_digest}"
     );
     assert_eq!(
         live_source, rebuilt_source,
@@ -1827,7 +1929,7 @@ async fn stage3_partial_projection_contract(source_url: &str) {
     );
 
     peer.item_rebuild_from_genesis(&key).await.unwrap();
-    let rebuilt_peer = snapshot_nine_tables(&peer, &key).await;
+    let rebuilt_peer = snapshot_projections(&peer, &key).await;
     assert_eq!(
         live_peer, rebuilt_peer,
         "peer live partial projection diverged from item_rebuild_from_genesis"

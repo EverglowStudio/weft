@@ -1,53 +1,23 @@
 //! Exact group keys and same-source witnesses; grouping stays inside SQL.
 use super::*;
 
-fn source(selector: &ItemGroupSelector) -> DateSourceSelector {
-    match selector {
-        ItemGroupSelector::Property { source, .. } => source.clone(),
-        ItemGroupSelector::Target { steps } => DateSourceSelector::Related {
-            steps: steps.clone(),
-            owner: DateSourceOwner::Target,
-        },
-    }
-}
-
-fn same_path(a: &DateSourceSelector, b: &DateSourceSelector) -> bool {
-    match (a, b) {
-        (DateSourceSelector::Unit, DateSourceSelector::Unit) => true,
-        (
-            DateSourceSelector::Related { steps: a, .. },
-            DateSourceSelector::Related { steps: b, .. },
-        ) => a == b,
-        _ => false,
-    }
-}
-
-fn witness_owner(source: &DateSourceSelector) -> ItemResult<(&'static str, String)> {
-    Ok(match source {
-        DateSourceSelector::Unit => ("item", "w_start".into()),
-        DateSourceSelector::Related { steps, owner } => {
-            let index = steps.len() - 1;
-            match owner {
-                DateSourceOwner::Edge => ("edge", format!("w_e{index}")),
-                DateSourceOwner::Target => ("item", format!("w_t{index}")),
-            }
-        }
-        _ => return Err(ItemError::InvalidPage),
-    })
+use query_dsl::{BoundPath, Graph, Witness};
+fn source(selector: &ItemGroupSelector) -> ItemResult<(&[DateRelationStep], DateSourceOwner)> {
+    selector.traversal().ok_or(ItemError::InvalidPage)
 }
 
 fn owners(
     input: &QuerySource,
     key: &ItemSpaceKey,
-    source: &DateSourceSelector,
+    source: (&[DateRelationStep], DateSourceOwner),
     unit_alias: &str,
     enumerate: bool,
     unit_key: &date_queries::UnitKey,
     units_first: bool,
-) -> ItemResult<(SelectStatement, &'static str, String)> {
+) -> ItemResult<(SelectStatement, Witness)> {
     let mut query = Query::select();
     if enumerate {
-        query.from_as(Alias::new("selection_units"), Alias::new(unit_alias));
+        query.from_as("selection_units", Alias::new(unit_alias));
         if units_first {
             // Enumerate admitted units before probing each live owner on SQLite.
             query
@@ -74,68 +44,13 @@ fn owners(
             .and_where(col("w_start", "alive").eq(true))
             .and_where(col("w_start", "item_id").eq(col(unit_alias, "unit_id")));
     }
-    let (kind, owner) = match source {
-        DateSourceSelector::Unit => ("item", "w_start".to_string()),
-        DateSourceSelector::Related { steps, owner } => {
-            let (target, edge) = plan::follow(input, &mut query, key, "w_start", steps, "w")?;
-            unit_key.pin(&mut query, steps, unit_alias, "w");
-            match owner {
-                DateSourceOwner::Edge => ("edge", edge),
-                DateSourceOwner::Target => ("item", target),
-            }
-        }
-        _ => return Err(ItemError::InvalidPage),
-    };
-    Ok((query, kind, owner))
-}
-
-fn property(
-    input: &QuerySource,
-    kind: &str,
-    owner: &str,
-    path: &[String],
-) -> ItemResult<SelectStatement> {
-    let owner_ref = if kind == "item" {
-        OwnerRef::item(owner)
-    } else {
-        OwnerRef::edge(owner)
-    };
-    Ok(Query::select()
-        .from(input.table_as(QueryTable::Property, "p"))
-        .cond_where(input.owner_match("p", &owner_ref))
-        .and_where(col("p", "path_id").eq(physical_keys::path_expr(col(owner, "space_id"), path)?))
-        .to_owned())
-}
-
-fn condition(
-    input: &QuerySource,
-    group: &ItemGroupConstraint,
-    kind: &str,
-    owner: &str,
-) -> ItemResult<Expr> {
-    match (&group.selector, &group.key) {
-        (ItemGroupSelector::Property { path, .. }, key) => {
-            let mut query = property(input, kind, owner, path)?;
-            query.expr(Expr::val(1));
-            match key {
-                ItemGroupKey::Scalar { value } => {
-                    let (value_kind, data) = graph_index::scalar_key(value)?;
-                    query
-                        .and_where(col("p", "value_kind").eq(value_kind))
-                        .and_where(col("p", "value_hash").eq(graph_index::value_hash(&data)))
-                        .and_where(col("p", "value_data").eq(data.into_bytes()));
-                    Ok(Expr::exists(query))
-                }
-                ItemGroupKey::Missing => Ok(Expr::exists(query).not()),
-                _ => Err(ItemError::InvalidPage),
-            }
-        }
-        (ItemGroupSelector::Target { .. }, ItemGroupKey::Target { id }) => {
-            Ok(col(owner, "item_id").eq(physical_keys::uuid_bytes(id)?))
-        }
-        (ItemGroupSelector::Target { .. }, ItemGroupKey::Missing) => Ok(Expr::val(false)),
-        _ => Err(ItemError::InvalidPage),
-    }
+    let (steps, owner) = source;
+    Graph::new(input, key, false).follow(&mut query, "w_start", steps, "w")?;
+    unit_key.pin(&mut query, steps, unit_alias, "w");
+    Ok((
+        query,
+        BoundPath::new("w_start", "w", steps.len()).owner(steps.len(), owner)?,
+    ))
 }
 
 pub(super) fn constraints(
@@ -155,98 +70,63 @@ pub(super) fn constraints_in(
     unit_key: &date_queries::UnitKey,
 ) -> ItemResult<Cond> {
     let mut result = Cond::all();
-    for (index, group) in groups.iter().enumerate() {
-        let source = source(&group.selector);
-        if groups[..index]
-            .iter()
-            .any(|g| same_path(&self::source(&g.selector), &source))
-        {
-            continue;
-        }
-        if groups.iter().any(|g| {
-            same_path(&self::source(&g.selector), &source)
-                && !matches!(g.key, ItemGroupKey::Missing)
-        }) {
-            let (mut query, _, _) = owners(input, key, &source, unit, false, unit_key, false)?;
-            query.expr(Expr::val(1));
-            // A longer witness also owns every selected prefix. Otherwise a
-            // unit could satisfy its parent group on one branch and its child
-            // group on another, unlike enumeration and terminal assertions.
-            source_constraints(input, &mut query, groups, &source)?;
-            result = result.add(Expr::exists(query));
-        }
-    }
-    let positive: Vec<_> = groups
+    let mut positive_paths = Vec::new();
+    for group in groups
         .iter()
         .filter(|g| !matches!(g.key, ItemGroupKey::Missing))
-        .cloned()
-        .collect();
+    {
+        let selected = source(&group.selector)?;
+        if positive_paths.contains(&selected.0) {
+            continue;
+        }
+        positive_paths.push(selected.0);
+        let (mut q, _) = owners(input, key, selected, unit, false, unit_key, false)?;
+        q.expr(Expr::val(1));
+        qualify(input, &mut q, groups, selected.0, "w", false)?;
+        result = result.add(Expr::exists(q));
+    }
     for group in groups
         .iter()
         .filter(|g| matches!(g.key, ItemGroupKey::Missing))
     {
-        let source = source(&group.selector);
-        let (mut known, kind, owner) = owners(input, key, &source, unit, false, unit_key, false)?;
-        known.expr(Expr::val(1));
-        // Missing is absence of any known value among sources selected by the
-        // positive path/prefix conditions. A second missing owner cannot hide
-        // a known value, including explicit null, from that same source set.
-        source_constraints(input, &mut known, &positive, &source)?;
-        known.and_where(condition(input, group, kind, &owner)?.not());
-        result = result.add(Expr::exists(known).not());
+        let selected = source(&group.selector)?;
+        let (mut q, owner) = owners(input, key, selected, unit, false, unit_key, false)?;
+        q.expr(Expr::val(1));
+        qualify(input, &mut q, groups, selected.0, "w", true)?;
+        q.and_where(owner.group(input, group)?.not());
+        result = result.add(Expr::not_exists(q));
     }
     Ok(result)
 }
 
-fn source_constraints(
+fn qualify(
     input: &QuerySource,
-    query: &mut SelectStatement,
+    q: &mut SelectStatement,
     groups: &[ItemGroupConstraint],
-    selected: &DateSourceSelector,
+    selected: &[DateRelationStep],
+    prefix: &str,
+    positive_only: bool,
 ) -> ItemResult<()> {
-    match selected {
-        DateSourceSelector::Related { steps, .. } => {
-            path_constraints(input, query, groups, steps, "w")
+    let path = BoundPath::new("w_start", prefix, selected.len());
+    for group in groups {
+        let (steps, owner) = source(&group.selector)?;
+        if steps.is_empty() == selected.is_empty()
+            && selected.starts_with(steps)
+            && !(positive_only && matches!(group.key, ItemGroupKey::Missing))
+        {
+            q.and_where(path.owner(steps.len(), owner)?.group(input, group)?);
         }
-        DateSourceSelector::Unit => {
-            for group in groups {
-                if same_path(&source(&group.selector), selected) {
-                    let (kind, owner) = witness_owner(selected)?;
-                    query.and_where(condition(input, group, kind, &owner)?);
-                }
-            }
-            Ok(())
-        }
-        _ => Err(ItemError::InvalidPage),
     }
+    Ok(())
 }
-
-/// A selected owner on this traversal must be witnessed by this same path.
 pub(super) fn path_constraints(
     input: &QuerySource,
-    query: &mut SelectStatement,
+    q: &mut SelectStatement,
     groups: &[ItemGroupConstraint],
     steps: &[DateRelationStep],
     prefix: &str,
 ) -> ItemResult<()> {
-    for group in groups {
-        let DateSourceSelector::Related {
-            steps: source_steps,
-            owner,
-        } = source(&group.selector)
-        else {
-            continue;
-        };
-        if steps.starts_with(&source_steps) {
-            let index = source_steps.len() - 1;
-            let (kind, alias) = match owner {
-                DateSourceOwner::Edge => ("edge", format!("{prefix}_e{index}")),
-                DateSourceOwner::Target => ("item", format!("{prefix}_t{index}")),
-            };
-            query.and_where(condition(input, group, kind, &alias)?);
-        }
-    }
-    Ok(())
+    qualify(input, q, groups, steps, prefix, false)
 }
 
 fn values(
@@ -265,75 +145,61 @@ fn values(
     let units_first = units_first
         && backend == DbBackend::Sqlite
         && matches!(selector, ItemGroupSelector::Property { .. });
-    let selected_source = source(selector);
-    let (mut query, kind, owner) = owners(
+    let selected_source = source(selector)?;
+    let (mut query, witness) = owners(
         input,
         key,
-        &selected_source,
+        selected_source,
         "u",
         true,
         unit_key,
         units_first,
     )?;
-    if let DateSourceSelector::Related { steps, .. } = &selected_source {
-        path_constraints(input, &mut query, &scope.groups, steps, "w")?;
-    }
+    qualify(
+        input,
+        &mut query,
+        &scope.groups,
+        selected_source.0,
+        "w",
+        false,
+    )?;
     unit_key.project(&mut query, "u", false);
     query.distinct();
-    for group in &scope.groups {
-        if matches!(selected_source, DateSourceSelector::Unit)
-            && same_path(&source(&group.selector), &selected_source)
-        {
-            let (kind, owner) = witness_owner(&source(&group.selector))?;
-            query.and_where(condition(input, group, kind, &owner)?);
-        }
-    }
+    let owner_ref = witness.owner();
     match selector {
         ItemGroupSelector::Property { path, .. } => {
-            let owner_ref = if kind == "item" {
-                OwnerRef::item(&owner)
-            } else {
-                OwnerRef::edge(&owner)
-            };
             let matching = input
                 .owner_match("gp", &owner_ref)
                 .add(col("gp", "path_id").eq(physical_keys::path_expr(input.space(key), path)?));
             if units_first {
                 // Keep the property owner/path probe behind its admitted witness.
                 query
-                    .cross_join(input.table_as(QueryTable::Property, "gp"))
+                    .cross_join(query_dsl::scalars(input, "gp"))
                     .cond_where(matching);
             } else {
                 query.join(
                     JoinType::InnerJoin,
-                    input.table_as(QueryTable::Property, "gp"),
+                    query_dsl::scalars(input, "gp"),
                     matching,
                 );
             }
             query
-                .expr_as(col("gp", "value_kind"), Alias::new("group_kind"))
-                .expr_as(col("gp", "value_data"), Alias::new("group_data"))
-                .expr_as(col("gp", "value_hash"), Alias::new("group_hash"))
-                .expr_as(Expr::val(kind), Alias::new("anchor_kind"))
-                .expr_as(owner_ref.uuid(), Alias::new("anchor_owner"))
-                .expr_as(col("gp", "entry_id"), Alias::new("anchor_entry"));
+                .expr_as(col("gp", "value_kind"), "group_kind")
+                .expr_as(col("gp", "value_data"), "group_data")
+                .expr_as(Expr::val(witness.name()), "anchor_kind")
+                .expr_as(owner_ref.uuid(), "anchor_owner")
+                .expr_as(col("gp", "entry_key"), "anchor_entry");
         }
         ItemGroupSelector::Target { .. } => {
             query
-                .expr_as(Expr::val("target"), Alias::new("group_kind"))
-                .expr_as(col(&owner, "item_id"), Alias::new("group_data"))
-                .expr_as(Expr::val("target"), Alias::new("anchor_kind"))
-                .expr_as(Expr::val(Vec::<u8>::new()), Alias::new("group_hash"))
-                .expr_as(col(&owner, "item_id"), Alias::new("anchor_owner"))
-                .expr_as(Expr::val(Vec::<u8>::new()), Alias::new("anchor_entry"));
+                .expr_as(Expr::val("target"), "group_kind")
+                .expr_as(owner_ref.uuid(), "group_data")
+                .expr_as(Expr::val("target"), "anchor_kind")
+                .expr_as(owner_ref.uuid(), "anchor_owner")
+                .expr_as(Expr::val(Vec::<u8>::new()), "anchor_entry");
         }
     }
     Ok(query)
-}
-
-pub(super) struct Key {
-    kind: String,
-    data: String,
 }
 
 /// A constant-size projection witness avoids embedding arbitrary scalar bytes
@@ -376,18 +242,15 @@ impl Position {
             if owner_kind != "target" || !entry.is_empty() {
                 return Err(ItemError::InvalidPage);
             }
-        } else if !matches!(
-            self.kind.as_str(),
-            "null" | "bool" | "integer" | "float" | "string"
-        ) || !matches!(owner_kind, "item" | "edge")
-            || entry.len() != 32
+        } else if !matches!(owner_kind, "item" | "edge")
+            || !query_dsl::valid_group_anchor(&self.kind, &entry)
         {
             return Err(ItemError::InvalidPage);
         }
         Ok(Expr::from(
             Query::select()
                 .expr(col("anchor", "group_data"))
-                .from_as(Alias::new("selection_group_values"), Alias::new("anchor"))
+                .from_as("selection_group_values", "anchor")
                 .and_where(col("anchor", "group_kind").eq(&self.kind))
                 .and_where(col("anchor", "anchor_kind").eq(owner_kind))
                 .and_where(col("anchor", "anchor_owner").eq(physical_keys::uuid_bytes(owner_id)?))
@@ -397,29 +260,21 @@ impl Position {
         ))
     }
 }
-impl Key {
-    pub fn row(row: &QueryResult) -> ItemResult<Self> {
-        Ok(Self {
-            kind: row.try_get("", "group_kind")?,
-            data: hex(&row.try_get::<Vec<u8>>("", "group_data")?),
-        })
-    }
-    pub fn value(&self) -> ItemResult<ItemGroupKey> {
-        let data = unhex(&self.data)?;
-        match self.kind.as_str() {
-            "missing" if data.is_empty() => Ok(ItemGroupKey::Missing),
-            "target" => {
-                let id = physical_keys::uuid_string(&data)?;
-                Ok(ItemGroupKey::Target { id })
-            }
-            kind => Ok(ItemGroupKey::Scalar {
-                value: scalar(kind, &data)?,
-            }),
-        }
-    }
+pub(super) fn group_key(row: &QueryResult) -> ItemResult<ItemGroupKey> {
+    let kind: String = row.try_get("", "group_kind")?;
+    let data: Vec<u8> = row.try_get("", "group_data")?;
+    Ok(match kind.as_str() {
+        "missing" if data.is_empty() => ItemGroupKey::Missing,
+        "target" => ItemGroupKey::Target {
+            id: physical_keys::uuid_string(&data)?,
+        },
+        _ => ItemGroupKey::Scalar {
+            value: query_dsl::scalar_from_group(&kind, &data)?,
+        },
+    })
 }
 
-pub(super) fn scalar(kind: &str, data: &[u8]) -> ItemResult<ItemScalar> {
+pub(in crate::items) fn scalar(kind: &str, data: &[u8]) -> ItemResult<ItemScalar> {
     let value = std::str::from_utf8(data).map_err(|_| ItemError::InvalidPage)?;
     let scalar = match kind {
         "null" if value.is_empty() => ItemScalar::Null,
@@ -485,16 +340,13 @@ pub(super) fn select(
     ));
     let absent = Query::select()
         .expr(Expr::val(1))
-        .from_as(
-            Alias::new("selection_group_candidates"),
-            Alias::new("known"),
-        )
+        .from_as("selection_group_candidates", "known")
         .cond_where(plan.unit_key.equal("known", "missing_unit"))
         .to_owned();
     let mut missing = Query::select()
-        .expr_as(Expr::val("missing"), Alias::new("group_kind"))
-        .expr_as(Expr::val(Vec::<u8>::new()), Alias::new("group_data"))
-        .from_as(Alias::new("selection_units"), Alias::new("missing_unit"))
+        .expr_as(Expr::val("missing"), "group_kind")
+        .expr_as(Expr::val(Vec::<u8>::new()), "group_data")
+        .from_as("selection_units", "missing_unit")
         .and_where(Expr::exists(absent).not())
         .distinct()
         .to_owned();
@@ -509,8 +361,8 @@ pub(super) fn select(
         )?));
     }
     let all = Query::select()
-        .columns([Alias::new("group_kind"), Alias::new("group_data")])
-        .from(Alias::new("selection_group_values"))
+        .columns(["group_kind", "group_data"])
+        .from("selection_group_values")
         .distinct()
         .union(UnionType::Distinct, missing)
         .to_owned();
@@ -520,44 +372,40 @@ pub(super) fn select(
         .into();
     let mut select = Query::select();
     select
-        .columns(["group_kind", "group_data"].map(|c| (Alias::new("g"), Alias::new(c))))
-        .from_as(Alias::new("selection_groups"), Alias::new("g"))
+        .columns(["group_kind", "group_data"].map(|column| ("g", column)))
+        .from_as("selection_groups", "g")
         .order_by_expr(rank.clone(), Order::Asc)
-        .order_by(
-            (Alias::new("g"), Alias::new("group_kind")),
+        .order_by(("g", "group_kind"), direction_sql(direction))
+        .order_by_expr(
+            query_dsl::float_order(backend, col("g", "group_kind"), col("g", "group_data")),
             direction_sql(direction),
         )
-        .order_by(
-            (Alias::new("g"), Alias::new("group_data")),
-            direction_sql(direction),
-        )
+        .order_by(("g", "group_data"), direction_sql(direction))
         .limit(u64::from(limit) + 1);
     // All three scalar subqueries pick the same deterministic witness. They
     // read projection keys only and do not hydrate product labels or count groups.
     for column in ["anchor_kind", "anchor_owner", "anchor_entry"] {
         let witness = Query::select()
             .expr(col("witness", column))
-            .from_as(Alias::new("selection_group_values"), Alias::new("witness"))
+            .from_as("selection_group_values", "witness")
             .and_where(col("witness", "group_kind").eq(col("g", "group_kind")))
             .and_where(col("witness", "group_data").eq(col("g", "group_data")))
-            .order_by(
-                (Alias::new("witness"), Alias::new("anchor_kind")),
-                Order::Asc,
-            )
-            .order_by(
-                (Alias::new("witness"), Alias::new("anchor_owner")),
-                Order::Asc,
-            )
-            .order_by(
-                (Alias::new("witness"), Alias::new("anchor_entry")),
-                Order::Asc,
-            )
+            .order_by(("witness", "anchor_kind"), Order::Asc)
+            .order_by(("witness", "anchor_owner"), Order::Asc)
+            .order_by(("witness", "anchor_entry"), Order::Asc)
             .limit(1)
             .to_owned();
         select.expr_as(Expr::from(witness), Alias::new(column));
     }
     if let Some(after) = after {
-        let saved = after.value()?;
+        let (value, saved) = if after.kind == "float" {
+            (
+                query_dsl::float_order(backend, col("g", "group_kind"), col("g", "group_data")),
+                query_dsl::float_order(backend, Expr::val("float"), after.value()?),
+            )
+        } else {
+            (col("g", "group_data"), after.value()?)
+        };
         let missing = i32::from(after.kind == "missing");
         select.cond_where(
             Cond::any().add(rank.clone().gt(missing)).add(
@@ -571,7 +419,7 @@ pub(super) fn select(
                         .add(
                             Cond::all()
                                 .add(col("g", "group_kind").eq(&after.kind))
-                                .add(compare(col("g", "group_data"), saved, direction)),
+                                .add(compare(value, saved, direction)),
                         ),
                 ),
             ),
@@ -580,15 +428,20 @@ pub(super) fn select(
     Ok(select.with_cte(with).to_owned())
 }
 
-pub(super) fn lookup(
+pub(super) async fn lookup(
+    tx: &DatabaseTransaction,
     input: &QuerySource,
     key: &ItemSpaceKey,
     plan: &plan::Plan,
     selector: &ItemGroupSelector,
     kind: &str,
-    hash: Vec<u8>,
-    backend: DbBackend,
-) -> ItemResult<SelectStatement> {
+    hash: &str,
+) -> ItemResult<ItemGroupLookupResult> {
+    let backend = tx.get_database_backend();
+    let ItemGroupSelector::Property { path, .. } = selector else {
+        return Err(ItemError::InvalidPage);
+    };
+    let exact = query_dsl::hash_values(tx, input, key, path, kind, &unhex(hash)?).await?;
     let mut values = values(
         input,
         key,
@@ -600,7 +453,7 @@ pub(super) fn lookup(
     )?;
     values
         .and_where(col("gp", "value_kind").eq(kind))
-        .and_where(col("gp", "value_hash").eq(hash));
+        .and_where(col("gp", "value_data").is_in(exact));
     let mut with = plan.with.clone();
     with.cte(plan::cte("selection_group_candidates", values));
     with.cte(plan::cte(
@@ -608,14 +461,23 @@ pub(super) fn lookup(
         dated_values(plan, selector)?,
     ));
     let result = Query::select()
-        .columns([Alias::new("group_kind"), Alias::new("group_data")])
-        .from(Alias::new("selection_group_values"))
+        .columns(["group_kind", "group_data"])
+        .from("selection_group_values")
         .distinct()
-        .order_by(Alias::new("group_data"), Order::Asc)
+        .order_by("group_data", Order::Asc)
         .limit(u64::from(MAX_ITEM_PAGE) + 1)
         .with_cte(with)
         .to_owned();
-    Ok(result)
+    graph_queries::require_bindings(backend, &result)?;
+    let rows = db!(tx.query_all(&result))?;
+    if rows.len() > MAX_ITEM_PAGE as usize {
+        return Err(ItemError::Capacity);
+    }
+    let entries = rows.iter().map(group_key).collect::<ItemResult<_>>()?;
+    bounded(ItemGroupLookupResult {
+        entries,
+        version: input.version().clone(),
+    })
 }
 
 fn dated_values(plan: &plan::Plan, selector: &ItemGroupSelector) -> ItemResult<SelectStatement> {
@@ -626,19 +488,17 @@ fn dated_values(plan: &plan::Plan, selector: &ItemGroupSelector) -> ItemResult<S
             [
                 "group_kind",
                 "group_data",
-                "group_hash",
                 "anchor_kind",
                 "anchor_owner",
                 "anchor_entry",
             ]
-            .map(|c| (Alias::new("gc"), Alias::new(c))),
+            .map(|column| ("gc", column)),
         )
-        .from_as(Alias::new("selection_group_candidates"), Alias::new("gc"));
+        .from_as("selection_group_candidates", "gc");
     if plan.dynamic_groups {
         let value = match selector {
             ItemGroupSelector::Property { .. } => date_queries::GroupValue::Scalar {
                 kind: col("gc", "group_kind"),
-                hash: col("gc", "group_hash"),
                 data: col("gc", "group_data"),
             },
             ItemGroupSelector::Target { .. } => date_queries::GroupValue::Target {

@@ -230,11 +230,11 @@ async fn source_path_direct_protobuf_json_page_lookup_stale_and_close() {
         .unwrap();
     let capacity = SourceChildren {
         space: collision.key.clone(),
-        request: source_path_support::directory_hash(
+        request: source_path_support::directory_prefix(
             &collision,
             "namespace-a",
             &[],
-            source_path_support::COLLISION,
+            source_path_support::COLLISION_PREFIX,
         ),
     };
     let mut invalid = capacity.clone();

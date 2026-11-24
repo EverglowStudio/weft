@@ -26,12 +26,7 @@ fn matching(properties: Vec<ItemPropertyFilter>) -> ItemQuery {
 }
 
 fn shuffled(mut ids: Vec<String>) -> Vec<String> {
-    ids.sort_by_cached_key(|id| {
-        (
-            Md5::digest(format!("weft-item-shuffle-v1:{SEED:016x}:{id}")),
-            id.clone(),
-        )
-    });
+    ids.sort_by_cached_key(|id| (shuffle::key(SEED, id), id.clone()));
     ids
 }
 
@@ -414,7 +409,7 @@ async fn sqlite_selected_rating_range_uses_owner_keys_at_both_read_points() {
         let current = matches!(point, ItemReadPoint::Current);
         if current {
             assert!(plan.iter().any(|row| row.starts_with("SEARCH range_property ")
-                && row.contains("weft_item_property_value_prefix (space_id=? AND path_id=? AND value_kind=? AND value_key>?)")),
+                && row.contains("USING PRIMARY KEY (space_id=? AND path_id=? AND (value_hi,value_int)>(?,?))")),
                 "global lower bound: {plan:#?}");
         }
         // Both equality and range use fp. A good equality seek cannot excuse
@@ -431,7 +426,7 @@ async fn sqlite_selected_rating_range_uses_owner_keys_at_both_read_points() {
         );
         let history = probes
             .iter()
-            .filter(|row| row.contains("weft_item_property_history_"))
+            .filter(|row| row.contains("weft_item_eav_") && row.contains("_history_"))
             .count();
         assert_eq!(
             probes.len() - history,

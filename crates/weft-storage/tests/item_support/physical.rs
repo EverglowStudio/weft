@@ -44,10 +44,12 @@ pub fn is_eav(table: &str) -> bool {
     matches!(
         table.strip_suffix("_history").unwrap_or(table),
         "weft_item_type"
-            | "weft_item_property"
+            | "weft_item_eav_int"
+            | "weft_item_eav_real"
+            | "weft_item_eav_str"
             | "weft_item_presence"
-            | "weft_item_reference"
-            | "weft_item_time"
+            | "weft_item_eav_ref"
+            | "weft_item_eav_date"
     )
 }
 
@@ -102,10 +104,12 @@ pub fn namespace(table: &str, key: &ItemSpaceKey) -> Expr {
         "weft_item"
         | "weft_item_edge"
         | "weft_item_type"
-        | "weft_item_property"
+        | "weft_item_eav_int"
+        | "weft_item_eav_real"
+        | "weft_item_eav_str"
         | "weft_item_presence"
-        | "weft_item_reference"
-        | "weft_item_time"
+        | "weft_item_eav_ref"
+        | "weft_item_eav_date"
         | "weft_item_definition"
         | "weft_item_schema_issue" => scope(key),
         _ => Expr::col(Alias::new("app_id"))

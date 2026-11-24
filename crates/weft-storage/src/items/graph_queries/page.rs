@@ -17,7 +17,7 @@ fn selection(
     let binding = queries::read_point_binding(
         point,
         &(
-            "item-query-page-v1",
+            "item-query-page-v2",
             normalize::fingerprint(key, query)?,
             &request.paths,
         ),
@@ -43,7 +43,7 @@ fn selection(
     let mut with = WithClause::new();
     with.cte(matched);
     let page = if let Some(seed) = shuffle {
-        // A materialized narrow relation evaluates each UUID hash once, even
+        // A materialized narrow relation mixes each stored integer once, even
         // when keyset comparison and ordering both consume that value.
         let hashed = Query::select()
             .column((Alias::new("i"), Alias::new("local_id")))
@@ -174,7 +174,6 @@ fn selection(
 
 impl Store {
     /// Query one node page, its requested properties and the exact full count.
-    /// Matching identities may reuse a bounded cache tied to the read version.
     /// Admission, summaries and selected properties still use this read snapshot.
     pub async fn item_query_page(
         &self,
@@ -198,11 +197,6 @@ impl Store {
         let result = async {
             let input = QuerySource::resolve(&tx, key, point).await?;
             graph_schema::require_value_indexes_at(&tx, key, &query, &input).await?;
-            if let Some(result) =
-                super::page_cache::read(self, &tx, &input, key, point, request, &query).await?
-            {
-                return Ok(result);
-            }
             let (select, binding) = selection(
                 &input,
                 key,

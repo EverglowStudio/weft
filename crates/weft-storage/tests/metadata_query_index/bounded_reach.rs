@@ -33,24 +33,21 @@ fn assert_property_driver(plan: &[String], expected: bool) {
         "space_id=?",
         "owner_kind=?",
         "path_id=?",
-        "value_kind=?",
-        "value_hash=?",
+        "value_hi=?",
+        "value_int=?",
     ] {
         assert!(
             plan[candidate].contains(bound),
             "missing {bound}: {plan:#?}"
         );
     }
-    assert!(
-        plan[candidate].contains("weft_item_property_lookup"),
-        "{plan:#?}"
-    );
+    assert!(plan[candidate].contains("USING PRIMARY KEY"), "{plan:#?}");
     let item = sqlite_plan_position(plan, "SEARCH", "i", "bounded equality");
     assert!(candidate < item, "{plan:#?}");
     // The EAV candidate now carries the local INTEGER PRIMARY KEY. The
     // public result/cursor checks below still compare the complete UUID order.
     assert!(
-        plan[item].contains("USING INTEGER PRIMARY KEY (rowid=?)"),
+        sqlite_local_key_lookup(&plan[item]),
         "missing Item local-key point lookup: {plan:#?}"
     );
 }
@@ -772,9 +769,7 @@ async fn sqlite_bounded_relation_keeps_wide_forward_and_cursor_identity() {
         q.order = order.clone();
         let mut expected = vec![ids["a"].clone(), ids["b"].clone(), ids["c"].clone()];
         if index == 1 {
-            expected.sort_by_key(|id| {
-                Md5::digest(format!("weft-item-shuffle-v1:{:016x}:{id}", u64::MAX))
-            });
+            expected.sort_by_key(|id| shuffle::key(u64::MAX, id));
         }
         assert_eq!(nodes(&store, &key, &q, &[1, 2]).await, expected);
         let first = store.item_query(&key, &q, "", 1).await.unwrap();

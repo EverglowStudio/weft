@@ -95,25 +95,38 @@ async fn projection(store: &Store, key: &ItemSpaceKey) -> Vec<Vec<SqlValue>> {
             vec!["owner_kind", "owner_id", "property_name"],
         ),
         (
-            "weft_item_reference",
+            "weft_item_eav_ref",
             vec!["owner_kind", "owner_id", "property_name", "target_id"],
         ),
         (
-            "weft_item_property",
+            "weft_item_eav_int",
             vec![
                 "owner_kind",
                 "owner_id",
-                "entry_id",
                 "path_key",
                 "path",
-                "value_kind",
-                "value_key",
-                "value_hash",
-                "value_data",
+                "value_hi",
+                "value_int",
             ],
         ),
         (
-            "weft_item_time",
+            "weft_item_eav_real",
+            vec!["owner_kind", "owner_id", "path_key", "path", "value_real"],
+        ),
+        (
+            "weft_item_eav_str",
+            vec![
+                "owner_kind",
+                "owner_id",
+                "path_key",
+                "path",
+                "value_key",
+                "value_rest",
+                "slot",
+            ],
+        ),
+        (
+            "weft_item_eav_date",
             vec!["owner_kind", "owner_id", "path_key", "path", "time_key"],
         ),
     ] {
@@ -134,16 +147,15 @@ async fn projection(store: &Store, key: &ItemSpaceKey) -> Vec<Vec<SqlValue>> {
             values.extend(columns.iter().map(|column| {
                 if matches!(
                     *column,
-                    "owner_id"
-                        | "target_id"
-                        | "entry_id"
-                        | "path_key"
-                        | "value_key"
-                        | "value_hash"
-                        | "value_data"
+                    "owner_id" | "target_id" | "path_key" | "value_key" | "value_rest"
                 ) {
                     SqlValue::from(row.try_get::<Vec<u8>>("", column).unwrap())
-                } else if matches!(*column, "time_key" | "owner_kind") {
+                } else if *column == "value_real" {
+                    SqlValue::from(row.try_get::<f64>("", column).unwrap())
+                } else if matches!(
+                    *column,
+                    "time_key" | "value_hi" | "value_int" | "slot" | "owner_kind"
+                ) {
                     SqlValue::from(row.try_get::<i64>("", column).unwrap())
                 } else {
                     SqlValue::from(row.try_get::<String>("", column).unwrap())
@@ -154,7 +166,7 @@ async fn projection(store: &Store, key: &ItemSpaceKey) -> Vec<Vec<SqlValue>> {
     }
     result
 }
-// Snapshot the nine cleared tables and stable physical dictionaries. Rebuild
+// Snapshot all cleared tables and stable physical dictionaries. Rebuild
 // intentionally advances current rows' valid_from to the unchanged change_head;
 // exact snapshots also retain that column for rollback and other-space checks.
 async fn current_tables(store: &Store, key: &ItemSpaceKey, exact: bool) -> Vec<Vec<SqlValue>> {
@@ -171,7 +183,7 @@ async fn snapshot_current_tables(
     for (table, columns) in [
         (
             "weft_item",
-            "space_id local_id item_id doc_id created_by kind types alive file_hash file_size media_type projected_bytes valid_from title title_sort properties body_ref",
+            "space_id local_id item_id shuffle_key doc_id created_by kind types alive file_hash file_size media_type projected_bytes valid_from title title_sort properties body_ref",
         ),
         (
             "weft_item_edge",
@@ -182,19 +194,27 @@ async fn snapshot_current_tables(
             "space_id owner_kind owner_key type_id valid_from",
         ),
         (
-            "weft_item_property",
-            "space_id owner_kind owner_key entry_id path_id value_kind value_key value_hash value_data valid_from",
+            "weft_item_eav_int",
+            "space_id owner_kind owner_key path_id value_hi value_int valid_from",
+        ),
+        (
+            "weft_item_eav_real",
+            "space_id owner_kind owner_key path_id value_real valid_from",
+        ),
+        (
+            "weft_item_eav_str",
+            "space_id owner_kind owner_key path_id value_key value_rest slot valid_from",
         ),
         (
             "weft_item_presence",
             "space_id owner_kind owner_key property_id valid_from",
         ),
         (
-            "weft_item_reference",
+            "weft_item_eav_ref",
             "space_id owner_kind owner_key property_id target_id valid_from",
         ),
         (
-            "weft_item_time",
+            "weft_item_eav_date",
             "space_id owner_kind owner_key path_id time_key valid_from",
         ),
         (
@@ -248,7 +268,7 @@ async fn snapshot_current_tables(
             values.extend(columns.iter().map(|column| match *column {
                 "item_id" | "edge_id" | "owner_id" | "target_id" | "parent_id" | "child_id"
                 | "schema_id" | "entry_id" | "position" | "title_sort" | "path_hash"
-                | "value_key" | "value_hash" | "value_data" => {
+                | "value_key" | "value_hash" | "value_rest" => {
                     SqlValue::from(row.try_get::<Vec<u8>>("", column).unwrap())
                 }
                 "local_id" | "owner_key" => SqlValue::from(row.try_get::<i64>("", column).unwrap()),
@@ -256,9 +276,11 @@ async fn snapshot_current_tables(
                     SqlValue::from(row.try_get::<i64>("", column).unwrap())
                 }
                 "space_id" | "name_id" | "type_id" | "property_id" | "path_id" | "root_name_id"
-                | "relation_id" | "time_key" | "projected_bytes" | "valid_from" => {
+                | "shuffle_key" | "value_int" | "value_hi" | "slot" | "relation_id"
+                | "time_key" | "projected_bytes" | "valid_from" => {
                     SqlValue::from(row.try_get::<i64>("", column).unwrap())
                 }
+                "value_real" => SqlValue::from(row.try_get::<f64>("", column).unwrap()),
                 "file_size" => SqlValue::from(row.try_get::<Option<i64>>("", column).unwrap()),
                 "file_hash" | "media_type" | "body_ref" => {
                     SqlValue::from(row.try_get::<Option<String>>("", column).unwrap())
@@ -444,7 +466,7 @@ async fn rebuild_rollback_contract(store: &Store, key: &ItemSpaceKey, parent: &s
     let exact = current_tables(store, key, true).await;
     let rebuilt = current_tables(store, key, false).await;
     let expected = projection(store, key).await;
-    for (table, count) in [("weft_item_property", 96), ("weft_item_time", 1)] {
+    for (table, count) in [("weft_item_eav_int", 96), ("weft_item_eav_date", 1)] {
         assert_eq!(
             expected
                 .iter()
@@ -572,7 +594,7 @@ async fn references_contract(store: &Store) -> ItemSpaceKey {
     assert_eq!(
         before
             .iter()
-            .filter(|row| row[0] == SqlValue::from("weft_item_reference"))
+            .filter(|row| row[0] == SqlValue::from("weft_item_eav_ref"))
             .count(),
         4
     );
@@ -682,10 +704,10 @@ async fn references_contract(store: &Store) -> ItemSpaceKey {
             "weft_item",
             "weft_item_edge",
             "weft_item_type",
-            "weft_item_property",
+            "weft_item_eav_int",
             "weft_item_presence",
-            "weft_item_reference",
-            "weft_item_time",
+            "weft_item_eav_ref",
+            "weft_item_eav_date",
             "weft_item_definition",
             "weft_item_schema_issue",
         ] {
@@ -979,8 +1001,8 @@ async fn sqlite_old_empty_layout_and_old_raw_are_rejected_without_repair() {
     let store = Store::open(&url).await.unwrap();
     for table in [
         "weft_item_presence",
-        "weft_item_reference",
-        "weft_item_time",
+        "weft_item_eav_ref",
+        "weft_item_eav_date",
     ] {
         store
             .connection()
@@ -1004,8 +1026,8 @@ async fn sqlite_old_empty_layout_and_old_raw_are_rejected_without_repair() {
         .from(Alias::new("sqlite_schema"))
         .and_where(Expr::col(Alias::new("name")).is_in([
             "weft_item_presence",
-            "weft_item_reference",
-            "weft_item_time",
+            "weft_item_eav_ref",
+            "weft_item_eav_date",
         ]))
         .to_owned();
     assert!(raw.query_all(&query).await.unwrap().is_empty());

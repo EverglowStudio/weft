@@ -225,7 +225,10 @@ async fn seek_mixed_three_related_two_unit_fields_match_general_and_use_time_ord
             .collect();
         assert!(!candidates.is_empty(), "{details:#?}");
         for candidate in candidates {
-            assert!(candidate.contains("weft_item_time_order"), "{candidate}");
+            assert!(
+                candidate.contains("weft_item_eav_date_order"),
+                "{candidate}"
+            );
             for key in ["space_id=?", "owner_kind=?", "path_id=?"] {
                 assert!(candidate.contains(key), "missing {key}: {candidate}");
             }
@@ -690,7 +693,7 @@ async fn seek_supplied_units_remain_the_membership_authority() {
         .and_where(col("i", "alive").eq(true))
         .and_where(col("i", "title").eq("published"))
         .to_owned();
-    plan.use_units(&input, &key, units, None).unwrap();
+    plan.use_units(units, None).unwrap();
     plan.set_calendar_filter(&DateMemberFilter::All).unwrap();
     plan.admit(&tx, &key, &input).await.unwrap();
     let sql = seek::extent(&plan)
@@ -998,7 +1001,7 @@ async fn five_field_calendar_probes_all_ten_time_paths_by_owner_primary_key() {
     let sql = select.to_string(SqliteQueryBuilder);
     assert!(sql.contains("DENSE_RANK"), "must exercise generic ranking");
     assert_eq!(
-        sql.matches("FROM \"date_owners_0\" AS \"do\" CROSS JOIN \"weft_item_time\" AS \"dt\"")
+        sql.matches("FROM \"date_owners_0\" AS \"do\" CROSS JOIN \"weft_item_eav_date\" AS \"dt\"")
             .count(),
         10,
         "{sql}"
@@ -1022,7 +1025,7 @@ async fn five_field_calendar_probes_all_ten_time_paths_by_owner_primary_key() {
     assert!(
         details
             .iter()
-            .all(|line| !line.contains("weft_item_time_order")),
+            .all(|line| !line.contains("weft_item_eav_date_order")),
         "{details:#?}"
     );
     // Temporary ORDER BY/DISTINCT B-trees remain valid for the original ranking.
@@ -1332,7 +1335,7 @@ fn related_calendar_plan(input: &QuerySource, key: &ItemSpaceKey) -> selection::
         )
         .expr_as(col("i", "local_id"), Alias::new("unit_key"));
     let mut plan = date.plan;
-    plan.use_units(input, key, units, None).unwrap();
+    plan.use_units(units, None).unwrap();
     plan.calendar_filter = Some(Expr::val(true));
     plan
 }
@@ -1369,7 +1372,7 @@ async fn related_calendar_extent_groups_and_unknown_probe_targets_after_edges() 
             );
             assert!(sql.contains("CROSS JOIN \"weft_item\" AS \"source_start\" CROSS JOIN \"weft_item_edge\" AS \"source_e0\" CROSS JOIN \"weft_item\" AS \"source_t0\""), "{sql}");
             assert_eq!(
-                sql.matches("CROSS JOIN \"weft_item_time\" AS \"dt\"")
+                sql.matches("CROSS JOIN \"weft_item_eav_date\" AS \"dt\"")
                     .count(),
                 10
             );
@@ -1621,7 +1624,7 @@ async fn year_root_current_and_same_head_retained_seek_only_matching_items() {
                 details
                     .iter()
                     .any(|line| line.starts_with("SEARCH seek_time ")
-                        && line.contains("weft_item_time_order")),
+                        && line.contains("weft_item_eav_date_order")),
                 "{details:#?}"
             );
             assert!(
@@ -2224,11 +2227,7 @@ mod incremental_members {
             .await
             .unwrap();
         let mut plan = selection::Selection::new(&input, &key, &selection()).unwrap();
-        assert!(
-            plan.member_candidates(&input, &key, &day_filter())
-                .unwrap()
-                .is_some()
-        );
+        assert!(plan.member_candidates(&day_filter()).unwrap().is_some());
         let units = Query::select()
             .expr_as(col("i", "item_id"), Alias::new("unit_id"))
             .expr_as(col("i", "local_id"), Alias::new("unit_key"))
@@ -2237,7 +2236,7 @@ mod incremental_members {
             .and_where(col("i", "alive").eq(true))
             .and_where(col("i", "title").eq("page-37"))
             .to_owned();
-        plan.use_units(&input, &key, units, None).unwrap();
+        plan.use_units(units, None).unwrap();
         plan.admit(&tx, &key, &input).await.unwrap();
         let ordering = graph_queries::DateOrdering::new(
             graph_queries::date_order_query(&request().order).unwrap(),
@@ -2247,11 +2246,7 @@ mod incremental_members {
         .unwrap();
         // Both local membership and All must reuse the supplied admitted units.
         for filter in [day_filter(), DateMemberFilter::All] {
-            assert!(
-                plan.member_candidates(&input, &key, &filter)
-                    .unwrap()
-                    .is_none()
-            );
+            assert!(plan.member_candidates(&filter).unwrap().is_none());
             let page = sql::members(
                 &input,
                 &key,
@@ -2299,16 +2294,8 @@ mod incremental_members {
                 key: DateGroupKey::Unknown,
             },
         ] {
-            assert!(
-                plan.unit_membership(&input, &key, &filter)
-                    .unwrap()
-                    .is_none()
-            );
-            assert!(
-                plan.member_membership(&input, &key, &filter)
-                    .unwrap()
-                    .is_some()
-            );
+            assert!(plan.unit_membership(&filter).unwrap().is_none());
+            assert!(plan.member_membership(&filter).unwrap().is_some());
             let page = sql::members(
                 &input,
                 &key,
@@ -2353,7 +2340,7 @@ mod incremental_members {
                     let membership = &sql[page_start..limit];
                     assert_eq!(
                         membership
-                            .matches("\"weft_item_time\" AS \"unknown_time\"")
+                            .matches("\"weft_item_eav_date\" AS \"unknown_time\"")
                             .count(),
                         2
                     );
@@ -2587,7 +2574,7 @@ mod ordered_unknown_members {
             );
             assert_eq!(
                 before_limit
-                    .matches("\"weft_item_time\" AS \"unknown_time\"")
+                    .matches("\"weft_item_eav_date\" AS \"unknown_time\"")
                     .count(),
                 2
             );

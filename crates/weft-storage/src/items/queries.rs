@@ -749,25 +749,7 @@ impl Store {
         crdt::validate_key(key)?;
         crdt::node_id(item_id)?;
         let mut query = Query::select();
-        for column in [
-            "local_id",
-            "space_id",
-            "item_id",
-            "doc_id",
-            "created_by",
-            "kind",
-            "types",
-            "title",
-            "title_sort",
-            "properties",
-            "body_ref",
-            "file_hash",
-            "file_size",
-            "media_type",
-            "alive",
-            "projected_bytes",
-            "valid_from",
-        ] {
+        for &column in QueryTable::Item.columns() {
             query.column((Alias::new("weft_item"), Alias::new(column)));
         }
         for column in [

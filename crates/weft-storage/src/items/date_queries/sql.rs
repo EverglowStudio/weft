@@ -16,7 +16,7 @@ pub(super) fn selected_dates_for_unit(unit: &UnitKey, selected: &str) -> SelectS
     let mut dates = Query::select();
     dates
         .expr(Expr::val(1))
-        .from_as(Alias::new(selected), Alias::new("d"))
+        .from_as(Alias::new(selected), "d")
         .cond_where(unit.equal("d", "u"));
     if matches!(unit, UnitKey::Item) {
         // Preserve UUID identity while carrying the outer key through inlined
@@ -106,7 +106,7 @@ pub(super) fn member_ids(
     let mut select = Query::select();
     plan.unit_key.project(&mut select, "u", true);
     Ok(select
-        .from_as(Alias::new("date_units"), Alias::new("u"))
+        .from_as("date_units", "u")
         .and_where(date_filter(
             &plan.calendar,
             &plan.unit_key,
@@ -125,7 +125,7 @@ pub(super) fn members(
     backend: DbBackend,
     limit: u32,
 ) -> ItemResult<SelectStatement> {
-    let selected = plan.member_candidates(input, key, filter)?;
+    let selected = plan.member_candidates(filter)?;
     let bounded = selected.is_some();
     let select = members_with_units(
         input, key, plan, filter, ordering, backend, limit, selected, true,
@@ -165,7 +165,7 @@ fn members_with_units(
     local: bool,
 ) -> ItemResult<SelectStatement> {
     let membership = if local {
-        plan.member_membership(input, key, filter)?
+        plan.member_membership(filter)?
     } else {
         None
     };
@@ -205,18 +205,19 @@ fn members_with_units(
         "media_type",
         "alive",
     ];
-    for column in summary_columns
-        .into_iter()
-        .chain(["space_id", "local_id", "title_sort"])
+    for column in
+        summary_columns
+            .into_iter()
+            .chain(["space_id", "local_id", "title_sort", "shuffle_key"])
     {
         page.expr_as(col("i", column), Alias::new(column));
     }
     plan.unit_key.project(&mut page, "u", true);
-    page.expr_as(col("i", "local_id"), Alias::new("unit_key"));
-    page.order_by((Alias::new("u"), Alias::new("unit_id")), Order::Asc)
+    page.expr_as(col("i", "local_id"), "unit_key");
+    page.order_by(("u", "unit_id"), Order::Asc)
         .limit(u64::from(limit) + 1);
     ordering.apply(input, &mut page, key, backend)?;
-    let mut with = plan.with_member_page(input, key, global_filter, page, selected_units)?;
+    let mut with = plan.with_member_page(global_filter, page, selected_units)?;
 
     // AnyInRange may select several dates, but all have the same priority for
     // a complete unit key. Collapse them before joining the bounded Item page.
@@ -224,7 +225,7 @@ fn members_with_units(
     plan.unit_key.project(&mut priorities, "d", false);
     priorities
         .expr(col("d", "priority"))
-        .from_as(Alias::new("date_member_selected"), Alias::new("d"))
+        .from_as("date_member_selected", "d")
         .distinct();
     with.cte(
         selection::cte("date_member_priorities", priorities)
@@ -233,20 +234,18 @@ fn members_with_units(
     );
 
     let mut select = Query::select();
-    select
-        .from_as(Alias::new("date_member_page"), Alias::new("i"))
-        .join_as(
-            JoinType::LeftJoin,
-            Alias::new("date_member_priorities"),
-            Alias::new("d"),
-            plan.unit_key.equal("d", "i"),
-        );
+    select.from_as("date_member_page", "i").join_as(
+        JoinType::LeftJoin,
+        "date_member_priorities",
+        "d",
+        plan.unit_key.equal("d", "i"),
+    );
     for column in summary_columns {
         select.expr_as(col("i", column), Alias::new(column));
     }
     select
-        .expr_as(col("d", "priority"), Alias::new("date_priority"))
-        .order_by((Alias::new("i"), Alias::new("item_id")), Order::Asc);
+        .expr_as(col("d", "priority"), "date_priority")
+        .order_by(("i", "item_id"), Order::Asc);
     // Restore explicit output order after the join using the existing ordering
     // and cursor engine. Its inputs now contain at most limit+1 admitted units.
     ordering.apply(input, &mut select, key, backend)?;
@@ -257,33 +256,22 @@ fn members_with_units(
 /// It adds its own group/predicate/page bindings after this call, so an optional
 /// strategy may not increase this relation's parameter count on either backend.
 pub(super) fn selection_members(
-    input: &QuerySource,
-    key: &ItemSpaceKey,
     plan: &selection::Selection,
     filter: &DateMemberFilter,
 ) -> ItemResult<SelectStatement> {
     let general = plan.finish(member_ids(plan, filter)?);
     let mut members = Query::select();
     plan.unit_key.project(&mut members, "u", true);
-    members.from_as(Alias::new("date_units"), Alias::new("u"));
+    members.from_as("date_units", "u");
     if matches!(filter, DateMemberFilter::All) {
         return Ok(members.with_cte(plan.admitted.clone()).to_owned());
     }
-    let Some(membership) = plan.member_membership(input, key, filter)? else {
+    let Some(membership) = plan.member_membership(filter)? else {
         return Ok(general);
     };
     members.and_where(membership);
-    if let Some(units) = plan.member_candidates(input, key, filter)? {
-        let with = selection::admitted_relations(
-            input,
-            key,
-            &plan.value,
-            &plan.calendar,
-            Some(units),
-            None,
-            &plan.unit_key,
-            &plan.source_groups,
-        )?;
+    if let Some(units) = plan.member_candidates(filter)? {
+        let with = plan.admitted_units(Some(units))?;
         let candidate = members.clone().with_cte(with).to_owned();
         if nonexpanding_bindings(&candidate, &general) {
             return Ok(candidate);
@@ -311,64 +299,50 @@ fn nonexpanding_bindings(candidate: &SelectStatement, general: &SelectStatement)
 }
 
 pub(super) fn count(
-    input: &QuerySource,
-    key: &ItemSpaceKey,
     plan: &selection::Selection,
     request: &DateCountRequest,
 ) -> ItemResult<SelectStatement> {
-    let selected = plan.bounded_unit_candidates(input, key, &request.filter)?;
+    let selected = plan.bounded_unit_candidates(&request.filter)?;
     let bounded = selected.is_some();
-    let select = count_with_units(input, key, plan, request, selected)?;
+    let select = count_with_units(plan, request, selected)?;
     if bounded
         && [DbBackend::Sqlite, DbBackend::Postgres]
             .into_iter()
             .any(|backend| graph_queries::require_bindings(backend, &select).is_err())
     {
-        return count_with_units(input, key, plan, request, None);
+        return count_with_units(plan, request, None);
     }
     Ok(select)
 }
 
 fn count_with_units(
-    input: &QuerySource,
-    key: &ItemSpaceKey,
     plan: &selection::Selection,
     request: &DateCountRequest,
     selected_units: Option<SelectStatement>,
 ) -> ItemResult<SelectStatement> {
-    let (mut units, with) =
-        if let Some(membership) = plan.unit_membership(input, key, &request.filter)? {
-            let mut units = member_ids(plan, &DateMemberFilter::All)?;
-            units.and_where(membership);
-            // Count needs admitted units and the same local date predicate as
-            // members, without global browse dates or completed-page annotations.
-            let with = selection::admitted_relations(
-                input,
-                key,
-                &plan.value,
-                &plan.calendar,
-                selected_units,
-                None,
-                &plan.unit_key,
-                &plan.source_groups,
-            )?;
-            (units, with)
-        } else {
-            (member_ids(plan, &request.filter)?, plan.with())
-        };
+    let (mut units, with) = if let Some(membership) = plan.unit_membership(&request.filter)? {
+        let mut units = member_ids(plan, &DateMemberFilter::All)?;
+        units.and_where(membership);
+        // Count needs admitted units and the same local date predicate as
+        // members, without global browse dates or completed-page annotations.
+        let with = plan.admitted_units(selected_units)?;
+        (units, with)
+    } else {
+        (member_ids(plan, &request.filter)?, plan.with())
+    };
     if let DateCountMode::Threshold { threshold } = request.mode {
         units.limit(u64::from(threshold) + 1);
     }
     Ok(Query::select()
-        .expr_as(Expr::val(1).count(), Alias::new("n"))
-        .from_subquery(units, Alias::new("count_units"))
+        .expr_as(Expr::val(1).count(), "n")
+        .from_subquery(units, "count_units")
         .with_cte(with)
         .to_owned())
 }
 
 pub(super) fn extent(plan: &selection::Selection) -> SelectStatement {
     let mut select = Query::select();
-    select.from_as(Alias::new("date_selected"), Alias::new("u"));
+    select.from_as("date_selected", "u");
     // Scan admitted dates once for all four native-i64 boundaries. A missing
     // family (including an empty relation) still yields NULL, as before.
     for (family, label) in [(0, "instant"), (1, "civil")] {
@@ -377,7 +351,7 @@ pub(super) fn extent(plan: &selection::Selection) -> SelectStatement {
             .expr_as(time.clone().min(), Alias::new(format!("lo_{label}")))
             .expr_as(time.max(), Alias::new(format!("hi_{label}")));
     }
-    select.expr_as(Expr::exists(unknown_units(plan)), Alias::new("has_unknown"));
+    select.expr_as(Expr::exists(unknown_units(plan)), "has_unknown");
     calendar_membership(plan, &mut select);
     plan.finish_extent(select)
 }
@@ -392,19 +366,19 @@ pub(super) fn groups(
     with.cte(selection::cte("date_ranges", ranges(buckets)?));
     let mut exists = Query::select()
         .expr(Expr::val(1))
-        .from_as(Alias::new("date_selected"), Alias::new("u"))
+        .from_as("date_selected", "u")
         .and_where(col("u", "family").eq(col("r", "family")))
         .and_where(col("u", "time_key").gte(col("r", "lo")))
         .and_where(col("u", "time_key").lt(col("r", "hi")))
         .to_owned();
     calendar_membership(plan, &mut exists);
     Ok(Query::select()
-        .column((Alias::new("r"), Alias::new("bucket_day")))
-        .from_as(Alias::new("date_ranges"), Alias::new("r"))
+        .column(("r", "bucket_day"))
+        .from_as("date_ranges", "r")
         .and_where(Expr::exists(exists))
-        .group_by_col((Alias::new("r"), Alias::new("bucket_day")))
+        .group_by_col(("r", "bucket_day"))
         .order_by(
-            (Alias::new("r"), Alias::new("bucket_day")),
+            ("r", "bucket_day"),
             if direction == ItemSortDirection::Asc {
                 Order::Asc
             } else {
@@ -423,10 +397,10 @@ pub(super) fn ranges(buckets: &[calendar::Bucket]) -> ItemResult<SelectStatement
             .chain(bucket.instants.iter().map(|(lo, hi)| (0, *lo, *hi)));
         for (family, lo, hi) in values {
             let row = Query::select()
-                .expr_as(Expr::val(bucket.start_day), Alias::new("bucket_day"))
-                .expr_as(Expr::val(family), Alias::new("family"))
-                .expr_as(Expr::val(lo), Alias::new("lo"))
-                .expr_as(Expr::val(hi), Alias::new("hi"))
+                .expr_as(Expr::val(bucket.start_day), "bucket_day")
+                .expr_as(Expr::val(family), "family")
+                .expr_as(Expr::val(lo), "lo")
+                .expr_as(Expr::val(hi), "hi")
                 .to_owned();
             if let Some(ranges) = &mut ranges {
                 ranges.union(UnionType::All, row);
@@ -441,7 +415,7 @@ pub(super) fn ranges(buckets: &[calendar::Bucket]) -> ItemResult<SelectStatement
 fn unknown_units(plan: &selection::Selection) -> SelectStatement {
     let mut units = Query::select()
         .expr(Expr::val(1))
-        .from_as(Alias::new("date_units"), Alias::new("u"))
+        .from_as("date_units", "u")
         .and_where(Expr::exists(dates_for_unit(&plan.unit_key)).not())
         .limit(1)
         .to_owned();

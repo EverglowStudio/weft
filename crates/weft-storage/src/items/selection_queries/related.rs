@@ -57,8 +57,8 @@ fn select(
     )?;
     first
         .expr(col(&edge, "edge_id"))
-        .order_by((Alias::new(&target), Alias::new("item_id")), Order::Asc)
-        .order_by((Alias::new(&edge), Alias::new("edge_id")), Order::Asc)
+        .order_by((Alias::new(&target), "item_id"), Order::Asc)
+        .order_by((Alias::new(&edge), "edge_id"), Order::Asc)
         .limit(1);
     let mut query = plan::units();
     query
@@ -69,7 +69,7 @@ fn select(
                 .add(input.scope(key, "chosen"))
                 .add(col("chosen", "edge_id").eq(Expr::from(first))),
         )
-        .expr_as(col("chosen", "edge_id"), Alias::new("related_edge_id"));
+        .expr_as(col("chosen", "edge_id"), "related_edge_id");
     let endpoint = match steps.last().ok_or(ItemError::InvalidPage)?.direction {
         ItemRelationDirection::Outgoing => "child_key",
         ItemRelationDirection::Incoming => "parent_key",
@@ -99,10 +99,7 @@ fn retained_select(
     let mut previous = "selection_units".to_owned();
     let mut previous_key = "unit_key";
     for (index, step) in steps.iter().enumerate() {
-        let (from, to) = match step.direction {
-            ItemRelationDirection::Outgoing => ("parent_key", "child_key"),
-            ItemRelationDirection::Incoming => ("child_key", "parent_key"),
-        };
+        let (from, to) = step.endpoints();
         let reachable = Query::select()
             .column(Alias::new(previous_key))
             .from(Alias::new(&previous))
@@ -110,11 +107,11 @@ fn retained_select(
         let edge = format!("related_e{index}");
         let mut edges = Query::select();
         edges
-            .expr_as(col(&edge, from), Alias::new("from_key"))
-            .expr_as(col(&edge, to), Alias::new("to_key"))
-            .expr_as(col(&edge, "edge_id"), Alias::new("edge_id"))
-            .expr_as(col(&edge, "space_id"), Alias::new("space_id"))
-            .expr_as(col(&edge, "local_id"), Alias::new("local_id"))
+            .expr_as(col(&edge, from), "from_key")
+            .expr_as(col(&edge, to), "to_key")
+            .expr_as(col(&edge, "edge_id"), "edge_id")
+            .expr_as(col(&edge, "space_id"), "space_id")
+            .expr_as(col(&edge, "local_id"), "local_id")
             .and_where(col(&edge, "space_id").eq(input.dictionary_space(key)))
             .and_where(col(&edge, from).in_subquery(reachable))
             .and_where(col(&edge, "relation_id").eq(physical_keys::name_expr(
@@ -124,13 +121,13 @@ fn retained_select(
             .and_where(col(&edge, "alive").eq(Expr::Constant(true.into())));
         let edges = input.indexed_select(QueryTable::Edge, &edge, edges);
         let mut next = Query::select();
-        next.expr_as(col("prev", "unit_id"), Alias::new("unit_id"))
-            .expr_as(col(&edge, "to_key"), Alias::new("target_key"))
+        next.expr_as(col("prev", "unit_id"), "unit_id")
+            .expr_as(col(&edge, "to_key"), "target_key")
             .from_subquery(edges, Alias::new(&edge))
             .join_as(
                 JoinType::InnerJoin,
                 Alias::new(&previous),
-                Alias::new("prev"),
+                "prev",
                 col("prev", previous_key).eq(col(&edge, "from_key")),
             )
             // Keep the complete residual outside the union, with its original
@@ -159,8 +156,8 @@ fn retained_select(
         )?);
         if index + 1 == steps.len() {
             // Preserve the terminal edge UUID for the second ordering key.
-            next.expr_as(col(&edge, "edge_id"), Alias::new("edge_id"))
-                .expr_as(col(&target, "item_id"), Alias::new("target_id"));
+            next.expr_as(col(&edge, "edge_id"), "edge_id")
+                .expr_as(col(&target, "item_id"), "target_id");
         }
         next.distinct();
         previous = format!("related_step_{index}");
@@ -168,11 +165,11 @@ fn retained_select(
         previous_key = "target_key";
     }
     let first = Query::select()
-        .column((Alias::new("w"), Alias::new("edge_id")))
-        .from_as(Alias::new(&previous), Alias::new("w"))
+        .column(("w", "edge_id"))
+        .from_as(Alias::new(&previous), "w")
         .and_where(col("w", "unit_id").eq(col("u", "unit_id")))
-        .order_by((Alias::new("w"), Alias::new("target_id")), Order::Asc)
-        .order_by((Alias::new("w"), Alias::new("edge_id")), Order::Asc)
+        .order_by(("w", "target_id"), Order::Asc)
+        .order_by(("w", "edge_id"), Order::Asc)
         .limit(1)
         .to_owned();
     let mut winners = plan::units();
@@ -180,13 +177,13 @@ fn retained_select(
         .join_as(
             JoinType::LeftJoin,
             Alias::new(&previous),
-            Alias::new("chosen"),
+            "chosen",
             Cond::all()
                 .add(col("chosen", "unit_id").eq(col("u", "unit_id")))
                 .add(col("chosen", "edge_id").eq(Expr::from(first))),
         )
-        .expr_as(col("chosen", "edge_id"), Alias::new("related_edge_id"))
-        .expr_as(col("chosen", "target_id"), Alias::new("target_id"));
+        .expr_as(col("chosen", "edge_id"), "related_edge_id")
+        .expr_as(col("chosen", "target_id"), "target_id");
     with.cte(
         plan::cte("related_winners", winners)
             .materialized(true)
@@ -195,8 +192,8 @@ fn retained_select(
     // An outer LEFT JOIN cannot push these winner IDs into the retained Item
     // view. Hydrate only the (at most one per requested unit) winning targets.
     let target_ids = Query::select()
-        .column(Alias::new("target_id"))
-        .from(Alias::new("related_winners"))
+        .column("target_id")
+        .from("related_winners")
         .to_owned();
     let mut targets = Query::select();
     plan::summaries(&mut targets, "target");
@@ -214,12 +211,12 @@ fn retained_select(
     );
     let mut query = Query::select();
     query
-        .columns(["unit_id", "related_edge_id"].map(|column| (Alias::new("w"), Alias::new(column))))
-        .from_as(Alias::new("related_winners"), Alias::new("w"))
+        .columns(["unit_id", "related_edge_id"].map(|column| ("w", column)))
+        .from_as("related_winners", "w")
         .join_as(
             JoinType::LeftJoin,
-            Alias::new("related_targets"),
-            Alias::new("target"),
+            "related_targets",
+            "target",
             col("target", "item_id").eq(col("w", "target_id")),
         );
     plan::summaries(&mut query, "target");
@@ -227,15 +224,10 @@ fn retained_select(
 }
 
 impl Store {
+    query_dsl::current_item_reads! {
     /// Stable first target UUID, then terminal edge UUID, independently per unit.
     /// Missing/dead requested units fail the batch; no related witness is None.
-    pub async fn item_first_related(
-        &self,
-        key: &ItemSpaceKey,
-        request: &ItemFirstRelatedRequest,
-    ) -> ItemResult<ItemFirstRelatedPage> {
-        self.item_first_related_at(key, &ItemReadPoint::Current, request)
-            .await
+    item_first_related => item_first_related_at(ItemFirstRelatedRequest) -> ItemFirstRelatedPage;
     }
 
     pub async fn item_first_related_at(
@@ -260,17 +252,12 @@ impl Store {
             generation: "first-related".into(),
         };
         let steps = validate::steps(&request.steps)?;
-        let tx = self.item_query_snapshot().await?;
-        let result = async {
-            let input = QuerySource::resolve(&tx, key, point).await?;
+        self.read_item_query(key, point, Some(&request.expected), async |tx, input| {
             let version = input.version().clone();
-            if version != request.expected {
-                return Err(ItemError::StaleVersion);
-            }
-            let mut plan = plan::Plan::new(&input, key, &scope)?;
+            let mut plan = plan::Plan::new(input, key, &scope)?;
             plan.add_steps(&steps)?;
-            plan.admit(&tx, key, &input).await?;
-            let select = select(&input, key, &plan, &steps)?;
+            plan.admit(tx, key, input).await?;
+            let select = select(input, key, &plan, &steps)?;
             graph_queries::require_bindings(tx.get_database_backend(), &select)?;
             let rows = db!(tx.query_all(&select))?;
             let mut by_unit = BTreeMap::new();
@@ -300,8 +287,7 @@ impl Store {
                 .map(|id| by_unit.get(id).cloned().ok_or(ItemError::NotFound))
                 .collect::<ItemResult<Vec<_>>>()?;
             bounded(ItemFirstRelatedPage { entries, version })
-        }
-        .await;
-        queries::finish_read(tx, result).await
+        })
+        .await
     }
 }

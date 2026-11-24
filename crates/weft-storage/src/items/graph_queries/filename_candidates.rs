@@ -91,7 +91,7 @@ fn rows(
                     *prefix,
                     input.dictionary_space(key),
                 )?);
-            QueryTable::Property
+            QueryTable::String
         }
         ItemPredicate::FileHash { value, prefix } => {
             // The existing hash index starts with file_hash, then space_id.
@@ -124,7 +124,7 @@ fn rows(
                     property,
                     input.dictionary_space(key),
                 )?);
-            QueryTable::Property
+            QueryTable::String
         }
         ItemPredicate::Or { predicates } => {
             let mut values = predicates.iter();

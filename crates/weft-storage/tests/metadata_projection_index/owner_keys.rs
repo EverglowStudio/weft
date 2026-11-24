@@ -47,11 +47,7 @@ async fn isolated_owners(
                 "property_name",
                 format!("{kind}_only"),
             ),
-            (
-                "weft_item_reference",
-                "property_name",
-                format!("{kind}_ref"),
-            ),
+            ("weft_item_eav_ref", "property_name", format!("{kind}_ref")),
             ("weft_item_type", "type_id", format!("test:{kind}")),
         ] {
             let query = Query::select()
@@ -70,7 +66,7 @@ async fn isolated_owners(
         }
         let time = Query::select()
             .column(Alias::new("time_key"))
-            .from(Alias::new("weft_item_time"))
+            .from(Alias::new("weft_item_eav_date"))
             .and_where(physical::scope(key))
             .and_where(physical::owner(key, kind, id))
             .to_owned();
@@ -190,7 +186,7 @@ async fn owner_key_contract(url: &str) {
             .unwrap()
             .try_get::<i32>("", "schema_version")
             .unwrap(),
-        18
+        19
     );
     store
         .item_mutate(

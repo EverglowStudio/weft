@@ -2,6 +2,9 @@
 //! Native targets use async SeaORM and browsers use the official sync variant; entities, transactions, and queries share one implementation.
 pub extern crate sea_orm;
 
+#[cfg(all(test, not(target_arch = "wasm32")))]
+extern crate self as weft_storage;
+
 #[cfg(target_arch = "wasm32")]
 mod browser;
 mod changes;

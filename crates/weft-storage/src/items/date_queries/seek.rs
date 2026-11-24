@@ -53,8 +53,8 @@ impl<'a> Seek<'a> {
             selection::cte(
                 UNITS,
                 Query::select()
-                    .columns([Alias::new("unit_id"), Alias::new("unit_key")])
-                    .from(Alias::new("date_units"))
+                    .columns(["unit_id", "unit_key"])
+                    .from("date_units")
                     .to_owned(),
             )
             .materialized(true)
@@ -84,31 +84,24 @@ impl<'a> Seek<'a> {
         }
         let mut sources = Vec::new();
         let mut paths = None;
-        for (field_index, field) in plan.value.fields.iter().enumerate() {
-            let source =
-                if let Some(index) = sources.iter().position(|source| *source == &field.source) {
-                    index
-                } else {
-                    sources.push(&field.source);
-                    sources.len() - 1
-                };
-            for (family, path) in [&field.instant_path, &field.civil_path]
-                .into_iter()
-                .enumerate()
-            {
-                let Some(path) = path else { continue };
+        for (index, source) in selection::source_paths(&plan.value.fields)
+            .into_iter()
+            .enumerate()
+        {
+            sources.push(source.source);
+            for entry in source.paths {
                 union(
                     &mut paths,
                     Query::select()
-                        .expr_as(constant(source as i32), Alias::new("source"))
+                        .expr_as(constant(index as i32), "source")
+                        .expr_as(constant(entry.priority), "priority")
+                        .expr_as(constant(entry.family), "family")
                         .expr_as(
-                            constant((2 * field_index + family) as i32),
-                            Alias::new("priority"),
-                        )
-                        .expr_as(constant(family as i32), Alias::new("family"))
-                        .expr_as(
-                            physical_keys::path_expr(plan.input.dictionary_space(&plan.key), path)?,
-                            Alias::new("path_id"),
+                            physical_keys::path_expr(
+                                plan.input.dictionary_space(&plan.key),
+                                entry.path,
+                            )?,
+                            "path_id",
                         )
                         .to_owned(),
                 );
@@ -132,98 +125,7 @@ impl<'a> Seek<'a> {
 
     fn item_matching(&self, unit: &str) -> ItemResult<Cond> {
         let plan = self.plan;
-        Ok(Cond::all()
-            .add(graph_queries::date_item_predicate(
-                &plan.input,
-                &ItemPredicate::Scope {
-                    scope: plan.value.query.scope.clone(),
-                },
-                &plan.key,
-                unit,
-            )?)
-            .add(graph_queries::date_item_predicate(
-                &plan.input,
-                &plan.value.query.predicate,
-                &plan.key,
-                unit,
-            )?))
-    }
-
-    fn join_item(&self, query: &mut SelectStatement, alias: &str, column: &str, id: Expr) {
-        query
-            .cross_join(self.plan.input.table_as(QueryTable::Item, alias))
-            .cond_where(self.plan.input.scope(&self.plan.key, alias))
-            .and_where(col(alias, column).eq(id))
-            .and_where(col(alias, "alive").eq(Expr::Constant(true.into())));
-    }
-
-    /// Walk the exact normalized source backwards. Every edge/target predicate
-    /// is still proved, including incoming paths, terminal Edge owners and
-    /// intermediate live Items. CROSS JOIN keeps the native Time seek first.
-    fn reverse(
-        &self,
-        query: &mut SelectStatement,
-        source: &DateSourceSelector,
-    ) -> ItemResult<String> {
-        let (steps, owner) = match source {
-            DateSourceSelector::Unit => {
-                self.join_item(
-                    query,
-                    "seek_unit",
-                    "local_id",
-                    col("seek_time", "owner_key"),
-                );
-                return Ok("seek_unit".into());
-            }
-            DateSourceSelector::Related { steps, owner } => (steps, owner),
-            _ => return Err(ItemError::InvalidPage),
-        };
-        for (index, step) in steps.iter().enumerate().rev() {
-            let edge = format!("seek_e{index}");
-            let target = format!("seek_t{index}");
-            let terminal = index + 1 == steps.len();
-            let (from, to) = match step.direction {
-                ItemRelationDirection::Outgoing => ("parent_key", "child_key"),
-                ItemRelationDirection::Incoming => ("child_key", "parent_key"),
-            };
-            if terminal && *owner == DateSourceOwner::Target {
-                self.join_item(query, &target, "local_id", col("seek_time", "owner_key"));
-            }
-            query
-                .cross_join(self.plan.input.table_as(QueryTable::Edge, &edge))
-                .cond_where(self.plan.input.scope(&self.plan.key, &edge))
-                .and_where(col(&edge, "alive").eq(Expr::Constant(true.into())))
-                .and_where(col(&edge, "relation_id").eq(physical_keys::name_expr(
-                    self.plan.input.space(&self.plan.key),
-                    &step.relation,
-                )));
-            if terminal && *owner == DateSourceOwner::Edge {
-                query.and_where(col(&edge, "local_id").eq(col("seek_time", "owner_key")));
-                self.join_item(query, &target, "local_id", col(&edge, to));
-            } else {
-                query.and_where(col(&edge, to).eq(col(&target, "local_id")));
-            }
-            query
-                .cond_where(graph_queries::date_edge_predicate(
-                    &self.plan.input,
-                    &step.edge_predicate,
-                    &self.plan.key,
-                    &edge,
-                )?)
-                .cond_where(graph_queries::date_item_predicate(
-                    &self.plan.input,
-                    &step.target_predicate,
-                    &self.plan.key,
-                    &target,
-                )?);
-            let previous = if index == 0 {
-                "seek_unit".into()
-            } else {
-                format!("seek_t{}", index - 1)
-            };
-            self.join_item(query, &previous, "local_id", col(&edge, from));
-        }
-        Ok("seek_unit".into())
+        query_dsl::item_matches(&plan.input, &plan.key, &plan.value.query, unit)
     }
 
     fn raw_candidate(
@@ -231,7 +133,7 @@ impl<'a> Seek<'a> {
         source: &DateSourceSelector,
         range: bool,
         mut query: SelectStatement,
-    ) -> ItemResult<SelectStatement> {
+    ) -> ItemResult<(SelectStatement, Expr)> {
         let owner_kind = if matches!(
             source,
             DateSourceSelector::Related {
@@ -261,7 +163,7 @@ impl<'a> Seek<'a> {
         // This is intentionally followed by the full unit proof below.
         let earlier = Query::select()
             .expr(constant(1))
-            .from_as(Alias::new(PATHS), Alias::new("pp"))
+            .from_as(Alias::new(PATHS), "pp")
             .cross_join(self.plan.input.table_as(QueryTable::Time, "seek_prior"))
             .and_where(col("pp", "source").eq(col("p", "source")))
             .and_where(col("pp", "priority").lt(col("p", "priority")))
@@ -271,8 +173,20 @@ impl<'a> Seek<'a> {
             .and_where(col("seek_prior", "path_id").eq(col("pp", "path_id")))
             .to_owned();
         query.and_where(Expr::exists(earlier).not());
-        self.reverse(&mut query, source)?;
-        Ok(query)
+        let key = col("seek_time", "owner_key");
+        let unit = match source {
+            DateSourceSelector::Unit => key,
+            DateSourceSelector::Related { steps, owner } => {
+                query_dsl::Graph::new(&self.plan.input, &self.plan.key, true).reverse_key(
+                    &mut query,
+                    steps,
+                    "seek",
+                    query_dsl::ReverseFrom::Owner(*owner, key),
+                )?
+            }
+            _ => return Err(ItemError::InvalidPage),
+        };
+        Ok((query, unit))
     }
 
     fn candidate(
@@ -285,28 +199,30 @@ impl<'a> Seek<'a> {
             .expr(col("seek_time", "time_key"))
             .from(self.plan.input.table_as(QueryTable::Time, "seek_time"))
             .to_owned();
-        let mut query = self.raw_candidate(source, range, query)?;
+        let (mut query, key) = self.raw_candidate(source, range, query)?;
         let unit = "seek_unit";
+        query_dsl::Graph::new(&self.plan.input, &self.plan.key, true)
+            .item(&mut query, unit, "local_id", key);
         if let Some(predicate) = &self.unit_predicate {
             query.cond_where(predicate.clone());
         } else {
             let admitted = Query::select()
                 .expr(constant(1))
-                .from_as(Alias::new(UNITS), Alias::new("admitted"))
+                .from_as(Alias::new(UNITS), "admitted")
                 .and_where(col("admitted", "unit_key").eq(col(unit, "local_id")))
                 .and_where(col("admitted", "unit_id").eq(col(unit, "item_id")))
                 .to_owned();
             query.and_where(Expr::exists(admitted));
         }
         let local_unit = Query::select()
-            .expr_as(col(unit, "item_id"), Alias::new("unit_id"))
-            .expr_as(col(unit, "local_id"), Alias::new("unit_key"))
+            .expr_as(col(unit, "item_id"), "unit_id")
+            .expr_as(col(unit, "local_id"), "unit_key")
             .to_owned();
         let (with, _) = self.plan.local_dates(local_unit)?;
         let mut proof = Query::select();
         proof
             .expr(constant(1))
-            .from_as(Alias::new(SELECTED), Alias::new("d"))
+            .from_as(Alias::new(SELECTED), "d")
             .and_where(col("d", "priority").eq(col("p", "priority")))
             .and_where(col("d", "time_key").eq(col("seek_time", "time_key")));
         if let Some(filter) = &self.plan.calendar_member_filter {
@@ -315,21 +231,21 @@ impl<'a> Seek<'a> {
                 filter,
                 Query::select()
                     .expr(constant(1))
-                    .from_as(Alias::new(SELECTED), Alias::new("d"))
+                    .from_as(Alias::new(SELECTED), "d")
                     .to_owned(),
             )?);
         }
         query.and_where(Expr::exists(proof.with_cte(with).to_owned()));
         if let Some(order) = order {
-            query.order_by((Alias::new("seek_time"), Alias::new("time_key")), order);
+            query.order_by(("seek_time", "time_key"), order);
         }
         Ok(query.limit(1).to_owned())
     }
 
     fn unknown(&self) -> ItemResult<SelectStatement> {
         let unit = Query::select()
-            .expr_as(col("u", "unit_id"), Alias::new("unit_id"))
-            .expr_as(col("u", "unit_key"), Alias::new("unit_key"))
+            .expr_as(col("u", "unit_id"), "unit_id")
+            .expr_as(col("u", "unit_key"), "unit_key")
             .to_owned();
         let (with, raw) = self.plan.local_dates(unit)?;
         let dates = Query::select()
@@ -342,10 +258,10 @@ impl<'a> Seek<'a> {
             // Time cannot witness an undated Item. Stream the original admitted
             // units for this one EXISTS; the known-date probes never reference it.
             unknown
-                .from_as(Alias::new("date_units"), Alias::new("u"))
+                .from_as("date_units", "u")
                 .with_cte(self.plan.admitted.clone());
         } else {
-            unknown.from_as(Alias::new(UNITS), Alias::new("u"));
+            unknown.from_as(Alias::new(UNITS), "u");
         }
         unknown
             .expr(constant(1))
@@ -400,28 +316,24 @@ pub(super) fn member_candidates(
         union(
             &mut ranges,
             Query::select()
-                .expr_as(constant(family), Alias::new("family"))
-                .expr_as(Expr::val(lo), Alias::new("lo"))
-                .expr_as(Expr::val(hi), Alias::new("hi"))
+                .expr_as(constant(family), "family")
+                .expr_as(Expr::val(lo), "lo")
+                .expr_as(Expr::val(hi), "hi")
                 .to_owned(),
         );
     }
     let mut candidates = None;
     for (index, source) in seek.sources.iter().enumerate() {
         let query = Query::select()
-            .expr_as(col("seek_unit", "item_id"), Alias::new("unit_id"))
-            .expr_as(col("seek_unit", "local_id"), Alias::new("unit_key"))
-            .from_as(Alias::new(PATHS), Alias::new("p"))
-            .cross_join(
-                Alias::new("date_member_ranges")
-                    .into_table_ref()
-                    .alias(Alias::new("r")),
-            )
+            .from_as(Alias::new(PATHS), "p")
+            .cross_join("date_member_ranges".into_table_ref().alias("r"))
             .cross_join(plan.input.table_as(QueryTable::Time, "seek_time"))
             .and_where(col("p", "source").eq(constant(index as i32)))
             .and_where(col("p", "family").eq(col("r", "family")))
             .to_owned();
-        union(&mut candidates, seek.raw_candidate(source, true, query)?);
+        let (mut query, key) = seek.raw_candidate(source, true, query)?;
+        query.expr_as(key, "unit_key");
+        union(&mut candidates, query);
     }
     seek.with.cte(selection::cte(
         "date_member_ranges",
@@ -429,16 +341,12 @@ pub(super) fn member_candidates(
     ));
     let mut units = Query::select();
     units
-        .expr_as(col("candidate", "unit_id"), Alias::new("unit_id"))
-        .expr_as(col("candidate", "unit_key"), Alias::new("unit_key"))
-        .from_subquery(
-            candidates.ok_or(ItemError::InvalidPage)?,
-            Alias::new("candidate"),
-        )
+        .expr_as(col("i", "item_id"), "unit_id")
+        .expr_as(col("candidate", "unit_key"), "unit_key")
+        .from_subquery(candidates.ok_or(ItemError::InvalidPage)?, "candidate")
         .cross_join(plan.input.table_as(QueryTable::Item, "i"))
         .cond_where(plan.input.scope(&plan.key, "i"))
         .and_where(col("i", "local_id").eq(col("candidate", "unit_key")))
-        .and_where(col("i", "item_id").eq(col("candidate", "unit_id")))
         .and_where(col("i", "alive").eq(Expr::Constant(true.into())))
         .cond_where(seek.item_matching("i")?)
         .distinct();
@@ -459,13 +367,13 @@ fn extent_select(seek: &Seek<'_>) -> ItemResult<SelectStatement> {
                 .expr(col("p", "family"))
                 .expr_as(
                     Expr::from(seek.candidate(source, false, Some(Order::Asc))?),
-                    Alias::new("lo"),
+                    "lo",
                 )
                 .expr_as(
                     Expr::from(seek.candidate(source, false, Some(Order::Desc))?),
-                    Alias::new("hi"),
+                    "hi",
                 )
-                .from_as(Alias::new(PATHS), Alias::new("p"))
+                .from_as(Alias::new(PATHS), "p")
                 .and_where(col("p", "source").eq(constant(index as i32)))
                 .to_owned(),
         );
@@ -483,7 +391,7 @@ fn extent_select(seek: &Seek<'_>) -> ItemResult<SelectStatement> {
         .to_owned(),
     );
     let mut query = Query::select();
-    query.from_as(Alias::new("date_seek_extrema"), Alias::new("e"));
+    query.from_as("date_seek_extrema", "e");
     for (family, label) in [(0, "instant"), (1, "civil")] {
         let lo: Expr = Expr::case(col("e", "family").eq(constant(family)), col("e", "lo")).into();
         let hi: Expr = Expr::case(col("e", "family").eq(constant(family)), col("e", "hi")).into();
@@ -491,7 +399,7 @@ fn extent_select(seek: &Seek<'_>) -> ItemResult<SelectStatement> {
             .expr_as(lo.min(), Alias::new(format!("lo_{label}")))
             .expr_as(hi.max(), Alias::new(format!("hi_{label}")));
     }
-    query.expr_as(Expr::exists(unknown), Alias::new("has_unknown"));
+    query.expr_as(Expr::exists(unknown), "has_unknown");
     Ok(query.with_cte(with).to_owned())
 }
 
@@ -526,19 +434,19 @@ fn group_select(
     }
     let dates = Query::select()
         .expr(constant(1))
-        .from_as(Alias::new(PATHS), Alias::new("p"))
+        .from_as(Alias::new(PATHS), "p")
         .and_where(col("p", "family").eq(col("r", "family")))
         .cond_where(condition)
         .to_owned();
     let mut with = seek.with.clone();
     with.cte(selection::cte("date_ranges", sql::ranges(buckets)?));
     Ok(Query::select()
-        .column((Alias::new("r"), Alias::new("bucket_day")))
-        .from_as(Alias::new("date_ranges"), Alias::new("r"))
+        .column(("r", "bucket_day"))
+        .from_as("date_ranges", "r")
         .and_where(Expr::exists(dates))
-        .group_by_col((Alias::new("r"), Alias::new("bucket_day")))
+        .group_by_col(("r", "bucket_day"))
         .order_by(
-            (Alias::new("r"), Alias::new("bucket_day")),
+            ("r", "bucket_day"),
             if direction == ItemSortDirection::Asc {
                 Order::Asc
             } else {

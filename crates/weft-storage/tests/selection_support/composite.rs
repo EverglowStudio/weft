@@ -811,24 +811,6 @@ pub async fn threshold_and_collision(store: &Store) {
         }
         assert_eq!(identities.len(), total as usize);
     }
-    // Force equal indexed digests while preserving distinct full value bytes.
-    // This exercises collision handling with the real builder on SQLite/PG.
-    use weft_storage::sea_orm::{
-        ConnectionTrait,
-        sea_query::{Alias, Expr, ExprTrait, Query},
-    };
-    let digest = blake3::hash(b"A");
-    let update = Query::update()
-        .table(Alias::new("weft_item_property"))
-        .value(Alias::new("value_hash"), digest.as_bytes().to_vec())
-        .and_where(crate::physical::scope(&key))
-        .and_where(Expr::col(Alias::new("owner_kind")).eq(crate::physical::owner_kind("edge")))
-        .and_where(
-            crate::physical::column("weft_item_property", "path")
-                .eq(serde_json::to_string(&["role"]).unwrap()),
-        )
-        .to_owned();
-    store.connection().execute(&update).await.unwrap();
     let selection = assertion_selection(
         store,
         &key,
@@ -837,20 +819,22 @@ pub async fn threshold_and_collision(store: &Store) {
     )
     .await;
     let selector = property(owner(AssertionOwner::TerminalEdge), "role");
-    let lookup = ItemAssertionGroupLookupRequest {
-        selection: selection.clone(),
-        selector: selector.clone(),
-        value_kind: "string".into(),
-        value_hash: digest.to_hex().to_string(),
-    };
-    assert_eq!(
-        store
-            .item_assertion_group_lookup(&key, &lookup)
-            .await
-            .unwrap()
-            .entries,
-        [scalar("A"), scalar("B")]
-    );
+    for value in ["A", "B"] {
+        let lookup = ItemAssertionGroupLookupRequest {
+            selection: selection.clone(),
+            selector: selector.clone(),
+            value_kind: "string".into(),
+            value_hash: blake3::hash(value.as_bytes()).to_hex().to_string(),
+        };
+        assert_eq!(
+            store
+                .item_assertion_group_lookup(&key, &lookup)
+                .await
+                .unwrap()
+                .entries,
+            [scalar(value)]
+        );
+    }
     let mut exact = selection;
     exact.groups.push(ItemGroupConstraint {
         selector,

@@ -34,6 +34,7 @@ fn item_insert(space_id: i64, identity: Expr) -> InsertStatement {
             [
                 "space_id",
                 "item_id",
+                "shuffle_key",
                 "doc_id",
                 "created_by",
                 "kind",
@@ -50,6 +51,7 @@ fn item_insert(space_id: i64, identity: Expr) -> InsertStatement {
         .values_panic([
             space_id.into(),
             identity,
+            0_i64.into(),
             "physical-uuid-order".into(),
             "physical-key-contract".into(),
             "metadata".into(),

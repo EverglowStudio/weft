@@ -753,14 +753,8 @@ pub(super) async fn multi_order_contract(store: &Store) {
                     .then_with(|| compare(a.2, b.2, direction))
                     .then_with(|| compare(a.3, b.3, ItemSortDirection::Desc))
                     .then_with(|| {
-                        Md5::digest(format!(
-                            "weft-item-shuffle-v1:{seed:016x}:{}",
-                            made.created_items[a.0]
-                        ))
-                        .cmp(&Md5::digest(format!(
-                            "weft-item-shuffle-v1:{seed:016x}:{}",
-                            made.created_items[b.0]
-                        )))
+                        shuffle::key(seed, &made.created_items[a.0])
+                            .cmp(&shuffle::key(seed, &made.created_items[b.0]))
                     })
                     .then_with(|| made.created_items[a.0].cmp(&made.created_items[b.0]))
             });
@@ -772,7 +766,7 @@ pub(super) async fn multi_order_contract(store: &Store) {
             assert_eq!(nodes(store, &key, &q, &[128]).await, expected);
             let first = store.item_query(&key, &q, "", 1).await.unwrap();
             let cursor: Value = serde_json::from_str(&first.through).unwrap();
-            assert_eq!(cursor["version"], 5);
+            assert_eq!(cursor["version"], 6);
             assert_eq!(cursor["keys"].as_array().unwrap().len(), 4);
             let mut changed = q.clone();
             changed.order.swap(0, 1);
@@ -955,9 +949,7 @@ pub(super) async fn ordered_candidate_plans(store: &Store) {
                 ItemQueryOrder::Title { .. } => a.cmp(b),
                 ItemQueryOrder::Time { .. } => (a % 5).cmp(&(b % 5)),
                 ItemQueryOrder::Shuffle { seed } => {
-                    Md5::digest(format!("weft-item-shuffle-v1:{seed:016x}:{}", id(a))).cmp(
-                        &Md5::digest(format!("weft-item-shuffle-v1:{seed:016x}:{}", id(b))),
-                    )
+                    shuffle::key(*seed, &id(a)).cmp(&shuffle::key(*seed, &id(b)))
                 }
             };
             cmp.then_with(|| id(a).cmp(id(b)))
@@ -978,8 +970,8 @@ pub(super) async fn ordered_candidate_plans(store: &Store) {
             for bound in [
                 "space_id=?",
                 "path_id=?",
-                "value_kind=?",
-                "value_hash=?",
+                "value_hi=?",
+                "value_int=?",
                 "owner_kind=?",
             ] {
                 assert!(
@@ -987,13 +979,10 @@ pub(super) async fn ordered_candidate_plans(store: &Store) {
                     "candidate must bind {bound}: {plan:?}"
                 );
             }
-            assert!(
-                plan[candidate].contains("weft_item_property_lookup"),
-                "{plan:?}"
-            );
+            assert!(plan[candidate].contains("USING PRIMARY KEY"), "{plan:?}");
             let item = sqlite_plan_position(&plan, "SEARCH", "i", "ordered equality");
             assert!(
-                candidate < item && plan[item].contains("USING INTEGER PRIMARY KEY (rowid=?)"),
+                candidate < item && sqlite_local_key_lookup(&plan[item]),
                 "candidate -> exact Item lookup required: {plan:?}"
             );
             for line in plan.iter().filter(|line| line.contains("SEARCH ft ")) {
@@ -1389,7 +1378,7 @@ pub(super) async fn ordered_prefix_contract(store: &Store) {
                         .iter()
                         .position(|line| {
                             line.contains(if time_order {
-                                "weft_item_time_order"
+                                "weft_item_eav_date_order"
                             } else {
                                 "weft_item_title"
                             })
@@ -1460,7 +1449,7 @@ pub(super) async fn ordered_prefix_contract(store: &Store) {
                 );
                 assert_eq!(page.has_more, index + 1 < expected.len());
                 let cursor: Value = serde_json::from_str(&page.through).unwrap();
-                assert_eq!(cursor["version"], 5);
+                assert_eq!(cursor["version"], 6);
                 assert_eq!(cursor["keys"].as_array().unwrap().len(), 1);
                 after = page.through;
             }
@@ -2029,7 +2018,7 @@ async fn forward_time_pages_one(
         assert_eq!(page.has_more, end < expected.len());
         if let Some(last) = page.entries.last() {
             let cursor: Value = serde_json::from_str(&page.through).unwrap();
-            assert_eq!(cursor["version"], 5);
+            assert_eq!(cursor["version"], 6);
             assert_eq!(cursor["id"], last.item.id);
             assert_eq!(
                 cursor["keys"],

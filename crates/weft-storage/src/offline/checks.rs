@@ -196,10 +196,13 @@ async fn compact_references(connection: &impl ConnectionTrait) -> Result<(), Sto
         (ITEM, None, ""),
         (EDGE, Some("weft_item_name"), "relation_id"),
         ("weft_item_type", Some("weft_item_name"), "type_id"),
-        ("weft_item_property", Some("weft_item_path"), "path_id"),
+        ("weft_item_eav_int", Some("weft_item_path"), "path_id"),
+        ("weft_item_eav_real", Some("weft_item_path"), "path_id"),
+        ("weft_item_eav_str", Some("weft_item_path"), "path_id"),
+        ("weft_item_value_route", Some("weft_item_path"), "path_id"),
         ("weft_item_presence", Some("weft_item_name"), "property_id"),
-        ("weft_item_reference", Some("weft_item_name"), "property_id"),
-        ("weft_item_time", Some("weft_item_path"), "path_id"),
+        ("weft_item_eav_ref", Some("weft_item_name"), "property_id"),
+        ("weft_item_eav_date", Some("weft_item_path"), "path_id"),
         ("weft_item_definition", Some("weft_item_name"), "name_id"),
     ] {
         for relation in [table.to_owned(), format!("{table}_history")] {

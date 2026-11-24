@@ -1,6 +1,7 @@
 //! Real-store boundaries for reusable matching identities and oversized sets.
 #![cfg(not(target_arch = "wasm32"))]
-use md5::{Digest, Md5};
+#[path = "item_support/shuffle.rs"]
+mod shuffle;
 use serde_json::json;
 use weft_storage::{Store, items::*};
 
@@ -38,12 +39,7 @@ fn request(lower: i64, seed: u64) -> ItemQueryPageRequest {
 
 fn shuffled(ids: &[String], seed: u64) -> Vec<String> {
     let mut ids = ids.to_vec();
-    ids.sort_by_cached_key(|id| {
-        (
-            Md5::digest(format!("weft-item-shuffle-v1:{seed:016x}:{id}")),
-            id.clone(),
-        )
-    });
+    ids.sort_by_cached_key(|id| (shuffle::key(seed, id), id.clone()));
     ids
 }
 

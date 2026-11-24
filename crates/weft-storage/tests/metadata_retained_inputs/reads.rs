@@ -1,10 +1,10 @@
+#[path = "../item_support/shuffle.rs"]
+mod shuffle;
 use super::support::*;
 use serde_json::json;
 use weft_storage::{Store, items::*};
 
 pub async fn shuffle_pages(store: &Store) {
-    use md5::{Digest, Md5};
-
     let fixture = graph(store, "shuffle").await;
     let key = &fixture.key;
     let input = store.item_retain_current(key, "shuffle").await.unwrap();
@@ -19,8 +19,8 @@ pub async fn shuffle_pages(store: &Store) {
     assert_eq!(original.len(), 3);
     let sort = |entries: &mut [ItemEntry], seed: u64| {
         entries.sort_by(|a, b| {
-            // The original public ASCII preimage, independent of the SQLite UDF.
-            let digest = |id: &str| Md5::digest(format!("weft-item-shuffle-v1:{seed:016x}:{id}"));
+            // Compare against the independent integer oracle.
+            let digest = |id: &str| shuffle::key(seed, id);
             digest(&a.item.id)
                 .cmp(&digest(&b.item.id))
                 .then_with(|| a.item.id.cmp(&b.item.id))

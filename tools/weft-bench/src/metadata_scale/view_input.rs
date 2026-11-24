@@ -1140,9 +1140,9 @@ pub(super) fn projection_delta(works: u64) -> Value {
         })
         .collect();
     json!({"weft_item": 0, "weft_item_edge": 0, "weft_item_type": 0, "weft_item_definition": 0,
-        "weft_item_reference": 0, "weft_item_presence": 0,
-        "weft_item_property": works - kinds[0] + 2,
-        "weft_item_time": works - kinds[..3].iter().sum::<u64>(),
+        "weft_item_eav_ref": 0, "weft_item_presence": 0,
+        "weft_item_eav_int": works - kinds[0] - kinds[2] + 2, "weft_item_eav_real": 0, "weft_item_eav_str": kinds[2],
+        "weft_item_eav_date": works - kinds[..3].iter().sum::<u64>(),
         "date_kind_counts": kinds, "visible_scalar_rows": 2,
         "basis": "one scalar/null at nested.vq_date except kind0; two Bool visible rows; existing nested top-level presence remains; six probe edits restore original values",
         "schema_issue_delta": 0})

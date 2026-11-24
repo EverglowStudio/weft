@@ -2,10 +2,10 @@
 use super::*;
 use sea_orm::{
     QueryResult,
-    sea_query::{CommonTableExpression, Func, JoinType, WithClause, extension::postgres::PgExpr},
+    sea_query::{CommonTableExpression, Func, JoinType, WithClause},
 };
 
-const CURSOR_VERSION: u8 = 5;
+const CURSOR_VERSION: u8 = 6;
 const MAX_CURSOR_BYTES: usize = 4096;
 
 #[derive(Serialize, Deserialize)]
@@ -24,47 +24,10 @@ enum SortKey {
     Position { position: String },
     Title { bytes: String },
     Time { value: Option<i64> },
-    Shuffle { bytes: String },
+    Shuffle { value: i64 },
 }
 
-fn hex(bytes: &[u8]) -> String {
-    const DIGITS: &[u8; 16] = b"0123456789abcdef";
-    bytes
-        .iter()
-        .flat_map(|byte| {
-            [
-                DIGITS[(byte >> 4) as usize] as char,
-                DIGITS[(byte & 15) as usize] as char,
-            ]
-        })
-        .collect()
-}
-
-fn unhex(value: &str) -> ItemResult<Vec<u8>> {
-    if !value.len().is_multiple_of(2)
-        || !value
-            .bytes()
-            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
-    {
-        return Err(ItemError::InvalidPage);
-    }
-    value
-        .as_bytes()
-        .as_chunks::<2>()
-        .0
-        .iter()
-        .map(|pair| {
-            let digit = |byte: u8| {
-                if byte <= b'9' {
-                    byte - b'0'
-                } else {
-                    byte - b'a' + 10
-                }
-            };
-            Ok((digit(pair[0]) << 4) | digit(pair[1]))
-        })
-        .collect()
-}
+use query_dsl::{hex, unhex};
 
 pub(super) fn decode(after: &str, binding: &str, query: &ItemQuery) -> ItemResult<Option<Cursor>> {
     if after.is_empty() {
@@ -99,8 +62,7 @@ pub(super) fn decode(after: &str, binding: &str, query: &ItemQuery) -> ItemResul
                         .map_err(|_| ItemError::InvalidPage)?;
                 }
                 (ItemQueryOrder::Time { .. }, SortKey::Time { .. }) => {}
-                (ItemQueryOrder::Shuffle { .. }, SortKey::Shuffle { bytes })
-                    if unhex(bytes)?.len() == 16 => {}
+                (ItemQueryOrder::Shuffle { .. }, SortKey::Shuffle { .. }) => {}
                 _ => return Err(ItemError::InvalidPage),
             }
         }
@@ -109,23 +71,11 @@ pub(super) fn decode(after: &str, binding: &str, query: &ItemQuery) -> ItemResul
 }
 
 pub(super) fn shuffle_key(backend: DbBackend, seed: u64) -> ItemResult<Expr> {
-    let seed = format!("{seed:016x}");
-    let id = col("i", "item_id");
-    Ok(match backend {
-        DbBackend::Sqlite => Func::cust(Alias::new("weft_item_shuffle"))
-            .args([Expr::val(seed), id])
-            .into(),
-        DbBackend::Postgres => {
-            // SQLite renders UUID16 inside its UDF; both hash canonical UUID text.
-            let id = physical_keys::uuid_text(backend, id);
-            let input = Expr::val(format!("weft-item-shuffle-v1:{seed}:")).concatenate(id);
-            let digest = Func::cust(Alias::new("md5")).arg(input);
-            Func::cust(Alias::new("decode"))
-                .args([Expr::from(digest), Expr::val("hex")])
-                .into()
-        }
-        _ => return Err(ItemError::Schema),
-    })
+    Ok(crate::repository::shuffle::order(
+        backend,
+        col("i", "shuffle_key"),
+        seed,
+    ))
 }
 
 fn sql_direction(direction: ItemSortDirection) -> Order {
@@ -139,7 +89,8 @@ fn sql_direction(direction: ItemSortDirection) -> Order {
 // Time's explicit NULL rank is ascending independently of value direction.
 fn boundary(key: &Expr, saved: &SortKey, direction: ItemSortDirection) -> ItemResult<(Cond, Cond)> {
     let value = match saved {
-        SortKey::Title { bytes } | SortKey::Shuffle { bytes } => Some(Expr::val(unhex(bytes)?)),
+        SortKey::Title { bytes } => Some(Expr::val(unhex(bytes)?)),
+        SortKey::Shuffle { value } => Some(Expr::val(*value)),
         SortKey::Time { value } => value.map(Expr::val),
         _ => return Err(ItemError::InvalidPage),
     };
@@ -158,22 +109,6 @@ fn boundary(key: &Expr, saved: &SortKey, direction: ItemSortDirection) -> ItemRe
         later = later.add(key.clone().is_null());
     }
     Ok((equal, later))
-}
-
-/// Resume a precomputed single Shuffle key, with the same public UUID tie-break.
-/// The caller validates the complete cursor binding before building this clause.
-pub(super) fn shuffle_after(cursor: &Cursor) -> ItemResult<([u8; 16], [u8; 16])> {
-    let [SortKey::Shuffle { bytes }] = cursor.keys.as_slice() else {
-        return Err(ItemError::InvalidPage);
-    };
-    Ok((
-        unhex(bytes)?
-            .try_into()
-            .map_err(|_| ItemError::InvalidPage)?,
-        physical_keys::uuid_bytes(&cursor.id)?
-            .try_into()
-            .map_err(|_| ItemError::InvalidPage)?,
-    ))
 }
 
 pub(super) fn shuffle_boundary(key: Expr, id: Expr, cursor: &Cursor) -> ItemResult<Cond> {
@@ -505,7 +440,7 @@ pub(super) fn encode(
                 value: row.try_get::<Option<i64>>("", &column)?,
             },
             ItemQueryOrder::Shuffle { .. } => SortKey::Shuffle {
-                bytes: hex(&row.try_get::<Vec<u8>>("", &column)?),
+                value: row.try_get("", &column)?,
             },
         });
     }

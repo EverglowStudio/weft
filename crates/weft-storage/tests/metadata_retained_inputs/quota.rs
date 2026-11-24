@@ -13,14 +13,16 @@ use weft_storage::{
 
 const COMMAND: &str = "quota-retry";
 const BUDGET: &str = "weft_item_retention_budget";
-const HISTORY_TABLES: [&str; 8] = [
+const HISTORY_TABLES: [&str; 10] = [
     "weft_item_history",
     "weft_item_edge_history",
     "weft_item_type_history",
-    "weft_item_property_history",
+    "weft_item_eav_int_history",
+    "weft_item_eav_real_history",
+    "weft_item_eav_str_history",
     "weft_item_presence_history",
-    "weft_item_reference_history",
-    "weft_item_time_history",
+    "weft_item_eav_ref_history",
+    "weft_item_eav_date_history",
     "weft_item_definition_history",
 ];
 

@@ -14,61 +14,40 @@ const KEYS: [&str; 6] = [
 fn candidates(backend: DbBackend) -> ItemResult<SelectStatement> {
     let mut query = Query::select();
     query
-        .from_as(Alias::new("source_path_candidates"), Alias::new("w"))
-        .columns(["namespace_id", "witness_source"].map(|c| (Alias::new("w"), Alias::new(c))));
+        .from_as("source_path_candidates", "w")
+        .columns(["namespace_id", "witness_source"].map(|column| ("w", column)));
     let (component, separator) = bytes::component(col("w", "tail"), backend)?;
     let kind: Expr = Expr::case(separator.gt(0_i32), 1_i32).finally(2_i32).into();
     query
-        .expr_as(kind, Alias::new("child_kind"))
-        .expr_as(component, Alias::new("component"));
+        .expr_as(kind, "child_kind")
+        .expr_as(component, "component");
     Ok(query)
-}
-
-fn identities() -> SelectStatement {
-    let mut query = Query::select();
-    query
-        .from_as(Alias::new("source_child_candidates"), Alias::new("c"))
-        .columns(
-            ["namespace_id", "child_kind", "component"].map(|c| (Alias::new("c"), Alias::new(c))),
-        )
-        .expr_as(col("c", "witness_source"), Alias::new("anchor_source"));
-    for (witness, identity) in [
-        ("witness_source", "source_id"),
-        ("witness_path", "path_id"),
-        ("witness_edge", "edge_id"),
-    ] {
-        let value: Expr = Expr::case(col("c", "child_kind").eq(2_i32), col("c", witness))
-            .finally(Vec::<u8>::new())
-            .into();
-        query.expr_as(value, Alias::new(identity));
-    }
-    query
 }
 
 fn directory_candidates(backend: DbBackend) -> ItemResult<SelectStatement> {
     // Namespace + complete component is the entire directory identity. The
     // minimum is a candidate only; it must still prove this Source's full graph.
     Ok(Query::select()
-        .from_as(Alias::new("source_child_candidates"), Alias::new("c"))
-        .columns(["namespace_id", "component"].map(|c| (Alias::new("c"), Alias::new(c))))
+        .from_as("source_child_candidates", "c")
+        .columns(["namespace_id", "component"].map(|column| ("c", column)))
         .expr_as(
             bytes::minimum_uuid(col("c", "witness_source"), backend)?,
-            Alias::new("first_source"),
+            "first_source",
         )
         .and_where(col("c", "child_kind").eq(1_i32))
-        .group_by_columns(["namespace_id", "component"].map(|c| (Alias::new("c"), Alias::new(c))))
+        .group_by_columns(["namespace_id", "component"].map(|column| ("c", column)))
         .to_owned())
 }
 
 fn directories(backend: DbBackend) -> SelectStatement {
     let first = Query::select()
-        .column((Alias::new("source_live"), Alias::new("item_id")))
-        .from(Alias::new("source_live"))
+        .column(("source_live", "item_id"))
+        .from("source_live")
         .and_where(col("source_live", "item_id").eq(col("d", "first_source")))
         .to_owned();
     let mut remaining = Query::select();
     remaining
-        .from_as(Alias::new("source_child_candidates"), Alias::new("c"))
+        .from_as("source_child_candidates", "c")
         .expr(col("c", "witness_source"))
         .and_where(col("c", "child_kind").eq(1_i32))
         .and_where(col("c", "namespace_id").eq(col("d", "namespace_id")))
@@ -79,11 +58,9 @@ fn directories(backend: DbBackend) -> SelectStatement {
         .and_where(col("c", "witness_source").ne(col("d", "first_source")));
     let known = col("source_live", "item_id").eq(col("c", "witness_source"));
     if backend == DbBackend::Sqlite {
-        remaining
-            .cross_join(Alias::new("source_live"))
-            .and_where(known);
+        remaining.cross_join("source_live").and_where(known);
     } else {
-        remaining.join(JoinType::InnerJoin, Alias::new("source_live"), known);
+        remaining.join(JoinType::InnerJoin, "source_live", known);
     }
     // Only an invalid minimum needs the remaining complete candidate set.
     // COALESCE is lazy on both backends. There is no witness scan cap: LIMIT 1
@@ -94,22 +71,22 @@ fn directories(backend: DbBackend) -> SelectStatement {
     let anchor: Expr = Func::coalesce([Expr::from(first), Expr::from(remaining)]).into();
     let mut result = Query::select();
     result
-        .from_as(Alias::new("source_directory_candidates"), Alias::new("d"))
-        .expr_as(col("d", "component"), Alias::new("component"))
-        .expr_as(Expr::val(1_i32), Alias::new("child_kind"))
-        .expr_as(col("d", "namespace_id"), Alias::new("namespace_id"));
+        .from_as("source_directory_candidates", "d")
+        .expr_as(col("d", "component"), "component")
+        .expr_as(Expr::val(1_i32), "child_kind")
+        .expr_as(col("d", "namespace_id"), "namespace_id");
     for key in ["source_id", "path_id", "edge_id"] {
         result.expr_as(Expr::val(Vec::<u8>::new()), Alias::new(key));
     }
-    result.expr_as(anchor, Alias::new("anchor_source"));
+    result.expr_as(anchor, "anchor_source");
     result
 }
 
 fn directory_children() -> SelectStatement {
     Query::select()
-        .from_as(Alias::new("source_directory_matches"), Alias::new("c"))
-        .columns(KEYS.map(|c| (Alias::new("c"), Alias::new(c))))
-        .column((Alias::new("c"), Alias::new("anchor_source")))
+        .from_as("source_directory_matches", "c")
+        .columns(KEYS.map(|column| ("c", column)))
+        .column(("c", "anchor_source"))
         .and_where(col("c", "anchor_source").is_not_null())
         .to_owned()
 }
@@ -179,9 +156,9 @@ fn order(query: &mut SelectStatement, alias: &str) {
 /// SQLite from materializing an unconstrained retained view first.
 fn hydration(input: &QuerySource, key: &ItemSpaceKey, with: &mut WithClause) {
     let edge_ids = Query::select()
-        .column(Alias::new("edge_id"))
-        .from(Alias::new("source_child_page"))
-        .and_where(Expr::col(Alias::new("child_kind")).eq(2_i32))
+        .column("edge_id")
+        .from("source_child_page")
+        .and_where(Expr::col("child_kind").eq(2_i32))
         .to_owned();
     let mut edges = Query::select();
     edges
@@ -199,7 +176,7 @@ fn hydration(input: &QuerySource, key: &ItemSpaceKey, with: &mut WithClause) {
                 "properties",
                 "alive",
             ]
-            .map(|column| (Alias::new("hydration_edge"), Alias::new(column))),
+            .map(|column| ("hydration_edge", column)),
         )
         .cond_where(input.scope(key, "hydration_edge"))
         .and_where(col("hydration_edge", "edge_id").in_subquery(edge_ids))
@@ -217,23 +194,23 @@ fn hydration(input: &QuerySource, key: &ItemSpaceKey, with: &mut WithClause) {
     item_keys
         .expr_as(
             physical_keys::item_key(input.space(key), col("source_child_page", "namespace_id")),
-            Alias::new("local_id"),
+            "local_id",
         )
-        .from(Alias::new("source_child_page"))
-        .and_where(Expr::col(Alias::new("child_kind")).eq(0_i32))
+        .from("source_child_page")
+        .and_where(Expr::col("child_kind").eq(0_i32))
         .union(
             UnionType::Distinct,
             Query::select()
-                .column(Alias::new("child_key"))
-                .from(Alias::new("source_page_edges"))
+                .column("child_key")
+                .from("source_page_edges")
                 .to_owned(),
         );
     let mut items = Query::select();
     plan::summaries(&mut items, "hydration_item");
     items
-        .column((Alias::new("hydration_item"), Alias::new("space_id")))
-        .column((Alias::new("hydration_item"), Alias::new("local_id")))
-        .from_subquery(item_keys, Alias::new("page_keys"))
+        .column(("hydration_item", "space_id"))
+        .column(("hydration_item", "local_id"))
+        .from_subquery(item_keys, "page_keys")
         .cross_join(input.table_as(QueryTable::Item, "hydration_item"))
         .cond_where(input.scope(key, "hydration_item"))
         .and_where(col("hydration_item", "local_id").eq(col("page_keys", "local_id")))
@@ -253,22 +230,25 @@ pub(super) fn select(
     cursor: &cursor::Cursor,
     namespace_relation: Option<i64>,
     backend: DbBackend,
+    components: &[Vec<u8>],
 ) -> ItemResult<SelectStatement> {
+    let witnesses = witnesses::Witnesses {
+        input,
+        key,
+        request,
+    };
     // No global eligible/selection_units relation may precede the indexed
     // Source candidate. The plan still supplies normalization and admission.
     let mut with = WithClause::new();
     if let Some(position) = &request.position {
         with.cte(plan::cte(
             "source_path_candidates",
-            witnesses::sources(
-                input,
-                key,
-                request,
+            witnesses.sources(
                 physical_keys::item_key(
                     input.space(key),
                     physical_keys::uuid_bytes(&position.namespace_id)?,
                 ),
-                backend,
+                components,
             )?,
         ))
         .cte(
@@ -279,26 +259,20 @@ pub(super) fn select(
         // Each consumer supplies one candidate UUID. Never materialize this
         // reusable qualification as a scan of every Item in the space.
         .cte(
-            plan::cte(
-                "source_qualified",
-                witnesses::qualified_sources(input, key, plan, request, backend)?,
-            )
-            .materialized(false)
-            .to_owned(),
+            plan::cte("source_qualified", witnesses.qualified_sources(plan)?)
+                .materialized(false)
+                .to_owned(),
         );
         let mut children = if matches!(
             request.identity,
             Some(ItemSourceChildIdentity::File { .. } | ItemSourceChildIdentity::Files { .. })
         ) {
-            witnesses::files(input, key, request, backend)?
+            witnesses.files()?
         } else {
             with.cte(
-                plan::cte(
-                    "source_live",
-                    witnesses::live_sources(input, key, request, backend)?,
-                )
-                .materialized(false)
-                .to_owned(),
+                plan::cte("source_live", witnesses.live_sources()?)
+                    .materialized(false)
+                    .to_owned(),
             )
             .cte(plan::cte(
                 "source_directory_candidates",
@@ -312,40 +286,36 @@ pub(super) fn select(
             directory_children()
         };
         if request.identity.is_none() {
-            children.union(
-                UnionType::All,
-                witnesses::files(input, key, request, backend)?,
-            );
+            children.union(UnionType::All, witnesses.files()?);
         }
         with.cte(plan::cte("source_children", children));
     } else {
         with.cte(plan::cte(
             "source_namespace_ids",
-            witnesses::namespace_ids(input, key, request, namespace_relation)?,
+            witnesses.namespace_ids(namespace_relation)?,
         ))
         .cte(
-            plan::cte(
-                "source_child_candidates",
-                witnesses::namespaces(input, key, plan, request, backend)?,
-            )
-            .materialized(true)
-            .to_owned(),
+            plan::cte("source_child_candidates", witnesses.namespaces(plan)?)
+                .materialized(true)
+                .to_owned(),
         )
-        .cte(plan::cte("source_child_identities", identities()))
         .cte(plan::cte(
             "source_children",
             Query::select()
-                .from_as(Alias::new("source_child_identities"), Alias::new("c"))
-                .columns(KEYS.map(|c| (Alias::new("c"), Alias::new(c))))
-                .column((Alias::new("c"), Alias::new("anchor_source")))
-                .and_where(col("c", "anchor_source").is_not_null())
+                .from_as("source_child_candidates", "c")
+                .columns(["namespace_id", "child_kind", "component"].map(|name| ("c", name)))
+                .expr_as(col("c", "witness_source"), "anchor_source")
+                .expr_as(Expr::val(Vec::<u8>::new()), "source_id")
+                .expr_as(Expr::val(Vec::<u8>::new()), "path_id")
+                .expr_as(Expr::val(Vec::<u8>::new()), "edge_id")
+                .and_where(col("c", "witness_source").is_not_null())
                 .to_owned(),
         ));
     }
     let mut page = Query::select();
-    page.from_as(Alias::new("source_children"), Alias::new("c"))
-        .columns(KEYS.map(|c| (Alias::new("c"), Alias::new(c))))
-        .column((Alias::new("c"), Alias::new("anchor_source")))
+    page.from_as("source_children", "c")
+        .columns(KEYS.map(|column| ("c", column)))
+        .column(("c", "anchor_source"))
         .cond_where(exact(request)?)
         .limit(u64::from(request.limit) + 1);
     if cursor.done {
@@ -362,13 +332,13 @@ pub(super) fn select(
     hydration(input, key, &mut with);
     let mut result = Query::select();
     result
-        .from_as(Alias::new("source_child_page"), Alias::new("c"))
-        .columns(KEYS.map(|c| (Alias::new("c"), Alias::new(c))))
-        .column((Alias::new("c"), Alias::new("anchor_source")))
+        .from_as("source_child_page", "c")
+        .columns(KEYS.map(|column| ("c", column)))
+        .column(("c", "anchor_source"))
         .join_as(
             JoinType::LeftJoin,
-            Alias::new("source_page_edges"),
-            Alias::new("page_edge"),
+            "source_page_edges",
+            "page_edge",
             Cond::all()
                 .add(col("c", "child_kind").eq(2_i32))
                 .add(input.scope(key, "page_edge"))
@@ -383,8 +353,8 @@ pub(super) fn select(
     .into();
     result.join_as(
         JoinType::LeftJoin,
-        Alias::new("source_page_items"),
-        Alias::new("page_item"),
+        "source_page_items",
+        "page_item",
         Cond::all()
             .add(input.scope(key, "page_item"))
             .add(col("page_item", "local_id").eq(summary_key))
@@ -407,7 +377,7 @@ pub(super) fn select(
     }
     result.expr_as(
         physical_keys::name_value(col("page_edge", "relation_id")),
-        Alias::new("edge_relation"),
+        "edge_relation",
     );
     order(&mut result, "c");
     Ok(result.with_cte(with).to_owned())

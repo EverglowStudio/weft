@@ -49,8 +49,8 @@ impl Plan {
                 matching.order.clear();
                 let ids = graph_queries::eligible_item_select(input, key, &matching)?;
                 let base = Query::select()
-                    .expr_as(col("eligible", "item_id"), Alias::new("unit_id"))
-                    .from_subquery(ids, Alias::new("eligible"))
+                    .expr_as(col("eligible", "item_id"), "unit_id")
+                    .from_subquery(ids, "eligible")
                     .to_owned();
                 (base, None, None, Some(matching))
             }
@@ -99,8 +99,8 @@ impl Plan {
         }
         let mut units = Query::select();
         units
-            .from_as(Alias::new("selection_base"), Alias::new("u"))
-            .expr_as(col("u", "unit_id"), Alias::new("unit_id"));
+            .from_as("selection_base", "u")
+            .expr_as(col("u", "unit_id"), "unit_id");
         plan.constrain_units(input, key, &mut units)?;
         let mut selected = cte("selection_units", units);
         if materialize_units {
@@ -122,7 +122,7 @@ impl Plan {
         // Public DateUnitPlan outputs remain one UUID column. Resolve the
         // private key once here for selection and calendar consumers.
         join_item(input, units, key, "i", col("u", "unit_id"));
-        units.expr_as(col("i", "local_id"), Alias::new("unit_key"));
+        units.expr_as(col("i", "local_id"), "unit_key");
         let trivial = match &self.scope.unit_predicate {
             ItemPredicate::And { predicates } => predicates.is_empty(),
             ItemPredicate::Filter { filter } => {
@@ -169,8 +169,8 @@ impl Plan {
         let candidates = date.candidate_units()?;
         let mut units = Query::select();
         units
-            .from_subquery(candidates, Alias::new("u"))
-            .expr_as(col("u", "unit_id"), Alias::new("unit_id"));
+            .from_subquery(candidates, "u")
+            .expr_as(col("u", "unit_id"), "unit_id");
         self.constrain_units(input, key, &mut units)?;
         Ok(Some(units))
     }
@@ -206,7 +206,7 @@ impl Plan {
         let mut filtered = Query::select();
         unit_key.project(&mut filtered, "u", true);
         filtered
-            .from_subquery(anchor.finish(candidate), Alias::new("u"))
+            .from_subquery(anchor.finish(candidate), "u")
             .cond_where(groups::constraints_in(
                 input,
                 key,
@@ -354,7 +354,7 @@ impl Plan {
                 self.date_binding.as_deref().ok_or(ItemError::InvalidPage)?,
             ),
         };
-        let bytes = serde_json::to_vec(&(
+        query_dsl::fingerprint(&(
             CURSOR_VERSION,
             key,
             selection,
@@ -363,8 +363,6 @@ impl Plan {
             &self.scope.generation,
             context,
         ))
-        .map_err(|_| ItemError::InvalidPage)?;
-        Ok(blake3::hash(&bytes).to_hex().to_string())
     }
 
     pub fn finish(&self, mut query: SelectStatement) -> SelectStatement {
@@ -381,8 +379,8 @@ pub(in crate::items) fn cte(name: &str, query: SelectStatement) -> CommonTableEx
 
 pub(super) fn units() -> SelectStatement {
     Query::select()
-        .from_as(Alias::new("selection_units"), Alias::new("u"))
-        .expr_as(col("u", "unit_id"), Alias::new("unit_id"))
+        .from_as("selection_units", "u")
+        .expr_as(col("u", "unit_id"), "unit_id")
         .to_owned()
 }
 
@@ -419,15 +417,7 @@ pub(in crate::items) fn join_item_ordered(
     id: Expr,
     ordered: bool,
 ) {
-    join(
-        query,
-        input.table_as(QueryTable::Item, alias),
-        Cond::all()
-            .add(input.scope(key, alias))
-            .add(col(alias, column).eq(id))
-            .add(col(alias, "alive").eq(true)),
-        ordered,
-    );
+    query_dsl::Graph::new(input, key, ordered).item(query, alias, column, id);
 }
 
 pub(in crate::items) fn follow(
@@ -450,54 +440,7 @@ pub(in crate::items) fn follow_ordered(
     prefix: &str,
     ordered: bool,
 ) -> ItemResult<(String, String)> {
-    let mut previous = start.to_string();
-    let mut final_edge = String::new();
-    for (index, step) in steps.iter().enumerate() {
-        let edge = format!("{prefix}_e{index}");
-        let target = format!("{prefix}_t{index}");
-        let (from, to) = match step.direction {
-            ItemRelationDirection::Outgoing => ("parent_key", "child_key"),
-            ItemRelationDirection::Incoming => ("child_key", "parent_key"),
-        };
-        join(
-            query,
-            input.table_as(QueryTable::Edge, &edge),
-            Cond::all()
-                .add(input.scope(key, &edge))
-                .add(col(&edge, from).eq(col(&previous, "local_id")))
-                .add(
-                    col(&edge, "relation_id")
-                        .eq(physical_keys::name_expr(input.space(key), &step.relation)),
-                )
-                .add(col(&edge, "alive").eq(true)),
-            ordered,
-        );
-        join_item_ordered(
-            input,
-            query,
-            key,
-            &target,
-            "local_id",
-            col(&edge, to),
-            ordered,
-        );
-        query
-            .cond_where(graph_queries::date_edge_predicate(
-                input,
-                &step.edge_predicate,
-                key,
-                &edge,
-            )?)
-            .cond_where(graph_queries::date_item_predicate(
-                input,
-                &step.target_predicate,
-                key,
-                &target,
-            )?);
-        previous = target;
-        final_edge = edge;
-    }
-    Ok((previous, final_edge))
+    query_dsl::Graph::new(input, key, ordered).follow(query, start, steps, prefix)
 }
 
 pub(in crate::items) fn summaries(query: &mut SelectStatement, alias: &str) {
@@ -531,16 +474,6 @@ fn normalize_groups(groups: &[ItemGroupConstraint]) -> ItemResult<Vec<ItemGroupC
             _ => return Err(ItemError::InvalidPage),
         }
     }
-    let mut groups = normalized
-        .drain(..)
-        .map(|group| {
-            serde_json::to_vec(&group)
-                .map(|key| (key, group))
-                .map_err(|_| ItemError::InvalidPage)
-        })
-        .collect::<ItemResult<Vec<_>>>()?;
-    groups.sort_by(|a, b| a.0.cmp(&b.0));
-    groups.dedup_by(|a, b| a.0 == b.0);
-    normalized.extend(groups.into_iter().map(|(_, group)| group));
+    query_dsl::canonical_set(&mut normalized)?;
     Ok(normalized)
 }

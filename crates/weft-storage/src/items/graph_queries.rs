@@ -8,8 +8,6 @@ mod filters;
 mod normalize;
 mod ordering;
 mod page;
-mod page_cache;
-pub(crate) use page_cache::QueryPageCache;
 pub(super) mod predicates;
 mod relations;
 mod simple_owners;
@@ -319,6 +317,19 @@ fn page_candidate_plan(query: &ItemQuery) -> CandidatePlan<'_> {
     plan
 }
 
+/// In a narrow shuffle, SQLite otherwise prices a primary-rowid probe below
+/// the covering owner lookup. Its large Item payload is needed only after LIMIT.
+fn prefer_shuffle_cover(input: &QuerySource, matching: &mut SelectStatement) {
+    if input.backend() == DbBackend::Sqlite && !input.uses_history() {
+        matching.and_where(
+            sea_orm::sea_query::Func::cust("likelihood")
+                .arg(col("i", "alive").eq(Expr::Constant(true.into())))
+                .arg(Expr::Constant(0.01_f64.into()))
+                .into(),
+        );
+    }
+}
+
 #[expect(
     clippy::too_many_arguments,
     reason = "Keep the independent query inputs explicit at this private SQL builder."
@@ -344,7 +355,15 @@ fn prepare_query(
         &query.scope,
         ItemQueryScope::Children { .. } | ItemQueryScope::Parents { .. }
     );
+    let narrow_shuffle =
+        !has_edge && matches!(query.order.as_slice(), [ItemQueryOrder::Shuffle { .. }]);
     let mut select = queries::select_query(input, key, &query.scope, limit)?;
+    if narrow_shuffle {
+        prefer_shuffle_cover(input, &mut select);
+        select
+            .clear_selects()
+            .columns(["local_id", "item_id"].map(|name| (Alias::new("i"), Alias::new(name))));
+    }
     let has_candidate = apply_matching(input, &mut select, key, query, has_edge, plan)?;
     ordering::apply(
         input,
@@ -355,6 +374,32 @@ fn prepare_query(
         cursor.as_ref(),
         has_candidate,
     )?;
+    if narrow_shuffle {
+        // Keep titles, serialized types and file metadata out of the complete
+        // candidate sort. Only the selected limit+1 identities need hydration.
+        let mut page = Query::select();
+        page.from_subquery(select, Alias::new("ranked"))
+            .cross_join(input.table_as(QueryTable::Item, "hydrated_item"))
+            .cond_where(input.scope(key, "hydrated_item"))
+            .and_where(col("hydrated_item", "local_id").eq(col("ranked", "local_id")))
+            .columns(
+                [
+                    "item_id",
+                    "kind",
+                    "types",
+                    "title",
+                    "file_hash",
+                    "file_size",
+                    "media_type",
+                    "alive",
+                ]
+                .map(|name| (Alias::new("hydrated_item"), Alias::new(name))),
+            )
+            .expr(col("ranked", "query_sort_key_0"))
+            .order_by_expr(col("ranked", "query_sort_key_0"), Order::Asc)
+            .order_by_expr(col("ranked", "item_id"), Order::Asc);
+        select = page;
+    }
     require_bindings(backend, &select)?;
     Ok(Prepared {
         select,
@@ -474,11 +519,14 @@ fn combined_matching(
 ) -> ItemResult<SelectStatement> {
     crdt::validate_key(key)?;
     let query = normalize::query(query)?;
-    if let Some(select) = simple_owners::matching(input, key, &query)? {
+    if let Some(mut select) = simple_owners::matching(input, key, &query)? {
+        prefer_shuffle_cover(input, &mut select);
+        select.column((Alias::new("i"), Alias::new("shuffle_key")));
         return Ok(select);
     }
     let mut select = eligible_item_select(input, key, &query)?;
-    select.column((Alias::new("i"), Alias::new("local_id")));
+    prefer_shuffle_cover(input, &mut select);
+    select.columns(["local_id", "shuffle_key"].map(|name| (Alias::new("i"), Alias::new(name))));
     Ok(select)
 }
 

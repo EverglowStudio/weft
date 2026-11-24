@@ -17,7 +17,6 @@ path = "src/metadata_scale.rs"
 blake3 = "1"
 libsqlite3-sys = { version = "=0.36.0", default-features = false }
 loro = { path = "../../loro/crates/loro", default-features = false }
-md-5 = { version = "=0.11.0", default-features = false }
 sea-orm = { version = "=2.0.2", default-features = false, features = ["sqlx-sqlite", "runtime-tokio"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["float_roundtrip"] }

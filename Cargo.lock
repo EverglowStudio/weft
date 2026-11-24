@@ -4973,7 +4973,6 @@ dependencies = [
  "libsqlite3-sys",
  "loro",
  "loro_fractional_index",
- "md-5",
  "quick_cache",
  "sea-orm",
  "sea-orm-macros",

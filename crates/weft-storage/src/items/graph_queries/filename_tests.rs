@@ -463,8 +463,8 @@ async fn filename_contract(store: &Store) {
                 .filter(|line| {
                     [
                         "SEARCH fp ",
-                        "SEARCH weft_item_property ",
-                        "SEARCH weft_item_property_history ",
+                        "SEARCH weft_item_eav_str ",
+                        "SEARCH weft_item_eav_str_history ",
                     ]
                     .iter()
                     .any(|prefix| line.starts_with(*prefix))
@@ -483,13 +483,13 @@ async fn filename_contract(store: &Store) {
     for (predicate, current_index, history_index) in [
         (
             leaf(&long_b, false),
-            "weft_item_property_path_leaf",
-            "weft_item_property_history_path_leaf",
+            "weft_item_eav_str_path_leaf",
+            "weft_item_eav_str_history_path_leaf",
         ),
         (
             leaf("", false),
-            "weft_item_property_path_leaf",
-            "weft_item_property_history_path_leaf",
+            "weft_item_eav_str_path_leaf",
+            "weft_item_eav_str_history_path_leaf",
         ),
         (
             hash("ab", true),
@@ -500,7 +500,7 @@ async fn filename_contract(store: &Store) {
         let indexed_bound = if matches!(&predicate, ItemPredicate::FileHash { .. }) {
             "file_hash>? AND file_hash<?"
         } else {
-            "<expr>=?"
+            "leaf_key=?"
         };
         for point in [&ItemReadPoint::Current, &old] {
             let plan = store

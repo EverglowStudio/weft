@@ -37,7 +37,7 @@ fn charge(table: QueryTable) -> Expr {
                 // UUID owners and the four-character item/edge discriminator
                 // each retain their original sixteen-byte logical charge.
                 Expr::val(16_i64)
-            } else if schema::integer(name) || schema::boolean(name) {
+            } else if schema::integer(name) || schema::boolean(name) || *name == "value_real" {
                 Expr::val(8_i64)
             } else if schema::binary(name) {
                 Expr::from(Func::cust(Alias::new("length")).arg(col(name))).if_null(0_i64)
@@ -226,6 +226,8 @@ pub(super) async fn prune(
             for name in table.primary().iter().copied().chain(["input_epoch"]) {
                 identity = identity.add(if schema::binary(name) {
                     col(name).eq(row.try_get::<Vec<u8>>("", name)?)
+                } else if name == "value_real" {
+                    col(name).eq(row.try_get::<f64>("", name)?)
                 } else if schema::integer(name) {
                     col(name).eq(row.try_get::<i64>("", name)?)
                 } else {

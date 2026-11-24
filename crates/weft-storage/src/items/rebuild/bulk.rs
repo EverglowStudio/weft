@@ -20,10 +20,11 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 
 const BULK_ROWS: usize = 500;
 
-const ITEM_COLUMNS_SQLITE: [&str; 17] = [
+const ITEM_COLUMNS_SQLITE: [&str; 18] = [
     "local_id",
     "space_id",
     "item_id",
+    "shuffle_key",
     "doc_id",
     "created_by",
     "kind",
@@ -40,9 +41,10 @@ const ITEM_COLUMNS_SQLITE: [&str; 17] = [
     "body_ref",
 ];
 
-const ITEM_COLUMNS_PG: [&str; 16] = [
+const ITEM_COLUMNS_PG: [&str; 17] = [
     "space_id",
     "item_id",
+    "shuffle_key",
     "doc_id",
     "created_by",
     "kind",
@@ -302,7 +304,7 @@ pub(super) struct BulkWriter {
     pending_edges: Vec<DecodedEdge>,
     seen_edges: HashSet<[u8; 16]>,
     types: Vec<[Expr; 5]>,
-    properties: Vec<[Expr; 10]>,
+    properties: crate::items::eav::Batch,
     presence: Vec<[Expr; 5]>,
     references: Vec<[Expr; 6]>,
     times: Vec<[Expr; 6]>,
@@ -357,7 +359,7 @@ impl BulkWriter {
             pending_edges: Vec::with_capacity(BULK_ROWS),
             seen_edges: HashSet::new(),
             types: Vec::with_capacity(BULK_ROWS),
-            properties: Vec::with_capacity(BULK_ROWS),
+            properties: Default::default(),
             presence: Vec::with_capacity(BULK_ROWS),
             references: Vec::with_capacity(BULK_ROWS),
             times: Vec::with_capacity(BULK_ROWS),
@@ -418,6 +420,7 @@ impl BulkWriter {
                         local_id.into(),
                         self.space_id.into(),
                         item.item_id.to_vec().into(),
+                        crate::repository::shuffle::base(&item.item_id).into(),
                         item.doc_id.clone().into(),
                         item.created_by.clone().into(),
                         item.kind.into(),
@@ -447,6 +450,7 @@ impl BulkWriter {
                     .values([
                         self.space_id.into(),
                         item.item_id.to_vec().into(),
+                        crate::repository::shuffle::base(&item.item_id).into(),
                         item.doc_id.clone().into(),
                         item.created_by.clone().into(),
                         item.kind.into(),
@@ -732,21 +736,9 @@ impl BulkWriter {
         }
         for prop in encoded {
             let path_id = self.dictionary.path_id_json(tx, &prop.path).await?;
-            self.properties.push([
-                self.space_id.into(),
-                owner.kind().as_i64().into(),
-                owner.key().into(),
-                prop.entry_id.into(),
-                path_id.into(),
-                prop.value_kind.into(),
-                prop.value_key.into(),
-                prop.value_hash.into(),
-                prop.value_data.into(),
-                self.next.into(),
-            ]);
-            if self.properties.len() >= BULK_ROWS {
-                self.flush_properties(tx).await?;
-            }
+            self.properties
+                .push(tx, self.space_id, self.next, owner, path_id, prop.value)
+                .await?;
         }
         Ok(())
     }
@@ -774,14 +766,7 @@ impl BulkWriter {
     }
 
     async fn flush_properties(&mut self, tx: &DatabaseTransaction) -> ItemResult<()> {
-        flush_rows(
-            tx,
-            "weft_item_property",
-            graph_index::PROPERTY_COLUMNS,
-            &mut self.properties,
-            Some(Phase::IndexPropertyInsert),
-        )
-        .await
+        self.properties.flush(tx, self.space_id, self.next).await
     }
 
     async fn flush_presence(&mut self, tx: &DatabaseTransaction) -> ItemResult<()> {
@@ -798,7 +783,7 @@ impl BulkWriter {
     async fn flush_references(&mut self, tx: &DatabaseTransaction) -> ItemResult<()> {
         flush_rows(
             tx,
-            "weft_item_reference",
+            "weft_item_eav_ref",
             graph_index::auxiliary::REFERENCES,
             &mut self.references,
             Some(Phase::IndexPropertyInsert),
@@ -809,7 +794,7 @@ impl BulkWriter {
     async fn flush_times(&mut self, tx: &DatabaseTransaction) -> ItemResult<()> {
         flush_rows(
             tx,
-            "weft_item_time",
+            "weft_item_eav_date",
             graph_index::auxiliary::TIMES,
             &mut self.times,
             Some(Phase::IndexPropertyInsert),

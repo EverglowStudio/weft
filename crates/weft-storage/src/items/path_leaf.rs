@@ -121,8 +121,8 @@ pub(super) fn condition(
         return Err(ItemError::Schema);
     }
     let column = |name: &str| Expr::col((Alias::new(alias), Alias::new(name)));
-    let data = column("value_data");
-    let key = index_key(backend, data.clone());
+    let data = super::eav::text_bytes(backend, alias);
+    let key = column("leaf_key");
     let full = leaf(backend, data.clone());
     let bytes = value.as_bytes();
     let key_bytes = bytes[..bytes.len().min(KEY_BYTES)].to_vec();
@@ -140,19 +140,27 @@ pub(super) fn condition(
     .eq(Expr::Constant(0_i32.into()));
     let mut result = Cond::all()
         .add(column("path_id").eq(physical_keys::path_expr(space, path)?))
-        .add(column("value_kind").eq(Expr::Constant("string".into())))
         .add(no_nul);
+    let seek = |condition: Expr| {
+        if backend == DbBackend::Sqlite {
+            call("unlikely", [condition])
+        } else {
+            condition
+        }
+    };
     if !prefix {
-        return Ok(result.add(key.eq(key_bytes)).add(full.eq(bytes.to_vec())));
+        return Ok(result
+            .add(seek(key.eq(key_bytes)))
+            .add(full.eq(bytes.to_vec())));
     }
     // A nonempty UTF-8 value always has a finite byte successor.
     let upper = successor(bytes).ok_or(ItemError::InvalidPage)?;
     if bytes.len() < KEY_BYTES {
         result = result
-            .add(key.clone().gte(key_bytes))
-            .add(key.lt(upper.clone()));
+            .add(seek(key.clone().gte(key_bytes)))
+            .add(seek(key.lt(upper.clone())));
     } else {
-        result = result.add(key.eq(key_bytes));
+        result = result.add(seek(key.eq(key_bytes)));
     }
     Ok(result
         .add(full.clone().gte(bytes.to_vec()))
@@ -215,7 +223,7 @@ mod tests {
                     .unwrap();
                     let select = Query::select()
                         .expr(Expr::Constant(1_i32.into()))
-                        .from_as(Alias::new("weft_item_property"), Alias::new("p"))
+                        .from_as(Alias::new("weft_item_eav_str"), Alias::new("p"))
                         .cond_where(cond)
                         .limit(1)
                         .to_owned();
@@ -250,7 +258,9 @@ mod tests {
                     assert!(sql.find("WHERE").unwrap() < sql.find("LIMIT").unwrap());
                     if backend == DbBackend::Postgres {
                         assert!(
-                            sql.contains("pg_catalog.position(\"p\".\"value_data\", "),
+                            sql.contains(
+                                "pg_catalog.position(\"p\".\"value_key\" || \"p\".\"value_rest\", "
+                            ),
                             "{sql}"
                         );
                         assert!(!sql.contains("\"pg_catalog.position\""), "{sql}");
