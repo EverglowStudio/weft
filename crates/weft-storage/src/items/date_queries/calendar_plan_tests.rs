@@ -949,7 +949,11 @@ fn create(name: &str, kinds: &[&str], properties: Value) -> ItemMutation {
 }
 
 async fn fixture() -> (Store, ItemSpaceKey) {
-    let store = Store::open("sqlite::memory:").await.unwrap();
+    fixture_at("sqlite::memory:").await
+}
+
+async fn fixture_at(url: &str) -> (Store, ItemSpaceKey) {
+    let store = Store::open(url).await.unwrap();
     let key = ItemSpaceKey {
         app_id: "calendar-plan".into(),
         workspace_id: "fixture".into(),
@@ -1255,7 +1259,11 @@ fn artifact_link(parent: &str, child: &str) -> ItemMutation {
 }
 
 async fn related_fixture() -> (Store, ItemSpaceKey) {
-    let (store, key) = fixture().await;
+    related_fixture_at("sqlite::memory:").await
+}
+
+async fn related_fixture_at(url: &str) -> (Store, ItemSpaceKey) {
+    let (store, key) = fixture_at(url).await;
     let mut seed = vec![create(
         "snapshot-index",
         &[PROPERTY_SCHEMA_TYPE],
@@ -1934,7 +1942,11 @@ mod incremental_members {
     }
 
     async fn fixture() -> (Store, ItemSpaceKey) {
-        let (store, key) = related_fixture().await;
+        fixture_at("sqlite::memory:").await
+    }
+
+    async fn fixture_at(url: &str) -> (Store, ItemSpaceKey) {
+        let (store, key) = super::related_fixture_at(url).await;
         let mut seed = Vec::new();
         for index in 0..40 {
             let name = format!("page-{index:02}");
@@ -2036,8 +2048,81 @@ mod incremental_members {
 
     #[tokio::test]
     async fn mixed_five_field_members_page_after_admission_and_match_general_ids() {
-        let (store, key) = fixture().await;
+        verify_mixed_date_pages("sqlite::memory:").await;
+    }
+
+    #[cfg(feature = "postgres")]
+    #[tokio::test]
+    #[ignore = "requires a fresh isolated WEFT_TEST_DATABASE_URL PostgreSQL database"]
+    async fn postgres_mixed_five_field_members_match_general_ids_and_seek_dates() {
+        let url = std::env::var("WEFT_TEST_DATABASE_URL").unwrap();
+        assert!(url.starts_with("postgres://") || url.starts_with("postgresql://"));
+        Store::migrate(&url).await.unwrap();
+        verify_mixed_date_pages(&url).await;
+    }
+
+    async fn verify_mixed_date_pages(url: &str) {
+        let (store, key) = fixture_at(url).await;
+        // Make the day selective across all five physical paths. The planner
+        // can legitimately read the entire date table in a forty-member space.
+        for batch in 0..8 {
+            let commands: Vec<_> = (0..128)
+                .map(|index| {
+                    let ordinal = batch * 128 + index;
+                    let mut props = json!({});
+                    props[FIELDS[ordinal % FIELDS.len()]] =
+                        json!({"day": day("2020-01-01") + ordinal as i64,
+                               "ms": millis("2020-01-01T00:00Z") + ordinal as i64});
+                    create(&format!("other-date-{ordinal}"), &["artifact"], props)
+                })
+                .collect();
+            store
+                .item_mutate(&key, &format!("other-dates-{batch}"), None, &commands)
+                .await
+                .unwrap();
+        }
+        store
+            .connection()
+            .execute_unprepared("ANALYZE")
+            .await
+            .unwrap();
         let mut direct = request();
+        let tx = store.item_query_snapshot().await.unwrap();
+        let input = QuerySource::resolve(&tx, &key, &ItemReadPoint::Current)
+            .await
+            .unwrap();
+        let date = DateUnitPlan::new(&input, &key, &direct.selection, &direct.filter).unwrap();
+        date.admit(&tx, &input).await.unwrap();
+        let candidates = date
+            .plan
+            .member_candidates(&direct.filter)
+            .unwrap()
+            .unwrap();
+        let backend = tx.get_database_backend();
+        let sql = backend.build(&candidates).sql;
+        assert!(
+            !sql.contains("AS \"seek_unit\""),
+            "each branch should emit only its local key"
+        );
+        let details = explain(&tx, &candidates).await.unwrap();
+        let date_seeks: Vec<_> = details
+            .iter()
+            .enumerate()
+            .filter(|(_, line)| line.contains("weft_item_eav_date_order"))
+            .map(|(i, line)| match backend {
+                DbBackend::Postgres => format!("{line}\n{}", details[i + 1]),
+                _ => line.clone(),
+            })
+            .collect();
+        eprintln!("mixed date member range indexes on {backend:?}: {date_seeks:#?}");
+        assert!(
+            date_seeks.iter().any(|line| {
+                let compact = line.replace(' ', "");
+                compact.contains("time_key>") && compact.contains("time_key<")
+            }),
+            "{details:#?}"
+        );
+        tx.rollback().await.unwrap();
         let expected = plan_parity(&store, &key, &direct).await;
         assert_eq!(expected.len(), 40);
         let mut generic = item_request(&direct);

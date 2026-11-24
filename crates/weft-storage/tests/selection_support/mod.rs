@@ -335,13 +335,17 @@ pub async fn correlated_groups(store: &Store) {
     let explain = ItemSelectionExplainRequest::Groups {
         request: groups(selected, category, 1),
     };
-    assert!(
-        !store
-            .item_selection_explain(&key, &explain)
-            .await
-            .unwrap()
-            .is_empty()
-    );
+    let plan = store.item_selection_explain(&key, &explain).await.unwrap();
+    let typed_accesses: Vec<_> = plan
+        .iter()
+        .filter(|row| index_access(row) && row.contains("weft_item_eav_"))
+        .collect();
+    eprintln!("typed scalar group accesses: {typed_accesses:#?}");
+    assert!(!typed_accesses.is_empty(), "{plan:#?}");
+}
+
+fn index_access(line: &str) -> bool {
+    line.starts_with("SEARCH ") || line.contains("Index Scan ") || line.contains("Index Only Scan ")
 }
 
 pub async fn assertions_and_paging(store: &Store) {
@@ -625,16 +629,32 @@ pub async fn assertions_and_paging(store: &Store) {
             .entries,
         all[..1]
     );
+    let explain = store
+        .item_selection_explain(
+            &key,
+            &ItemSelectionExplainRequest::Assertions {
+                request: exact.clone(),
+            },
+        )
+        .await
+        .unwrap();
+    let adjacency: Vec<_> = explain
+        .iter()
+        .filter(|line| index_access(line))
+        .filter(|line| {
+            [
+                "weft_item_children",
+                "weft_item_parents",
+                "weft_item_relation_children",
+                "weft_item_edge_natural",
+            ]
+            .iter()
+            .any(|index| line.contains(index))
+        })
+        .collect();
+    eprintln!("exact assertion adjacency and identity accesses: {adjacency:#?}");
+    assert!(!adjacency.is_empty(), "{explain:#?}");
     if store.connection().get_database_backend() == DbBackend::Sqlite {
-        let explain = store
-            .item_selection_explain(
-                &key,
-                &ItemSelectionExplainRequest::Assertions {
-                    request: exact.clone(),
-                },
-            )
-            .await
-            .unwrap();
         // The final hydration must look up the admitted UUID pair, rather than
         // scanning the space's Item/Edge product before matching that pair.
         for (alias, identity) in [("i", "item_id=?"), ("e", "edge_id=?")] {

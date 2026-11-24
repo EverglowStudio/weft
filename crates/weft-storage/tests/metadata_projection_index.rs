@@ -1921,7 +1921,7 @@ async fn stage3_partial_projection_contract(source_url: &str) {
     let genesis_digest = digest(&rebuilt_source);
     assert_eq!(checkpoint_digest, genesis_digest);
     eprintln!(
-        "eleven-table logical projection: checkpoint={checkpoint_digest} genesis={genesis_digest}"
+        "twelve-table logical projection: checkpoint={checkpoint_digest} genesis={genesis_digest}"
     );
     assert_eq!(
         live_source, rebuilt_source,

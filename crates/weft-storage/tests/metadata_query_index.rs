@@ -2153,6 +2153,29 @@ async fn native_range_contract(url: &str) {
             _ => unreachable!(),
         }
     }
+    let leaf = ItemQuery {
+        scope: ItemQueryScope::All,
+        predicate: ItemPredicate::PathLeaf {
+            path: vec!["reading".to_owned()],
+            value: "entry-492".to_owned(),
+            prefix: false,
+        },
+        order: vec![],
+    };
+    assert_set(
+        &store,
+        &key,
+        &leaf,
+        vec![result.created_items["regular-492"].clone()],
+    )
+    .await;
+    let plan = store.item_query_explain(&key, &leaf, "", 5).await.unwrap();
+    let leaf_seeks: Vec<_> = plan
+        .iter()
+        .filter(|row| row.contains("weft_item_eav_str_path_leaf"))
+        .collect();
+    eprintln!("path leaf index accesses: {leaf_seeks:#?}");
+    assert!(!leaf_seeks.is_empty(), "{plan:#?}");
     store.close().await.unwrap();
 }
 
