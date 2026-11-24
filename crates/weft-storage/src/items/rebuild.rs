@@ -19,13 +19,22 @@ use sea_orm::{
     QueryOrder, QuerySelect,
     sea_query::{Alias, Cond, Expr, ExprTrait, JoinType, Order, Query},
 };
-use std::{collections::HashMap, sync::Arc};
+use std::{
+    collections::{HashMap, HashSet},
+    sync::Arc,
+};
 
 const SHARD_PAGE_LIMIT: u64 = 64;
 const MAX_SHARDS_PER_BATCH: usize = 16;
 const MAX_BATCH_ENCODED_BYTES: usize = 32 * 1024 * 1024;
 const ITEM_REGISTRY_PAGE_ROWS: u64 = 2048;
 const MANIFEST_QUERY_CHUNK: usize = 500;
+const MOUNT_VFS_PAGE_ROWS: u64 = 400;
+const MOUNT_VFS_TABLES: [&str; 3] = [
+    "weft_mount_metadata",
+    "weft_mount_derived",
+    "weft_mount_vfs_entry",
+];
 
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod test_hooks {
@@ -128,6 +137,120 @@ async fn clear(tx: &DatabaseTransaction, key: &ItemSpaceKey, all: bool) -> ItemR
     })?;
     graph_index::clear(tx, key, all).await?;
     graph_schema::clear(tx, key, all).await?;
+    Ok(())
+}
+
+async fn reconcile_mount_vfs_item_keys(
+    tx: &DatabaseTransaction,
+    key: &ItemSpaceKey,
+    space_id: Option<i64>,
+) -> ItemResult<()> {
+    if tx.get_database_backend() != DbBackend::Sqlite {
+        return Ok(());
+    }
+    let present = Query::select()
+        .column(Alias::new("name"))
+        .from(Alias::new("sqlite_schema"))
+        .and_where(Expr::col(Alias::new("type")).eq("table"))
+        .and_where(Expr::col(Alias::new("name")).is_in(MOUNT_VFS_TABLES))
+        .to_owned();
+    if db!(tx.query_all(&present))?.len() != MOUNT_VFS_TABLES.len() {
+        return Ok(());
+    }
+    let derived_query = Query::select()
+        .columns([Alias::new("mount_id"), Alias::new("gen_seq")])
+        .from(Alias::new("weft_mount_derived"))
+        .and_where(Expr::col(Alias::new("app_id")).eq(&key.app_id))
+        .and_where(Expr::col(Alias::new("workspace_id")).eq(&key.workspace_id))
+        .order_by(Alias::new("mount_id"), Order::Asc)
+        .order_by(Alias::new("gen_seq"), Order::Asc)
+        .to_owned();
+    let generations = db!(tx.query_all(&derived_query))?;
+    if generations.is_empty() {
+        return Ok(());
+    }
+    let space_id = match space_id {
+        Some(id) => Some(id),
+        None => physical_keys::find_space(tx, key).await?,
+    };
+    for generation in generations {
+        let mount_id: String = generation.try_get("", "mount_id")?;
+        let gen_seq: i64 = generation.try_get("", "gen_seq")?;
+        let mut after_inode: Option<i64> = None;
+        loop {
+            let mut page_query = Query::select();
+            page_query
+                .columns([
+                    Alias::new("child_inode"),
+                    Alias::new("canonical_item_id"),
+                    Alias::new("item_key"),
+                ])
+                .from(Alias::new("weft_mount_vfs_entry"))
+                .and_where(Expr::col(Alias::new("mount_id")).eq(&mount_id))
+                .and_where(Expr::col(Alias::new("gen")).eq(gen_seq))
+                .and_where(Expr::col(Alias::new("kind")).eq(2))
+                .order_by(Alias::new("child_inode"), Order::Asc)
+                .limit(MOUNT_VFS_PAGE_ROWS);
+            if let Some(after) = after_inode {
+                page_query.and_where(Expr::col(Alias::new("child_inode")).gt(after));
+            }
+            let rows = db!(tx.query_all(&page_query))?;
+            if rows.is_empty() {
+                break;
+            }
+            let page_len = rows.len();
+            let mut page_entries = Vec::with_capacity(page_len);
+            let mut seen = HashSet::new();
+            let mut canonical_bytes = Vec::new();
+            for row in rows {
+                let child_inode: i64 = row.try_get("", "child_inode")?;
+                let canonical_item_id: String = row.try_get("", "canonical_item_id")?;
+                let existing_item_key: Option<i64> = row.try_get("", "item_key")?;
+                after_inode = Some(child_inode);
+                let bytes = physical_keys::uuid_bytes(&canonical_item_id).ok();
+                if let Some(raw) = &bytes
+                    && seen.insert(raw.clone())
+                {
+                    canonical_bytes.push(raw.clone());
+                }
+                page_entries.push((child_inode, bytes, existing_item_key));
+            }
+            let mut current_keys = HashMap::new();
+            if let Some(space_id) = space_id
+                && !canonical_bytes.is_empty()
+            {
+                let lookup = Query::select()
+                    .columns([Alias::new("item_id"), Alias::new("local_id")])
+                    .from(Alias::new("weft_item"))
+                    .and_where(Expr::col(Alias::new("space_id")).eq(space_id))
+                    .and_where(Expr::col(Alias::new("item_id")).is_in(canonical_bytes))
+                    .to_owned();
+                for row in db!(tx.query_all(&lookup))? {
+                    current_keys.insert(
+                        row.try_get::<Vec<u8>>("", "item_id")?,
+                        row.try_get::<i64>("", "local_id")?,
+                    );
+                }
+            }
+            for (child_inode, bytes, existing_item_key) in page_entries {
+                let new_key = bytes
+                    .as_ref()
+                    .and_then(|raw| current_keys.get(raw).copied());
+                if new_key != existing_item_key {
+                    let update = Query::update()
+                        .table(Alias::new("weft_mount_vfs_entry"))
+                        .value(Alias::new("item_key"), new_key)
+                        .and_where(Expr::col(Alias::new("mount_id")).eq(&mount_id))
+                        .and_where(Expr::col(Alias::new("child_inode")).eq(child_inode))
+                        .to_owned();
+                    db!(tx.execute(&update))?;
+                }
+            }
+            if page_len < MOUNT_VFS_PAGE_ROWS as usize {
+                break;
+            }
+        }
+    }
     Ok(())
 }
 
@@ -720,6 +843,10 @@ impl Store {
             }
 
             let mut save = RebuildTimer::start(RebuildPhase::Save);
+            save.check(
+                reconcile_mount_vfs_item_keys(&tx, key, writer.as_ref().map(BulkWriter::space_id))
+                    .await,
+            )?;
             row.rebuild_required = false;
             save.check(persistence::save(&tx, &row).await)?;
             save.check(crate::notify_changed(&tx).await.map_err(ItemError::from))?;
