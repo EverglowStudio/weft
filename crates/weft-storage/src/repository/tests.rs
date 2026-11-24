@@ -27,6 +27,31 @@ async fn sqlite_initialization_preserves_memory_identity_and_pool_wait_budget() 
     store.close().await.unwrap();
 }
 
+#[tokio::test]
+async fn sqlite_cache_override_updates_live_and_reconnect_pragmas() {
+    let directory = tempfile::tempdir().unwrap();
+    let url = format!("sqlite:{}", directory.path().join("cache.db").display());
+    let store = Store::open(&url).await.unwrap();
+    store.set_sqlite_cache_kib(32_768).await.unwrap();
+    let pool = store.connection.get_sqlite_connection_pool();
+    let mut connection = pool.acquire().await.unwrap();
+    let cache: i64 = sqlx::query_scalar("PRAGMA cache_size")
+        .fetch_one(&mut *connection)
+        .await
+        .unwrap();
+    assert_eq!(cache, -32_768);
+    drop(connection);
+    store.set_sqlite_cache_kib(u32::MAX).await.unwrap();
+    let mut connection = pool.acquire().await.unwrap();
+    let clamped: i64 = sqlx::query_scalar("PRAGMA cache_size")
+        .fetch_one(&mut *connection)
+        .await
+        .unwrap();
+    assert_eq!(clamped, -524_288);
+    drop(connection);
+    store.close().await.unwrap();
+}
+
 async fn old_database(url: &str) {
     let store = Store::open(url).await.unwrap();
     store

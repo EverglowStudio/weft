@@ -86,6 +86,7 @@ pub const PHASES: [&str; 25] = [
     "projection_properties_json",
 ];
 
+#[derive(Clone, Copy)]
 pub(super) enum Phase {
     Apply,
     ApplyInTransaction,

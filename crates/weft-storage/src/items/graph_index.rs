@@ -2,6 +2,7 @@
 use super::{
     ItemError, ItemProperties, ItemResult, ItemScalar, ItemSpaceKey,
     apply_timing::{Phase, RebuildPhase, RebuildTimer, Timer, timed},
+    bulk_insert::{INDEX_LADDER, InsertLadder, build_insert},
     crdt, physical_keys,
     physical_keys::OwnerKey,
     query_source::QueryTable,
@@ -50,6 +51,13 @@ const VALUE_PREFIX_BYTES: usize = 64;
 // At most 10,240 parameters per statement, within SQLite and PostgreSQL limits.
 const INSERT_ROWS: usize = 1024;
 const SORT_BUFFER_ROWS: usize = INSERT_ROWS * 8;
+
+static TYPE_INSERT: InsertLadder<6> = InsertLadder::new(INDEX_LADDER, |rows| {
+    build_insert("weft_item_type", TYPE_COLUMNS, rows)
+});
+static PROPERTY_INSERT: InsertLadder<6> = InsertLadder::new(INDEX_LADDER, |rows| {
+    build_insert("weft_item_property", PROPERTY_COLUMNS, rows)
+});
 
 struct TypeRow {
     owner_kind: i64,
@@ -734,25 +742,25 @@ impl<'a> Batch<'a> {
                 .then_with(|| left.owner_kind.cmp(&right.owner_kind))
                 .then_with(|| left.owner_key.cmp(&right.owner_key))
         });
-        for chunk in rows.chunks(INSERT_ROWS) {
-            let mut insert = Query::insert();
-            insert
-                .into_table(Alias::new("weft_item_type"))
-                .columns(TYPE_COLUMNS.map(Alias::new));
-            for row in chunk {
-                insert
-                    .values([
-                        self.space_id.into(),
+        let space_id = self.space_id;
+        let next = self.next;
+        TYPE_INSERT
+            .execute(
+                self.tx,
+                &rows,
+                TYPE_COLUMNS.len(),
+                Phase::IndexTypeInsert,
+                |row, values| {
+                    values.extend([
+                        space_id.into(),
                         row.owner_kind.into(),
                         row.owner_key.into(),
                         row.type_id.into(),
-                        self.next.into(),
-                    ])
-                    .map_err(|_| ItemError::Schema)?;
-            }
-            timed!(IndexTypeInsert, db!(self.tx.execute(&insert)))?;
-        }
-        Ok(())
+                        next.into(),
+                    ]);
+                },
+            )
+            .await
     }
 
     async fn flush_properties(&mut self) -> ItemResult<()> {
@@ -768,21 +776,18 @@ impl<'a> Batch<'a> {
                 .then_with(|| left.owner_kind.cmp(&right.owner_kind))
                 .then_with(|| left.owner_key.cmp(&right.owner_key))
         });
-        let mut iter = rows.into_iter();
-        loop {
-            let mut chunk = iter.by_ref().take(INSERT_ROWS).peekable();
-            if chunk.peek().is_none() {
-                break;
-            }
-            let mut insert = Query::insert();
-            insert
-                .into_table(Alias::new("weft_item_property"))
-                .columns(PROPERTY_COLUMNS.map(Alias::new));
-            for row in chunk {
-                let value_key = row.value_prefix().to_vec();
-                insert
-                    .values([
-                        self.space_id.into(),
+        let space_id = self.space_id;
+        let next = self.next;
+        PROPERTY_INSERT
+            .execute_owned(
+                self.tx,
+                rows,
+                PROPERTY_COLUMNS.len(),
+                Phase::IndexPropertyInsert,
+                |row, values| {
+                    let value_key = row.value_prefix().to_vec();
+                    values.extend([
+                        space_id.into(),
                         row.owner_kind.into(),
                         row.owner_key.into(),
                         row.entry_id.to_vec().into(),
@@ -791,13 +796,11 @@ impl<'a> Batch<'a> {
                         value_key.into(),
                         row.value_hash.to_vec().into(),
                         row.value_data.into(),
-                        self.next.into(),
-                    ])
-                    .map_err(|_| ItemError::Schema)?;
-            }
-            timed!(IndexPropertyInsert, db!(self.tx.execute(&insert)))?;
-        }
-        Ok(())
+                        next.into(),
+                    ]);
+                },
+            )
+            .await
     }
 
     pub(super) async fn flush(mut self) -> ItemResult<()> {

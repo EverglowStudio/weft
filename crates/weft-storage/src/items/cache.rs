@@ -77,11 +77,13 @@ impl Candidate {
         let remaining_bytes = MAX_ITEM_SHARD_ALLOCATION_BYTES.saturating_sub(self.encoded_bytes);
         let mut count = 0usize;
         let mut used_bytes = 0usize;
+        let mut stopped_by_bytes = false;
         for &size in &estimates[..max_records] {
             if used_bytes.saturating_add(size) > remaining_bytes {
                 if count == 0 && self.records == 0 && self.encoded_bytes == 0 {
                     count = 1;
                 }
+                stopped_by_bytes = true;
                 break;
             }
             used_bytes = used_bytes.saturating_add(size);
@@ -91,6 +93,7 @@ impl Candidate {
             self.allocation_full = true;
             return Ok(0);
         }
+        let planned = count;
         self.ensure_committed()?;
         while count > 0 {
             let _timer = Timer::start(Phase::ShardAppendTrial);
@@ -111,6 +114,9 @@ impl Candidate {
                 .copied()
                 .fold(0usize, usize::saturating_add);
             self.encoded_bytes = self.encoded_bytes.saturating_add(added);
+            if stopped_by_bytes && count == planned {
+                self.allocation_full = true;
+            }
             return Ok(count);
         }
         self.doc_budget_full = true;

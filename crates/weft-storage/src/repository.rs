@@ -158,6 +158,41 @@ impl Store {
         Ok(())
     }
 
+    /// Raise or lower SQLite's connection page cache for bulk import sessions without
+    /// altering the default 2 MiB limit on normal `Store::open` handles or durability mode.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub async fn set_sqlite_cache_kib(&self, kib: u32) -> Result<(), StoreError> {
+        if self.connection.get_database_backend() != sea_orm::DbBackend::Sqlite {
+            return Ok(());
+        }
+        let kib = kib.clamp(2_048, 524_288);
+        let cache_pragma = format!("-{kib}");
+        let spill_pages = (kib / 4).max(2_048).to_string();
+        let pool = self.connection.get_sqlite_connection_pool();
+        let mut connection = pool
+            .acquire()
+            .await
+            .map_err(|error| DbErr::Conn(sea_orm::RuntimeErr::SqlxError(error.into())))?;
+        sqlx::query(sqlx::AssertSqlSafe(format!(
+            "PRAGMA cache_size = {cache_pragma}"
+        )))
+        .execute(&mut *connection)
+        .await
+        .map_err(|error| DbErr::Exec(sea_orm::RuntimeErr::SqlxError(error.into())))?;
+        sqlx::query(sqlx::AssertSqlSafe(format!(
+            "PRAGMA cache_spill = {spill_pages}"
+        )))
+        .execute(&mut *connection)
+        .await
+        .map_err(|error| DbErr::Exec(sea_orm::RuntimeErr::SqlxError(error.into())))?;
+        let options = (*pool.connect_options())
+            .clone()
+            .pragma("cache_size", cache_pragma)
+            .pragma("cache_spill", spill_pages);
+        pool.set_connect_options(options);
+        Ok(())
+    }
+
     pub async fn open(url: &str) -> Result<Self, StoreError> {
         let store = Self::connect(url, true).await?;
         let result = async {

@@ -1,5 +1,6 @@
 //! Narrow owner presence, reference dependencies, and exact earliest-time keys.
 use super::*;
+use crate::items::bulk_insert::{INDEX_LADDER, InsertLadder, build_insert, build_upsert};
 use std::collections::BTreeMap;
 
 pub(in crate::items) const PRESENCE: [&str; 5] = [
@@ -35,6 +36,25 @@ const TABLES: [(&str, &[&str]); 3] = [
     ("weft_item_reference", &REFERENCES),
     ("weft_item_time", &TIMES),
 ];
+
+static PRESENCE_INSERT: InsertLadder<6> = InsertLadder::new(INDEX_LADDER, |rows| {
+    build_insert("weft_item_presence", PRESENCE, rows)
+});
+static REFERENCE_INSERT: InsertLadder<6> = InsertLadder::new(INDEX_LADDER, |rows| {
+    build_insert("weft_item_reference", REFERENCES, rows)
+});
+static TIME_INSERT: InsertLadder<6> = InsertLadder::new(INDEX_LADDER, |rows| {
+    build_insert("weft_item_time", TIMES, rows)
+});
+static TIME_UPSERT: InsertLadder<6> = InsertLadder::new(INDEX_LADDER, |rows| {
+    build_upsert(
+        "weft_item_time",
+        TIMES,
+        ["space_id", "owner_kind", "owner_key", "path_id"],
+        ["time_key", "valid_from"],
+        rows,
+    )
+});
 
 pub(super) async fn create_schema(tx: &DatabaseTransaction) -> ItemResult<()> {
     let collation = if tx.get_database_backend() == DbBackend::Postgres {
@@ -408,25 +428,25 @@ impl Batch {
                 .then_with(|| left.owner_kind.cmp(&right.owner_kind))
                 .then_with(|| left.owner_key.cmp(&right.owner_key))
         });
-        for chunk in rows.chunks(INSERT_ROWS) {
-            let mut insert = Query::insert();
-            insert
-                .into_table(Alias::new("weft_item_presence"))
-                .columns(PRESENCE.map(Alias::new));
-            for row in chunk {
-                insert
-                    .values([
-                        self.space_id.into(),
+        let space_id = self.space_id;
+        let next = self.next;
+        PRESENCE_INSERT
+            .execute(
+                tx,
+                &rows,
+                PRESENCE.len(),
+                Phase::IndexPropertyInsert,
+                |row, values| {
+                    values.extend([
+                        space_id.into(),
                         row.owner_kind.into(),
                         row.owner_key.into(),
                         row.property_id.into(),
-                        self.next.into(),
-                    ])
-                    .map_err(|_| ItemError::Schema)?;
-            }
-            timed!(IndexPropertyInsert, db!(tx.execute(&insert)))?;
-        }
-        Ok(())
+                        next.into(),
+                    ]);
+                },
+            )
+            .await
     }
     async fn flush_references(&mut self, tx: &DatabaseTransaction) -> ItemResult<()> {
         if self.references.is_empty() {
@@ -440,26 +460,26 @@ impl Batch {
                 .then_with(|| left.owner_kind.cmp(&right.owner_kind))
                 .then_with(|| left.owner_key.cmp(&right.owner_key))
         });
-        for chunk in rows.chunks(INSERT_ROWS) {
-            let mut insert = Query::insert();
-            insert
-                .into_table(Alias::new("weft_item_reference"))
-                .columns(REFERENCES.map(Alias::new));
-            for row in chunk {
-                insert
-                    .values([
-                        self.space_id.into(),
+        let space_id = self.space_id;
+        let next = self.next;
+        REFERENCE_INSERT
+            .execute(
+                tx,
+                &rows,
+                REFERENCES.len(),
+                Phase::IndexPropertyInsert,
+                |row, values| {
+                    values.extend([
+                        space_id.into(),
                         row.owner_kind.into(),
                         row.owner_key.into(),
                         row.property_id.into(),
                         row.target_id.to_vec().into(),
-                        self.next.into(),
-                    ])
-                    .map_err(|_| ItemError::Schema)?;
-            }
-            timed!(IndexPropertyInsert, db!(tx.execute(&insert)))?;
-        }
-        Ok(())
+                        next.into(),
+                    ]);
+                },
+            )
+            .await
     }
     async fn flush_times(&mut self, tx: &DatabaseTransaction) -> ItemResult<()> {
         if self.times.is_empty() {
@@ -474,38 +494,34 @@ impl Batch {
                 .then_with(|| left.time_key.cmp(&right.time_key))
                 .then_with(|| left.owner_key.cmp(&right.owner_key))
         });
-        let batches = rows
-            .chunk_by(|a, b| a.replace_existing == b.replace_existing)
-            .flat_map(|rows| rows.chunks(INSERT_ROWS));
-        for chunk in batches {
-            let mut insert = Query::insert();
-            insert
-                .into_table(Alias::new("weft_item_time"))
-                .columns(TIMES.map(Alias::new));
+        let space_id = self.space_id;
+        let next = self.next;
+        for group in rows.chunk_by(|a, b| a.replace_existing == b.replace_existing) {
             // A changed value keeps the same primary key. With no retained history
             // to capture, update it in the batch that also writes its new validity.
-            if chunk[0].replace_existing {
-                insert.on_conflict(
-                    sea_orm::sea_query::OnConflict::columns(
-                        ["space_id", "owner_kind", "owner_key", "path_id"].map(Alias::new),
-                    )
-                    .update_columns(["time_key", "valid_from"].map(Alias::new))
-                    .to_owned(),
-                );
-            }
-            for row in chunk {
-                insert
-                    .values([
-                        self.space_id.into(),
-                        row.owner_kind.into(),
-                        row.owner_key.into(),
-                        row.path_id.into(),
-                        row.time_key.into(),
-                        self.next.into(),
-                    ])
-                    .map_err(|_| ItemError::Schema)?;
-            }
-            timed!(IndexPropertyInsert, db!(tx.execute(&insert)))?;
+            let ladder = if group[0].replace_existing {
+                &TIME_UPSERT
+            } else {
+                &TIME_INSERT
+            };
+            ladder
+                .execute(
+                    tx,
+                    group,
+                    TIMES.len(),
+                    Phase::IndexPropertyInsert,
+                    |row, values| {
+                        values.extend([
+                            space_id.into(),
+                            row.owner_kind.into(),
+                            row.owner_key.into(),
+                            row.path_id.into(),
+                            row.time_key.into(),
+                            next.into(),
+                        ]);
+                    },
+                )
+                .await?;
         }
         Ok(())
     }

@@ -1,6 +1,7 @@
 //! Incremental projection of native graph events. No whole-space graph or adjacency rewrite.
 use super::{
     apply_timing::{Phase, Timer, timed},
+    bulk_insert::{InsertLadder, OWNER_LADDER, build_insert, build_insert_returning_local_id},
     cache::{Candidate, Candidates},
     crdt,
     entities::{edge, item, local_file, space},
@@ -96,6 +97,19 @@ const EDGE_COLUMNS_PG: [&str; 14] = [
     "name",
     "properties",
 ];
+
+static ITEM_INSERT_SQLITE: InsertLadder<5> = InsertLadder::new(OWNER_LADDER, |rows| {
+    build_insert("weft_item", ITEM_COLUMNS_SQLITE, rows)
+});
+static ITEM_INSERT_PG: InsertLadder<5> = InsertLadder::new(OWNER_LADDER, |rows| {
+    build_insert_returning_local_id("weft_item", ITEM_COLUMNS_PG, rows)
+});
+static EDGE_INSERT_SQLITE: InsertLadder<5> = InsertLadder::new(OWNER_LADDER, |rows| {
+    build_insert("weft_item_edge", EDGE_COLUMNS_SQLITE, rows)
+});
+static EDGE_INSERT_PG: InsertLadder<5> = InsertLadder::new(OWNER_LADDER, |rows| {
+    build_insert_returning_local_id("weft_item_edge", EDGE_COLUMNS_PG, rows)
+});
 
 /// Transaction-scoped projection state shared across all shard candidates in one apply.
 pub(super) struct ProjectionContext {
@@ -533,69 +547,74 @@ async fn flush_new_items(
     let batch = std::mem::take(pending);
     let backend = tx.get_database_backend();
     let local_ids = if backend == DbBackend::Sqlite {
-        let mut insert = Query::insert();
-        insert
-            .into_table(Alias::new("weft_item"))
-            .columns(ITEM_COLUMNS_SQLITE.map(Alias::new));
         let mut ids = Vec::with_capacity(batch.len());
-        for item in &batch {
-            let local_id = ctx.next_item_local_id(tx).await?;
-            ids.push(local_id);
-            let file = item.file.as_ref();
-            insert
-                .values([
-                    local_id.into(),
-                    space_id.into(),
-                    item.item_id.to_vec().into(),
-                    item.doc_id.clone().into(),
-                    item.created_by.clone().into(),
-                    item.kind.into(),
-                    item.types_json.clone().into(),
-                    item.alive.into(),
-                    file.map(|f| f.hash.clone()).into(),
-                    file.map(|f| f.size as i64).into(),
-                    file.map(|f| f.media_type.clone()).into(),
-                    item.projected_bytes.into(),
-                    next.into(),
-                    item.title.clone().into(),
-                    item.title_sort.clone().into(),
-                    item.properties_json.clone().into(),
-                    item.body_ref.clone().into(),
-                ])
-                .map_err(|_| ItemError::Schema)?;
+        for _ in 0..batch.len() {
+            ids.push(ctx.next_item_local_id(tx).await?);
         }
-        timed!(OwnerWrite, db!(tx.execute(&insert)))?;
+        let mut index = 0usize;
+        ITEM_INSERT_SQLITE
+            .execute(
+                tx,
+                &batch,
+                ITEM_COLUMNS_SQLITE.len(),
+                Phase::OwnerWrite,
+                |item, values| {
+                    let local_id = ids[index];
+                    index += 1;
+                    let file = item.file.as_ref();
+                    values.extend([
+                        local_id.into(),
+                        space_id.into(),
+                        item.item_id.to_vec().into(),
+                        item.doc_id.clone().into(),
+                        item.created_by.clone().into(),
+                        item.kind.into(),
+                        item.types_json.clone().into(),
+                        item.alive.into(),
+                        file.map(|f| f.hash.clone()).into(),
+                        file.map(|f| f.size as i64).into(),
+                        file.map(|f| f.media_type.clone()).into(),
+                        item.projected_bytes.into(),
+                        next.into(),
+                        item.title.clone().into(),
+                        item.title_sort.clone().into(),
+                        item.properties_json.clone().into(),
+                        item.body_ref.clone().into(),
+                    ]);
+                },
+            )
+            .await?;
         ids
     } else {
-        let mut insert = Query::insert();
-        insert
-            .into_table(Alias::new("weft_item"))
-            .columns(ITEM_COLUMNS_PG.map(Alias::new));
-        for item in &batch {
-            let file = item.file.as_ref();
-            insert
-                .values([
-                    space_id.into(),
-                    item.item_id.to_vec().into(),
-                    item.doc_id.clone().into(),
-                    item.created_by.clone().into(),
-                    item.kind.into(),
-                    item.types_json.clone().into(),
-                    item.alive.into(),
-                    file.map(|f| f.hash.clone()).into(),
-                    file.map(|f| f.size as i64).into(),
-                    file.map(|f| f.media_type.clone()).into(),
-                    item.projected_bytes.into(),
-                    next.into(),
-                    item.title.clone().into(),
-                    item.title_sort.clone().into(),
-                    item.properties_json.clone().into(),
-                    item.body_ref.clone().into(),
-                ])
-                .map_err(|_| ItemError::Schema)?;
-        }
-        insert.returning_col(Alias::new("local_id"));
-        let rows = timed!(OwnerWrite, db!(tx.query_all(&insert)))?;
+        let rows = ITEM_INSERT_PG
+            .query_all(
+                tx,
+                &batch,
+                ITEM_COLUMNS_PG.len(),
+                Phase::OwnerWrite,
+                |item, values| {
+                    let file = item.file.as_ref();
+                    values.extend([
+                        space_id.into(),
+                        item.item_id.to_vec().into(),
+                        item.doc_id.clone().into(),
+                        item.created_by.clone().into(),
+                        item.kind.into(),
+                        item.types_json.clone().into(),
+                        item.alive.into(),
+                        file.map(|f| f.hash.clone()).into(),
+                        file.map(|f| f.size as i64).into(),
+                        file.map(|f| f.media_type.clone()).into(),
+                        item.projected_bytes.into(),
+                        next.into(),
+                        item.title.clone().into(),
+                        item.title_sort.clone().into(),
+                        item.properties_json.clone().into(),
+                        item.body_ref.clone().into(),
+                    ]);
+                },
+            )
+            .await?;
         if rows.len() != batch.len() {
             return Err(ItemError::Schema);
         }
@@ -670,63 +689,68 @@ async fn flush_new_edges(
     let batch = std::mem::take(pending);
     let backend = tx.get_database_backend();
     let local_ids = if backend == DbBackend::Sqlite {
-        let mut insert = Query::insert();
-        insert
-            .into_table(Alias::new("weft_item_edge"))
-            .columns(EDGE_COLUMNS_SQLITE.map(Alias::new));
         let mut ids = Vec::with_capacity(batch.len());
-        for edge in &batch {
-            let local_id = ctx.next_edge_local_id(tx).await?;
-            ids.push(local_id);
-            insert
-                .values([
-                    local_id.into(),
-                    space_id.into(),
-                    edge.edge_id.to_vec().into(),
-                    edge.doc_id.clone().into(),
-                    edge.created_by.clone().into(),
-                    edge.parent_id.to_vec().into(),
-                    edge.child_id.to_vec().into(),
-                    edge.relation_id.into(),
-                    edge.types_json.clone().into(),
-                    edge.position.clone().into(),
-                    edge.alive.into(),
-                    edge.projected_bytes.into(),
-                    next.into(),
-                    edge.name.clone().into(),
-                    edge.properties_json.clone().into(),
-                ])
-                .map_err(|_| ItemError::Schema)?;
+        for _ in 0..batch.len() {
+            ids.push(ctx.next_edge_local_id(tx).await?);
         }
-        timed!(OwnerWrite, db!(tx.execute(&insert)))?;
+        let mut index = 0usize;
+        EDGE_INSERT_SQLITE
+            .execute(
+                tx,
+                &batch,
+                EDGE_COLUMNS_SQLITE.len(),
+                Phase::OwnerWrite,
+                |edge, values| {
+                    let local_id = ids[index];
+                    index += 1;
+                    values.extend([
+                        local_id.into(),
+                        space_id.into(),
+                        edge.edge_id.to_vec().into(),
+                        edge.doc_id.clone().into(),
+                        edge.created_by.clone().into(),
+                        edge.parent_id.to_vec().into(),
+                        edge.child_id.to_vec().into(),
+                        edge.relation_id.into(),
+                        edge.types_json.clone().into(),
+                        edge.position.clone().into(),
+                        edge.alive.into(),
+                        edge.projected_bytes.into(),
+                        next.into(),
+                        edge.name.clone().into(),
+                        edge.properties_json.clone().into(),
+                    ]);
+                },
+            )
+            .await?;
         ids
     } else {
-        let mut insert = Query::insert();
-        insert
-            .into_table(Alias::new("weft_item_edge"))
-            .columns(EDGE_COLUMNS_PG.map(Alias::new));
-        for edge in &batch {
-            insert
-                .values([
-                    space_id.into(),
-                    edge.edge_id.to_vec().into(),
-                    edge.doc_id.clone().into(),
-                    edge.created_by.clone().into(),
-                    edge.parent_id.to_vec().into(),
-                    edge.child_id.to_vec().into(),
-                    edge.relation_id.into(),
-                    edge.types_json.clone().into(),
-                    edge.position.clone().into(),
-                    edge.alive.into(),
-                    edge.projected_bytes.into(),
-                    next.into(),
-                    edge.name.clone().into(),
-                    edge.properties_json.clone().into(),
-                ])
-                .map_err(|_| ItemError::Schema)?;
-        }
-        insert.returning_col(Alias::new("local_id"));
-        let rows = timed!(OwnerWrite, db!(tx.query_all(&insert)))?;
+        let rows = EDGE_INSERT_PG
+            .query_all(
+                tx,
+                &batch,
+                EDGE_COLUMNS_PG.len(),
+                Phase::OwnerWrite,
+                |edge, values| {
+                    values.extend([
+                        space_id.into(),
+                        edge.edge_id.to_vec().into(),
+                        edge.doc_id.clone().into(),
+                        edge.created_by.clone().into(),
+                        edge.parent_id.to_vec().into(),
+                        edge.child_id.to_vec().into(),
+                        edge.relation_id.into(),
+                        edge.types_json.clone().into(),
+                        edge.position.clone().into(),
+                        edge.alive.into(),
+                        edge.projected_bytes.into(),
+                        next.into(),
+                        edge.name.clone().into(),
+                        edge.properties_json.clone().into(),
+                    ]);
+                },
+            )
+            .await?;
         if rows.len() != batch.len() {
             return Err(ItemError::Schema);
         }

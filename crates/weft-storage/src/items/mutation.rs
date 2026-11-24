@@ -55,42 +55,65 @@ fn estimate_json_bytes(value: &serde_json::Value) -> usize {
     }
 }
 
-fn estimate_properties_bytes(properties: &ItemProperties) -> usize {
+fn estimate_atomic_json_bytes(value: &serde_json::Value) -> usize {
+    match value {
+        serde_json::Value::Null | serde_json::Value::Bool(_) => 4,
+        serde_json::Value::Number(_) => 10,
+        serde_json::Value::String(text) => 6usize.saturating_add(text.len()),
+        serde_json::Value::Array(items) => items.iter().fold(8usize, |acc, item| {
+            acc.saturating_add(estimate_atomic_json_bytes(item))
+        }),
+        serde_json::Value::Object(entries) => entries.iter().fold(8usize, |acc, (k, v)| {
+            acc.saturating_add(6)
+                .saturating_add(k.len())
+                .saturating_add(estimate_atomic_json_bytes(v))
+        }),
+    }
+}
+
+fn estimate_properties_bytes(
+    properties: &ItemProperties,
+    atomic_keys: Option<&BTreeSet<String>>,
+) -> usize {
     properties.iter().fold(0usize, |acc, (key, value)| {
-        acc.saturating_add(48)
-            .saturating_add(key.len().saturating_mul(2))
-            .saturating_add(estimate_json_bytes(value))
+        if atomic_keys.is_some_and(|keys| keys.contains(key)) {
+            acc.saturating_add(16)
+                .saturating_add(key.len())
+                .saturating_add(estimate_atomic_json_bytes(value))
+        } else {
+            acc.saturating_add(48)
+                .saturating_add(key.len().saturating_mul(2))
+                .saturating_add(estimate_json_bytes(value))
+        }
     })
 }
 
-fn estimate_creation_bytes(record: &Creation<'_>) -> usize {
+fn estimate_creation_bytes(record: &Creation<'_>, atomic_keys: Option<&BTreeSet<String>>) -> usize {
     let types_bytes = record.types.iter().fold(0usize, |acc, item_type| {
-        acc.saturating_add(48)
-            .saturating_add(item_type.len().saturating_mul(2))
+        acc.saturating_add(16).saturating_add(item_type.len())
     });
     let file_bytes = record.file.map_or(0usize, |file| {
-        128usize
-            .saturating_add(file.hash.len().saturating_mul(2))
-            .saturating_add(file.media_type.len().saturating_mul(2))
+        64usize
+            .saturating_add(file.hash.len())
+            .saturating_add(file.media_type.len())
     });
-    512usize
-        .saturating_add(record.title.len().saturating_mul(2))
+    256usize
+        .saturating_add(record.title.len())
         .saturating_add(types_bytes)
-        .saturating_add(estimate_properties_bytes(record.properties))
+        .saturating_add(estimate_properties_bytes(record.properties, atomic_keys))
         .saturating_add(file_bytes)
 }
 
-fn estimate_linking_bytes(record: &Linking<'_>) -> usize {
+fn estimate_linking_bytes(record: &Linking<'_>, atomic_keys: Option<&BTreeSet<String>>) -> usize {
     let types_bytes = record.types.iter().fold(0usize, |acc, edge_type| {
-        acc.saturating_add(48)
-            .saturating_add(edge_type.len().saturating_mul(2))
+        acc.saturating_add(16).saturating_add(edge_type.len())
     });
-    512usize
-        .saturating_add(record.relation.len().saturating_mul(2))
-        .saturating_add(record.name.len().saturating_mul(2))
-        .saturating_add(record.position.len().saturating_mul(2))
+    256usize
+        .saturating_add(record.relation.len())
+        .saturating_add(record.name.len())
+        .saturating_add(record.position.len())
         .saturating_add(types_bytes)
-        .saturating_add(estimate_properties_bytes(record.properties))
+        .saturating_add(estimate_properties_bytes(record.properties, atomic_keys))
 }
 
 fn entry_bucket(key: &ItemSpaceKey, parent: &str) -> u8 {
@@ -364,8 +387,10 @@ impl Store {
                     // Admission can split a run across shards. Allocate each public ID and
                     // validate each property tree once, keeping projection at the original
                     // prefix boundaries so subsequent allocations see the projected record counts.
-                    let estimates: Vec<usize> =
-                        records.iter().map(estimate_creation_bytes).collect();
+                    let estimates: Vec<usize> = records
+                        .iter()
+                        .map(|record| estimate_creation_bytes(record, atomic_keys))
+                        .collect();
                     let last_file = records.iter().rposition(|record| record.file.is_some());
                     skip = records.len() - 1;
                     let mut pending = records.into_iter();
@@ -632,7 +657,7 @@ impl Store {
                             let estimates: Vec<usize> = pending
                                 .as_slice()
                                 .iter()
-                                .map(estimate_linking_bytes)
+                                .map(|record| estimate_linking_bytes(record, atomic_keys))
                                 .collect();
                             let (doc_id, accepted) = self
                                 .allocate_shard(
