@@ -43,21 +43,9 @@ fn owner_property_witness(
     property: &ItemPropertyFilter,
 ) -> ItemResult<Expr> {
     let mut exists = Query::select();
-    let same_owner = col("fp", "owner_key").eq(owner.key());
-    // SQLite otherwise prices a path's primary-key prefix below a complete
-    // owner seek when the suffix residual needs a table read.
-    let same_owner = if input.backend() == DbBackend::Sqlite {
-        sea_orm::sea_query::Func::cust(Alias::new("unlikely"))
-            .arg(same_owner)
-            .into()
-    } else {
-        same_owner
-    };
     exists
         .expr(Expr::Constant(1.into()))
-        .and_where(col("fp", "space_id").eq(owner.space()))
-        .and_where(col("fp", "owner_kind").eq(Expr::Constant(owner.kind().as_i64().into())))
-        .and_where(same_owner);
+        .cond_where(input.scalar_owner_match("fp", owner));
     let value = super::super::eav::Value::from_scalar(&property.value)?;
     exists.and_where(col("fp", "path_id").eq(physical_keys::path_expr(
         input.dictionary_space(key),

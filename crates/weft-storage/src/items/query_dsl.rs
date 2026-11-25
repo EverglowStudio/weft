@@ -135,7 +135,7 @@ pub(super) fn float_data(backend: DbBackend, real: Expr) -> Expr {
     bytes(backend, text)
 }
 
-fn tuple_data(backend: DbBackend, table: QueryTable, alias: &str) -> (Expr, Expr, Expr) {
+pub(super) fn tuple_data(backend: DbBackend, table: QueryTable, alias: &str) -> (Expr, Expr, Expr) {
     let field = |name| col(alias, name);
     let lit = |s: &str| Expr::Constant(s.to_owned().into());
     match table {
@@ -223,11 +223,58 @@ fn scalar_rows(input: &QuerySource, table: QueryTable) -> SelectStatement {
 /// Only polymorphic enumeration needs a UNION. A scalar filter picks its
 /// declared physical domain and binds native values directly.
 pub(super) fn scalars(input: &QuerySource, alias: &str) -> TableRef {
-    let mut all = scalar_rows(input, QueryTable::Integer);
-    for table in [QueryTable::Real, QueryTable::String] {
-        all.union(UnionType::All, scalar_rows(input, table));
-    }
+    let all = scalar_union(|table| scalar_rows(input, table));
     TableRef::SubQuery(Box::new(all), Alias::new(alias).into_iden())
+}
+
+fn scalar_union(branch: impl Fn(QueryTable) -> SelectStatement) -> SelectStatement {
+    let [mut integer, real, string] = eav::TABLES.map(branch);
+    integer
+        .union(UnionType::All, real)
+        .union(UnionType::All, string)
+        .take()
+}
+
+/// Keep each correlated probe inside the compound SELECT. SQLite cannot push
+/// a selectivity hint through an outer predicate on a UNION ALL subquery.
+pub(super) fn scalar_witness(
+    input: &QuerySource,
+    alias: &str,
+    owner: &OwnerRef,
+    path_id: Expr,
+    residual: impl Fn(QueryTable) -> Option<Expr>,
+) -> SelectStatement {
+    scalar_union(|table| {
+        let mut row = Query::select();
+        row.expr(Expr::Constant(1.into()))
+            .from(input.table_as(table, alias))
+            .cond_where(input.scalar_owner_match(alias, owner))
+            .and_where(col(alias, "path_id").eq(path_id.clone()));
+        if let Some(test) = residual(table) {
+            row.and_where(test);
+        }
+        row
+    })
+}
+
+/// Resolve the logical path once so three physical witnesses do not triple
+/// the caller's bindings for the path and its hash.
+pub(super) fn scalar_path_witness(
+    input: &QuerySource,
+    alias: &str,
+    owner: &OwnerRef,
+    path: &[String],
+    residual: impl Fn(QueryTable) -> Option<Expr>,
+) -> ItemResult<SelectStatement> {
+    let dictionary = physical_keys::path_query(owner.space(), path)?;
+    let witness = scalar_witness(input, alias, owner, col("scalar_path", "path_id"), residual);
+    Ok(Query::select()
+        .expr(Expr::Constant(1.into()))
+        .from_subquery(dictionary, "scalar_path")
+        // Preserve the whole compound as a scalar test; SQLite can otherwise
+        // hoist a bare EXISTS into the surrounding dictionary join.
+        .and_where(Expr::exists(witness).eq(Expr::Constant(true.into())))
+        .take())
 }
 
 pub(super) fn property_group(
@@ -237,25 +284,26 @@ pub(super) fn property_group(
     group: &ItemGroupKey,
 ) -> ItemResult<Expr> {
     let alias = "group_value";
-    let value = match group {
-        ItemGroupKey::Scalar { value } => Some(Value::from_scalar(value)?),
-        ItemGroupKey::Missing => None,
-        _ => return Err(ItemError::InvalidPage),
-    };
-    let table = match &value {
-        Some(v) => input.table_as(v.table(), alias),
-        None => scalars(input, alias),
-    };
-    let mut q = Query::select();
-    q.expr(Expr::Constant(1.into()))
-        .from(table)
-        .cond_where(input.owner_match(alias, owner))
-        .and_where(col(alias, "path_id").eq(physical_keys::path_expr(owner.space(), path)?));
-    if let Some(v) = value {
-        q.cond_where(v.condition(alias, ItemPropertyOperator::Eq)?);
-        Ok(Expr::exists(q))
-    } else {
-        Ok(Expr::not_exists(q))
+    match group {
+        ItemGroupKey::Scalar { value } => {
+            let value = Value::from_scalar(value)?;
+            let q = Query::select()
+                .expr(Expr::Constant(1.into()))
+                .from(input.table_as(value.table(), alias))
+                .cond_where(input.scalar_owner_match(alias, owner))
+                .and_where(col(alias, "path_id").eq(physical_keys::path_expr(owner.space(), path)?))
+                .cond_where(value.condition(alias, ItemPropertyOperator::Eq)?)
+                .take();
+            Ok(Expr::exists(q))
+        }
+        ItemGroupKey::Missing => Ok(Expr::not_exists(scalar_path_witness(
+            input,
+            alias,
+            owner,
+            path,
+            |_| None,
+        )?)),
+        _ => Err(ItemError::InvalidPage),
     }
 }
 

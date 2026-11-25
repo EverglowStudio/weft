@@ -159,7 +159,7 @@ impl Witnesses<'_> {
                     QueryTable::String,
                     alias,
                     input
-                        .owner_match(alias, &OwnerRef::item(&source))
+                        .scalar_owner_match(alias, &OwnerRef::item(&source))
                         .add(graph.value_path(alias, path)?),
                 );
                 Ok(())
@@ -176,17 +176,18 @@ impl Witnesses<'_> {
         query.and_where(Expr::exists(exists));
         join_string(&mut query, "path_value", &request.path)?;
         // Conflicting scalar entries cannot describe one exact path.
-        let other = Query::select()
-            .expr(Expr::val(1_i32))
-            .from(query_dsl::scalars(input, "other_path"))
-            .cond_where(input.owner_match("other_path", &OwnerRef::item(&source)))
-            .and_where(col("other_path", "path_id").eq(col("path_value", "path_id")))
-            .and_where(
-                col("other_path", "value_kind")
-                    .ne("string")
-                    .or(col("other_path", "value_data").ne(eav::text_bytes(backend, "path_value"))),
-            )
-            .to_owned();
+        let other = query_dsl::scalar_witness(
+            input,
+            "other_path",
+            &OwnerRef::item(&source),
+            col("path_value", "path_id"),
+            |table| {
+                (table == QueryTable::String).then(|| {
+                    eav::text_bytes(backend, "other_path")
+                        .ne(eav::text_bytes(backend, "path_value"))
+                })
+            },
+        );
         query
             .and_where(Expr::exists(other).not())
             .cond_where(bytes::valid(

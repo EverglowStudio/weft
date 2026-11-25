@@ -132,13 +132,13 @@ pub(super) fn matching(
         if Some(index) == equality {
             select
                 .cross_join(input.table_as(filters::property_table(property)?, &alias))
-                .cond_where(input.owner_match(&alias, &owner))
+                .cond_where(input.scalar_owner_match(&alias, &owner))
                 .cond_where(condition);
         } else {
             let witness = Query::select()
                 .expr(Expr::Constant(1_i32.into()))
                 .from(input.table_as(filters::property_table(property)?, &alias))
-                .cond_where(input.owner_match(&alias, &owner))
+                .cond_where(input.scalar_owner_match(&alias, &owner))
                 .cond_where(condition)
                 .to_owned();
             // Bounds on an array may be satisfied by different members. Keep

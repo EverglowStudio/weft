@@ -261,7 +261,7 @@ pub(crate) fn name_value(id: Expr) -> Expr {
             .to_owned(),
     )
 }
-fn path_query(space: Expr, path: &[String]) -> ItemResult<SelectStatement> {
+pub(super) fn path_query(space: Expr, path: &[String]) -> ItemResult<SelectStatement> {
     let path = serde_json::to_string(path).map_err(|_| ItemError::InvalidPage)?;
     let hash = blake3::hash(path.as_bytes()).as_bytes().to_vec();
     Ok(Query::select()

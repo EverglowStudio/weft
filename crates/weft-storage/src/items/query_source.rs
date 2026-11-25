@@ -2,7 +2,7 @@
 use super::{ItemError, ItemReadVersion, ItemResult, ItemSpaceKey, physical_keys::OwnerKind};
 use sea_orm::{
     ConnectionTrait, DatabaseTransaction, DbBackend,
-    sea_query::{Alias, Cond, Expr, ExprTrait, IntoTableRef, SelectStatement, TableRef},
+    sea_query::{Alias, Cond, Expr, ExprTrait, Func, IntoTableRef, SelectStatement, TableRef},
 };
 
 /// A query-local owner carries both its physical key and public identity.
@@ -56,6 +56,20 @@ impl OwnerRef {
 
     pub(super) fn uuid(&self) -> Expr {
         self.uuid.clone()
+    }
+
+    fn matches(&self, alias: &str, selective_key: bool) -> Cond {
+        let column = |name: &str| Expr::col((Alias::new(alias), Alias::new(name)));
+        let key = column("owner_key").eq(self.key());
+        let key = if selective_key {
+            Func::cust(Alias::new("unlikely")).arg(key).into()
+        } else {
+            key
+        };
+        Cond::all()
+            .add(column("space_id").eq(self.space()))
+            .add(column("owner_kind").eq(Expr::Constant(self.kind().as_i64().into())))
+            .add(key)
     }
 }
 
@@ -353,11 +367,13 @@ impl QuerySource {
     }
 
     pub(super) fn owner_match(&self, eav_alias: &str, owner: &OwnerRef) -> Cond {
-        let column = |name: &str| Expr::col((Alias::new(eav_alias), Alias::new(name)));
-        Cond::all()
-            .add(column("space_id").eq(owner.space()))
-            .add(column("owner_kind").eq(Expr::Constant(owner.kind().as_i64().into())))
-            .add(column("owner_key").eq(owner.key()))
+        owner.matches(eav_alias, false)
+    }
+
+    /// A known owner's scalar lookup should probe its owner index even when a
+    /// string suffix needs the table and SQLite has no per-path statistics.
+    pub(super) fn scalar_owner_match(&self, alias: &str, owner: &OwnerRef) -> Cond {
+        owner.matches(alias, self.backend == DbBackend::Sqlite)
     }
 
     pub(super) fn version(&self) -> &ItemReadVersion {

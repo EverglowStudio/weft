@@ -49,15 +49,11 @@ impl GroupCorrelation {
             }
             (ItemGroupSelector::Property { path, .. }, GroupValue::Scalar { kind, data }) => {
                 let alias = "source_group_property";
-                let mut q = Query::select();
-                q.expr(Expr::val(1))
-                    .from(query_dsl::scalars(input, alias))
-                    .cond_where(input.owner_match(alias, &owner))
-                    .and_where(
-                        col(alias, "path_id").eq(physical_keys::path_expr(owner.space(), path)?),
-                    )
-                    .and_where(col(alias, "value_kind").eq(kind.clone()))
-                    .and_where(col(alias, "value_data").eq(data.clone()));
+                let q = query_dsl::scalar_path_witness(input, alias, &owner, path, |table| {
+                    let (row_kind, row_data, _) =
+                        query_dsl::tuple_data(input.backend(), table, alias);
+                    Some(row_kind.eq(kind.clone()).and(row_data.eq(data.clone())))
+                })?;
                 Ok(Expr::exists(q))
             }
             _ => Err(ItemError::InvalidPage),

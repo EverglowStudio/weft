@@ -159,7 +159,7 @@ pub(super) fn item(
             let exists = Query::select()
                 .expr(Expr::Constant(1.into()))
                 .from(input.table_as(QueryTable::String, "path_leaf"))
-                .cond_where(input.owner_match("path_leaf", &OwnerRef::item(owner)))
+                .cond_where(input.scalar_owner_match("path_leaf", &OwnerRef::item(owner)))
                 .cond_where(super::super::path_leaf::condition(
                     input,
                     "path_leaf",

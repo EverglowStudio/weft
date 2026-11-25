@@ -91,15 +91,11 @@ fn hydration_seeks(plan: &[String]) {
     }
 }
 
-async fn seed(store: &Store) -> Fixture {
-    let key = ItemSpaceKey {
-        app_id: "source-files".into(),
-        workspace_id: uuid::Uuid::now_v7().to_string(),
-    };
+fn indexed_string(name: &str) -> ItemMutation {
     let mut schema = create(
-        "schema",
+        name,
         json!({"definition": ItemPropertyDefinition {
-            name: "relative_path".into(),
+            name: name.into(),
             value_index: true,
             value_type: ItemSchemaValueType::String,
             cardinality: ItemSchemaCardinality::One,
@@ -109,8 +105,16 @@ async fn seed(store: &Store) -> Fixture {
     if let ItemMutation::Create { types, .. } = &mut schema {
         types.push(PROPERTY_SCHEMA_TYPE.into());
     }
+    schema
+}
+
+async fn seed(store: &Store) -> Fixture {
+    let key = ItemSpaceKey {
+        app_id: "source-files".into(),
+        workspace_id: uuid::Uuid::now_v7().to_string(),
+    };
     let mut mutations = vec![
-        schema,
+        indexed_string("relative_path"),
         create("unit", json!({})),
         create("namespace", json!({})),
         create("other-namespace", json!({})),
@@ -211,6 +215,151 @@ async fn seed(store: &Store) -> Fixture {
         edges: made.created_edges,
         request,
     }
+}
+
+fn assert_string_owner_seek(plan: &[String], alias: &str) {
+    let accesses: Vec<_> = plan
+        .iter()
+        .filter(|line| line.split_whitespace().nth(1) == Some(alias))
+        .collect();
+    let keys = "(space_id=? AND owner_kind=? AND owner_key=? AND path_id=?";
+    assert!(
+        accesses
+            .iter()
+            .any(|line| line.contains("INDEX weft_item_eav_str_owner ") && line.contains(keys)),
+        "{alias}: {accesses:?}"
+    );
+    assert!(
+        accesses
+            .iter()
+            .all(|line| line.starts_with("SEARCH ") && line.contains(keys)),
+        "{alias}: {accesses:?}"
+    );
+}
+
+#[tokio::test]
+async fn sqlite_source_and_group_witnesses_seek_the_known_owner_before_and_after_analyze() {
+    let store = Store::open("sqlite::memory:").await.unwrap();
+    let f = seed(&store).await;
+    let mut directory = f.request.clone();
+    directory.identity = None;
+    let changed = store
+        .item_mutate(
+            &f.key,
+            "directory-component",
+            None,
+            &[
+                indexed_string("directory_component"),
+                ItemMutation::SetProperty {
+                    item: ItemRef::Id(f.items["directory"].clone()),
+                    key: "directory_component".into(),
+                    value: Some(json!("nested")),
+                },
+            ],
+        )
+        .await
+        .unwrap();
+    directory.expected = ItemReadVersion::from(&changed.state);
+    let root = ItemSourceChildrenRequest {
+        position: None,
+        ..directory.clone()
+    };
+    let prefix = ItemSourceChildrenRequest {
+        identity: Some(Identity::DirectoryPrefix {
+            value_prefix: "n".into(),
+            component_path: vec!["directory_component".into()],
+        }),
+        ..directory.clone()
+    };
+    for analyze in [false, true] {
+        if analyze {
+            store
+                .connection
+                .execute_unprepared("ANALYZE")
+                .await
+                .unwrap();
+        }
+        let statistics = Query::select()
+            .column("name")
+            .from("sqlite_schema")
+            .and_where(Expr::col("name").eq("sqlite_stat1"))
+            .take();
+        assert_eq!(
+            store
+                .connection
+                .query_one(&statistics)
+                .await
+                .unwrap()
+                .is_some(),
+            analyze
+        );
+        for request in [&root, &directory, &prefix] {
+            let plan = store
+                .item_source_children_explain(&f.key, request)
+                .await
+                .unwrap();
+            assert_string_owner_seek(&plan, "path_value");
+            assert_string_owner_seek(&plan, "other_path");
+            if request.identity.is_some() {
+                assert_string_owner_seek(&plan, "component_value");
+                let page = store.item_source_children(&f.key, request).await.unwrap();
+                assert_eq!(page.entries.len(), 1);
+            }
+        }
+        let tx = store.item_query_snapshot().await.unwrap();
+        let input = QuerySource::resolve(&tx, &f.key).await.unwrap();
+        let date = date_queries::DateUnitPlan::new(
+            &input,
+            &f.key,
+            &DateQuery {
+                query: ItemQuery::matching(ItemPredicate::default()),
+                unit: DateUnitSelector::Identity,
+                fields: vec![DateField {
+                    name: "when".into(),
+                    source: DateSourceSelector::Unit,
+                    instant_path: Some(vec!["when".into()]),
+                    civil_path: None,
+                }],
+                reduce: DateSourceReduce::Earliest,
+                constraints: vec![],
+                group_tz: DateTimeZone::Fixed { seconds: 0 },
+                generation: "group".into(),
+            },
+            &DateMemberFilter::InstantRange {
+                start_ms: 0,
+                end_ms: 10,
+            },
+        )
+        .unwrap();
+        for (alias, value) in [
+            ("group_value", date_queries::GroupValue::Missing),
+            (
+                "source_group_property",
+                date_queries::GroupValue::Scalar {
+                    kind: Expr::val("string"),
+                    data: Expr::val(b"parent/leaf".to_vec()),
+                },
+            ),
+        ] {
+            let correlation = date_queries::GroupCorrelation {
+                selector: ItemGroupSelector::Property {
+                    source: DateSourceSelector::Unit,
+                    path: directory.path.clone(),
+                },
+                value,
+            };
+            let select = date
+                .correlated(
+                    physical_keys::uuid_bytes(&f.items["unit"]).unwrap().into(),
+                    &correlation,
+                )
+                .unwrap();
+            let plan = query_dsl::explain(&tx, &select).await.unwrap();
+            assert_string_owner_seek(&plan, alias);
+        }
+        tx.rollback().await.unwrap();
+    }
+    store.close().await.unwrap();
 }
 
 #[tokio::test]
