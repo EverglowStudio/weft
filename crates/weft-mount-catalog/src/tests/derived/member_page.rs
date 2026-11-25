@@ -258,6 +258,17 @@ async fn sealed_aliases_share_exact_bytes_and_identity_with_distinct_parents_and
             .await,
         Err(CatalogError::Conflict)
     ));
+    let rejected = vfs_entry::Entity::find()
+        .filter(vfs_entry::Column::MountId.eq(&mount))
+        .filter(vfs_entry::Column::GenerationSequence.gt(root.root.occurrence_id.0 as i64))
+        .all(f.store.connection())
+        .await
+        .unwrap();
+    assert_eq!(rejected.len(), 2);
+    assert!(
+        rejected.iter().all(|row| row.kind == 1),
+        "both conflicting sibling pages roll back"
+    );
     f.retire(&candidate.binding.generation_id).await;
     let after = crate::sql::mount(f.store.connection(), &mount)
         .await

@@ -22,6 +22,172 @@ fn traced(catalog: &CatalogStore) -> (CatalogStore, Arc<Mutex<(usize, usize)>>) 
 }
 
 #[tokio::test]
+async fn compiling_and_copying_a_clean_tree_batch_sibling_pages() {
+    use crate::entities::vfs_entry;
+    use std::collections::BTreeSet;
+
+    // Keep all 130 existing group fixtures under one reusable directory.
+    struct GroupTree(Arc<dyn DerivedNamespace>);
+    impl DerivedNamespace for GroupTree {
+        fn prepare<'a>(
+            &'a self,
+            plan: &'a DerivedPlan,
+            input: &'a DerivedInputVersion,
+        ) -> DerivedFuture<'a, DerivedPlan> {
+            self.0.prepare(plan, input)
+        }
+        fn page<'a>(
+            &'a self,
+            binding: &'a DerivedBinding,
+            directory: &'a DerivedDirectory,
+            after: &'a str,
+            limit: u32,
+        ) -> DerivedFuture<'a, DerivedPage> {
+            if directory != &binding.plan.root {
+                return self.0.page(binding, directory, after, limit);
+            }
+            Box::pin(async {
+                Ok(DerivedPage {
+                    entries: vec![DerivedEntry {
+                        identity: b"groups".into(),
+                        name: "groups".into(),
+                        target: DerivedTarget::Directory(DerivedDirectory {
+                            key: b"groups".into(),
+                        }),
+                    }],
+                    has_more: false,
+                    through: String::new(),
+                })
+            })
+        }
+    }
+
+    let mut fixture = Materialized::open().await;
+    // Seventeen files per group crosses the 1,024-row clone limit mid-directory.
+    let extra: Vec<_> = (0..15)
+        .map(|index| {
+            create(
+                &format!("batch-{index}"),
+                ItemContentKind::File,
+                Some(fixture.old.clone()),
+            )
+        })
+        .collect();
+    fixture.mutate(&extra).await;
+    let mount = fixture.config.mount_id.clone();
+    let request = fixture.request(&id(), false);
+    let (catalog, counts) = traced(&fixture.catalog);
+    let groups = GroupTree(catalog.derived_namespace.clone().unwrap());
+    fixture.catalog = catalog.with_derived_namespace(Some(Arc::new(groups)));
+    let (first, old_root) = fixture.prepare(&request).await;
+    let compile_transactions = counts.lock().unwrap().1;
+    let product_pages = fixture.product_pages.load(Ordering::SeqCst);
+    assert_eq!(product_pages, 132);
+    assert!(
+        compile_transactions <= 12,
+        "{compile_transactions} transactions for {product_pages} pages"
+    );
+    assert_eq!(old_root.nodes, 2341);
+    fixture.install(old_root.clone()).await;
+
+    let next = fixture
+        .catalog
+        .begin_derived(&mount, &request)
+        .await
+        .unwrap();
+    let dirty = BTreeSet::from([request.plan.root.key.clone()]);
+    *counts.lock().unwrap() = (0, 0);
+    let new_root = fixture
+        .catalog
+        .complete_derived_with_reuse(
+            &mount,
+            &next.binding,
+            &first.binding.plan,
+            Some((&first.binding, &dirty)),
+        )
+        .await
+        .unwrap();
+    let clone_transactions = counts.lock().unwrap().1;
+    eprintln!(
+        "2341 nodes, {product_pages} product pages: {compile_transactions} preparation transactions, {clone_transactions} transactions rebuilding with a clean subtree"
+    );
+    assert!(
+        clone_transactions <= 10,
+        "{clone_transactions} transactions for 130 clean directories"
+    );
+    assert_eq!(fixture.product_pages.load(Ordering::SeqCst), product_pages);
+    assert_eq!(new_root.nodes, old_root.nodes);
+
+    let mut trees = Vec::new();
+    for root in [&old_root, &new_root] {
+        let rows = vfs_entry::Entity::find()
+            .filter(vfs_entry::Column::MountId.eq(&mount))
+            .filter(vfs_entry::Column::GenerationSequence.eq(root.root.occurrence_id.0 as i64))
+            .all(fixture.store.connection())
+            .await
+            .unwrap();
+        let mut directories =
+            BTreeMap::from([(root.root.occurrence_id.0 as i64, root.root.file_id.0 as i64)]);
+        directories.extend(
+            rows.iter()
+                .filter(|row| row.kind == 1)
+                .map(|row| (row.child_inode, row.file_id)),
+        );
+        let mut tree = BTreeMap::new();
+        for row in rows {
+            assert_eq!(directories[&row.parent_inode], row.parent_file_id);
+            let child = (
+                row.sort_order,
+                row.kind,
+                row.file_id,
+                row.cas_hash,
+                row.size,
+                row.item_key,
+                row.link_count,
+                (row.name != "groups").then_some(row.native_incarnation),
+            );
+            assert!(tree.insert((row.parent_file_id, row.name), child).is_none());
+        }
+        assert_eq!(tree.len(), 2341);
+        trees.push(tree);
+    }
+    assert_eq!(trees[0], trees[1]);
+    fixture.retire(&next.binding.generation_id).await;
+
+    // If the groups directory itself changed, its unchanged children are now
+    // 130 separate copy roots. They still share bounded write transactions.
+    let candidate = fixture
+        .catalog
+        .begin_derived(&mount, &request)
+        .await
+        .unwrap();
+    let dirty = BTreeSet::from([request.plan.root.key.clone(), b"groups".to_vec()]);
+    *counts.lock().unwrap() = (0, 0);
+    let siblings = fixture
+        .catalog
+        .complete_derived_with_reuse(
+            &mount,
+            &candidate.binding,
+            &first.binding.plan,
+            Some((&first.binding, &dirty)),
+        )
+        .await
+        .unwrap();
+    let sibling_transactions = counts.lock().unwrap().1;
+    assert_eq!(siblings.nodes, old_root.nodes);
+    assert_eq!(
+        fixture.product_pages.load(Ordering::SeqCst),
+        product_pages + 2
+    );
+    assert!(
+        sibling_transactions <= 12,
+        "{sibling_transactions} transactions for 130 clean siblings"
+    );
+    eprintln!("130 clean copy roots: {sibling_transactions} transactions");
+    fixture.close().await;
+}
+
+#[tokio::test]
 async fn published_lookup_uses_a_read_snapshot_without_a_product_query() {
     for groups in [false, true] {
         let f = Materialized::open().await;

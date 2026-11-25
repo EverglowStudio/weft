@@ -122,6 +122,9 @@ struct DirectoryWork {
     after: String,
 }
 
+const MAX_BATCH_PAGES: usize = 64;
+const MAX_BATCH_ENTRIES: usize = 1024;
+
 pub(super) async fn compile(
     catalog: &CatalogStore,
     header: &derived::Model,
@@ -154,99 +157,160 @@ pub(super) async fn compile(
         after: String::new(),
     }];
     let mut total = 0u32;
-    while let Some(mut work) = stack.pop() {
-        let page = namespace
-            .page(binding, &work.directory, &work.after, MAX_PAGE)
-            .await?;
-        if page.entries.len() > MAX_PAGE as usize
-            || page.through.len() > MAX_DERIVED_CURSOR_BYTES
-            || (page.has_more && page.through == work.after)
-        {
-            return Err(CatalogError::Invalid);
-        }
-        encode_bounded(&page, MAX_DERIVED_PAGE_BYTES)?;
-        if page.entries.is_empty() {
-            if page.has_more {
-                work.after = page.through;
-                stack.push(work);
+    while !stack.is_empty() {
+        let mut batch = Vec::new();
+        let mut count = 0;
+        let mut bytes = 0;
+        // Product pages may read through this same single-connection pool.
+        // Stop at a branch or cursor so its children still run before the next sibling.
+        while batch.len() < MAX_BATCH_PAGES && count + MAX_PAGE as usize <= MAX_BATCH_ENTRIES {
+            let Some(work) = stack.pop() else { break };
+            let page = namespace
+                .page(binding, &work.directory, &work.after, MAX_PAGE)
+                .await?;
+            if page.entries.len() > MAX_PAGE as usize
+                || page.through.len() > MAX_DERIVED_CURSOR_BYTES
+                || (page.has_more && page.through == work.after)
+            {
+                return Err(CatalogError::Invalid);
             }
-            continue;
+            bytes += encode_bounded(&page, MAX_DERIVED_PAGE_BYTES)?.len();
+            count += page.entries.len();
+            let branch = page.has_more
+                || page
+                    .entries
+                    .iter()
+                    .any(|entry| matches!(entry.target, DerivedTarget::Directory(_)));
+            batch.push((work, page));
+            if branch || bytes >= MAX_DERIVED_PAGE_BYTES {
+                break;
+            }
         }
-        let tx = catalog.begin().await?;
-        let result =
-            append_derived_vfs_entries(&tx, header, &work, &page.entries, reuse.map(|v| v.0)).await;
-        let children = sql::finish(tx, result).await?;
-        total = total
-            .checked_add(page.entries.len() as u32)
-            .ok_or(CatalogError::Capacity)?;
-        if page.has_more {
+        let mut children = Vec::new();
+        if count > 0 {
+            let tx = catalog.begin().await?;
+            let result = async {
+                for (work, page) in &batch {
+                    if !page.entries.is_empty() {
+                        children.extend(
+                            append_derived_vfs_entries(
+                                &tx,
+                                header,
+                                work,
+                                &page.entries,
+                                reuse.map(|v| v.0),
+                            )
+                            .await?,
+                        );
+                    }
+                }
+                Ok(())
+            }
+            .await;
+            sql::finish(tx, result).await?;
+            total = total
+                .checked_add(count as u32)
+                .ok_or(CatalogError::Capacity)?;
+        }
+        if let Some((mut work, page)) = batch.pop()
+            && page.has_more
+        {
             work.position += page.entries.len() as i64;
             work.after = page.through;
             stack.push(work);
         }
-        for child in children.into_iter().rev() {
-            if let Some((old, dirty)) = reuse
-                && !dirty.contains(&child.directory.key)
-                && let Some(count) = clone_subtree(catalog, header, old, &child).await?
-            {
-                total = total.checked_add(count).ok_or(CatalogError::Capacity)?;
-            } else {
-                stack.push(child);
-            }
+        if let Some((previous, dirty)) = reuse {
+            let copied =
+                clone_clean_subtrees(catalog, header, previous, dirty, &mut children).await?;
+            total = total.checked_add(copied).ok_or(CatalogError::Capacity)?;
         }
+        stack.extend(children.into_iter().rev());
     }
     Ok(total)
 }
 
-/// Copy rows through the old generation's readdir index. Each transaction owns
-/// one bounded page and its monotonic inode allocation. Readers keep the old rows.
-async fn clone_subtree(
+/// Copy bounded batches through the old generation's readdir index. Publish the
+/// traversal cursor and new parent mappings only after their inodes commit.
+async fn clone_clean_subtrees(
     catalog: &CatalogStore,
     header: &derived::Model,
     previous: i64,
-    child: &DirectoryWork,
-) -> CatalogResult<Option<u32>> {
+    dirty: &BTreeSet<Vec<u8>>,
+    children: &mut Vec<DirectoryWork>,
+) -> CatalogResult<u32> {
     let mount = &header.mount_id;
-    let root = vfs_entry::Entity::find()
+    let clean_ids: Vec<_> = children
+        .iter()
+        .filter(|child| !dirty.contains(&child.directory.key))
+        .map(|child| child.file_id)
+        .collect();
+    if clean_ids.is_empty() {
+        return Ok(0);
+    }
+    let roots: BTreeMap<_, _> = vfs_entry::Entity::find()
         .select_only()
-        .column(vfs_entry::Column::ChildInode)
+        .column(vfs_entry::Column::FileId)
+        .column_as(vfs_entry::Column::ChildInode.min(), "old_root")
         .filter(vfs_entry::Column::MountId.eq(mount))
         .filter(vfs_entry::Column::GenerationSequence.eq(previous))
-        .filter(vfs_entry::Column::FileId.eq(child.file_id))
+        .filter(vfs_entry::Column::FileId.is_in(clean_ids))
         .filter(vfs_entry::Column::Kind.eq(1))
-        .into_tuple::<i64>()
-        .one(&catalog.connection)
-        .await?;
-    let Some(root) = root else { return Ok(None) };
-    let mut pending = VecDeque::from([(root, child.inode)]);
+        .group_by(vfs_entry::Column::FileId)
+        .into_tuple::<(i64, i64)>()
+        .all(&catalog.connection)
+        .await?
+        .into_iter()
+        .collect();
+    let mut pending = VecDeque::new();
+    children.retain(|child| {
+        if let Some(&root) = roots.get(&child.file_id) {
+            pending.push_front((root, child.inode));
+            false
+        } else {
+            true
+        }
+    });
+    let mut after = -1;
     let mut total = 0u32;
-    while let Some((old_parent, new_parent)) = pending.pop_front() {
-        let mut after = -1;
-        loop {
-            let tx = catalog.begin().await?;
-            let result = async {
-                let active = load(&tx, mount, &header.generation_id).await?;
-                if active.phase != "preparing" {
-                    return Err(CatalogError::Conflict);
-                }
+    while !pending.is_empty() {
+        let tx = catalog.begin().await?;
+        let result = async {
+            let active = load(&tx, mount, &header.generation_id).await?;
+            if active.phase != "preparing" {
+                return Err(CatalogError::Conflict);
+            }
+            let mut count = 0;
+            let mut completed = 0;
+            let mut cursor = after;
+            let mut children = Vec::new();
+            for _ in 0..MAX_BATCH_PAGES {
+                let Some(&(old_parent, new_parent)) = pending.get(completed) else {
+                    break;
+                };
+                let limit = (MAX_BATCH_ENTRIES - count).min(MAX_PAGE as usize);
                 let mut rows = vfs_entry::Entity::find()
                     .filter(vfs_entry::Column::MountId.eq(mount))
                     .filter(vfs_entry::Column::GenerationSequence.eq(previous))
                     .filter(vfs_entry::Column::ParentInode.eq(old_parent))
-                    .filter(vfs_entry::Column::SortOrder.gt(after))
+                    .filter(vfs_entry::Column::SortOrder.gt(cursor))
                     .order_by_asc(vfs_entry::Column::SortOrder)
-                    .limit(u64::from(MAX_PAGE))
+                    .limit(limit as u64)
                     .all(&tx)
                     .await?;
+                if rows.len() < limit {
+                    completed += 1;
+                    cursor = -1;
+                } else if let Some(last) = rows.last() {
+                    cursor = last.sort_order;
+                }
                 if rows.is_empty() {
-                    return Ok(0);
+                    continue;
                 }
                 let first = catalog::allocate_many(&tx, mount, rows.len() as i64).await?;
-                after = rows.last().ok_or(CatalogError::Schema)?.sort_order;
                 for (i, row) in rows.iter_mut().enumerate() {
                     let inode = first + i as i64;
                     if row.kind == 1 {
-                        pending.push_back((row.child_inode, inode));
+                        children.push((row.child_inode, inode));
                     }
                     row.generation_sequence = header.gen_seq;
                     row.child_inode = inode;
@@ -254,17 +318,23 @@ async fn clone_subtree(
                     row.link_count = 1;
                 }
                 insert_entries(&tx, &rows).await?;
-                Ok(rows.len() as u32)
+                count += rows.len();
+                if count == MAX_BATCH_ENTRIES {
+                    break;
+                }
             }
-            .await;
-            let count = sql::finish(tx, result).await?;
-            total = total.checked_add(count).ok_or(CatalogError::Capacity)?;
-            if count < MAX_PAGE {
-                break;
-            }
+            Ok((count, completed, cursor, children))
         }
+        .await;
+        let (count, completed, cursor, children) = sql::finish(tx, result).await?;
+        pending.drain(..completed);
+        pending.extend(children);
+        after = cursor;
+        total = total
+            .checked_add(count as u32)
+            .ok_or(CatalogError::Capacity)?;
     }
-    Ok(Some(total))
+    Ok(total)
 }
 
 #[derive(Clone)]
