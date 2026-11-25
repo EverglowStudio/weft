@@ -26,7 +26,11 @@ impl MountHost {
                         return Err(Error::Conflict);
                     }
                     if input.nodes.len() > weft_mount_catalog::MAX_GENERATION_NODES {
-                        return Err(Error::Capacity);
+                        return Err(super::capacity(
+                            "host_generation_nodes",
+                            input.nodes.len(),
+                            weft_mount_catalog::MAX_GENERATION_NODES,
+                        ));
                     }
                     let _file_use = inner.acquire_writeback_use().await?;
                     let files: Vec<_> = input
@@ -132,7 +136,11 @@ impl Inner {
             });
         }
         if leases.len() >= wire::MAX_DIRECTORY_LEASES {
-            return Err(Error::Capacity);
+            return Err(super::capacity(
+                "host_directory_leases",
+                leases.len(),
+                wire::MAX_DIRECTORY_LEASES,
+            ));
         }
         leases.insert(
             request.lease_id.clone(),

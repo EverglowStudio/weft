@@ -410,10 +410,14 @@ applied row remains NotFound for this occurrence-only inspector, while exact
 native queries can still read its history. Another incarnation's writer cannot
 supply the sample's size or durable revision. The gate still ends before native stat.
 
-There are at most 32 admitted ordinary operations, 128 active handles and 128
+There are at most 64 admitted ordinary operations, 128 active handles and 128
 completed handle receipts. Closed handle receipts can be evicted; client UUIDs
 must never be reused for another Open. Blocks are at most 256 KiB, directory
 pages at most 128 entries, and catalog/file cache/writeback maintain their own storage limits.
+Metadata reads consult an active writer only for its exact file and incarnation.
+A lookup or page that discovers a writer releases the snapshot gate, acquires
+CAS use and repeats the observation before delivering a retain or handle.
+Immutable local reads use the FileReader's own CAS pin for their full lifetime.
 Admission uses owned tasks: dropping a request or close observer never cancels
 the accepted SQL/disk work or its refresh, and failures reach `wait_failure`.
 
@@ -516,6 +520,9 @@ The host's JSON-lines target `weft::mount_resource` records only
 `fields.source`, `code`, `a`, and `b`: e.g. `host_operations`,
 `host_begin_directory`, `host_page_target`, `host_page_dots`,
 `host_page_catalog`, `host_page_attributes`, or `host_page_convert`.
+A full managed read queue reports `writeback_use_queue`; an exclusive CAS
+release reports `writeback_use_cas_lock` for writeback or `reader_cas_lock`
+when opening immutable local bytes.
 A cookie error, including framework code 4506, is distinct from a missing
 host lease or a busy resource. These are failure counts, not traversal counts.
 

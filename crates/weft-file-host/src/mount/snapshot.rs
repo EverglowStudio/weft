@@ -76,6 +76,34 @@ pub(super) fn stamp(value: wire::EntryStamp) -> catalog::EntryStamp {
 }
 
 impl Inner {
+    /// The lookup/page may first learn which immutable file it references inside
+    /// the read gate. None asks us to drop that observation and retry under CAS
+    /// use. Only a completed observation may install a handle or deliver a retain.
+    pub(super) async fn read_snapshot<'a, T, F>(
+        &'a self,
+        target: Option<&wire::ItemRequest>,
+        observe: impl Fn(tokio::sync::RwLockReadGuard<'a, ()>, Option<Arc<FileUse>>) -> F,
+    ) -> Result<T>
+    where
+        F: Future<Output = Result<Option<T>>>,
+    {
+        let known_writer = target.is_some_and(|target| {
+            self.writer_for(target.item.file_id, target.native_incarnation)
+                .is_some()
+        });
+        if !known_writer {
+            let order = self.snapshots.read().await;
+            if let Some(value) = observe(order, None).await? {
+                return Ok(value);
+            }
+        }
+        let file_use = self.acquire_writeback_use().await?;
+        let order = self.snapshots.read().await;
+        Ok(observe(order, Some(file_use))
+            .await?
+            .expect("writeback use supplied"))
+    }
+
     pub(super) async fn native_attributes(
         &self,
         target: &wire::ItemRequest,
@@ -164,10 +192,58 @@ impl Inner {
     pub(super) async fn convert_snapshot(
         &self,
         snapshot: catalog::AttributeSnapshot,
-        _barrier: &impl SnapshotBarrier,
+        barrier: &impl SnapshotBarrier,
         file_use: &Arc<FileUse>,
     ) -> Result<wire::Snapshot> {
-        let mut size = snapshot.entry.file.as_ref().map_or_else(
+        Ok(self
+            .try_read_snapshot(snapshot, barrier, Some(file_use))
+            .await?
+            .expect("writeback use supplied"))
+    }
+
+    pub(super) async fn try_read_snapshot(
+        &self,
+        snapshot: catalog::AttributeSnapshot,
+        barrier: &impl SnapshotBarrier,
+        file_use: Option<&Arc<FileUse>>,
+    ) -> Result<Option<wire::Snapshot>> {
+        let mut dirty_size = None;
+        if snapshot.entry.kind == catalog::EntryKind::File
+            && let Some(writer) =
+                self.writer_for(snapshot.entry.file_id.0, snapshot.entry.native_incarnation)
+        {
+            let Some(file_use) = file_use else {
+                return Ok(None);
+            };
+            dirty_size = Some(
+                self.writeback
+                    .snapshot(writer.request().session_id.clone(), file_use.clone())?
+                    .wait()
+                    .await?
+                    .size,
+            );
+        }
+        self.stamp_snapshot(snapshot, barrier, dirty_size).map(Some)
+    }
+
+    pub(super) fn directory_snapshot(
+        &self,
+        snapshot: catalog::AttributeSnapshot,
+        barrier: &impl SnapshotBarrier,
+    ) -> Result<wire::Snapshot> {
+        if snapshot.entry.kind != catalog::EntryKind::Directory {
+            return Err(catalog::CatalogError::NotDirectory.into());
+        }
+        self.stamp_snapshot(snapshot, barrier, None)
+    }
+
+    fn stamp_snapshot(
+        &self,
+        snapshot: catalog::AttributeSnapshot,
+        _barrier: &impl SnapshotBarrier,
+        dirty_size: Option<u64>,
+    ) -> Result<wire::Snapshot> {
+        let size = snapshot.entry.file.as_ref().map_or_else(
             || {
                 snapshot
                     .entry
@@ -177,16 +253,7 @@ impl Inner {
             },
             |file| file.size,
         );
-        if let Some(writer) =
-            self.writer_for(snapshot.entry.file_id.0, snapshot.entry.native_incarnation)
-        {
-            size = self
-                .writeback
-                .snapshot(writer.request().session_id.clone(), file_use.clone())?
-                .wait()
-                .await?
-                .size;
-        }
+        let size = dirty_size.unwrap_or(size);
         let attrs = snapshot.attributes;
         Ok(wire::Snapshot {
             retain_id: None,
@@ -215,7 +282,7 @@ impl Inner {
                     std::sync::atomic::Ordering::Relaxed,
                     |sequence| sequence.checked_add(1),
                 )
-                .map_err(|_| Error::Capacity)?
+                .map_err(|_| super::capacity("host_snapshot_sequence", 0, 0))?
                 + 1,
         })
     }

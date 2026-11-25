@@ -41,13 +41,18 @@ type TestDerivedSwitch = Arc<
         + Sync,
 >;
 pub const MAX_HANDLES: usize = 128;
-pub const MAX_OPERATIONS: usize = 32;
+pub const MAX_OPERATIONS: usize = weft_mount_bridge::MAX_PENDING_OPERATIONS;
 pub const MAX_REPLIES: usize = 128;
 
 // This target is safe to aggregate independently of ordinary host logs.
 fn resource_failure(source: &'static str, error: &Error, a: usize, b: usize) {
     let weft_mount_bridge::MountError::Failure { code, .. } = snapshot::error(error.clone());
     tracing::warn!(target: "weft::mount_resource", source, code = ?code, a, b);
+}
+
+fn capacity(source: &'static str, used: usize, limit: usize) -> Error {
+    resource_failure(source, &Error::Capacity, used, limit);
+    Error::Capacity
 }
 
 // Observe only this pool's direct Catalog failure. Do not peel Publisher or
@@ -447,15 +452,11 @@ impl Inner {
             if gate.closing {
                 return Err(Error::Closed);
             }
-            let permit = self.slots.clone().try_acquire_owned().map_err(|_| {
-                resource_failure(
-                    "host_operations",
-                    &Error::Capacity,
-                    MAX_OPERATIONS,
-                    MAX_OPERATIONS,
-                );
-                Error::Capacity
-            })?;
+            let permit = self
+                .slots
+                .clone()
+                .try_acquire_owned()
+                .map_err(|_| capacity("host_operations", MAX_OPERATIONS, MAX_OPERATIONS))?;
             let inner = self.clone();
             let operation = self.clone();
             let worker = tokio::spawn(async move { work(operation).await });
@@ -755,13 +756,28 @@ pub(crate) async fn wait_failure(services: &Services) -> Error {
 // Keep pre-admission CAS/managed-queue refusals in the existing retryable
 // categories; an exclusive release must not poison the entire mount.
 fn writeback_use_error(error: weft_core::managed_files::ManagedFileError) -> Error {
-    use weft_core::managed_files::ManagedFileError;
-    match error {
-        ManagedFileError::File(error) => weft_writeback::Error::from(error).into(),
-        ManagedFileError::Closed => Error::Closed,
-        ManagedFileError::Capacity => Error::Capacity,
-        error => error.into(),
-    }
+    use weft_core::managed_files::{MANAGED_FILE_QUEUE_CAPACITY, ManagedFileError};
+    let (source, error, bound) = match error {
+        ManagedFileError::Capacity => (
+            "writeback_use_queue",
+            Error::Capacity,
+            MANAGED_FILE_QUEUE_CAPACITY,
+        ),
+        ManagedFileError::File(weft_core::files::FileError::Busy) => (
+            "writeback_use_cas_lock",
+            Error::Writeback(weft_writeback::Error::Busy),
+            0,
+        ),
+        ManagedFileError::File(error) => (
+            "writeback_use_file",
+            weft_writeback::Error::from(error).into(),
+            0,
+        ),
+        ManagedFileError::Closed => ("writeback_use_closed", Error::Closed, 0),
+        error => ("writeback_use_worker", error.into(), 0),
+    };
+    resource_failure(source, &error, bound, bound);
+    error
 }
 
 #[cfg(test)]

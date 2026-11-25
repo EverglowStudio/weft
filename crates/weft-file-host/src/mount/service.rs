@@ -8,7 +8,6 @@ use std::{
     sync::Arc,
     time::Instant,
 };
-use weft_core::files::FileUse;
 use weft_mount_bridge::{self as wire, MountFuture, MountService};
 use weft_mount_catalog as catalog;
 
@@ -30,6 +29,22 @@ where
                     let started = Instant::now();
                     let result = work(inner).await;
                     if let Err(error) = &result {
+                        if matches!(
+                            error,
+                            Error::Cache(weft_file_cache::CacheError::Busy)
+                                | Error::Writeback(
+                                    weft_writeback::Error::Capacity | weft_writeback::Error::Busy
+                                )
+                                | Error::Publisher(weft_mount_publisher::Error::Capacity)
+                                | Error::Catalog(
+                                    catalog::CatalogError::Capacity
+                                        | catalog::CatalogError::Item(
+                                            weft_storage::items::ItemError::Capacity
+                                        )
+                                )
+                        ) {
+                            super::resource_failure(op, error, 0, 0);
+                        }
                         super::database_failure(
                             "native",
                             op,
@@ -88,20 +103,22 @@ impl Inner {
         &self,
         target: &wire::ItemRequest,
         barrier: &impl snapshot::SnapshotBarrier,
-        file_use: &Arc<FileUse>,
     ) -> Result<wire::DirectoryDots> {
         let observed = self.native_attributes(target).await?;
-        if observed.entry.kind != catalog::EntryKind::Directory {
-            return Err(catalog::CatalogError::NotDirectory.into());
-        }
-        let current = self.convert_snapshot(observed, barrier, file_use).await?;
+        let current = self.directory_snapshot(observed, barrier)?;
         let parent = if current.entry.occurrence_id == catalog::OccurrenceId::ROOT.0 {
             current.clone()
         } else {
             // The catalog reads the native incarnation at this physical parent
             // occurrence. Its public FileId may also name other generations.
-            self.snapshot(current.entry.parent, barrier, file_use)
-                .await?
+            let parent = self
+                .catalog
+                .attributes(
+                    &self.options.catalog.mount_id,
+                    catalog::OccurrenceId(current.entry.parent),
+                )
+                .await?;
+            self.directory_snapshot(parent, barrier)?
         };
         let dots = wire::DirectoryDots { current, parent };
         if !dots.has_exact_parent() {
@@ -110,12 +127,8 @@ impl Inner {
         Ok(dots)
     }
 
-    async fn info(
-        &self,
-        session: wire::MountSession,
-        file_use: &Arc<FileUse>,
-    ) -> Result<wire::MountInfo> {
-        let root = self.root_snapshot(false, file_use).await?;
+    async fn info(&self, session: wire::MountSession) -> Result<wire::MountInfo> {
+        let root = self.root_snapshot(false).await?;
         let path = self.root.clone();
         let statistics = tokio::task::spawn_blocking(move || process::statistics(&path)).await??;
         Ok(wire::MountInfo {
@@ -127,11 +140,7 @@ impl Inner {
         })
     }
 
-    async fn root_snapshot(
-        &self,
-        native_delivery: bool,
-        file_use: &Arc<FileUse>,
-    ) -> Result<wire::Snapshot> {
+    async fn root_snapshot(&self, native_delivery: bool) -> Result<wire::Snapshot> {
         if native_delivery {
             let admission = self.admission.lock().expect("mount admission");
             if admission
@@ -143,19 +152,18 @@ impl Inner {
             }
         }
         let order = self.snapshots.read().await;
-        let root = self
+        let observed = self
             .catalog
-            .get(&self.options.catalog.mount_id, catalog::OccurrenceId::ROOT)
+            .attributes(&self.options.catalog.mount_id, catalog::OccurrenceId::ROOT)
             .await?;
+        let root = observed.entry.clone();
+        let mut snapshot = self.directory_snapshot(observed, &order)?;
         {
             let mut pin = self.root_pin.lock().expect("session root");
             if pin.is_none() {
                 *pin = Some(self.active.retain(root.clone())?);
             }
         }
-        let mut snapshot = self
-            .snapshot(catalog::OccurrenceId::ROOT.0, &order, file_use)
-            .await?;
         if native_delivery {
             snapshot.retain_id = Some(self.retain_item(root)?);
         }
@@ -169,7 +177,6 @@ impl Inner {
         if request.mount_id != self.options.catalog.mount_id {
             return Err(Error::Conflict);
         }
-        let file_use = self.acquire_writeback_use().await?;
         let _lifecycle = self.lifecycle.lock().await;
         let existing = {
             let admission = self.admission.lock().expect("mount admission");
@@ -182,7 +189,7 @@ impl Inner {
             }
         };
         if let Some(session) = existing {
-            return self.info(session, &file_use).await;
+            return self.info(session).await;
         }
         let identity = request.process.clone();
         let watcher =
@@ -235,14 +242,13 @@ impl Inner {
                 }
             }
         });
-        self.info(session, &file_use).await
+        self.info(session).await
     }
 
     async fn attach(self: Arc<Self>, request: wire::AttachRequest) -> Result<wire::MountInfo> {
         if request.mount_id != self.options.catalog.mount_id {
             return Err(Error::Conflict);
         }
-        let file_use = self.acquire_writeback_use().await?;
         let _lifecycle = self.lifecycle.lock().await;
         if self
             .preparing_unmount
@@ -284,7 +290,7 @@ impl Inner {
             }
             self.wake.notify_one();
         }
-        self.info(session, &file_use).await
+        self.info(session).await
     }
 
     async fn empty_file(&self) -> Result<weft_storage::items::ItemFile> {
@@ -327,8 +333,7 @@ impl MountService for MountHost {
                 if mount_id != inner.options.catalog.mount_id {
                     return Err(Error::Conflict);
                 }
-                let file_use = inner.acquire_writeback_use().await?;
-                inner.root_snapshot(true, &file_use).await
+                inner.root_snapshot(true).await
             }
             .boxed()
         })
@@ -431,46 +436,60 @@ impl MountService for MountHost {
             "lookup",
             move |inner| {
                 async move {
-                    let file_use = inner.acquire_writeback_use().await?;
-                    let order = inner.snapshots.read().await;
-                    let directory = inner.native_attributes(&request.target).await?.entry;
-                    if directory.kind != catalog::EntryKind::Directory {
-                        return Err(catalog::CatalogError::NotDirectory.into());
-                    }
-                    let entry = if request.name == "." || request.name == ".." {
-                        // Parent identity belongs to the admitted immutable
-                        // occurrence, even when its logical FileId is shared
-                        // by another generation. This does not expand a tree.
-                        inner
-                            .catalog
-                            .get(
-                                &inner.options.catalog.mount_id,
-                                if request.name == "." {
-                                    directory.occurrence_id
-                                } else {
-                                    directory.parent
-                                },
-                            )
-                            .await?
-                    } else {
-                        let generation =
-                            inner.directory_activation(directory.occurrence_id).await?;
-                        inner
-                            .catalog
-                            .lookup_with_generation(
-                                &inner.options.catalog.mount_id,
-                                catalog::OccurrenceId(request.target.item.occurrence_id),
-                                &request.name,
-                                Some(&generation),
-                            )
-                            .await?
-                    };
-                    let id = entry.occurrence_id.0;
-                    let mut snapshot = inner
-                        .snapshot_at(id, entry.native_incarnation, &order, &file_use)
-                        .await?;
-                    snapshot.retain_id = Some(inner.retain_item(entry)?);
-                    Ok(snapshot)
+                    let inner = inner.as_ref();
+                    let request = &request;
+                    inner
+                        .read_snapshot(None, |order, file_use| async move {
+                            let directory = inner.native_attributes(&request.target).await?.entry;
+                            if directory.kind != catalog::EntryKind::Directory {
+                                return Err(catalog::CatalogError::NotDirectory.into());
+                            }
+                            let entry = if request.name == "." || request.name == ".." {
+                                // Parent identity belongs to the admitted immutable
+                                // occurrence, even when its logical FileId is shared
+                                // by another generation. This does not expand a tree.
+                                inner
+                                    .catalog
+                                    .get(
+                                        &inner.options.catalog.mount_id,
+                                        if request.name == "." {
+                                            directory.occurrence_id
+                                        } else {
+                                            directory.parent
+                                        },
+                                    )
+                                    .await?
+                            } else {
+                                let generation =
+                                    inner.directory_activation(directory.occurrence_id).await?;
+                                inner
+                                    .catalog
+                                    .lookup_with_generation(
+                                        &inner.options.catalog.mount_id,
+                                        catalog::OccurrenceId(request.target.item.occurrence_id),
+                                        &request.name,
+                                        Some(&generation),
+                                    )
+                                    .await?
+                            };
+                            let observed = inner
+                                .catalog
+                                .attributes_native(
+                                    &inner.options.catalog.mount_id,
+                                    entry.occurrence_id,
+                                    entry.native_incarnation,
+                                )
+                                .await?;
+                            let Some(mut snapshot) = inner
+                                .try_read_snapshot(observed, &order, file_use.as_ref())
+                                .await?
+                            else {
+                                return Ok(None);
+                            };
+                            snapshot.retain_id = Some(inner.retain_item(entry)?);
+                            Ok(Some(snapshot))
+                        })
+                        .await
                 }
                 .boxed()
             },
@@ -484,10 +503,16 @@ impl MountService for MountHost {
             "get",
             |inner| {
                 async move {
-                    let file_use = inner.acquire_writeback_use().await?;
-                    let order = inner.snapshots.read().await;
-                    let observed = inner.native_attributes(&request).await?;
-                    inner.convert_snapshot(observed, &order, &file_use).await
+                    let inner = inner.as_ref();
+                    let request = &request;
+                    inner
+                        .read_snapshot(Some(request), |order, file_use| async move {
+                            let observed = inner.native_attributes(request).await?;
+                            inner
+                                .try_read_snapshot(observed, &order, file_use.as_ref())
+                                .await
+                        })
+                        .await
                 }
                 .boxed()
             },
@@ -504,80 +529,91 @@ impl MountService for MountHost {
                     let limit = request
                         .child_limit()
                         .ok_or(Error::Invalid("directory page limit"))?;
-                    let file_use = inner.acquire_writeback_use().await?;
-                    let order = inner.snapshots.read().await;
-                    let generation =
-                        inner
-                            .directory_page_target(&request)
-                            .await
-                            .inspect_err(|e| {
-                                super::resource_failure("host_page_target", e, 0, 0);
-                            })?;
-                    let page = inner
-                        .catalog
-                        .page_with_generation(
-                            &inner.options.catalog.mount_id,
-                            catalog::OccurrenceId(request.target.item.occurrence_id),
-                            &request.through,
-                            limit,
-                            generation.as_deref(),
-                        )
-                        .await
-                        .inspect_err(|e| {
-                            super::resource_failure(
-                                "host_page_catalog",
-                                &Error::Catalog(e.clone()),
-                                0,
-                                0,
-                            )
-                        })?;
-                    let dots = if request.include_dots {
-                        Some(
-                            inner
-                                .directory_dots(&request.target, &order, &file_use)
+                    let inner = inner.as_ref();
+                    let request = &request;
+                    inner
+                        .read_snapshot(None, |order, file_use| async move {
+                            let generation = inner
+                                .directory_page_target(request)
                                 .await
                                 .inspect_err(|e| {
-                                    super::resource_failure("host_page_dots", e, 0, 0)
-                                })?,
-                        )
-                    } else {
-                        None
-                    };
-                    // Enumeration observes these exact identities without retaining FSItems.
-                    let requested: Vec<_> = page
-                        .entries
-                        .into_iter()
-                        .map(|entry| (entry.occurrence_id, entry.native_incarnation))
-                        .collect();
-                    let observed = inner
-                        .catalog
-                        .attributes_native_page(&inner.options.catalog.mount_id, &requested)
+                                    super::resource_failure("host_page_target", e, 0, 0);
+                                })?;
+                            let page = inner
+                                .catalog
+                                .page_with_generation(
+                                    &inner.options.catalog.mount_id,
+                                    catalog::OccurrenceId(request.target.item.occurrence_id),
+                                    &request.through,
+                                    limit,
+                                    generation.as_deref(),
+                                )
+                                .await
+                                .inspect_err(|e| {
+                                    super::resource_failure(
+                                        "host_page_catalog",
+                                        &Error::Catalog(e.clone()),
+                                        0,
+                                        0,
+                                    )
+                                })?;
+                            let dots = if request.include_dots {
+                                Some(
+                                    inner
+                                        .directory_dots(&request.target, &order)
+                                        .await
+                                        .inspect_err(|e| {
+                                            super::resource_failure("host_page_dots", e, 0, 0)
+                                        })?,
+                                )
+                            } else {
+                                None
+                            };
+                            // Enumeration observes these exact identities without retaining FSItems.
+                            let requested: Vec<_> = page
+                                .entries
+                                .into_iter()
+                                .map(|entry| (entry.occurrence_id, entry.native_incarnation))
+                                .collect();
+                            let observed = inner
+                                .catalog
+                                .attributes_native_page(&inner.options.catalog.mount_id, &requested)
+                                .await
+                                .inspect_err(|e| {
+                                    super::resource_failure(
+                                        "host_page_attributes",
+                                        &Error::Catalog(e.clone()),
+                                        requested.len(),
+                                        0,
+                                    )
+                                })?;
+                            let mut entries = Vec::with_capacity(observed.len());
+                            for snapshot in observed {
+                                let Some(snapshot) = inner
+                                    .try_read_snapshot(snapshot, &order, file_use.as_ref())
+                                    .await
+                                    .inspect_err(|e| {
+                                        super::resource_failure(
+                                            "host_page_convert",
+                                            e,
+                                            requested.len(),
+                                            0,
+                                        )
+                                    })?
+                                else {
+                                    return Ok(None);
+                                };
+                                entries.push(request.child_snapshot(snapshot));
+                            }
+                            inner.wake.notify_one();
+                            Ok(Some(wire::DirectoryPage {
+                                entries,
+                                through: page.through,
+                                has_more: page.has_more,
+                                dots,
+                            }))
+                        })
                         .await
-                        .inspect_err(|e| {
-                            super::resource_failure(
-                                "host_page_attributes",
-                                &Error::Catalog(e.clone()),
-                                requested.len(),
-                                0,
-                            )
-                        })?;
-                    let mut entries = Vec::with_capacity(observed.len());
-                    for snapshot in observed {
-                        let snapshot = inner
-                            .convert_snapshot(snapshot, &order, &file_use)
-                            .await
-                            .inspect_err(|e| {
-                                super::resource_failure("host_page_convert", e, requested.len(), 0)
-                            })?;
-                        entries.push(request.child_snapshot(snapshot));
-                    }
-                    inner.wake.notify_one();
-                    Ok(wire::DirectoryPage {
-                        entries,
-                        through: page.through,
-                        has_more: page.has_more,
-                        dots,
-                    })
                 }
                 .boxed()
             },

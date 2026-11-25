@@ -48,7 +48,9 @@ impl NativeItems {
         }
         let key = NativeIdentity::from_entry(entry);
         let count = self.references.entry(key).or_default();
-        *count = count.checked_add(1).ok_or(Error::Capacity)?;
+        *count = count
+            .checked_add(1)
+            .ok_or_else(|| super::capacity("host_native_retains", *count, usize::MAX))?;
         self.session.get_or_insert_with(|| session.clone());
         let token = Uuid::now_v7();
         self.tokens.insert(token, key);

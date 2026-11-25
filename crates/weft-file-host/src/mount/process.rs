@@ -14,9 +14,14 @@ fn verify_mount_type(actual: &[u8], expected: &FileSystemType) -> Result<()> {
 pub(super) fn statistics(path: &Path) -> Result<VolumeStatistics> {
     let stat = nix::sys::statvfs::statvfs(path).map_err(std::io::Error::from)?;
     let unit = stat.fragment_size();
-    let bytes = |blocks: u64| blocks.checked_mul(unit).ok_or(Error::Capacity);
+    let bytes = |blocks: u64| {
+        blocks
+            .checked_mul(unit)
+            .ok_or_else(|| super::capacity("host_volume_bytes", 0, 0))
+    };
     Ok(VolumeStatistics {
-        block_size: u32::try_from(stat.block_size()).map_err(|_| Error::Capacity)?,
+        block_size: u32::try_from(stat.block_size())
+            .map_err(|_| super::capacity("host_volume_block_size", 0, 0))?,
         total_bytes: bytes(stat.blocks().into())?,
         free_bytes: bytes(stat.blocks_free().into())?,
         available_bytes: bytes(stat.blocks_available().into())?,

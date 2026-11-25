@@ -125,7 +125,7 @@ impl Registry {
             })
             .count();
         if active >= MAX_ACTIVE {
-            return Err(Error::Capacity);
+            return Err(super::capacity("host_active_callbacks", active, MAX_ACTIVE));
         }
         // Only a genuinely finished, retired syscall ticket can leave the replay
         // cache. A dropped HTTP waiter, time passage or native disconnect cannot.
@@ -146,7 +146,11 @@ impl Registry {
                 .min_by_key(|(_, slot)| slot.begin.ticket.step)
                 .map(|(id, slot)| (id.clone(), slot.begin.ticket.step));
             let Some((id, step)) = retired else {
-                return Err(Error::Capacity);
+                return Err(super::capacity(
+                    "host_callback_replays",
+                    state.slots.len() - active,
+                    MAX_COMPLETED,
+                ));
             };
             state.slots.remove(&id);
             state.retired_step_floor = state.retired_step_floor.max(step);
@@ -282,7 +286,7 @@ impl Inner {
             .observers
             .clone()
             .try_acquire_owned()
-            .map_err(|_| Error::Capacity)?;
+            .map_err(|_| super::capacity("host_callback_observers", MAX_ACTIVE, MAX_ACTIVE))?;
         let slot = {
             // Serialized with bootstrap/exit; close leaves this path admitted
             // while a real native process still owns issued handlers.
@@ -453,7 +457,7 @@ impl Inner {
             .completions
             .clone()
             .try_acquire_owned()
-            .map_err(|_| Error::Capacity)?;
+            .map_err(|_| super::capacity("host_callback_completions", MAX_ACTIVE, MAX_ACTIVE))?;
         let slot = self.signal_callback(request)?;
         slot.done.wait().await
     }

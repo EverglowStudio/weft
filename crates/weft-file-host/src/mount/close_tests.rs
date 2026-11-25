@@ -385,33 +385,32 @@ async fn busy_close_keeps_dirty_journal_and_releases_the_original_lease() {
 }
 
 #[tokio::test(flavor = "current_thread")]
-async fn closed_acquisition_still_joins_reader_and_full_mount_cleanup() {
+async fn fixed_handle_uses_its_own_reader_pin_when_managed_acquisition_is_closed() {
     let fixture = Fixture::new().await;
-    let reader = fixture.open(wire::OpenMode::Read).await;
     let file = fixture.snapshot().await.entry.file.unwrap();
-    let leases = fixture.mount.inner.active.stats().leases;
-    assert!(fixture.mount.inner.cache.snapshot().pins > 0);
-    // Real acquisition failure; the existing local CacheReader remains open.
     fixture.host.files().close().await.unwrap();
-    let request = reader.clone();
-    let result = fixture
+    let reader = fixture.open(wire::OpenMode::Read).await;
+    let leases = fixture.mount.inner.active.stats().leases;
+    assert!(matches!(
+        fixture.exclusive_release().await,
+        Err(weft_core::files::FileError::Busy)
+    ));
+    let read = fixture
         .mount
-        .inner
-        .owned(Some(reader.session.clone()), move |inner| {
-            async move { inner.close_handle(request).await }.boxed()
+        .read(wire::ReadRequest {
+            handle: reader.clone(),
+            offset: 0,
+            length: DATA.len() as u32,
         })
-        .await;
-    assert!(matches!(result, Err(crate::Error::Closed)));
-    assert_eq!(fixture.mount.inner.cache.snapshot().pins, 0);
-    assert_eq!(fixture.mount.inner.active.stats().leases, leases - 1);
-    // Keep the original close failure and the new acquisition failure separately.
-    match fixture.mount.inner.close_handle(reader).await {
-        Err(crate::Error::Cleanup { cause, cleanup }) => {
-            assert!(matches!(cause.as_ref(), crate::Error::Closed));
-            assert!(matches!(cleanup.as_ref(), crate::Error::Closed));
-        }
-        other => panic!("lost typed close/acquisition errors: {other:?}"),
-    }
+        .await
+        .unwrap();
+    assert_eq!(read.data, DATA);
+    assert_eq!(
+        fixture.mount.flush(reader.clone()).await.unwrap(),
+        read.snapshot
+    );
+    fixture.close_handle(&reader).await;
+    fixture.close_handle(&reader).await;
     assert_eq!(fixture.mount.inner.cache.snapshot().pins, 0);
     assert_eq!(fixture.mount.inner.active.stats().leases, leases - 1);
     // A repeated Closed acquisition during drain must still close every lane.
@@ -445,4 +444,384 @@ async fn closed_acquisition_still_joins_reader_and_full_mount_cleanup() {
             .unwrap()
     })
     .unwrap();
+}
+
+impl Fixture {
+    async fn root(&self) -> wire::ItemRequest {
+        let root = self
+            .mount
+            .get_root(self.target.session.mount_id.clone())
+            .await
+            .unwrap();
+        wire::ItemRequest {
+            session: self.target.session.clone(),
+            item: root.entry.identity(),
+            native_incarnation: root.native_incarnation,
+        }
+    }
+
+    async fn exclusive_release(
+        &self,
+    ) -> weft_core::files::FileResult<weft_core::files::ExactReleaseGuard> {
+        let file = self.snapshot().await.entry.file.unwrap();
+        let files = self.mount.inner.files.clone();
+        tokio::task::spawn_blocking(move || {
+            files.try_release_exact(&weft_core::files::Manifest {
+                hash: file.hash,
+                size: file.size,
+            })
+        })
+        .await
+        .unwrap()
+    }
+}
+
+fn child(root: &wire::ItemRequest) -> wire::LookupRequest {
+    wire::LookupRequest {
+        target: root.clone(),
+        name: "close-times.txt".into(),
+    }
+}
+
+fn page(root: &wire::ItemRequest) -> wire::PageRequest {
+    wire::PageRequest {
+        target: root.clone(),
+        through: String::new(),
+        limit: 64,
+        lease_id: None,
+        include_dots: true,
+    }
+}
+
+fn capacity<T: std::fmt::Debug>(result: Result<T, wire::MountError>) {
+    assert!(matches!(
+        result.unwrap_err(),
+        wire::MountError::Failure {
+            code: wire::FailureCode::Capacity,
+            ..
+        }
+    ));
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn sixty_four_metadata_calls_pass_during_exclusive_release_and_the_next_is_refused() {
+    let f = Fixture::new().await;
+    let root = f.root().await;
+    let exclusive = f.exclusive_release().await.unwrap();
+    let baseline = f.mount.inner.items.lock().unwrap().len();
+    let count = wire::MAX_PENDING_OPERATIONS;
+    assert_eq!(count, 64);
+    let order = f.mount.inner.snapshots.write().await;
+    let mut workers = tokio::task::JoinSet::new();
+    for index in 0..count {
+        let mount = f.mount.clone();
+        let target = f.target.clone();
+        let root = root.clone();
+        workers.spawn(async move {
+            match index % 3 {
+                0 => {
+                    let snapshot = mount.lookup(child(&root)).await.unwrap();
+                    assert_eq!(snapshot.entry.identity(), target.item);
+                    mount
+                        .reclaim(wire::ReclaimRequest {
+                            target,
+                            retain_id: snapshot.retain_id.unwrap(),
+                        })
+                        .await
+                        .unwrap();
+                }
+                1 => assert_eq!(
+                    mount.get(target).await.unwrap().attributes.size,
+                    DATA.len() as u64
+                ),
+                _ => {
+                    let entries = mount.page(page(&root)).await.unwrap();
+                    assert_eq!(entries.entries.len(), 1);
+                    assert_eq!(entries.entries[0].entry.identity(), target.item);
+                    assert!(entries.dots.unwrap().has_exact_parent());
+                }
+            }
+        });
+    }
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        while f.mount.inner.slots.available_permits() != 0 {
+            assert!(
+                workers.try_join_next().is_none(),
+                "a worker left before the read barrier"
+            );
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    capacity(f.mount.get(f.target.clone()).await);
+    drop(order);
+    while let Some(worker) = workers.join_next().await {
+        worker.unwrap();
+    }
+    assert_eq!(f.mount.inner.items.lock().unwrap().len(), baseline);
+    assert_eq!(f.root().await, root);
+    let process = f
+        .mount
+        .inner
+        .admission
+        .lock()
+        .unwrap()
+        .session
+        .as_ref()
+        .unwrap()
+        .process
+        .clone();
+    let boot = f
+        .mount
+        .bootstrap(wire::BootstrapRequest {
+            mount_id: root.session.mount_id.clone(),
+            process: process.clone(),
+        })
+        .await
+        .unwrap();
+    assert_eq!(boot.session, root.session);
+    assert_eq!(boot.root.entry.identity(), root.item);
+    // No native mount has announced Ready. Attach must reach this exact
+    // precondition even while the CAS is held for release.
+    assert!(matches!(
+        f.mount
+            .attach(wire::AttachRequest {
+                mount_id: root.session.mount_id.clone(),
+                process,
+                path: String::new(),
+            })
+            .await,
+        Err(wire::MountError::Failure {
+            code: wire::FailureCode::Conflict,
+            ..
+        })
+    ));
+    // FileStore opens local bytes under its own CAS pin, independently of writeback.
+    capacity(
+        f.mount
+            .open(wire::OpenRequest {
+                target: f.target.clone(),
+                handle_id: id(),
+                mode: wire::OpenMode::Read,
+            })
+            .await,
+    );
+    assert!(f.mount.inner.failure.borrow().is_none());
+    drop(exclusive);
+    let handle = f.open(wire::OpenMode::Read).await;
+    f.close_handle(&handle).await;
+    f.finish().await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn dirty_snapshots_require_cas_use_for_the_observed_file_only() {
+    let f = Fixture::new().await;
+    let root = f.root().await;
+    let writer = f.open(wire::OpenMode::Write).await;
+    let size = 3;
+    f.mount
+        .truncate(wire::TruncateRequest {
+            handle: writer.clone(),
+            operation_id: id(),
+            size,
+        })
+        .await
+        .unwrap();
+    assert_eq!(f.snapshot().await.attributes.size, size);
+    assert_eq!(
+        f.mount.lookup(child(&root)).await.unwrap().attributes.size,
+        size
+    );
+    assert_eq!(
+        f.mount.page(page(&root)).await.unwrap().entries[0]
+            .attributes
+            .size,
+        size
+    );
+    let read = wire::OpenRequest {
+        target: f.target.clone(),
+        handle_id: id(),
+        mode: wire::OpenMode::Read,
+    };
+    let exclusive = f.exclusive_release().await.unwrap();
+    let leases = f.mount.inner.active.stats().leases;
+    let retains = f.mount.inner.items.lock().unwrap().len();
+    assert_eq!(
+        f.mount.get(root.clone()).await.unwrap().entry.identity(),
+        root.item
+    );
+    capacity(f.mount.get(f.target.clone()).await);
+    capacity(f.mount.lookup(child(&root)).await);
+    capacity(f.mount.page(page(&root)).await);
+    capacity(f.mount.open(read.clone()).await);
+    assert_eq!(f.mount.inner.active.stats().leases, leases);
+    assert_eq!(f.mount.inner.items.lock().unwrap().len(), retains);
+    assert!(f.mount.inner.failure.borrow().is_none());
+    drop(exclusive);
+    let opened = f.mount.open(read).await.unwrap();
+    assert_eq!(opened.snapshot.attributes.size, size);
+    let shared = wire::HandleRequest {
+        session: f.target.session.clone(),
+        handle_id: opened.handle_id,
+    };
+    let read = f
+        .mount
+        .read(wire::ReadRequest {
+            handle: shared.clone(),
+            offset: 0,
+            length: 32,
+        })
+        .await
+        .unwrap();
+    assert_eq!(read.data, &DATA[..size as usize]);
+    f.close_handle(&shared).await;
+    f.close_handle(&writer).await;
+    f.finish().await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn racing_writer_releases_the_snapshot_gate_before_retrying_read_open() {
+    let f = Fixture::new().await;
+    let inner = &f.mount.inner;
+    let first_read = inner.snapshots.read().await;
+    let mount = f.mount.clone();
+    let writer_request = wire::OpenRequest {
+        target: f.target.clone(),
+        handle_id: id(),
+        mode: wire::OpenMode::Write,
+    };
+    let writer_task = tokio::spawn(async move { mount.open(writer_request).await.unwrap() });
+    // Tokio refuses new readers once a writer queues behind our first read.
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        while inner.snapshots.try_read().is_ok() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    let request = wire::OpenRequest {
+        target: f.target.clone(),
+        handle_id: id(),
+        mode: wire::OpenMode::Read,
+    };
+    let mut opening = Box::pin(inner.open_handle(request));
+    assert!(futures::poll!(&mut opening).is_pending());
+    drop(first_read);
+    let writer = writer_task.await.unwrap();
+    let leases = inner.active.stats().leases;
+    let retains = inner.items.lock().unwrap().len();
+
+    // The previously queued read owns the next permit. Drive it up to the
+    // FileUse retry: the real managed queue cannot reply during this single
+    // current-thread poll. The snapshot gate must already be released.
+    let gate = tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        std::future::poll_fn(|cx| {
+            assert!(opening.as_mut().poll(cx).is_pending());
+            match inner.snapshots.try_write() {
+                Ok(guard) => std::task::Poll::Ready(guard),
+                Err(_) => std::task::Poll::Pending,
+            }
+        }),
+    )
+    .await
+    .expect("read retained the snapshot gate across CAS acquisition");
+    assert_eq!(inner.active.stats().leases, leases);
+    assert_eq!(inner.items.lock().unwrap().len(), retains);
+    drop(gate);
+    let reader = opening.await.unwrap();
+    assert_eq!(inner.active.stats().leases, leases + 1);
+    let handle = |handle_id| wire::HandleRequest {
+        handle_id,
+        session: f.target.session.clone(),
+    };
+    let writer = handle(writer.handle_id);
+    let reader = handle(reader.handle_id);
+    f.mount
+        .truncate(wire::TruncateRequest {
+            handle: writer.clone(),
+            operation_id: id(),
+            size: 2,
+        })
+        .await
+        .unwrap();
+    assert_eq!(
+        f.mount.flush(reader.clone()).await.unwrap().attributes.size,
+        2
+    );
+    f.close_handle(&reader).await;
+    f.close_handle(&writer).await;
+    assert_eq!(inner.active.stats().leases, leases - 1);
+    assert_eq!(inner.items.lock().unwrap().len(), retains);
+    f.finish().await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn queue_and_cas_refusals_emit_distinct_anonymous_sources() {
+    use futures::FutureExt;
+    use serde_json::{Value, json};
+    use tracing::instrument::WithSubscriber;
+    use weft_core::managed_files::MANAGED_FILE_QUEUE_CAPACITY;
+    use weft_host_logging::{ACTIVE_FILE, Counts, Logging};
+
+    let f = Fixture::new().await;
+    let exclusive = f.exclusive_release().await.unwrap();
+    let directory = tempfile::tempdir().unwrap();
+    let logging = Logging::open(directory.path(), "weft::mount_resource=warn").unwrap();
+    let inner = &f.mount.inner;
+    let files = f.host.files();
+    // All polls run in the current task before the single-threaded queue
+    // consumer runs. This fills the real channel without timing its workers.
+    let mut pending = Vec::new();
+    for _ in 0..MANAGED_FILE_QUEUE_CAPACITY {
+        let mut work = Box::pin(files.acquire_use());
+        assert!(futures::poll!(&mut work).is_pending());
+        pending.push(work);
+    }
+    assert!(matches!(
+        inner
+            .acquire_writeback_use()
+            .with_subscriber(logging.dispatch())
+            .now_or_never(),
+        Some(Err(crate::Error::Capacity))
+    ));
+    for work in pending {
+        assert!(matches!(
+            work.await,
+            Err(weft_core::managed_files::ManagedFileError::File(
+                weft_core::files::FileError::Busy
+            ))
+        ));
+    }
+    assert!(matches!(
+        inner
+            .acquire_writeback_use()
+            .with_subscriber(logging.dispatch())
+            .await,
+        Err(crate::Error::Writeback(weft_writeback::Error::Busy))
+    ));
+    assert_eq!(logging.close().await.unwrap(), Counts::default());
+    let output = std::fs::read_to_string(directory.path().join(ACTIVE_FILE)).unwrap();
+    let records: Vec<Value> = output
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    assert_eq!(records.len(), 2);
+    for (record, source, count) in [
+        (
+            &records[0],
+            "writeback_use_queue",
+            MANAGED_FILE_QUEUE_CAPACITY,
+        ),
+        (&records[1], "writeback_use_cas_lock", 0),
+    ] {
+        assert_eq!(record["target"], "weft::mount_resource");
+        assert_eq!(
+            record["fields"],
+            json!({"source": source, "code": "Capacity", "a": count, "b": count})
+        );
+    }
+    drop(exclusive);
+    f.finish().await;
 }
