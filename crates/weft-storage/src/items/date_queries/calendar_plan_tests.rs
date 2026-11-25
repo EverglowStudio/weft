@@ -1996,6 +1996,341 @@ mod incremental_members {
         verify_mixed_date_pages("sqlite::memory:").await;
     }
 
+    #[tokio::test]
+    async fn conjunctive_ids_bound_day_members_before_and_after_analyze() {
+        verify_id_day_members("sqlite::memory:").await;
+    }
+
+    #[test]
+    fn ids_only_drive_the_date_query_when_required_on_its_owner() {
+        let input = QuerySource::current();
+        let key = ItemSpaceKey {
+            app_id: "date-plan".into(),
+            workspace_id: "predicate".into(),
+        };
+        let ids = ItemPredicate::Ids { ids: Vec::new() };
+        let mut value = selection();
+        let DateSourceSelector::Related { steps, .. } = &value.fields[0].source else {
+            unreachable!()
+        };
+        for (predicate, owner_drives) in [
+            (ids.clone(), true),
+            (
+                ItemPredicate::And {
+                    predicates: vec![ids.clone()],
+                },
+                true,
+            ),
+            (
+                ItemPredicate::Or {
+                    predicates: vec![ids.clone()],
+                },
+                false,
+            ),
+            (
+                ItemPredicate::Not {
+                    predicate: Box::new(ids.clone()),
+                },
+                false,
+            ),
+            (steps[0].exists(ids), false),
+        ] {
+            value.query.predicate = predicate;
+            let plan = selection::Selection::new(&input, &key, &value).unwrap();
+            assert_eq!(
+                plan.member_candidates(&day_filter()).unwrap().is_none(),
+                owner_drives
+            );
+        }
+    }
+
+    #[cfg(feature = "postgres")]
+    #[tokio::test]
+    #[ignore = "requires a fresh isolated WEFT_TEST_DATABASE_URL PostgreSQL database"]
+    async fn postgres_conjunctive_ids_bound_day_members() {
+        let url = std::env::var("WEFT_TEST_DATABASE_URL").unwrap();
+        assert!(url.starts_with("postgres://") || url.starts_with("postgresql://"));
+        Store::migrate(&url).await.unwrap();
+        verify_id_day_members(&url).await;
+    }
+
+    async fn verify_id_day_members(url: &str) {
+        let (store, key) = related_fixture_at(url).await;
+        let mut commands = Vec::new();
+        for (work, first_import) in [
+            ("on-day", Some("2026-06-06")),
+            ("also-on-day", Some("2026-06-06")),
+            ("wrong-day", Some("2026-06-07")),
+            ("too-early", Some("2026-05-31")),
+            ("missing-strict-date", None),
+            ("unknown-date", None),
+        ] {
+            let properties = if work == "missing-strict-date" {
+                json!({"published": {"day": day("2026-06-06")}})
+            } else {
+                json!({})
+            };
+            commands.push(create(work, &["calendar-work"], properties));
+            if let Some(date) = first_import {
+                let target = format!("{work}-file");
+                commands.push(create(
+                    &target,
+                    &["artifact"],
+                    json!({"first_import": {"day": day(date)}}),
+                ));
+                commands.push(artifact_link(work, &target));
+            }
+        }
+        let created = store
+            .item_mutate(&key, "id-bounded-works", None, &commands)
+            .await
+            .unwrap()
+            .created_items;
+        let mut member = request();
+        member.selection = related_query();
+        member.selection.constraints = vec![DateConstraint {
+            field: member.selection.fields[0].clone(),
+            reduce: DateSourceReduce::Earliest,
+            filter: DateMemberFilter::CalendarRange {
+                start_day: Some(day("2026-06-01")),
+                end_day: None,
+            },
+        }];
+        member.filter = DateMemberFilter::Group {
+            key: DateGroupKey::Day {
+                year: 2026,
+                month: 6,
+                day: 6,
+            },
+        };
+        let original = member.selection.query.predicate.clone();
+        let predicate = |ids| ItemPredicate::And {
+            predicates: vec![
+                original.clone(),
+                ItemPredicate::And {
+                    predicates: vec![ItemPredicate::Ids { ids }],
+                },
+            ],
+        };
+        for (names, expected) in [
+            (vec!["on-day"], vec!["on-day"]),
+            (vec!["wrong-day"], vec![]),
+            (vec!["too-early"], vec![]),
+            (vec!["missing-strict-date"], vec![]),
+            (vec!["unknown-date"], vec![]),
+            (vec![], vec![]),
+            (
+                vec!["wrong-day", "also-on-day", "on-day"],
+                vec!["also-on-day", "on-day"],
+            ),
+        ] {
+            member.selection.query.predicate =
+                predicate(names.iter().map(|name| created[*name].clone()).collect());
+            let direct = store.item_date_members(&key, &member).await.unwrap();
+            let embedded = store
+                .item_selection_members(&key, &item_request(&member))
+                .await
+                .unwrap();
+            let counted = store
+                .item_date_count(
+                    &key,
+                    &DateCountRequest {
+                        selection: member.selection.clone(),
+                        filter: member.filter.clone(),
+                        mode: DateCountMode::Exact,
+                    },
+                )
+                .await
+                .unwrap();
+            assert_eq!(
+                direct
+                    .entries
+                    .iter()
+                    .map(|entry| entry.item.title.as_str())
+                    .collect::<Vec<_>>(),
+                expected
+            );
+            assert_eq!(
+                embedded
+                    .entries
+                    .iter()
+                    .map(|item| item.title.as_str())
+                    .collect::<Vec<_>>(),
+                expected
+            );
+            assert_eq!(counted.value, expected.len() as u64);
+        }
+        member.selection.query.predicate = predicate(vec![created["on-day"].clone()]);
+        seed_unrelated_dates(&store, &key).await;
+        for analyzed in [false, true] {
+            if analyzed {
+                store
+                    .connection()
+                    .execute_unprepared("ANALYZE")
+                    .await
+                    .unwrap();
+            }
+            let tx = store.item_query_snapshot().await.unwrap();
+            let input = QuerySource::resolve(&tx, &key).await.unwrap();
+            let plan = selection::Selection::new(&input, &key, &member.selection).unwrap();
+            check_id_day_plans(&tx, &plan, &member, analyzed).await;
+
+            let mut listing = member.selection.clone();
+            listing.query.predicate = original.clone();
+            let listing = selection::Selection::new(&input, &key, &listing).unwrap();
+            let chosen = sql::selection_members(&listing, &member.filter).unwrap();
+            assert!(
+                tx.get_database_backend()
+                    .build(&chosen)
+                    .sql
+                    .contains("date_seek_paths")
+            );
+            if tx.get_database_backend() == DbBackend::Sqlite {
+                let details = explain(&tx, &chosen).await.unwrap();
+                assert!(
+                    details
+                        .iter()
+                        .any(|line| line.contains("weft_item_eav_date_order")
+                            && line.contains("time_key>?")
+                            && line.contains("time_key<?")),
+                    "{details:#?}"
+                );
+            }
+            tx.rollback().await.unwrap();
+        }
+        store.close().await.unwrap();
+    }
+
+    async fn check_id_day_plans(
+        tx: &DatabaseTransaction,
+        plan: &selection::Selection,
+        member: &DateMemberRequest,
+        analyzed: bool,
+    ) {
+        let filter = &member.filter;
+        let backend = tx.get_database_backend();
+        if backend == DbBackend::Sqlite {
+            let stats = Query::select()
+                .column("name")
+                .from("sqlite_schema")
+                .and_where(Expr::col(Alias::new("name")).eq("sqlite_stat1"))
+                .to_owned();
+            assert_eq!(tx.query_one(&stats).await.unwrap().is_some(), analyzed);
+        }
+        let mut general = plan.clone();
+        general.correlated = true; // Force the general builder over the very same relations.
+        let ordering = graph_queries::DateOrdering::new(
+            graph_queries::date_order_query(&member.order).unwrap(),
+            "id-day".into(),
+            "",
+        )
+        .unwrap();
+        let request = DateCountRequest {
+            selection: member.selection.clone(),
+            filter: filter.clone(),
+            mode: DateCountMode::Exact,
+        };
+        let statements = |plan, dialect| {
+            [
+                sql::selection_members(plan, filter).unwrap(),
+                sql::members(plan, filter, &ordering, dialect, 32).unwrap(),
+                sql::count(plan, &request).unwrap(),
+            ]
+        };
+        let mut local = sql::member_ids(plan, &DateMemberFilter::All).unwrap();
+        local
+            .and_where(plan.member_membership(filter).unwrap().unwrap())
+            .with_cte(plan.admitted.clone());
+        for dialect in [DbBackend::Sqlite, DbBackend::Postgres] {
+            let chosen = statements(plan, dialect);
+            assert_eq!(
+                dialect.build(&chosen[0]),
+                dialect.build(&local),
+                "embedded membership"
+            );
+            for ((name, chosen), broad) in ["embedded", "direct", "count"]
+                .into_iter()
+                .zip(chosen)
+                .zip(statements(&general, dialect))
+            {
+                let binds = |query| graph_queries::binding_count(dialect, query).unwrap();
+                let text = dialect.build(&chosen).sql;
+                assert!(
+                    text.contains("date_seek_local_unit")
+                        && !text.contains("date_seek_paths")
+                        && !text.contains("date_time_candidates"),
+                    "{name}"
+                );
+                assert!(binds(&chosen) <= binds(&broad));
+                eprintln!(
+                    "{name} {dialect:?} chosen/general bindings {}/{}",
+                    binds(&chosen),
+                    binds(&broad)
+                );
+                if dialect != backend {
+                    continue;
+                }
+                let details = explain(tx, &chosen).await.unwrap();
+                if backend == DbBackend::Sqlite {
+                    let index = details
+                        .iter()
+                        .position(|line| {
+                            line.contains("SEARCH i USING")
+                                && line.contains("weft_item_natural")
+                                && line.contains("item_id=?")
+                        })
+                        .unwrap_or_else(|| panic!("{details:#?}"));
+                    let dates: Vec<_> = details
+                        .iter()
+                        .enumerate()
+                        .filter(|(_, line)| line.contains("SEARCH dt "))
+                        .collect();
+                    let owner_key = "space_id=? AND owner_kind=? AND owner_key=? AND path_id=?";
+                    assert!(
+                        !dates.is_empty()
+                            && dates
+                                .iter()
+                                .all(|(at, line)| *at > index && line.contains(owner_key)),
+                        "{details:#?}"
+                    );
+                    assert!(
+                        !details
+                            .iter()
+                            .any(|line| line.contains("SCAN dt") || line.contains("time_key>?"))
+                    );
+                    eprintln!(
+                        "{name} SQLite analyzed={analyzed}: {} then {} owner/path point probes",
+                        details[index],
+                        dates.len()
+                    );
+                } else {
+                    assert!(
+                        details
+                            .iter()
+                            .any(|line| line.contains("using weft_item_natural on weft_item i")),
+                        "{details:#?}"
+                    );
+                    assert!(!details.iter().any(|line| line.contains("seek_time")));
+                    let date_indexes: std::collections::BTreeSet<_> = details
+                        .iter()
+                        .filter(|line| line.contains(" on weft_item_eav_date dt"))
+                        .map(|line| {
+                            line.trim()
+                                .trim_start_matches("->")
+                                .trim()
+                                .split(" on ")
+                                .next()
+                                .unwrap()
+                        })
+                        .collect();
+                    eprintln!(
+                        "{name} PostgreSQL analyzed={analyzed} date accesses: {date_indexes:?}"
+                    );
+                }
+            }
+        }
+    }
+
     #[cfg(feature = "postgres")]
     #[tokio::test]
     #[ignore = "requires a fresh isolated WEFT_TEST_DATABASE_URL PostgreSQL database"]
@@ -2006,8 +2341,7 @@ mod incremental_members {
         verify_mixed_date_pages(&url).await;
     }
 
-    async fn verify_mixed_date_pages(url: &str) {
-        let (store, key) = fixture_at(url).await;
+    async fn seed_unrelated_dates(store: &Store, key: &ItemSpaceKey) {
         // Make the day selective across all five physical paths. The planner
         // can legitimately read the entire date table in a forty-member space.
         for batch in 0..8 {
@@ -2022,10 +2356,15 @@ mod incremental_members {
                 })
                 .collect();
             store
-                .item_mutate(&key, &format!("other-dates-{batch}"), None, &commands)
+                .item_mutate(key, &format!("other-dates-{batch}"), None, &commands)
                 .await
                 .unwrap();
         }
+    }
+
+    async fn verify_mixed_date_pages(url: &str) {
+        let (store, key) = fixture_at(url).await;
+        seed_unrelated_dates(&store, &key).await;
         store
             .connection()
             .execute_unprepared("ANALYZE")

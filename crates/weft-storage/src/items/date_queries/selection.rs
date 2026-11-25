@@ -187,6 +187,14 @@ fn one_unit_field(fields: &[DateField]) -> Option<&DateField> {
     }
 }
 
+fn conjunctive_ids(predicate: &ItemPredicate) -> bool {
+    match predicate {
+        ItemPredicate::Ids { .. } => true,
+        ItemPredicate::And { predicates } => predicates.iter().any(conjunctive_ids),
+        _ => false,
+    }
+}
+
 struct Relations<'a> {
     input: &'a QuerySource,
     key: &'a ItemSpaceKey,
@@ -582,13 +590,19 @@ impl Selection {
         &self,
         filter: &DateMemberFilter,
     ) -> ItemResult<Option<SelectStatement>> {
-        if self.correlated || self.supplied_units {
+        // Mandatory IDs already bound admission through the Item UUID index.
+        // Drive that lookup first, then prove dates on the admitted owners.
+        if self.correlated || self.supplied_units || self.has_required_ids() {
             return Ok(None);
         }
         if let Some(units) = self.bounded_unit_candidates(filter)? {
             return Ok(Some(units));
         }
         seek::member_candidates(self, filter)
+    }
+
+    pub fn has_required_ids(&self) -> bool {
+        conjunctive_ids(&self.value.query.predicate)
     }
 
     pub fn annotate_page(

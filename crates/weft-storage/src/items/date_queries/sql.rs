@@ -270,8 +270,12 @@ pub(super) fn count(
     choose_members(
         plan,
         filter,
-        plan.unit_membership(filter)?,
-        || plan.bounded_unit_candidates(filter),
+        if plan.has_required_ids() {
+            plan.member_membership(filter)?
+        } else {
+            plan.unit_membership(filter)?
+        },
+        || plan.member_candidates(filter),
         |units, with| {
             Ok(count_rows(units, request.mode, "count_units")
                 .with_cte(with)
