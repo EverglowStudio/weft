@@ -443,6 +443,19 @@ async fn partial_second_read_preserves_typed_primary_and_cleanup_without_a_third
             mode == "window-dual-failure",
             "{error:?}"
         );
+        if mode == "window-dual-failure" {
+            // The SDK reports the retained cleanup failure on Shutdown, then
+            // the fixture exits nonzero. Both original causes remain observable.
+            let terminal = tokio::time::timeout(WAIT, h.plugin.wait_exit())
+                .await
+                .unwrap()
+                .unwrap_err();
+            assert!(matches!(
+                provider_cause(&terminal),
+                HostError::Rpc(rpc) if rpc.code == ErrorCode::PermissionDenied
+            ));
+            assert!(cleanup_unavailable(&terminal));
+        }
         assert_ranges(&h, &[(0, WINDOW_BYTES), (WINDOW_BYTES, WINDOW_BYTES)], 2);
         assert_unpublished(&h, &request).await;
         let job = h

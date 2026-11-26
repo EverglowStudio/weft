@@ -81,11 +81,11 @@ durable attempt inside the publication transaction.
 `close` stops admission, joins calls and reaps the owned child; its result is
 sticky and it can be awaited again if the caller cancels a previous close.
 `ExitReport.forced` distinguishes a graceful exit from the grace-period kill.
-The service retains its first fatal result, including both branches of a
-`CallCleanup`; a later shutdown exit cannot replace it. An unexpected process
-exit observed before Shutdown keeps the existing crash precedence, with the
-protocol exception determined only from the primary cause. No completed-call
-error history is kept.
+The service retains its first fatal call result, including both branches of a
+`CallCleanup`. When the child exits nonzero, a Shutdown reply (including a
+remote cleanup error) preserves that call result. An exit without a reply takes
+precedence over transport failures from the broken connection. Protocol
+violations in the primary cause retain precedence over an unexpected exit.
 Process failures remain visible at close. `Host::close` stops all plugins
 before waiting and retains the first failure while still draining the rest.
 Drop initiates asynchronous cleanup; explicit close is required to wait for

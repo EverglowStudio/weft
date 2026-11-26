@@ -5,7 +5,7 @@ use std::{
     ffi::OsString,
     os::{
         fd::{AsRawFd, FromRawFd, OwnedFd},
-        unix::fs::PermissionsExt,
+        unix::{fs::PermissionsExt, process::ExitStatusExt},
     },
     path::PathBuf,
     process::{ExitStatus, Stdio},
@@ -156,10 +156,10 @@ impl Runtime {
         self.tracker.close();
     }
     pub fn fail(&self, error: Error) {
-        self.failure
-            .lock()
-            .expect("plugin failure lock")
-            .get_or_insert(error);
+        retain_failure(
+            &mut self.failure.lock().expect("plugin failure lock"),
+            error,
+        );
         self.stop();
     }
     pub fn stopped_error(&self) -> Error {
@@ -186,6 +186,20 @@ impl Runtime {
         }
     }
 }
+// Calls and the process waiter can finish in either order. A protocol violation
+// outranks an unexpected exit, which outranks errors from the broken connection.
+fn retain_failure(saved: &mut Option<Error>, error: Error) {
+    let replace = match (saved.as_ref(), &error) {
+        (None, _) => true,
+        (Some(previous), Error::Crashed(status)) => !status.success() && !previous.is_protocol(),
+        (Some(Error::Crashed(_)), _) => error.is_protocol(),
+        _ => false,
+    };
+    if replace {
+        *saved = Some(error);
+    }
+}
+
 impl Default for Host {
     fn default() -> Self {
         Self::new()
@@ -446,7 +460,13 @@ async fn supervise(
     runtime.stop();
     // Calls cancel their exact leases before transport and process cleanup.
     runtime.tracker.wait().await;
-    let result = reap(&runtime, &mut child, status, registration.shutdown_timeout).await;
+    let result = reap(
+        &mut child,
+        status,
+        request_shutdown(runtime.client().ok()),
+        registration.shutdown_timeout,
+    )
+    .await;
     // Failed preparation may still own an unconsumed descriptor. Close it before
     // publishing the terminal result, including while Host/PluginHandle stay alive.
     drop(registration);
@@ -462,7 +482,11 @@ async fn supervise(
     {
         // Shutdown may make the SDK exit with its retained cleanup failure.
         // That later exit must not replace the cause already saved by a call.
-        runtime.fail(Error::Crashed(status));
+        runtime
+            .failure
+            .lock()
+            .expect("plugin failure lock")
+            .get_or_insert(Error::Crashed(status));
     }
     if let Some(directory) = directory
         && let Err(error) = directory.close()
@@ -550,10 +574,31 @@ async fn wait_child(child: &mut Option<Child>) -> Result<ExitStatus, Error> {
         None => std::future::pending().await,
     }
 }
+async fn request_shutdown(client: Option<Arc<UnixClient>>) -> bool {
+    let Some(client) = client else {
+        return false;
+    };
+    match tokio::time::timeout(
+        CONTROL_TIMEOUT,
+        client.shutdown_with_options(
+            Empty::default(),
+            CallOptions::default().with_timeout(CONTROL_TIMEOUT),
+        ),
+    )
+    .await
+    {
+        Ok(Ok(_)) => true,
+        // Connect attaches response headers to the SDK's retained cleanup
+        // error. A disconnected socket and a local deadline have no response.
+        Ok(Err(error)) => !error.response_headers().is_empty(),
+        Err(_) => false,
+    }
+}
+
 async fn reap(
-    runtime: &Runtime,
     child: &mut Option<Child>,
     status: Option<ExitStatus>,
+    shutdown: impl Future<Output = bool>,
     grace: Duration,
 ) -> Result<ExitReport, Error> {
     let Some(child) = child.as_mut() else {
@@ -562,46 +607,93 @@ async fn reap(
             forced: false,
         });
     };
-    if let Some(status) = status.or(child.try_wait()?) {
-        // An exit observed before Shutdown can explain a racing Cancel
-        // transport failure. Preserve the existing crash/protocol precedence
-        // only here; a later shutdown exit cannot establish that ordering.
-        if !status.success() {
-            let mut failure = runtime.failure.lock().expect("plugin failure lock");
-            if !failure.as_ref().is_some_and(Error::is_protocol) {
-                *failure = Some(Error::Crashed(status));
+    let (status, shutdown_replied) = if let Some(status) = status.or(child.try_wait()?) {
+        (status, false)
+    } else {
+        // The socket can close before waitpid can observe the child's exit.
+        // A reply, including an SDK error, identifies a handled Shutdown.
+        let replied = shutdown.await;
+        match tokio::time::timeout(grace, child.wait()).await {
+            Ok(result) => (result?, replied),
+            Err(_) => {
+                // Always wait, including when signalling the child fails.
+                let kill = child.start_kill();
+                let status = child.wait().await;
+                kill?;
+                let status = status?;
+                if status.signal() == Some(nix::libc::SIGKILL) {
+                    return Ok(ExitReport {
+                        status: Some(status),
+                        forced: true,
+                    });
+                }
+                // A natural exit can win the race with the grace-period kill.
+                (status, replied)
             }
         }
-        return Ok(ExitReport {
-            status: Some(status),
-            forced: false,
+    };
+    if !status.success() && !shutdown_replied {
+        return Err(Error::Crashed(status));
+    }
+    Ok(ExitReport {
+        status: Some(status),
+        forced: false,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use weft_plugin_sdk::{ConnectError, Invocation};
+
+    #[tokio::test]
+    async fn transport_cleanup_before_waitpid_preserves_the_real_crash_status() {
+        let socket_dir = tempfile::tempdir().unwrap();
+        let path = socket_dir.path().join("rpc.sock");
+        let listener = tokio::net::UnixListener::bind(&path).unwrap();
+        let (client, peer) = tokio::join!(weft_plugin_sdk::connect(path), listener.accept());
+        let client = Arc::new(client.unwrap());
+        drop(peer.unwrap());
+        drop(listener);
+
+        let mut child = Command::new("/bin/sh")
+            .args(["-c", "read gate; exit 73"])
+            .stdin(Stdio::piped())
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap();
+        // Holding the pipe open keeps the process alive through try_wait and
+        // the failed Shutdown, independently of the OS's socket/reap ordering.
+        let exit_gate = child.stdin.take().unwrap();
+        let cause = client.resolve(Default::default()).await.unwrap_err();
+        let cleanup = client.cancel(Invocation::default()).await.unwrap_err();
+        let mut failure = Some(Error::CallCleanup {
+            cause: Arc::new(cause.into()),
+            cleanup: Arc::new(cleanup.into()),
         });
+        let shutdown = async {
+            let replied = request_shutdown(Some(client)).await;
+            drop(exit_gate);
+            replied
+        };
+        let crash = reap(&mut Some(child), None, shutdown, Duration::from_secs(5))
+            .await
+            .unwrap_err();
+        retain_failure(&mut failure, crash);
+        assert!(matches!(failure, Some(Error::Crashed(status)) if status.code() == Some(73)));
     }
-    if let Ok(client) = runtime.client() {
-        let _ = tokio::time::timeout(
-            CONTROL_TIMEOUT,
-            client.shutdown_with_options(
-                Empty::default(),
-                CallOptions::default().with_timeout(CONTROL_TIMEOUT),
-            ),
-        )
-        .await;
-    }
-    match tokio::time::timeout(grace, child.wait()).await {
-        Ok(result) => Ok(ExitReport {
-            status: Some(result?),
-            forced: false,
-        }),
-        Err(_) => {
-            // Kill and wait are separate so even a kill failure still attempts
-            // reaping. A kill failure remains an error instead of detaching Child.
-            let kill = child.start_kill();
-            let status = child.wait().await;
-            kill?;
-            Ok(ExitReport {
-                status: Some(status?),
-                forced: true,
-            })
+
+    #[test]
+    fn protocol_failure_survives_either_order_of_call_completion_and_process_exit() {
+        let protocol = Error::CallCleanup {
+            cause: Arc::new(protocol(ConnectError::data_loss("invalid response"))),
+            cleanup: Arc::new(Error::Closed),
+        };
+        let crash = Error::Crashed(ExitStatus::from_raw(73 << 8));
+        for (first, second) in [(protocol.clone(), crash.clone()), (crash, protocol)] {
+            let mut failure = Some(first);
+            retain_failure(&mut failure, second);
+            assert!(matches!(failure, Some(Error::CallCleanup { .. })));
         }
     }
 }
