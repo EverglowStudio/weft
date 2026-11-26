@@ -85,6 +85,19 @@ impl NativeItems {
         self.references.keys().map(|key| key.occurrence).collect()
     }
 
+    pub(super) fn holds_directory(&self, occurrence: OccurrenceId) -> bool {
+        let first = NativeIdentity {
+            directory: true,
+            occurrence,
+            file_id: 0,
+            incarnation: 0,
+        };
+        self.references
+            .range(first..)
+            .next()
+            .is_some_and(|(key, _)| key.occurrence == occurrence)
+    }
+
     pub(super) fn directories(&self) -> Vec<OccurrenceId> {
         let first = NativeIdentity {
             directory: true,

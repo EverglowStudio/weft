@@ -290,16 +290,10 @@ pub(crate) async fn snapshot(
     occurrence: OccurrenceId,
     generation: u64,
 ) -> CatalogResult<AttributeSnapshot> {
-    sql::uuid(mount)?;
-    if generation < 2 {
-        return Err(CatalogError::Invalid);
-    }
-    sql::number(generation)?;
-    if let Some(row) = crate::derived::read::inode(tx, mount, occurrence).await? {
-        return crate::derived::read::native_attributes(tx, mount, &row, generation).await;
-    }
-    if let Some(anchor) = crate::derived::read::public_snapshot(tx, mount, occurrence).await? {
-        return crate::derived::read::exact_anchor(&anchor, generation);
+    if let Some(snapshot) =
+        crate::derived::read::probe::native(tx, mount, occurrence, Some(generation)).await?
+    {
+        return Ok(snapshot);
     }
     let current_row = entry::Entity::find_by_id((mount.to_owned(), sql::number(occurrence.0)?))
         .one(tx)
@@ -427,7 +421,7 @@ pub(crate) async fn validate_admitted(
     admit: impl FnOnce(&Entry) -> CatalogResult<()>,
 ) -> CatalogResult<AttributeSnapshot> {
     if let Some(row) = crate::derived::read::inode(tx, mount, occurrence).await? {
-        let value = crate::derived::read::native_attributes(tx, mount, &row, generation).await?;
+        let value = crate::derived::read::native_attributes(tx, mount, row, generation).await?;
         admit(&value.entry)?;
         return Ok(value);
     }

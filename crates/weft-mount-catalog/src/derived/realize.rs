@@ -364,18 +364,20 @@ async fn load_file_versions(
     for row in vfs_entry::Entity::find()
         .filter(vfs_entry::Column::MountId.eq(mount))
         .filter(Expr::col(vfs_entry::Column::ChildInode).in_subquery(representatives))
+        .into_model::<super::read::NativeRow>()
         .all(tx)
         .await?
     {
+        let revision = row.entry.revision;
         versions.insert(
-            row.file_id,
+            row.entry.file_id,
             FileVersion {
-                incarnation: row.native_incarnation,
-                bytes: super::read::snapshot(&row)?
+                incarnation: row.entry.native_incarnation,
+                bytes: super::read::snapshot(row.entry)?
                     .file
                     .ok_or(CatalogError::Schema)?,
                 mtime_ns: row.mtime_ns,
-                revision: row.revision,
+                revision,
             },
         );
     }

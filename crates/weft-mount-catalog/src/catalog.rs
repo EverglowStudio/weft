@@ -62,6 +62,11 @@ impl CatalogStore {
         Ok(())
     }
 
+    pub(crate) fn read_connection(&self) -> CatalogResult<&DatabaseConnection> {
+        self.check_backend()?;
+        Ok(&self.connection)
+    }
+
     /// Immediate SQLite transactions fence file metadata before catalog SQL.
     /// Callers composing `weft-writeback` must roll back this entire transaction on any error.
     pub async fn begin(&self) -> CatalogResult<DatabaseTransaction> {
@@ -168,6 +173,11 @@ impl CatalogStore {
 
     /// Get the applied identity, including an unlinked identity retained for old FDs.
     pub async fn get(&self, mount: &str, id: OccurrenceId) -> CatalogResult<Entry> {
+        if let Some(entry) =
+            crate::derived::read::probe::get(self.read_connection()?, mount, id).await?
+        {
+            return Ok(entry);
+        }
         let tx = self.attribute_read_snapshot().await?;
         let result = crate::derived::read::get(&tx, mount, id).await;
         sql::finish(tx, result).await
@@ -224,6 +234,17 @@ impl CatalogStore {
         activation: Option<&str>,
     ) -> CatalogResult<Entry> {
         use crate::derived::read::{self, Directory};
+        if let Some(entry) = read::probe::lookup(
+            self.read_connection()?,
+            mount,
+            public_parent,
+            name,
+            activation,
+        )
+        .await?
+        {
+            return Ok(entry);
+        }
         let tx = self.attribute_read_snapshot().await?;
         let view = read::directory(&tx, mount, public_parent, activation).await;
         let parent = match view {
@@ -302,6 +323,18 @@ impl CatalogStore {
     ) -> CatalogResult<DirectoryPage> {
         let public_parent = parent;
         use crate::derived::read::{self, Directory};
+        if let Some(page) = read::probe::page(
+            self.read_connection()?,
+            mount,
+            parent,
+            after,
+            limit,
+            lease_generation,
+        )
+        .await?
+        {
+            return Ok(page);
+        }
         let tx = self.attribute_read_snapshot().await?;
         let view = read::directory(&tx, mount, public_parent, lease_generation).await;
         let parent = match view {

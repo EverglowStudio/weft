@@ -1,4 +1,5 @@
 use super::*;
+use crate::derived::read::probe::{self, XattrRead, XattrValue};
 use crate::{MAX_XATTR_BYTES, MAX_XATTR_NAME_BYTES, SetXattr, XattrPolicy, entities::xattr};
 use sea_orm::{QueryOrder, QuerySelect};
 
@@ -91,6 +92,24 @@ impl CatalogStore {
         key: &str,
         admit: impl FnOnce(&Entry) -> CatalogResult<()>,
     ) -> CatalogResult<Vec<u8>> {
+        let probe_key = name(key).ok().map(|()| key);
+        if let Some((entry, XattrValue::Value(value))) = probe::xattr(
+            self.read_connection()?,
+            mount,
+            occurrence,
+            native_incarnation,
+            XattrRead::Get(probe_key),
+        )
+        .await?
+        {
+            admit(&entry)?;
+            name(key)?;
+            let value = value.ok_or(CatalogError::NoAttribute)?;
+            if value.len() > MAX_XATTR_BYTES {
+                return Err(CatalogError::Schema);
+            }
+            return Ok(value);
+        }
         let tx = self.attribute_read_snapshot().await?;
         let result = async {
             let value = crate::incarnation::validate_admitted(
@@ -141,6 +160,18 @@ impl CatalogStore {
         native_incarnation: u64,
         admit: impl FnOnce(&Entry) -> CatalogResult<()>,
     ) -> CatalogResult<Vec<String>> {
+        if let Some((entry, XattrValue::Empty)) = probe::xattr(
+            self.read_connection()?,
+            mount,
+            occurrence,
+            native_incarnation,
+            XattrRead::List,
+        )
+        .await?
+        {
+            admit(&entry)?;
+            return Ok(Vec::new());
+        }
         let tx = self.attribute_read_snapshot().await?;
         let result = async {
             let value = crate::incarnation::validate_admitted(

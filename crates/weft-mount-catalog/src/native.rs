@@ -38,7 +38,7 @@ pub(crate) async fn config(
     config_row(value)
 }
 
-fn config_row(value: native_mount::Model) -> CatalogResult<native_mount::Model> {
+pub(crate) fn config_row(value: native_mount::Model) -> CatalogResult<native_mount::Model> {
     if !(0..i64::from(u32::MAX)).contains(&value.uid)
         || !(0..i64::from(u32::MAX)).contains(&value.gid)
     {
@@ -180,17 +180,7 @@ async fn snapshot(
     mount: &str,
     id: OccurrenceId,
 ) -> CatalogResult<AttributeSnapshot> {
-    sql::uuid(mount)?;
-    if let Some(row) = crate::derived::read::inode(tx, mount, id).await? {
-        return crate::derived::read::native_attributes(
-            tx,
-            mount,
-            &row,
-            row.native_incarnation as u64,
-        )
-        .await;
-    }
-    if let Some(snapshot) = crate::derived::read::public_snapshot(tx, mount, id).await? {
+    if let Some(snapshot) = crate::derived::read::probe::native(tx, mount, id, None).await? {
         return Ok(snapshot);
     }
     let row = sql::entry(tx, mount, id).await?;
@@ -433,6 +423,12 @@ impl CatalogStore {
         mount: &str,
         occurrence: OccurrenceId,
     ) -> CatalogResult<AttributeSnapshot> {
+        if let Some(snapshot) =
+            crate::derived::read::probe::native(self.read_connection()?, mount, occurrence, None)
+                .await?
+        {
+            return Ok(snapshot);
+        }
         let tx = self.attribute_read_snapshot().await?;
         let result = snapshot(&tx, mount, occurrence).await;
         sql::finish(tx, result).await
@@ -530,6 +526,16 @@ impl CatalogStore {
         occurrence: OccurrenceId,
         native_incarnation: u64,
     ) -> CatalogResult<AttributeSnapshot> {
+        if let Some(snapshot) = crate::derived::read::probe::native(
+            self.read_connection()?,
+            mount,
+            occurrence,
+            Some(native_incarnation),
+        )
+        .await?
+        {
+            return Ok(snapshot);
+        }
         let tx = self.attribute_read_snapshot().await?;
         let result = crate::incarnation::snapshot(&tx, mount, occurrence, native_incarnation).await;
         sql::finish(tx, result).await

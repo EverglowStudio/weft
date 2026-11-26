@@ -1,4 +1,6 @@
 //! Indexed reads of a sealed generation. Only its root is an ordinary catalog entry.
+pub(crate) mod probe;
+
 use super::*;
 use crate::{
     AttributeSnapshot, DirectoryPage, Entry, EntryKind, FileId, MAX_PAGE, entities::native_mount,
@@ -9,12 +11,18 @@ use weft_storage::items::ItemFile;
 
 #[derive(Clone, FromQueryResult)]
 pub(crate) struct Header {
+    #[sea_orm(nested)]
+    state: GenerationState,
+    generation_id: String,
+    boundary_id: String,
+}
+
+#[derive(Clone, FromQueryResult)]
+pub(crate) struct GenerationState {
     gen_seq: i64,
     root_inode: i64,
     public_inode: Option<i64>,
-    generation_id: String,
     phase: String,
-    boundary_id: String,
 }
 
 fn headers() -> sea_orm::Select<derived::Entity> {
@@ -29,7 +37,7 @@ fn headers() -> sea_orm::Select<derived::Entity> {
     ])
 }
 
-impl Header {
+impl GenerationState {
     fn readable(&self) -> CatalogResult<()> {
         if matches!(self.phase.as_str(), "ready" | "current" | "retiring") {
             Ok(())
@@ -42,6 +50,12 @@ impl Header {
         self.readable()?;
         Ok(self.public_inode.map(|id| id.to_string()))
     }
+}
+
+impl Header {
+    pub(crate) fn held_activation(&self) -> CatalogResult<Option<String>> {
+        self.state.held_activation()
+    }
 
     pub(crate) async fn activation(
         &self,
@@ -49,8 +63,9 @@ impl Header {
         mount: &str,
         lease: Option<&str>,
     ) -> CatalogResult<String> {
-        self.readable()?;
+        self.state.readable()?;
         let activation = self
+            .state
             .public_inode
             .ok_or(CatalogError::StaleDirectory)?
             .to_string();
@@ -59,7 +74,7 @@ impl Header {
                 return Err(CatalogError::StaleDirectory);
             }
         } else {
-            if self.phase != "current" {
+            if self.state.phase != "current" {
                 return Err(CatalogError::StaleDirectory);
             }
             let in_flight = generation_publication::Entity::find()
@@ -139,7 +154,7 @@ pub(crate) async fn project_public_anchor(
             Expr::val(sql::encode(&snapshot)?),
         )
         .filter(derived::Column::MountId.eq(mount))
-        .filter(derived::Column::GenSeq.eq(header.gen_seq))
+        .filter(derived::Column::GenSeq.eq(header.state.gen_seq))
         .exec(tx)
         .await?;
     Ok(())
@@ -177,16 +192,6 @@ pub(crate) async fn public_snapshots(
         .collect()
 }
 
-pub(crate) async fn public_snapshot(
-    tx: &DatabaseTransaction,
-    mount: &str,
-    id: OccurrenceId,
-) -> CatalogResult<Option<AttributeSnapshot>> {
-    Ok(public_snapshots(tx, mount, &[sql::number(id.0)?])
-        .await?
-        .remove(&id))
-}
-
 pub(crate) fn exact_anchor(
     snapshot: &AttributeSnapshot,
     native: u64,
@@ -204,23 +209,60 @@ pub(crate) async fn inode(
     db: &impl ConnectionTrait,
     mount: &str,
     id: OccurrenceId,
-) -> CatalogResult<Option<vfs_entry::Model>> {
+) -> CatalogResult<Option<StoredRow>> {
     Ok(
         vfs_entry::Entity::find_by_id((mount.to_owned(), sql::number(id.0)?))
+            .into_model()
             .one(db)
             .await?,
     )
 }
 
-pub(crate) fn snapshot(row: &vfs_entry::Model) -> CatalogResult<Entry> {
-    let (kind, file) = match (row.kind, &row.cas_hash, row.size, &row.media_type) {
+/// Fields used to validate and return a namespace entry. Page queries also
+/// retrieve the cursor position and, for native pages, the two attribute fields.
+#[derive(Clone, FromQueryResult)]
+pub(crate) struct EntryRow {
+    pub(crate) child_inode: i64,
+    pub(crate) parent_inode: i64,
+    pub(crate) file_id: i64,
+    pub(crate) native_incarnation: i64,
+    pub(crate) kind: i32,
+    name: String,
+    entry_id: String,
+    canonical_item_id: String,
+    cas_hash: Option<String>,
+    size: Option<i64>,
+    media_type: Option<String>,
+    pub(crate) revision: i64,
+    link_count: i64,
+}
+
+#[derive(Clone, FromQueryResult)]
+pub(crate) struct NativeRow {
+    #[sea_orm(nested)]
+    pub(crate) entry: EntryRow,
+    parent_file_id: i64,
+    pub(crate) mtime_ns: i64,
+}
+
+#[derive(FromQueryResult)]
+pub(crate) struct StoredRow {
+    #[sea_orm(nested)]
+    pub(crate) native: NativeRow,
+    #[sea_orm(from_alias = "gen")]
+    pub(crate) generation_sequence: i64,
+    sort_order: i64,
+}
+
+pub(crate) fn snapshot(row: EntryRow) -> CatalogResult<Entry> {
+    let (kind, file) = match (row.kind, row.cas_hash, row.size, row.media_type) {
         (1, None, None, None) => (EntryKind::Directory, None),
         (2, Some(hash), Some(size), Some(media_type)) if size >= 0 => (
             EntryKind::File,
             Some(ItemFile {
-                hash: hash.clone(),
+                hash,
                 size: size as u64,
-                media_type: media_type.clone(),
+                media_type,
             }),
         ),
         _ => return Err(CatalogError::Schema),
@@ -239,9 +281,9 @@ pub(crate) fn snapshot(row: &vfs_entry::Model) -> CatalogResult<Entry> {
         file_id: FileId(row.file_id as u64),
         native_incarnation: row.native_incarnation as u64,
         parent: OccurrenceId(row.parent_inode as u64),
-        entry_id: Some(row.entry_id.clone()),
-        canonical_item_id: row.canonical_item_id.clone(),
-        name: row.name.clone(),
+        entry_id: Some(row.entry_id),
+        canonical_item_id: row.canonical_item_id,
+        name: row.name,
         kind,
         file,
         link_target: None,
@@ -256,14 +298,8 @@ pub(crate) async fn get(
     mount: &str,
     id: OccurrenceId,
 ) -> CatalogResult<Entry> {
-    if let Some(row) = inode(tx, mount, id).await? {
-        header(tx, mount, row.generation_sequence)
-            .await?
-            .readable()?;
-        return snapshot(&row);
-    }
-    if let Some(snapshot) = public_snapshot(tx, mount, id).await? {
-        return Ok(snapshot.entry);
+    if let Some(entry) = probe::get(tx, mount, id).await? {
+        return Ok(entry);
     }
     let row = sql::entry(tx, mount, id).await?;
     if row.reserved {
@@ -305,15 +341,15 @@ pub(crate) async fn directory_with_access(
 ) -> CatalogResult<Directory> {
     let activation;
     let (contents, header) = if let Some(row) = inode(tx, mount, id).await? {
-        if row.kind != 1 {
+        if row.native.entry.kind != 1 {
             return Err(CatalogError::NotDirectory);
         }
         (
-            row.child_inode,
+            row.native.entry.child_inode,
             header(tx, mount, row.generation_sequence).await?,
         )
     } else if let Some(header) = public_header(tx, mount, id).await? {
-        (header.root_inode, header)
+        (header.state.root_inode, header)
     } else {
         let row = sql::entry(tx, mount, id).await?;
         let lease = match access {
@@ -346,7 +382,7 @@ pub(crate) async fn directory_with_access(
             return Ok(Directory::Current(contents));
         };
         header.activation(tx, mount, lease).await?;
-        return materialized(header.root_inode, header);
+        return materialized(header.state.root_inode, header);
     };
     match access {
         DirectoryAccess::Lease(lease) => {
@@ -369,9 +405,9 @@ pub(crate) async fn directory_with_access(
 fn materialized(contents: i64, header: Header) -> CatalogResult<Directory> {
     Ok(Directory::Materialized {
         generation_id: header.generation_id,
-        sequence: header.gen_seq,
+        sequence: header.state.gen_seq,
         contents,
-        public_inode: header.public_inode.ok_or(CatalogError::Schema)?,
+        public_inode: header.state.public_inode.ok_or(CatalogError::Schema)?,
     })
 }
 
@@ -392,13 +428,14 @@ pub(crate) async fn named_child(
     sequence: i64,
     contents: i64,
     name: &str,
-) -> CatalogResult<vfs_entry::Model> {
+) -> CatalogResult<StoredRow> {
     let name = names::component(name)?;
     if names::reserved(&name) {
         return Err(CatalogError::NotFound);
     }
     scoped_children(mount, sequence, contents)
         .filter(vfs_entry::Column::Name.eq(name))
+        .into_model()
         .one(tx)
         .await?
         .ok_or(CatalogError::NotFound)
@@ -425,7 +462,7 @@ pub(crate) async fn lookup(
         };
     }
     let row = named_child(tx, mount, sequence, contents, name).await?;
-    let mut entry = snapshot(&row)?;
+    let mut entry = snapshot(row.native.entry)?;
     entry.parent = parent;
     Ok(entry)
 }
@@ -466,6 +503,7 @@ pub(crate) async fn page(
         .order_by_asc(vfs_entry::Column::SortOrder)
         .order_by_asc(vfs_entry::Column::ChildInode)
         .limit(u64::from(limit) + 1)
+        .into_model::<StoredRow>()
         .all(tx)
         .await?;
     let has_more = rows.len() > limit as usize;
@@ -476,7 +514,7 @@ pub(crate) async fn page(
     };
     let mut entries = Vec::with_capacity(rows.len());
     for row in rows {
-        let mut entry = snapshot(&row)?;
+        let mut entry = snapshot(row.native.entry)?;
         entry.parent = parent;
         entries.push(entry);
     }
@@ -488,59 +526,57 @@ pub(crate) async fn page(
 }
 
 fn attributes(
-    row: &vfs_entry::Model,
-    header: &Header,
+    row: NativeRow,
+    header: &GenerationState,
     owner: &native_mount::Model,
     native: u64,
 ) -> CatalogResult<AttributeSnapshot> {
     if native < 2 {
         return Err(CatalogError::Invalid);
     }
-    if row.native_incarnation != sql::number(native)? {
+    if row.entry.native_incarnation != sql::number(native)? {
         return Err(CatalogError::NotFound);
     }
     header.readable()?;
-    let mut entry = snapshot(row)?;
+    let links = row.entry.link_count as u64;
+    let revision = row.entry.revision as u64;
     let public_parent = header
         .public_inode
-        .filter(|_| row.parent_inode == header.root_inode);
+        .filter(|_| row.entry.parent_inode == header.root_inode);
+    let mut entry = snapshot(row.entry)?;
     if let Some(id) = public_parent {
         entry.parent = OccurrenceId(id as u64);
     }
     let parent = FileId(public_parent.unwrap_or(row.parent_file_id) as u64);
     let attrs = crate::native::initial(owner, &entry, row.mtime_ns);
     Ok(crate::native::assemble(
-        entry,
-        parent,
-        owner,
-        attrs,
-        row.link_count as u64,
-        row.revision as u64,
+        entry, parent, owner, attrs, links, revision,
     ))
 }
 
 pub(crate) async fn native_attributes(
     tx: &DatabaseTransaction,
     mount: &str,
-    row: &vfs_entry::Model,
+    row: StoredRow,
     native: u64,
 ) -> CatalogResult<AttributeSnapshot> {
     let header = header(tx, mount, row.generation_sequence).await?;
     let owner = crate::native::config(tx, mount).await?;
-    attributes(row, &header, &owner, native)
+    attributes(row.native, &header.state, &owner, native)
 }
 
 pub(crate) async fn native_page(
     tx: &DatabaseTransaction,
     mount: &str,
     requested: &[(OccurrenceId, u64)],
-) -> CatalogResult<BTreeMap<OccurrenceId, (vfs_entry::Model, Header)>> {
+) -> CatalogResult<BTreeMap<OccurrenceId, (StoredRow, Header)>> {
     let ids = requested
         .iter()
         .filter_map(|(id, _)| i64::try_from(id.0).ok());
     let rows = vfs_entry::Entity::find()
         .filter(vfs_entry::Column::MountId.eq(mount))
         .filter(vfs_entry::Column::ChildInode.is_in(ids))
+        .into_model::<StoredRow>()
         .all(tx)
         .await?;
     if rows.is_empty() {
@@ -555,7 +591,7 @@ pub(crate) async fn native_page(
         .all(tx)
         .await?
         .into_iter()
-        .map(|header| (header.gen_seq, header))
+        .map(|header| (header.state.gen_seq, header))
         .collect();
     rows.into_iter()
         .map(|row| {
@@ -563,15 +599,18 @@ pub(crate) async fn native_page(
                 .get(&row.generation_sequence)
                 .ok_or(CatalogError::Schema)?
                 .clone();
-            Ok((OccurrenceId(row.child_inode as u64), (row, header)))
+            Ok((
+                OccurrenceId(row.native.entry.child_inode as u64),
+                (row, header),
+            ))
         })
         .collect()
 }
 
 pub(crate) fn page_attributes(
-    row: &(vfs_entry::Model, Header),
+    row: &(StoredRow, Header),
     owner: &native_mount::Model,
     native: u64,
 ) -> CatalogResult<AttributeSnapshot> {
-    attributes(&row.0, &row.1, owner, native)
+    attributes(row.0.native.clone(), &row.1.state, owner, native)
 }

@@ -5,7 +5,7 @@ use futures::FutureExt;
 use weft_mount_bridge as wire;
 use weft_mount_catalog::{
     EntryLease, FrozenGeneration, GenerationPublication, GenerationRootRef, GenerationSwitch,
-    OccurrenceId,
+    NativeDirectoryAccess, NativeDirectoryPage, NativePageRequest, OccurrenceId,
 };
 
 pub(super) struct DirectoryLease {
@@ -104,27 +104,52 @@ impl Inner {
         request: wire::BeginDirectoryRequest,
     ) -> Result<wire::DirectoryLease> {
         let _order = self.snapshots.read().await;
-        let observed = self.native_attributes(&request.target).await?;
-        if observed.entry.kind != weft_mount_catalog::EntryKind::Directory {
-            return Err(Error::Catalog(
-                weft_mount_catalog::CatalogError::NotDirectory,
-            ));
-        }
-        let generation = self
-            .directory_activation(observed.entry.occurrence_id)
-            .await?;
-        let input_generation = match self
+        let directory = Self::native_occurrence(&request.target)?;
+        let prepared = self
             .catalog
-            .directory_source_with_generation(
+            .begin_directory_native(
                 &self.options.catalog.mount_id,
-                observed.entry.occurrence_id,
-                Some(&generation),
+                directory,
+                request.target.native_incarnation,
+                |entry| {
+                    self.admit_native(&request.target, entry)?;
+                    Ok(self
+                        .items
+                        .lock()
+                        .expect("native items")
+                        .holds_directory(directory))
+                },
             )
-            .await?
-        {
-            weft_mount_catalog::DirectorySource::Current => None,
-            weft_mount_catalog::DirectorySource::Derived { generation_id } => Some(generation_id),
-        };
+            .await?;
+        let (entry, generation, input_generation) =
+            if let Some((entry, activation, input)) = prepared {
+                (entry, activation, Some(input))
+            } else {
+                let observed = self.native_attributes(&request.target).await?;
+                if observed.entry.kind != weft_mount_catalog::EntryKind::Directory {
+                    return Err(Error::Catalog(
+                        weft_mount_catalog::CatalogError::NotDirectory,
+                    ));
+                }
+                let generation = self
+                    .directory_activation(observed.entry.occurrence_id)
+                    .await?;
+                let input_generation = match self
+                    .catalog
+                    .directory_source_with_generation(
+                        &self.options.catalog.mount_id,
+                        observed.entry.occurrence_id,
+                        Some(&generation),
+                    )
+                    .await?
+                {
+                    weft_mount_catalog::DirectorySource::Current => None,
+                    weft_mount_catalog::DirectorySource::Derived { generation_id } => {
+                        Some(generation_id)
+                    }
+                };
+                (observed.entry, generation, input_generation)
+            };
         let mut leases = self.directory_leases.lock().expect("directory leases");
         if let Some(existing) = leases.get(&request.lease_id) {
             if existing.target != request.target {
@@ -148,7 +173,7 @@ impl Inner {
                 target: request.target,
                 generation: generation.clone(),
                 input_generation,
-                _pin: self.active.retain(observed.entry)?,
+                _pin: self.active.retain(entry)?,
             },
         );
         Ok(wire::DirectoryLease {
@@ -175,18 +200,67 @@ impl Inner {
         Ok(())
     }
 
+    fn page_lease(
+        &self,
+        request: &wire::PageRequest,
+    ) -> weft_mount_catalog::CatalogResult<Option<String>> {
+        let Some(id) = &request.lease_id else {
+            return Ok(None);
+        };
+        let leases = self.directory_leases.lock().expect("directory leases");
+        let lease = leases
+            .get(id)
+            .filter(|lease| lease.target == request.target)
+            .ok_or(weft_mount_catalog::CatalogError::StaleNative)?;
+        Ok(Some(lease.generation.clone()))
+    }
+
+    pub(super) async fn materialized_page(
+        &self,
+        request: &wire::PageRequest,
+        limit: u32,
+    ) -> Result<Option<NativeDirectoryPage>> {
+        if request.include_dots {
+            return Ok(None);
+        }
+        let directory = Self::native_occurrence(&request.target)?;
+        Ok(self
+            .catalog
+            .page_native(
+                &self.options.catalog.mount_id,
+                NativePageRequest {
+                    directory,
+                    native_incarnation: request.target.native_incarnation,
+                    after: &request.through,
+                    limit,
+                    has_lease: request.lease_id.is_some(),
+                },
+                |file| {
+                    // The catalog has already checked this exact directory incarnation.
+                    if file.0 != request.target.item.file_id {
+                        return Err(weft_mount_catalog::CatalogError::StaleNative);
+                    }
+                    Ok(match self.page_lease(request)? {
+                        Some(lease) => NativeDirectoryAccess::Lease(lease),
+                        None => NativeDirectoryAccess::Held(
+                            self.items
+                                .lock()
+                                .expect("native items")
+                                .holds_directory(directory),
+                        ),
+                    })
+                },
+            )
+            .await?)
+    }
+
     pub(super) async fn directory_page_target(
         &self,
         request: &wire::PageRequest,
     ) -> Result<Option<String>> {
         self.native_attributes(&request.target).await?;
-        if let Some(id) = &request.lease_id {
-            let leases = self.directory_leases.lock().expect("directory leases");
-            let lease = leases.get(id).ok_or(Error::Stale)?;
-            if lease.target != request.target {
-                return Err(Error::Stale);
-            }
-            return Ok(Some(lease.generation.clone()));
+        if let Some(generation) = self.page_lease(request)? {
+            return Ok(Some(generation));
         }
         Ok(Some(
             self.directory_activation(OccurrenceId(request.target.item.occurrence_id))

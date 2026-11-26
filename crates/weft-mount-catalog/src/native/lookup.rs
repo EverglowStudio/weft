@@ -18,6 +18,18 @@ impl CatalogStore {
         if native_incarnation == 0 {
             return Err(CatalogError::StaleNative);
         }
+        if let Some(snapshot) = read::probe::lookup_native(
+            self.read_connection()?,
+            mount,
+            parent,
+            native_incarnation,
+            name,
+            &admit,
+        )
+        .await?
+        {
+            return Ok(snapshot);
+        }
         let tx = self.attribute_read_snapshot().await?;
         let result = lookup_in(&tx, mount, parent, native_incarnation, name, &admit, false).await;
         if let Some(snapshot) = sql::finish(tx, result).await? {
@@ -65,8 +77,8 @@ async fn lookup_in(
                     sequence, contents, ..
                 } => {
                     let row = read::named_child(tx, mount, sequence, contents, name).await?;
-                    let child = read::snapshot(&row)?;
-                    return read::native_attributes(tx, mount, &row, child.native_incarnation)
+                    let native = read::snapshot(row.native.entry.clone())?.native_incarnation;
+                    return read::native_attributes(tx, mount, row, native)
                         .await
                         .map(Some);
                 }

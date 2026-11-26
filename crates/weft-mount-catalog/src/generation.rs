@@ -779,7 +779,7 @@ pub(crate) async fn directory_generation(
     id: OccurrenceId,
 ) -> CatalogResult<String> {
     if let Some(row) = crate::derived::read::inode(tx, mount, id).await? {
-        if row.kind != 1 {
+        if row.native.entry.kind != 1 {
             return Err(CatalogError::NotDirectory);
         }
         return crate::derived::read::header(tx, mount, row.generation_sequence)
@@ -939,7 +939,7 @@ impl CatalogStore {
         let tx = self.attribute_read_snapshot().await?;
         let result = async {
             if let Some(row) = crate::derived::read::inode(&tx, mount, id).await? {
-                if row.kind != 1 {
+                if row.native.entry.kind != 1 {
                     return Err(CatalogError::NotDirectory);
                 }
                 return crate::derived::read::header(&tx, mount, row.generation_sequence)

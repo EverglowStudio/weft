@@ -508,72 +508,78 @@ impl MountService for MountHost {
                     let request = &request;
                     inner
                         .read_snapshot(None, |order, file_use| async move {
-                            let generation = inner
-                                .directory_page_target(request)
-                                .await
-                                .inspect_err(|e| {
-                                    super::resource_failure("host_page_target", e, 0, 0);
-                                })?;
-                            let page = inner
-                                .catalog
-                                .page_with_generation(
-                                    &inner.options.catalog.mount_id,
-                                    catalog::OccurrenceId(request.target.item.occurrence_id),
-                                    &request.through,
-                                    limit,
-                                    generation.as_deref(),
-                                )
-                                .await
-                                .inspect_err(|e| {
-                                    super::resource_failure(
-                                        "host_page_catalog",
-                                        &Error::Catalog(e.clone()),
-                                        0,
-                                        0,
-                                    )
-                                })?;
-                            let dots = if request.include_dots {
-                                Some(
-                                    inner
-                                        .directory_dots(&request.target, &order)
-                                        .await
-                                        .inspect_err(|e| {
-                                            super::resource_failure("host_page_dots", e, 0, 0)
-                                        })?,
-                                )
+                            let (observed, through, has_more, dots) = if let Some(page) =
+                                inner.materialized_page(request, limit).await?
+                            {
+                                (page.entries, page.through, page.has_more, None)
                             } else {
-                                None
-                            };
-                            // Enumeration observes these exact identities without retaining FSItems.
-                            let requested: Vec<_> = page
-                                .entries
-                                .into_iter()
-                                .map(|entry| (entry.occurrence_id, entry.native_incarnation))
-                                .collect();
-                            let observed = inner
-                                .catalog
-                                .attributes_native_page(&inner.options.catalog.mount_id, &requested)
-                                .await
-                                .inspect_err(|e| {
-                                    super::resource_failure(
-                                        "host_page_attributes",
-                                        &Error::Catalog(e.clone()),
-                                        requested.len(),
-                                        0,
+                                let generation = inner
+                                    .directory_page_target(request)
+                                    .await
+                                    .inspect_err(|e| {
+                                        super::resource_failure("host_page_target", e, 0, 0);
+                                    })?;
+                                let page = inner
+                                    .catalog
+                                    .page_with_generation(
+                                        &inner.options.catalog.mount_id,
+                                        catalog::OccurrenceId(request.target.item.occurrence_id),
+                                        &request.through,
+                                        limit,
+                                        generation.as_deref(),
                                     )
-                                })?;
+                                    .await
+                                    .inspect_err(|e| {
+                                        super::resource_failure(
+                                            "host_page_catalog",
+                                            &Error::Catalog(e.clone()),
+                                            0,
+                                            0,
+                                        )
+                                    })?;
+                                let dots = if request.include_dots {
+                                    Some(
+                                        inner
+                                            .directory_dots(&request.target, &order)
+                                            .await
+                                            .inspect_err(|e| {
+                                                super::resource_failure("host_page_dots", e, 0, 0)
+                                            })?,
+                                    )
+                                } else {
+                                    None
+                                };
+                                // Enumeration observes these exact identities without retaining FSItems.
+                                let requested: Vec<_> = page
+                                    .entries
+                                    .into_iter()
+                                    .map(|entry| (entry.occurrence_id, entry.native_incarnation))
+                                    .collect();
+                                let observed = inner
+                                    .catalog
+                                    .attributes_native_page(
+                                        &inner.options.catalog.mount_id,
+                                        &requested,
+                                    )
+                                    .await
+                                    .inspect_err(|e| {
+                                        super::resource_failure(
+                                            "host_page_attributes",
+                                            &Error::Catalog(e.clone()),
+                                            requested.len(),
+                                            0,
+                                        )
+                                    })?;
+                                (observed, page.through, page.has_more, dots)
+                            };
+                            let count = observed.len();
                             let mut entries = Vec::with_capacity(observed.len());
                             for snapshot in observed {
                                 let Some(snapshot) = inner
                                     .try_read_snapshot(snapshot, &order, file_use.as_ref())
                                     .await
                                     .inspect_err(|e| {
-                                        super::resource_failure(
-                                            "host_page_convert",
-                                            e,
-                                            requested.len(),
-                                            0,
-                                        )
+                                        super::resource_failure("host_page_convert", e, count, 0)
                                     })?
                                 else {
                                     return Ok(None);
@@ -583,8 +589,8 @@ impl MountService for MountHost {
                             inner.wake.notify_one();
                             Ok(Some(wire::DirectoryPage {
                                 entries,
-                                through: page.through,
-                                has_more: page.has_more,
+                                through,
+                                has_more,
                                 dots,
                             }))
                         })

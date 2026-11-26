@@ -8,6 +8,7 @@ use std::sync::{
 
 mod attribute_page;
 mod member_page;
+mod point_reads;
 mod read_reuse;
 
 struct Files {

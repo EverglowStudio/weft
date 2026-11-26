@@ -37,7 +37,13 @@ impl catalog::DerivedNamespace for Views {
     ) -> catalog::DerivedFuture<'a, catalog::DerivedPage> {
         Box::pin(async move {
             let value = if directory.key.ends_with(b"/folder") {
-                let (item, file) = self.file.get().unwrap();
+                let Some((item, file)) = self.file.get() else {
+                    return Ok(catalog::DerivedPage {
+                        entries: Vec::new(),
+                        through: String::new(),
+                        has_more: false,
+                    });
+                };
                 catalog::DerivedEntry {
                     identity: b"leaf".to_vec(),
                     name: "leaf.bin".into(),
@@ -393,6 +399,126 @@ async fn concurrent_view_reads_survive_compilation_and_retire_after_last_file_an
             .all(|r| r.binding.generation_id != g1.generation_id
                 && r.binding.generation_id != g2.generation_id)
     );
+    mount.detach(info.session).await.unwrap();
+    host.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn native_directory_pages_share_lease_identity_with_the_ordinary_path() {
+    let (_tmp, host, mount) = host_with_namespace(Some(Arc::new(Views::default()))).await;
+    let input = request("empty-leaf");
+    install(&mount, mount.prepare_derived(input).await.unwrap()).await;
+    let info = mount
+        .bootstrap(wire::BootstrapRequest {
+            mount_id: mount.inner.options.catalog.mount_id.clone(),
+            process: extension_process_identity(std::process::id(), id()).unwrap(),
+        })
+        .await
+        .unwrap();
+    let root = target(&info.session, &info.root);
+    let view = lookup(&mount, &root, "empty-leaf").await;
+    let anchor = target(&info.session, &view);
+    let child = lookup(&mount, &anchor, "folder").await;
+    let folder = target(&info.session, &child);
+    let page = |target: &wire::ItemRequest, lease_id, include_dots| wire::PageRequest {
+        target: target.clone(),
+        through: String::new(),
+        limit: 32,
+        lease_id,
+        include_dots,
+    };
+    for target in [&root, &anchor, &folder] {
+        let lease_id = id();
+        let lease = mount
+            .begin_directory(wire::BeginDirectoryRequest {
+                target: target.clone(),
+                lease_id: lease_id.clone(),
+            })
+            .await
+            .unwrap();
+        let leased = mount
+            .page(page(target, Some(lease_id.clone()), false))
+            .await
+            .unwrap();
+        let unleased = mount.page(page(target, None, false)).await.unwrap();
+        let with_dots = mount
+            .page(page(target, Some(lease_id.clone()), true))
+            .await
+            .unwrap();
+        // Each delivered snapshot receives a new host sequence, including when
+        // the durable entry and all attributes have stayed unchanged.
+        for next in [&unleased.entries, &with_dots.entries] {
+            assert_eq!(leased.entries.len(), next.len());
+            for (first, second) in leased.entries.iter().zip(next) {
+                assert!(first.sequence < second.sequence);
+                let mut expected = first.clone();
+                expected.sequence = second.sequence;
+                assert_eq!(&expected, second);
+            }
+        }
+        assert_eq!(leased.has_more, with_dots.has_more);
+        assert_eq!(leased.through, with_dots.through);
+        if target == &folder {
+            assert!(leased.entries.is_empty());
+        }
+        let other = if target == &root { &anchor } else { &root };
+        assert!(matches!(
+            mount.page(page(other, Some(lease_id.clone()), false)).await,
+            Err(wire::MountError::Failure {
+                code: wire::FailureCode::Stale,
+                ..
+            })
+        ));
+        assert!(matches!(
+            mount.page(page(target, Some(id()), false)).await,
+            Err(wire::MountError::Failure {
+                code: wire::FailureCode::Stale,
+                ..
+            })
+        ));
+        assert!(matches!(
+            mount
+                .begin_directory(wire::BeginDirectoryRequest {
+                    target: other.clone(),
+                    lease_id: lease_id.clone()
+                })
+                .await,
+            Err(wire::MountError::Failure {
+                code: wire::FailureCode::Conflict,
+                ..
+            })
+        ));
+        let mut stale = target.clone();
+        stale.item.file_id += 1;
+        assert!(matches!(
+            mount.page(page(&stale, Some(lease_id), false)).await,
+            Err(wire::MountError::Failure {
+                code: wire::FailureCode::Stale,
+                ..
+            })
+        ));
+        assert!(matches!(
+            mount
+                .begin_directory(wire::BeginDirectoryRequest {
+                    target: stale,
+                    lease_id: id()
+                })
+                .await,
+            Err(wire::MountError::Failure {
+                code: wire::FailureCode::Stale,
+                ..
+            })
+        ));
+        mount
+            .end_directory(wire::EndDirectoryRequest {
+                session: info.session.clone(),
+                lease_id: lease.lease_id,
+            })
+            .await
+            .unwrap();
+    }
+    reclaim(&mount, &info.session, child).await;
+    reclaim(&mount, &info.session, view).await;
     mount.detach(info.session).await.unwrap();
     host.close().await.unwrap();
 }

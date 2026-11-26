@@ -98,3 +98,25 @@ pub struct SetXattr {
     pub value: Vec<u8>,
     pub policy: XattrPolicy,
 }
+
+/// Native page admission while the host holds its publication barrier.
+pub enum NativeDirectoryAccess {
+    Lease(String),
+    Held(bool),
+}
+
+/// A keyset page of exact native snapshots from one materialized generation.
+pub struct NativeDirectoryPage {
+    pub entries: Vec<AttributeSnapshot>,
+    pub through: String,
+    pub has_more: bool,
+}
+
+/// Select a native directory page, optionally covered by a host-owned lease.
+pub struct NativePageRequest<'a> {
+    pub directory: OccurrenceId,
+    pub native_incarnation: u64,
+    pub after: &'a str,
+    pub limit: u32,
+    pub has_lease: bool,
+}
