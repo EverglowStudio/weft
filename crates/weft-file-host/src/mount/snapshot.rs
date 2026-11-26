@@ -104,38 +104,47 @@ impl Inner {
             .expect("writeback use supplied"))
     }
 
+    pub(super) fn native_occurrence(target: &wire::ItemRequest) -> Result<catalog::OccurrenceId> {
+        if target.native_incarnation == 0 {
+            return Err(Error::Stale);
+        }
+        Ok(catalog::OccurrenceId(target.item.occurrence_id))
+    }
+
+    pub(super) fn admit_native(
+        &self,
+        target: &wire::ItemRequest,
+        entry: &catalog::Entry,
+    ) -> catalog::CatalogResult<()> {
+        if entry.file_id.0 != target.item.file_id
+            || entry.native_incarnation != target.native_incarnation
+            || (entry.kind == catalog::EntryKind::File && !self.holds_native(target, entry))
+        {
+            return Err(catalog::CatalogError::StaleNative);
+        }
+        Ok(())
+    }
+
+    pub(super) fn holds_native(&self, target: &wire::ItemRequest, entry: &catalog::Entry) -> bool {
+        self.items
+            .lock()
+            .expect("native items")
+            .contains(&target.session, entry)
+    }
+
     pub(super) async fn native_attributes(
         &self,
         target: &wire::ItemRequest,
     ) -> Result<catalog::AttributeSnapshot> {
-        if target.native_incarnation == 0 {
-            return Err(Error::Stale);
-        }
         let observed = self
             .catalog
             .attributes_native(
                 &self.options.catalog.mount_id,
-                catalog::OccurrenceId(target.item.occurrence_id),
+                Self::native_occurrence(target)?,
                 target.native_incarnation,
             )
             .await?;
-        if observed.entry.file_id.0 != target.item.file_id
-            || observed.entry.native_incarnation != target.native_incarnation
-        {
-            return Err(Error::Stale);
-        }
-        // Directory queries used by enumeration need no FSItem lease. Files
-        // must already belong to this native session and exact incarnation.
-        // A current occurrence with the same public FileId is never a fallback.
-        if observed.entry.kind == catalog::EntryKind::File
-            && !self
-                .items
-                .lock()
-                .expect("native items")
-                .contains(&target.session, &observed.entry)
-        {
-            return Err(Error::Stale);
-        }
+        self.admit_native(target, &observed.entry)?;
         Ok(observed)
     }
 

@@ -20,7 +20,7 @@ pub enum Error {
     #[error(transparent)]
     Native(#[from] weft_mount_bridge::MountError),
     #[error(transparent)]
-    Catalog(#[from] weft_mount_catalog::CatalogError),
+    Catalog(weft_mount_catalog::CatalogError),
     #[error(transparent)]
     Cache(#[from] weft_file_cache::CacheError),
     #[error(transparent)]
@@ -57,6 +57,15 @@ pub enum Error {
 }
 
 pub type Result<T> = std::result::Result<T, Error>;
+
+impl From<weft_mount_catalog::CatalogError> for Error {
+    fn from(error: weft_mount_catalog::CatalogError) -> Self {
+        match error {
+            weft_mount_catalog::CatalogError::StaleNative => Self::Stale,
+            error => Self::Catalog(error),
+        }
+    }
+}
 
 impl From<std::io::Error> for Error {
     fn from(error: std::io::Error) -> Self {

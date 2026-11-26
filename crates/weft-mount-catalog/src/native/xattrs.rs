@@ -79,11 +79,32 @@ impl CatalogStore {
         key: &str,
     ) -> CatalogResult<Vec<u8>> {
         name(key)?;
+        self.get_xattr_native_admitted(mount, occurrence, native_incarnation, key, |_| Ok(()))
+            .await
+    }
+
+    pub async fn get_xattr_native_admitted(
+        &self,
+        mount: &str,
+        occurrence: OccurrenceId,
+        native_incarnation: u64,
+        key: &str,
+        admit: impl FnOnce(&Entry) -> CatalogResult<()>,
+    ) -> CatalogResult<Vec<u8>> {
         let tx = self.attribute_read_snapshot().await?;
         let result = async {
-            let value = crate::incarnation::validate(&tx, mount, occurrence, native_incarnation)
-                .await?
-                .entry;
+            let value = crate::incarnation::validate_admitted(
+                &tx,
+                mount,
+                occurrence,
+                native_incarnation,
+                |entry| {
+                    admit(entry)?;
+                    name(key)
+                },
+            )
+            .await?
+            .entry;
             let row = xattr::Entity::find_by_id((
                 mount.to_owned(),
                 sql::number(value.file_id.0)?,
@@ -109,11 +130,28 @@ impl CatalogStore {
         occurrence: OccurrenceId,
         native_incarnation: u64,
     ) -> CatalogResult<Vec<String>> {
+        self.list_xattrs_native_admitted(mount, occurrence, native_incarnation, |_| Ok(()))
+            .await
+    }
+
+    pub async fn list_xattrs_native_admitted(
+        &self,
+        mount: &str,
+        occurrence: OccurrenceId,
+        native_incarnation: u64,
+        admit: impl FnOnce(&Entry) -> CatalogResult<()>,
+    ) -> CatalogResult<Vec<String>> {
         let tx = self.attribute_read_snapshot().await?;
         let result = async {
-            let value = crate::incarnation::validate(&tx, mount, occurrence, native_incarnation)
-                .await?
-                .entry;
+            let value = crate::incarnation::validate_admitted(
+                &tx,
+                mount,
+                occurrence,
+                native_incarnation,
+                admit,
+            )
+            .await?
+            .entry;
             let names = xattr::Entity::find()
                 .select_only()
                 .column(xattr::Column::Name)

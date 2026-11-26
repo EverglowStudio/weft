@@ -105,7 +105,7 @@ impl Inner {
         let files = self.files.clone();
         let cache = self.cache.clone();
         let remote = self.options.remote.clone();
-        tokio::task::spawn_blocking(move || match files.open_reader(&file.hash) {
+        let result = tokio::task::spawn_blocking(move || match files.open_reader(&file.hash) {
             Ok(reader) => {
                 if reader.manifest().size != file.size {
                     return Err(Error::Conflict);
@@ -131,7 +131,21 @@ impl Inner {
             }
             Err(error) => Err(error.into()),
         })
-        .await?
+        .await?;
+        if let Err(Error::Files(error)) = &result
+            && let weft_core::managed_files::ManagedFileError::File(cause) = error.as_ref()
+        {
+            let (category, raw_os_error) = match cause {
+                FileError::Io(cause) => ("io", cause.raw_os_error()),
+                FileError::Integrity(_) => ("integrity", None),
+                FileError::Invalid(_) => ("invalid", None),
+                FileError::Cancelled => ("cancelled", None),
+                FileError::Busy => ("busy", None),
+                _ => ("other", None),
+            };
+            tracing::warn!(target: "weft::mount_resource", source = "reader_open", category, raw_os_error);
+        }
+        result
     }
 
     pub(super) fn held_handle_occurrences(&self) -> Vec<OccurrenceId> {

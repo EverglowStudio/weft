@@ -448,3 +448,103 @@ async fn attribute_failure_rolls_back_and_cross_connection_patches_preserve_othe
     .await
     .unwrap();
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn native_lookup_observes_parent_child_and_attributes_in_one_snapshot() {
+    let fixture = configured(100).await;
+    let mount = &fixture.config.mount_id;
+    let root = fixture.path(&[]).await;
+    let parent = fixture.path(&["P1"]).await;
+    let file = fixture.path(&["P1", "alias.bin"]).await;
+    let expected = attrs(&fixture, &file).await;
+    let lookup = |directory: &Entry, name: &'static str| {
+        fixture.catalog.lookup_native(
+            mount,
+            directory.occurrence_id,
+            directory.native_incarnation,
+            name,
+            |_| Ok(false),
+        )
+    };
+    assert_eq!(
+        lookup(&parent, ".").await.unwrap(),
+        attrs(&fixture, &parent).await
+    );
+    assert_eq!(
+        lookup(&parent, "..").await.unwrap(),
+        attrs(&fixture, &root).await
+    );
+    assert_eq!(
+        lookup(&root, "..").await.unwrap(),
+        attrs(&fixture, &root).await
+    );
+    for missing in ["missing", ".weft-publish-missing"] {
+        assert!(matches!(
+            lookup(&parent, missing).await,
+            Err(CatalogError::NotFound)
+        ));
+    }
+    assert!(matches!(
+        lookup(&parent, "bad/name").await,
+        Err(CatalogError::Invalid)
+    ));
+    assert!(matches!(
+        lookup(&file, ".").await,
+        Err(CatalogError::NotDirectory)
+    ));
+    assert!(matches!(
+        fixture
+            .catalog
+            .lookup_native(mount, parent.occurrence_id, 0, ".", |_| Ok(false))
+            .await,
+        Err(CatalogError::StaleNative)
+    ));
+    assert!(matches!(
+        fixture
+            .catalog
+            .lookup_native(
+                mount,
+                parent.occurrence_id,
+                file.native_incarnation,
+                ".",
+                |_| Ok(false)
+            )
+            .await,
+        Err(CatalogError::NotFound)
+    ));
+
+    let writer = Store::open_existing(&fixture.url).await.unwrap();
+    let writer_catalog = CatalogStore::open(&writer).await.unwrap();
+    let remove = UnlinkEntry {
+        operation_id: id(),
+        mount_id: mount.clone(),
+        expected: file.stamp(),
+    };
+    let found = fixture
+        .catalog
+        .lookup_native(
+            mount,
+            parent.occurrence_id,
+            parent.native_incarnation,
+            "alias.bin",
+            |directory| {
+                assert_eq!(*directory, parent);
+                tokio::task::block_in_place(|| {
+                    tokio::runtime::Handle::current()
+                        .block_on(writer_catalog.unlink(&writer, &remove))
+                })
+                .unwrap();
+                Ok(false)
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(found, expected);
+    assert!(matches!(
+        lookup(&parent, "alias.bin").await,
+        Err(CatalogError::NotFound)
+    ));
+    drop(writer_catalog);
+    writer.close().await.unwrap();
+    fixture.close().await;
+}

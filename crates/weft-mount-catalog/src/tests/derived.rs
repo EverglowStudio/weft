@@ -659,6 +659,49 @@ async fn retained_unvisited_members_negative_lookup_and_old_reader_survive_cutov
             .await
             .unwrap();
         assert_eq!(held, old);
+        let exact = f
+            .catalog
+            .attributes_native(mount, old.occurrence_id, old.native_incarnation)
+            .await
+            .unwrap();
+        assert_eq!(
+            f.catalog
+                .lookup_native(
+                    mount,
+                    public0.occurrence_id,
+                    public0.native_incarnation,
+                    &f.items["old"],
+                    |_| Ok(true)
+                )
+                .await
+                .unwrap(),
+            exact
+        );
+        assert!(matches!(
+            f.catalog
+                .lookup_native(
+                    mount,
+                    public0.occurrence_id,
+                    public0.native_incarnation,
+                    &f.items["old"],
+                    |_| Ok(false)
+                )
+                .await,
+            Err(CatalogError::StaleDirectory)
+        ));
+        let current = f
+            .catalog
+            .lookup_native(
+                mount,
+                public1.occurrence_id,
+                public1.native_incarnation,
+                &f.items["old"],
+                |_| Ok(false),
+            )
+            .await
+            .unwrap();
+        assert_eq!(current.entry.file.as_ref(), Some(&f.new));
+        assert_eq!(current.parent_file_id, public1.file_id);
         assert_eq!(
             f.catalog
                 .attributes_native(mount, held.occurrence_id, held.native_incarnation)

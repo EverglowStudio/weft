@@ -440,46 +440,21 @@ impl MountService for MountHost {
                     let request = &request;
                     inner
                         .read_snapshot(None, |order, file_use| async move {
-                            let directory = inner.native_attributes(&request.target).await?.entry;
-                            if directory.kind != catalog::EntryKind::Directory {
-                                return Err(catalog::CatalogError::NotDirectory.into());
-                            }
-                            let entry = if request.name == "." || request.name == ".." {
-                                // Parent identity belongs to the admitted immutable
-                                // occurrence, even when its logical FileId is shared
-                                // by another generation. This does not expand a tree.
-                                inner
-                                    .catalog
-                                    .get(
-                                        &inner.options.catalog.mount_id,
-                                        if request.name == "." {
-                                            directory.occurrence_id
-                                        } else {
-                                            directory.parent
-                                        },
-                                    )
-                                    .await?
-                            } else {
-                                let generation =
-                                    inner.directory_activation(directory.occurrence_id).await?;
-                                inner
-                                    .catalog
-                                    .lookup_with_generation(
-                                        &inner.options.catalog.mount_id,
-                                        catalog::OccurrenceId(request.target.item.occurrence_id),
-                                        &request.name,
-                                        Some(&generation),
-                                    )
-                                    .await?
-                            };
                             let observed = inner
                                 .catalog
-                                .attributes_native(
+                                .lookup_native(
                                     &inner.options.catalog.mount_id,
-                                    entry.occurrence_id,
-                                    entry.native_incarnation,
+                                    Inner::native_occurrence(&request.target)?,
+                                    request.target.native_incarnation,
+                                    &request.name,
+                                    |entry| {
+                                        inner.admit_native(&request.target, entry)?;
+                                        Ok(entry.kind == catalog::EntryKind::Directory
+                                            && inner.holds_native(&request.target, entry))
+                                    },
                                 )
                                 .await?;
+                            let entry = observed.entry.clone();
                             let Some(mut snapshot) = inner
                                 .try_read_snapshot(observed, &order, file_use.as_ref())
                                 .await?
@@ -728,14 +703,14 @@ impl MountService for MountHost {
             "get_xattr",
             |inner| {
                 async move {
-                    inner.checked(&request.target).await?;
                     Ok(inner
                         .catalog
-                        .get_xattr_native(
+                        .get_xattr_native_admitted(
                             &inner.options.catalog.mount_id,
-                            catalog::OccurrenceId(request.target.item.occurrence_id),
+                            Inner::native_occurrence(&request.target)?,
                             request.target.native_incarnation,
                             &request.name,
+                            |entry| inner.admit_native(&request.target, entry),
                         )
                         .await?)
                 }
@@ -751,13 +726,13 @@ impl MountService for MountHost {
             "list_xattrs",
             |inner| {
                 async move {
-                    inner.checked(&request).await?;
                     Ok(inner
                         .catalog
-                        .list_xattrs_native(
+                        .list_xattrs_native_admitted(
                             &inner.options.catalog.mount_id,
-                            catalog::OccurrenceId(request.item.occurrence_id),
+                            Inner::native_occurrence(&request)?,
                             request.native_incarnation,
+                            |entry| inner.admit_native(&request, entry),
                         )
                         .await?)
                 }

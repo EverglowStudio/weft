@@ -416,10 +416,23 @@ pub(crate) async fn validate(
     occurrence: OccurrenceId,
     generation: u64,
 ) -> CatalogResult<AttributeSnapshot> {
+    validate_admitted(tx, mount, occurrence, generation, |_| Ok(())).await
+}
+
+pub(crate) async fn validate_admitted(
+    tx: &DatabaseTransaction,
+    mount: &str,
+    occurrence: OccurrenceId,
+    generation: u64,
+    admit: impl FnOnce(&Entry) -> CatalogResult<()>,
+) -> CatalogResult<AttributeSnapshot> {
     if let Some(row) = crate::derived::read::inode(tx, mount, occurrence).await? {
-        return crate::derived::read::native_attributes(tx, mount, &row, generation).await;
+        let value = crate::derived::read::native_attributes(tx, mount, &row, generation).await?;
+        admit(&value.entry)?;
+        return Ok(value);
     }
     let value = snapshot(tx, mount, occurrence, generation).await?;
+    admit(&value.entry)?;
     if let Some(row) = entry::Entity::find_by_id((mount.to_owned(), sql::number(occurrence.0)?))
         .one(tx)
         .await?

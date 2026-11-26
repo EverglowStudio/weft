@@ -282,12 +282,28 @@ pub(crate) enum Directory {
     },
 }
 
+#[derive(Clone, Copy)]
+pub(crate) enum DirectoryAccess<'a> {
+    Lease(Option<&'a str>),
+    Native { held: bool },
+}
+
 pub(crate) async fn directory(
     tx: &DatabaseTransaction,
     mount: &str,
     id: OccurrenceId,
     lease: Option<&str>,
 ) -> CatalogResult<Directory> {
+    directory_with_access(tx, mount, id, DirectoryAccess::Lease(lease)).await
+}
+
+pub(crate) async fn directory_with_access(
+    tx: &DatabaseTransaction,
+    mount: &str,
+    id: OccurrenceId,
+    access: DirectoryAccess<'_>,
+) -> CatalogResult<Directory> {
+    let activation;
     let (contents, header) = if let Some(row) = inode(tx, mount, id).await? {
         if row.kind != 1 {
             return Err(CatalogError::NotDirectory);
@@ -300,6 +316,20 @@ pub(crate) async fn directory(
         (header.root_inode, header)
     } else {
         let row = sql::entry(tx, mount, id).await?;
+        let lease = match access {
+            DirectoryAccess::Lease(lease) => lease,
+            DirectoryAccess::Native { held } => {
+                activation = match crate::generation::row_generation(tx, mount, &row).await {
+                    Err(CatalogError::StaleDirectory) if held => {
+                        crate::generation::installed_activation(tx, mount, &row)
+                            .await?
+                            .ok_or(CatalogError::StaleDirectory)?
+                    }
+                    result => result?,
+                };
+                Some(activation.as_str())
+            }
+        };
         let contents = crate::generation::contents(tx, mount, &row, lease).await?;
         // An explicit GenerationRootRef names the private root. Frozen trees
         // and native staging directories continue to use their own contents.
@@ -315,9 +345,28 @@ pub(crate) async fn directory(
         else {
             return Ok(Directory::Current(contents));
         };
-        (header.root_inode, header)
+        header.activation(tx, mount, lease).await?;
+        return materialized(header.root_inode, header);
     };
-    header.activation(tx, mount, lease).await?;
+    match access {
+        DirectoryAccess::Lease(lease) => {
+            header.activation(tx, mount, lease).await?;
+        }
+        DirectoryAccess::Native { held } => match header.activation(tx, mount, None).await {
+            Err(CatalogError::StaleDirectory) if held => {
+                header
+                    .held_activation()?
+                    .ok_or(CatalogError::StaleDirectory)?;
+            }
+            result => {
+                result?;
+            }
+        },
+    }
+    materialized(contents, header)
+}
+
+fn materialized(contents: i64, header: Header) -> CatalogResult<Directory> {
     Ok(Directory::Materialized {
         generation_id: header.generation_id,
         sequence: header.gen_seq,
@@ -335,6 +384,24 @@ pub(crate) fn scoped_children(
         .filter(vfs_entry::Column::MountId.eq(mount))
         .filter(vfs_entry::Column::GenerationSequence.eq(sequence))
         .filter(vfs_entry::Column::ParentInode.eq(parent))
+}
+
+pub(crate) async fn named_child(
+    tx: &DatabaseTransaction,
+    mount: &str,
+    sequence: i64,
+    contents: i64,
+    name: &str,
+) -> CatalogResult<vfs_entry::Model> {
+    let name = names::component(name)?;
+    if names::reserved(&name) {
+        return Err(CatalogError::NotFound);
+    }
+    scoped_children(mount, sequence, contents)
+        .filter(vfs_entry::Column::Name.eq(name))
+        .one(tx)
+        .await?
+        .ok_or(CatalogError::NotFound)
 }
 
 pub(crate) async fn lookup(
@@ -357,15 +424,7 @@ pub(crate) async fn lookup(
             get(tx, mount, current.parent).await
         };
     }
-    let name = names::component(name)?;
-    if names::reserved(&name) {
-        return Err(CatalogError::NotFound);
-    }
-    let row = scoped_children(mount, sequence, contents)
-        .filter(vfs_entry::Column::Name.eq(name))
-        .one(tx)
-        .await?
-        .ok_or(CatalogError::NotFound)?;
+    let row = named_child(tx, mount, sequence, contents, name).await?;
     let mut entry = snapshot(&row)?;
     entry.parent = parent;
     Ok(entry)

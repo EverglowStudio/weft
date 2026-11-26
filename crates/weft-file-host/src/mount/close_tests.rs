@@ -825,3 +825,51 @@ async fn queue_and_cas_refusals_emit_distinct_anonymous_sources() {
     drop(exclusive);
     f.finish().await;
 }
+
+#[tokio::test]
+async fn missing_local_reader_records_only_its_error_class_and_errno() {
+    use serde_json::{Value, json};
+    use tracing::instrument::WithSubscriber;
+    use weft_core::{files::FileError, managed_files::ManagedFileError};
+    use weft_host_logging::{ACTIVE_FILE, Counts, Logging};
+    use weft_storage::items::ItemFile;
+
+    let fixture = Fixture::new().await;
+    let logs = tempfile::tempdir().unwrap();
+    let logging = Logging::open(logs.path(), "off,weft::mount_resource=warn").unwrap();
+    let hash = blake3::hash(b"reader diagnostic absent object")
+        .to_hex()
+        .to_string();
+    let file = ItemFile {
+        hash: hash.clone(),
+        size: 1,
+        media_type: "private/test".into(),
+    };
+    let error = fixture
+        .mount
+        .inner
+        .reader(file)
+        .with_subscriber(logging.dispatch())
+        .await
+        .err()
+        .expect("absent CAS object");
+    assert!(
+        matches!(error, crate::Error::Files(cause) if matches!(cause.as_ref(), ManagedFileError::File(FileError::Io(cause)) if cause.raw_os_error() == Some(nix::libc::ENOENT)))
+    );
+    assert_eq!(logging.close().await.unwrap(), Counts::default());
+    let output = std::fs::read_to_string(logs.path().join(ACTIVE_FILE)).unwrap();
+    let records: Vec<Value> = output
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    assert_eq!(records.len(), 1);
+    assert_eq!(records[0]["target"], "weft::mount_resource");
+    assert_eq!(
+        records[0]["fields"],
+        json!({"source":"reader_open","category":"io","raw_os_error":nix::libc::ENOENT})
+    );
+    assert!(!output.contains(&hash));
+    assert!(!output.contains("private/test"));
+    assert!(!output.contains(fixture._temporary.path().to_str().unwrap()));
+    fixture.finish().await;
+}

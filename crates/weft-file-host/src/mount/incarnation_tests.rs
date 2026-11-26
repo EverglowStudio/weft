@@ -1281,3 +1281,84 @@ async fn db_failure_callback_delivery_precedes_complete_and_survives_observer_dr
         before_complete
     );
 }
+
+#[tokio::test]
+async fn native_lookup_and_xattrs_check_the_session_identity_before_names() {
+    let fixture = Fixture::new().await;
+    let target = target(&fixture.session, &fixture.alias);
+    let mount = &fixture.mount;
+    let other_id = target.item.file_id + 100;
+    let mut wrong_file = target.clone();
+    wrong_file.item.file_id = other_id;
+    let mut missing = target.clone();
+    missing.item.occurrence_id = i64::MAX as u64;
+    let mut zero = target.clone();
+    zero.native_incarnation = 0;
+    let mut unknown = target.clone();
+    unknown.native_incarnation = other_id;
+    let xattr = |target: &wire::ItemRequest, name: &str| wire::XattrRequest {
+        target: target.clone(),
+        name: name.into(),
+    };
+    let lookup = |target: &wire::ItemRequest| wire::LookupRequest {
+        target: target.clone(),
+        name: ".".into(),
+    };
+    for (request, expected) in [
+        (&wrong_file, wire::FailureCode::Stale),
+        (&zero, wire::FailureCode::Stale),
+        (&missing, wire::FailureCode::NotFound),
+        (&unknown, wire::FailureCode::NotFound),
+    ] {
+        for error in [
+            mount.lookup(lookup(request)).await.unwrap_err(),
+            mount.list_xattrs(request.clone()).await.unwrap_err(),
+            mount.get_xattr(xattr(request, "")).await.unwrap_err(),
+        ] {
+            assert!(matches!(error, wire::MountError::Failure {code, ..} if code == expected));
+        }
+    }
+    assert!(matches!(
+        mount.lookup(lookup(&target)).await,
+        Err(wire::MountError::Failure {
+            code: wire::FailureCode::NotDirectory,
+            ..
+        })
+    ));
+    assert!(matches!(
+        mount.get_xattr(xattr(&target, "")).await,
+        Err(wire::MountError::Failure {
+            code: wire::FailureCode::InvalidArgument,
+            ..
+        })
+    ));
+    assert!(matches!(
+        mount.get_xattr(xattr(&target, "user.missing")).await,
+        Err(wire::MountError::Failure {
+            code: wire::FailureCode::NoAttribute,
+            ..
+        })
+    ));
+    assert!(mount.list_xattrs(target.clone()).await.unwrap().is_empty());
+    mount
+        .reclaim(wire::ReclaimRequest {
+            target: target.clone(),
+            retain_id: fixture.alias.retain_id.clone().unwrap(),
+        })
+        .await
+        .unwrap();
+    for error in [
+        mount.lookup(lookup(&target)).await.unwrap_err(),
+        mount.get_xattr(xattr(&target, "")).await.unwrap_err(),
+        mount.list_xattrs(target).await.unwrap_err(),
+    ] {
+        assert!(matches!(
+            error,
+            wire::MountError::Failure {
+                code: wire::FailureCode::Stale,
+                ..
+            }
+        ));
+    }
+    fixture.finish().await;
+}

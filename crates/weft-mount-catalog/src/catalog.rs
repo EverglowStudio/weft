@@ -262,56 +262,17 @@ impl CatalogStore {
             return sql::finish(tx, result).await;
         }
         let tx = self.begin().await?;
-        let result = async {
-            let mount = sql::mount(&tx, mount).await?;
-            let chain = graph::ancestors(&tx, &mount.mount_id, parent).await?;
-            let directory = chain.first().ok_or(CatalogError::Schema)?;
-            if activation.is_none() && directory.generation_id.is_some() {
-                crate::generation::directory_generation(&tx, &mount.mount_id, public_parent)
-                    .await?;
-            }
-            let name = names::component(name)?;
-            if let Some(row) = sql::named(&tx, &mount.mount_id, parent, &name).await? {
-                if let Some(scope) = crate::generation::frozen::Scope::for_parent(
-                    &tx,
-                    &mount.mount_id,
-                    parent,
-                    public_parent,
-                )
-                .await?
-                {
-                    return scope.member(&tx, &mount.mount_id, &row).await;
-                }
-                let mut entry = sql::snapshot(&row)?;
-                entry.parent = public_parent;
-                return Ok(entry);
-            }
-            if directory.generation_id.is_some() || names::reserved(&name) {
-                return Err(CatalogError::NotFound);
-            }
-            if staging::subtree_barrier(&tx, &mount.mount_id, &chain).await? {
-                return Err(CatalogError::NotFound);
-            }
-            for value in graph::lookup(&tx, &mount, directory, &name).await? {
-                // An existing occurrence is an applied snapshot, including tombstones.
-                // A graph change cannot silently rename or resurrect it on lookup.
-                if sql::occurrence(&tx, &mount.mount_id, parent, &value.edge_id)
-                    .await?
-                    .is_some()
-                    || graph::has_moved_source(&tx, &mount.mount_id, &value).await?
-                {
-                    continue;
-                }
-                let desired = graph::desired(&tx, &mount, directory, &value).await?;
-                if desired.name == name
-                    && !staging::blocks(&tx, &mount.mount_id, parent, &name, &value.edge_id).await?
-                {
-                    return put(&tx, &mount.mount_id, None, &desired, false).await;
-                }
-            }
-            Err(CatalogError::NotFound)
-        }
-        .await;
+        let result = lookup_current(
+            &tx,
+            mount,
+            public_parent,
+            parent,
+            name,
+            activation.is_none(),
+            true,
+        )
+        .await
+        .and_then(|entry| entry.ok_or(CatalogError::Schema));
         sql::finish(tx, result).await
     }
 
@@ -468,7 +429,10 @@ impl CatalogStore {
                 ))?;
                 let mut value = match row {
                     Row::Applied(row) => match &scope {
-                        Some(scope) => scope.member(&tx, &mount.mount_id, &row).await?,
+                        Some(scope) => scope
+                            .member(&tx, &mount.mount_id, &row, true)
+                            .await?
+                            .ok_or(CatalogError::Schema)?,
                         None => sql::snapshot(&row)?,
                     },
                     Row::Fresh(row) => {
@@ -732,6 +696,65 @@ impl CatalogStore {
             through: row.through as u64,
         })
     }
+}
+
+// None is an unseen graph or frozen occurrence that must be realized under the writer fence.
+pub(crate) async fn lookup_current(
+    tx: &DatabaseTransaction,
+    mount: &str,
+    public_parent: OccurrenceId,
+    parent: OccurrenceId,
+    name: &str,
+    check_generation: bool,
+    realize: bool,
+) -> CatalogResult<Option<Entry>> {
+    let mount = sql::mount(tx, mount).await?;
+    let chain = graph::ancestors(tx, &mount.mount_id, parent).await?;
+    let directory = chain.first().ok_or(CatalogError::Schema)?;
+    if check_generation && directory.generation_id.is_some() {
+        crate::generation::directory_generation(tx, &mount.mount_id, public_parent).await?;
+    }
+    let name = names::component(name)?;
+    if let Some(row) = sql::named(tx, &mount.mount_id, parent, &name).await? {
+        if let Some(scope) =
+            crate::generation::frozen::Scope::for_parent(tx, &mount.mount_id, parent, public_parent)
+                .await?
+        {
+            return scope.member(tx, &mount.mount_id, &row, realize).await;
+        }
+        let mut entry = sql::snapshot(&row)?;
+        entry.parent = public_parent;
+        return Ok(Some(entry));
+    }
+    if directory.generation_id.is_some() || names::reserved(&name) {
+        return Err(CatalogError::NotFound);
+    }
+    if staging::subtree_barrier(tx, &mount.mount_id, &chain).await? {
+        return Err(CatalogError::NotFound);
+    }
+    for value in graph::lookup(tx, &mount, directory, &name).await? {
+        // An existing occurrence is an applied snapshot, including tombstones.
+        // A graph change cannot silently rename or resurrect it on lookup.
+        if sql::occurrence(tx, &mount.mount_id, parent, &value.edge_id)
+            .await?
+            .is_some()
+            || graph::has_moved_source(tx, &mount.mount_id, &value).await?
+        {
+            continue;
+        }
+        let desired = graph::desired(tx, &mount, directory, &value).await?;
+        if desired.name == name
+            && !staging::blocks(tx, &mount.mount_id, parent, &name, &value.edge_id).await?
+        {
+            if !realize {
+                return Ok(None);
+            }
+            return put(tx, &mount.mount_id, None, &desired, false)
+                .await
+                .map(Some);
+        }
+    }
+    Err(CatalogError::NotFound)
 }
 
 pub(crate) async fn allocate(

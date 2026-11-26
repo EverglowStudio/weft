@@ -791,6 +791,14 @@ pub(crate) async fn directory_generation(
         return header.activation(tx, mount, None).await;
     }
     let row = sql::entry(tx, mount, id).await?;
+    row_generation(tx, mount, &row).await
+}
+
+pub(crate) async fn row_generation(
+    tx: &DatabaseTransaction,
+    mount: &str,
+    row: &entry::Model,
+) -> CatalogResult<String> {
     if !matches!(
         row.kind.as_str(),
         "directory" | DIRECTORY | frozen::DIRECTORY
@@ -801,17 +809,17 @@ pub(crate) async fn directory_generation(
     if row.kind == DIRECTORY && row.bound_entry_id.is_none() && row.live_name.is_some() {
         // The new materialized slot is empty. A parked old inode has a durable
         // receipt and needs an existing native hold to reopen its old view.
-        if installed_activation(tx, mount, &row).await?.is_some() {
+        if installed_activation(tx, mount, row).await?.is_some() {
             return Err(CatalogError::StaleDirectory);
         }
         return Ok(String::new());
     }
     let public_root = match row.kind.as_str() {
         DIRECTORY => Some(row.occurrence_id),
-        frozen::DIRECTORY => Some(frozen::root(tx, mount, &row).await?.occurrence_id),
+        frozen::DIRECTORY => Some(frozen::root(tx, mount, row).await?.occurrence_id),
         _ => None,
     };
-    let Some(generation_id) = row.generation_id else {
+    let Some(generation_id) = &row.generation_id else {
         return Ok(String::new());
     };
     let root = generation::Entity::find_by_id((mount.to_owned(), generation_id.clone()))
@@ -822,7 +830,7 @@ pub(crate) async fn directory_generation(
         .await?
         .ok_or(CatalogError::StaleDirectory)?;
     if current.kind != DIRECTORY
-        || current.canonical_item_id != generation_id
+        || current.canonical_item_id != *generation_id
         || public_root.is_some_and(|root| root != current.occurrence_id)
     {
         return Err(CatalogError::StaleDirectory);
@@ -879,7 +887,7 @@ pub(crate) async fn contents(
     Ok(OccurrenceId(root.root as u64))
 }
 
-async fn installed_activation(
+pub(crate) async fn installed_activation(
     tx: &DatabaseTransaction,
     mount: &str,
     row: &entry::Model,

@@ -106,7 +106,8 @@ impl Scope {
         tx: &DatabaseTransaction,
         mount: &str,
         source: &entry::Model,
-    ) -> CatalogResult<Entry> {
+        realize: bool,
+    ) -> CatalogResult<Option<Entry>> {
         let edge = source
             .bound_entry_id
             .as_deref()
@@ -133,7 +134,10 @@ impl Scope {
             {
                 return Err(CatalogError::Schema);
             }
-            return sql::snapshot(&saved);
+            return sql::snapshot(&saved).map(Some);
+        }
+        if !realize {
+            return Ok(None);
         }
         let id = sql::number(catalog::allocate(tx, mount).await?.0)?;
         let mut row = source.clone();
@@ -158,7 +162,7 @@ impl Scope {
         if kind == DIRECTORY {
             crate::native::allocated(tx, mount, &value).await?;
         }
-        Ok(value)
+        Ok(Some(value))
     }
 }
 

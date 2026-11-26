@@ -13,6 +13,7 @@ use sea_orm::{
 use std::time::{SystemTime, UNIX_EPOCH};
 
 mod create;
+mod lookup;
 mod page;
 mod xattrs;
 

@@ -16,6 +16,8 @@ pub enum CatalogError {
     Schema,
     #[error("entry not found")]
     NotFound,
+    #[error("native item identity is stale")]
+    StaleNative,
     #[error("entry is not a directory")]
     NotDirectory,
     #[error("entry is not a file")]
