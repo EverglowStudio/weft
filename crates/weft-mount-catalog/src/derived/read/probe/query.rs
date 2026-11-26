@@ -4,8 +4,11 @@ use super::super::*;
 use crate::entities::{entry, mount, xattr};
 use sea_orm::{
     IdenStatic, Iterable,
-    sea_query::{Alias, Func, JoinType, Order, SelectStatement},
+    sea_query::{
+        Alias, BinOper, Func, JoinType, Order, QueryBuilder, SelectStatement, SqliteQueryBuilder,
+    },
 };
+use std::sync::LazyLock;
 
 #[derive(Clone, Copy)]
 pub(super) enum Read<'a> {
@@ -55,9 +58,10 @@ fn model_columns<C: IdenStatic + Iterable>(
     }
 }
 
-fn entry_columns(query: &mut SelectStatement, table: &'static str, prefix: &str, native: bool) {
+/// Positional SQLite JSON projection of `EntryRow`, also named for point reads.
+fn entry_fields() -> [vfs_entry::Column; 13] {
     use vfs_entry::Column as V;
-    for column in [
+    [
         V::ChildInode,
         V::ParentInode,
         V::FileId,
@@ -71,7 +75,12 @@ fn entry_columns(query: &mut SelectStatement, table: &'static str, prefix: &str,
         V::MediaType,
         V::Revision,
         V::LinkCount,
-    ] {
+    ]
+}
+
+fn entry_columns(query: &mut SelectStatement, table: &'static str, prefix: &str, native: bool) {
+    use vfs_entry::Column as V;
+    for column in entry_fields() {
         query.expr_as(
             col(table, column),
             Alias::new(format!("{prefix}{}", column.as_str())),
@@ -98,6 +107,118 @@ fn pending_publication() -> Expr {
             .and_where(col("p", P::Phase).is_in(["issued", "installed"]))
             .to_owned(),
     )
+}
+
+/// Match the same bounded, ordered directory range for the end key and the page.
+fn page_range(table: &'static str, position: i64) -> Expr {
+    use vfs_entry::Column as V;
+    owner_key(table)
+        .and(col(table, V::GenerationSequence).eq(generation(derived::Column::GenSeq)))
+        .and(col(table, V::ParentInode).eq(Func::coalesce([
+            col("v", V::ChildInode),
+            col("a", derived::Column::RootInode),
+        ])))
+        .and(col(table, V::SortOrder).gt(position))
+}
+
+fn page_record_sql(native: bool) -> String {
+    use vfs_entry::Column as V;
+    let array = || Func::cust(Alias::new("json_array"));
+    let entry = array().args(entry_fields().map(|column| col("c", column)));
+    let payload = if native {
+        array()
+            .arg(entry)
+            .arg(col("c", V::ParentFileId))
+            .arg(col("c", V::MtimeNs))
+    } else {
+        entry
+    };
+    // SQLite JSON rejects blobs during SELECT. Defer malformed row decoding
+    // until the caller has admitted the parent and validated the cursor.
+    let native_fields = [V::ParentFileId, V::MtimeNs];
+    let storage_types = entry_fields()
+        .into_iter()
+        .chain(native_fields.into_iter().filter(|_| native))
+        .map(|column| {
+            Func::cust(Alias::new("typeof"))
+                .arg(col("c", column))
+                .into()
+        });
+    // "blob" sorts before every other SQLite storage class.
+    let has_blob = Func::cust(Alias::new("min")).args(storage_types).eq("blob");
+    let bad_position = Func::cust(Alias::new("typeof"))
+        .arg(col("c", V::SortOrder))
+        .ne("integer");
+    let checked = Expr::case(has_blob.or(bad_position), "null").finally(payload);
+    let key: Expr = array()
+        .arg(col("c", V::SortOrder).cast_as("integer"))
+        .arg(col("c", V::ChildInode).cast_as("integer"))
+        .into();
+    // The key and the payload are JSON fields. Their text cannot contain a
+    // literal tab or newline, so a reader can sort keys without decoding data.
+    let record = key
+        .binary(BinOper::Custom("||"), Expr::val("\t"))
+        .binary(BinOper::Custom("||"), checked);
+    let mut sql = String::new();
+    SqliteQueryBuilder.prepare_expr(&record, &mut sql);
+    sql
+}
+
+fn page_children(query: &mut SelectStatement, position: i64, limit: u32, native: bool) {
+    use vfs_entry::Column as V;
+    let limit = u64::from(std::cmp::min(limit, MAX_PAGE));
+    // The first excluded key bounds the aggregate's index range even if the
+    // directory has sparse positions or several entries share one position.
+    let lookahead = Query::select()
+        .column((Alias::new("k"), V::ChildInode))
+        .from_as(vfs_entry::Entity, Alias::new("k"))
+        .and_where(page_range("k", position))
+        .order_by((Alias::new("k"), V::SortOrder), Order::Asc)
+        .order_by((Alias::new("k"), V::ChildInode), Order::Asc)
+        .limit(1)
+        .offset(limit)
+        .take();
+    query.join_as(
+        JoinType::LeftJoin,
+        vfs_entry::Entity,
+        Alias::new("end"),
+        owner_key("end").and(col("end", V::ChildInode).eq(Expr::from(lookahead))),
+    );
+    let key = [V::SortOrder, V::ChildInode];
+    let order = Expr::tuple(key.map(|column| col("c", column)));
+    let upper = Expr::tuple(
+        key.map(|column| Expr::from(Func::coalesce([col("end", column), Expr::val(i64::MAX)]))),
+    );
+    let child = col("c", V::ChildInode);
+    let end = col("end", V::ChildInode);
+    let included = child
+        .clone()
+        .is_not_null()
+        .and(child.binary(BinOper::IsNot, end.clone()));
+    // Each JSON record occupies one line, including when a stored string
+    // contains a newline. Only this bounded payload crosses the driver.
+    // The projection contains only column references and fixed constants.
+    // Build each shape once; the enclosing query binds all request values.
+    static ENTRY: LazyLock<String> = LazyLock::new(|| page_record_sql(false));
+    static NATIVE: LazyLock<String> = LazyLock::new(|| page_record_sql(true));
+    let projection = if native {
+        NATIVE.as_str()
+    } else {
+        ENTRY.as_str()
+    };
+    let records = Func::cust(Alias::new("group_concat"))
+        .arg(Expr::cust(projection))
+        .arg(Expr::val("\n"))
+        .filter(included);
+    query
+        .join_as(
+            JoinType::LeftJoin,
+            vfs_entry::Entity,
+            Alias::new("c"),
+            page_range("c", position).and(order.lte(upper)),
+        )
+        .expr_as(Expr::from(records).cast_as("blob"), "page_entries")
+        .expr_as(end.is_not_null(), "has_more");
 }
 
 pub(super) fn build(mount_id: &str, id: i64, read: Read<'_>) -> SelectStatement {
@@ -205,15 +326,13 @@ pub(super) fn build(mount_id: &str, id: i64, read: Read<'_>) -> SelectStatement 
     }
 
     match read {
-        Read::Lookup { .. } | Read::Page { .. } => {
+        Read::Page {
+            position, limit, ..
+        } => page_children(&mut query, position, limit, native),
+        Read::Lookup { name, .. } => {
             let contents = Func::coalesce([col("v", V::ChildInode), col("a", D::RootInode)]);
-            let predicate = match read {
-                Read::Lookup { name, .. } => {
-                    name.map_or_else(|| Expr::val(false), |name| col("c", V::Name).eq(name))
-                }
-                Read::Page { position, .. } => col("c", V::SortOrder).gt(position),
-                _ => unreachable!(),
-            };
+            let predicate =
+                name.map_or_else(|| Expr::val(false), |name| col("c", V::Name).eq(name));
             let child_on = owner_key("c")
                 .and(col("c", V::GenerationSequence).eq(generation(D::GenSeq)))
                 .and(col("c", V::ParentInode).eq(contents))
@@ -225,13 +344,6 @@ pub(super) fn build(mount_id: &str, id: i64, read: Read<'_>) -> SelectStatement 
                 child_on,
             );
             entry_columns(&mut query, "c", "", native);
-            if let Read::Page { limit, .. } = read {
-                query
-                    .expr_as(col("c", V::SortOrder), "sort_order")
-                    .order_by((Alias::new("c"), V::SortOrder), Order::Asc)
-                    .order_by((Alias::new("c"), V::ChildInode), Order::Asc)
-                    .limit(u64::from(std::cmp::min(limit, MAX_PAGE)) + 1);
-            }
         }
         Read::Xattr { .. } | Read::HasXattrs => {
             let file = Func::coalesce([col("v", V::FileId), col("ae", E::FileId)]);

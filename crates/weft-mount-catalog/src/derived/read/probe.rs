@@ -1,7 +1,8 @@
 //! Atomic reads of immutable directory rows and their publication state.
 use super::*;
 use crate::{NativeDirectoryAccess, NativeDirectoryPage, NativePageRequest};
-use sea_orm::QueryResult;
+use sea_orm::{DbErr, QueryResult};
+use serde::de::DeserializeOwned;
 
 mod query;
 use query::Read;
@@ -272,6 +273,11 @@ pub(crate) async fn xattr(
 
 type Cursor = (String, i64, OccurrenceId, i64);
 
+fn decode_record<T: DeserializeOwned>(record: &[u8]) -> CatalogResult<T> {
+    serde_json::from_slice(record)
+        .map_err(|_| DbErr::Type("invalid SQLite materialized directory row".into()).into())
+}
+
 struct PageRead<'a> {
     mount: &'a str,
     parent: OccurrenceId,
@@ -297,36 +303,31 @@ impl<'a> PageRead<'a> {
         db: &impl ConnectionTrait,
         native: bool,
         unleased: bool,
-    ) -> CatalogResult<Option<(Hit, Vec<QueryResult>)>> {
+    ) -> CatalogResult<Option<Hit>> {
         let position = self
             .cursor
             .as_ref()
             .and_then(|result| result.as_ref().ok())
             .map_or(-1, |cursor| cursor.3);
-        let query = query::build(
+        one(
+            db,
             self.mount,
-            sql::number(self.parent.0)?,
+            self.parent,
             Read::Page {
                 position,
                 limit: self.limit,
                 native,
                 unleased,
             },
-        );
-        let mut rows = db.query_all(&query).await?;
-        if rows.is_empty() || !is_hit(&rows[0])? {
-            return Ok(None);
-        }
-        // Keep the first row for its parent and optional first child.
-        Ok(Some((Hit(rows.remove(0)), rows)))
+        )
+        .await
     }
 
     fn collect<T>(
         &self,
-        first: &QueryResult,
-        rows: &[QueryResult],
+        hit: &QueryResult,
         sequence: i64,
-        mut convert: impl FnMut(&QueryResult) -> CatalogResult<T>,
+        mut convert: impl FnMut(&[u8]) -> CatalogResult<T>,
     ) -> CatalogResult<(Vec<T>, String, bool)> {
         if !(1..=MAX_PAGE).contains(&self.limit) {
             return Err(CatalogError::Invalid);
@@ -343,23 +344,31 @@ impl<'a> PageRead<'a> {
                 return Err(CatalogError::Invalid);
             }
         }
-        let count = if first.try_get::<Option<i64>>("", "child_inode")?.is_some() {
-            1 + rows.len()
-        } else {
-            0
-        };
-        let take = count.min(self.limit as usize);
-        let mut entries = Vec::with_capacity(take);
-        let mut last = None;
-        for row in std::iter::once(first).chain(rows).take(take) {
-            last = Some(row.try_get::<i64>("", "sort_order")?);
-            entries.push(convert(row)?);
+        let body: Option<Vec<u8>> = hit.try_get("", "page_entries")?;
+        // Aggregates have no ordering guarantee. Sort their bounded records by
+        // the same key as the readdir index before decoding entries in order.
+        let mut rows = Vec::with_capacity(self.limit as usize);
+        if let Some(body) = &body {
+            for record in body.split(|byte| *byte == b'\n') {
+                let tab = record
+                    .iter()
+                    .position(|byte| *byte == b'\t')
+                    .ok_or(CatalogError::Schema)?;
+                let (position, inode): (i64, i64) = decode_record(&record[..tab])?;
+                rows.push((position, inode, &record[tab + 1..]));
+            }
         }
+        rows.sort_unstable_by_key(|&(position, inode, _)| (position, inode));
+        let last = rows.last().map(|row| row.0);
+        let entries = rows
+            .into_iter()
+            .map(|(_, _, row)| convert(row))
+            .collect::<CatalogResult<_>>()?;
         let through = match last {
             Some(position) => sql::encode(&(self.mount, sequence, self.parent, position))?,
             None => self.after.to_owned(),
         };
-        Ok((entries, through, count > take))
+        Ok((entries, through, hit.try_get("", "has_more")?))
     }
 }
 
@@ -372,13 +381,13 @@ pub(crate) async fn page(
     lease: Option<&str>,
 ) -> CatalogResult<Option<DirectoryPage>> {
     let page = PageRead::new(mount, parent, after, limit);
-    let Some((hit, rows)) = page.rows(db, false, lease.is_none()).await? else {
+    let Some(hit) = page.rows(db, false, lease.is_none()).await? else {
         return Ok(None);
     };
     let header = hit.directory_header()?;
     hit.activation(&header, DirectoryAccess::Lease(lease))?;
-    let (entries, through, has_more) = page.collect(&hit.0, &rows, header.gen_seq, |row| {
-        let mut entry = snapshot(EntryRow::from_query_result(row, "")?)?;
+    let (entries, through, has_more) = page.collect(&hit.0, header.gen_seq, |row| {
+        let mut entry = snapshot(decode_record(row)?)?;
         entry.parent = parent;
         Ok(entry)
     })?;
@@ -400,7 +409,7 @@ impl CatalogStore {
     ) -> CatalogResult<Option<NativeDirectoryPage>> {
         native_key(mount, Some(request.native_incarnation))?;
         let page = PageRead::new(mount, request.directory, request.after, request.limit);
-        let Some((hit, rows)) = page
+        let Some(hit) = page
             .rows(self.read_connection()?, true, !request.has_lease)
             .await?
         else {
@@ -446,12 +455,12 @@ impl CatalogStore {
         };
         let header = hit.header()?;
         hit.activation(&header, access)?;
-        let (entries, through, has_more) = page.collect(&hit.0, &rows, header.gen_seq, |row| {
+        let (entries, through, has_more) = page.collect(&hit.0, header.gen_seq, |row| {
             let owner = match &mut owner {
                 Some(owner) => owner,
                 slot @ None => slot.insert(hit.owner()?),
             };
-            let row = NativeRow::from_query_result(row, "")?;
+            let row: NativeRow = decode_record(row)?;
             let native = row.entry.native_incarnation as u64;
             attributes(row, &header, owner, native)
         })?;

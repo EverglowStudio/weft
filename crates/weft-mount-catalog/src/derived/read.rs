@@ -220,7 +220,7 @@ pub(crate) async fn inode(
 
 /// Fields used to validate and return a namespace entry. Page queries also
 /// retrieve the cursor position and, for native pages, the two attribute fields.
-#[derive(Clone, FromQueryResult)]
+#[derive(Clone, FromQueryResult, serde::Deserialize)]
 pub(crate) struct EntryRow {
     pub(crate) child_inode: i64,
     pub(crate) parent_inode: i64,
@@ -237,7 +237,7 @@ pub(crate) struct EntryRow {
     link_count: i64,
 }
 
-#[derive(Clone, FromQueryResult)]
+#[derive(Clone, FromQueryResult, serde::Deserialize)]
 pub(crate) struct NativeRow {
     #[sea_orm(nested)]
     pub(crate) entry: EntryRow,

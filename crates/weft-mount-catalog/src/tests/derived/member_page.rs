@@ -13,6 +13,84 @@ struct Aliases {
     conflicting: bool,
 }
 
+#[tokio::test]
+async fn materialized_page_preserves_sparse_keys_text_and_admission_error_order() {
+    use vfs_entry::Column as V;
+    let f = Materialized::open().await;
+    let mount = &f.config.mount_id;
+    let (_, root) = f.prepare(&f.request(&id(), false)).await;
+    f.install(root.clone()).await;
+    let anchor = f
+        .catalog
+        .applied_lookup(mount, root.parent, &root.name)
+        .await
+        .unwrap()
+        .unwrap();
+    let parent = anchor.occurrence_id;
+    let entries = f
+        .catalog
+        .page(mount, parent, "", MAX_PAGE)
+        .await
+        .unwrap()
+        .entries;
+    assert_eq!(entries.len(), 2);
+    let update = |entry: &Entry| {
+        vfs_entry::Entity::update_many()
+            .filter(V::MountId.eq(mount))
+            .filter(V::ChildInode.eq(entry.occurrence_id.0 as i64))
+    };
+    let name = "first\nsecond\t\"quoted\"";
+    update(&entries[0])
+        .col_expr(V::SortOrder, Expr::val(17_i64))
+        .col_expr(V::Name, Expr::val(name))
+        .exec(f.store.connection())
+        .await
+        .unwrap();
+    update(&entries[1])
+        .col_expr(V::SortOrder, Expr::val(i64::MAX))
+        .exec(f.store.connection())
+        .await
+        .unwrap();
+    let first = f.catalog.page(mount, parent, "", 1).await.unwrap();
+    assert!(first.has_more);
+    assert_eq!(first.entries[0].name, name);
+    let last = f
+        .catalog
+        .page(mount, parent, &first.through, 1)
+        .await
+        .unwrap();
+    assert!(!last.has_more);
+    assert_eq!(last.entries, entries[1..]);
+
+    update(&entries[1])
+        .col_expr(V::MediaType, Expr::val(vec![0xff_u8]))
+        .exec(f.store.connection())
+        .await
+        .unwrap();
+    // The lookahead key is inspected without decoding its payload.
+    assert_eq!(f.catalog.page(mount, parent, "", 1).await.unwrap(), first);
+    assert!(matches!(
+        f.catalog.page(mount, parent, &first.through, 1).await,
+        Err(CatalogError::Database(_))
+    ));
+    assert!(matches!(
+        f.catalog
+            .page_with_generation(mount, parent, "", 2, Some("stale"))
+            .await,
+        Err(CatalogError::StaleDirectory)
+    ));
+    update(&entries[0])
+        .col_expr(V::LinkCount, Expr::val(0_i64))
+        .exec(f.store.connection())
+        .await
+        .unwrap();
+    assert!(matches!(
+        f.catalog.page(mount, parent, "", 2).await,
+        Err(CatalogError::Schema)
+    ));
+    f.close().await;
+}
+
 impl DerivedNamespace for Aliases {
     fn prepare<'a>(
         &'a self,
