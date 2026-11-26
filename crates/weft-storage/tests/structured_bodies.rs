@@ -2,7 +2,8 @@
 #![cfg(not(target_arch = "wasm32"))]
 mod item_support;
 
-use loro::{Container, ExportMode, LoroDoc, ValueOrContainer};
+use generic_btree::rle::HasLength;
+use loro::{Container, ExportMode, LoroDoc, TextDelta, ValueOrContainer};
 use std::collections::BTreeMap;
 use weft_storage::{Store, items::*};
 
@@ -299,6 +300,8 @@ async fn tree_contract(store: &Store) {
         panic!("real LoroText")
     };
     assert_eq!(text.to_string(), "你界🌍é");
+    let delta = TextDelta::into_text_diff(text.to_delta().into_iter());
+    assert_eq!(delta.iter().map(HasLength::rle_len).sum::<usize>(), 4);
 }
 
 #[tokio::test]

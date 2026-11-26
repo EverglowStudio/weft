@@ -4966,6 +4966,7 @@ dependencies = [
  "base64 0.22.1",
  "blake3",
  "futures",
+ "generic-btree",
  "getrandom 0.2.17",
  "jiff",
  "jiff-tzdb",

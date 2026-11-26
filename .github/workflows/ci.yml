@@ -21,19 +21,12 @@ jobs:
       CARGO_TERM_COLOR: never
       CARGO_NET_GIT_FETCH_WITH_CLI: "true"
     steps:
-      - name: Check read token
-        env:
-          WEFT_READ_TOKEN: ${{ secrets.WEFT_READ_TOKEN }}
-        run: |
-          if [ -z "$WEFT_READ_TOKEN" ]; then
-            echo "::error::secrets.WEFT_READ_TOKEN is required to fetch nested private fork submodules." >&2
-            exit 1
-          fi
       - uses: actions/checkout@v4
         with:
-          token: ${{ secrets.WEFT_READ_TOKEN }}
-          submodules: recursive
+          submodules: false
           persist-credentials: false
+      - name: Checkout public submodules
+        run: GIT_TERMINAL_PROMPT=0 git submodule update --init --recursive
       - name: Install system dependencies
         run: |
           sudo apt-get update

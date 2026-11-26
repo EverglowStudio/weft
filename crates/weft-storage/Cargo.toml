@@ -45,6 +45,8 @@ futures.workspace = true
 js-sys = "0.3"
 
 [dev-dependencies]
+# This path lets Git consumers resolve their generic-btree patch inside the Loro submodule.
+generic-btree = { path = "../../loro/crates/generic-btree" }
 sha2 = "0.10"
 tokio = { workspace = true, features = ["rt-multi-thread", "time"] }
 tempfile = "3"
