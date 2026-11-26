@@ -291,12 +291,14 @@ pub(super) fn encode_indexed_values(
     Ok((rows, times))
 }
 
+type StringRow = (i64, Vec<u8>, i64, i64, i64, Vec<u8>);
+
 #[derive(Default)]
 pub(super) struct Batch {
     routes: super::value_lookup::Routes,
     integers: Vec<(i64, i64, i64, i64, i64, i64)>,
     reals: Vec<(i64, u64, i64, i64, i64)>,
-    strings: Vec<(i64, Vec<u8>, i64, i64, i64, Vec<u8>)>,
+    strings: Vec<StringRow>,
 }
 
 impl Batch {

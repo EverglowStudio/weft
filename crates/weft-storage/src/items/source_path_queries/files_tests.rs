@@ -550,7 +550,7 @@ async fn full_path_or_contract(store: &Store) {
     for (_prefix, source_predicate) in super::plan_tests::full_path_candidates() {
         {
             let version = ItemReadVersion::from(&changed.state);
-            let expected_sources = vec!["source-b"];
+            let expected_sources = ["source-b"];
             let mut request = f.request.clone();
             request.expected = version;
             request.identity = Some(ItemSourceChildIdentity::Files {

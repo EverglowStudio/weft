@@ -214,7 +214,6 @@ pub(super) async fn read_at(
 impl Store {
     /// Read exact owners at one publication generation. Stale selections must be
     /// refreshed, never hydrated into a later visible generation by the caller.
-
     pub async fn item_properties(
         &self,
         key: &ItemSpaceKey,

@@ -532,7 +532,6 @@ pub(super) async fn value_indexes(
 
 /// Unit selection through the Ref projection must name an active, indexed Ref
 /// definition; arbitrary UUID-looking JSON strings are not a declared Ref.
-
 pub(super) async fn require_ref_value_index(
     conn: &impl ConnectionTrait,
     key: &ItemSpaceKey,
@@ -577,7 +576,6 @@ fn require_indexed(requested: BTreeSet<&str>, indexed: BTreeSet<String>) -> Item
 }
 
 /// The caller uses the same read transaction for admission and the final SELECT.
-
 pub(super) async fn require_value_indexes(
     conn: &impl ConnectionTrait,
     key: &ItemSpaceKey,
@@ -1257,9 +1255,9 @@ mod reference_plans {
         let query = reference_page(
             1,
             7,
-            &[target.clone()],
+            std::slice::from_ref(&target),
             Some(Expr::tuple([
-                Expr::val(target),
+                Expr::val(target.clone()),
                 Expr::val(0_i64),
                 Expr::val(11_i64),
             ])),

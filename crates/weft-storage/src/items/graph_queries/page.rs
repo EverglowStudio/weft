@@ -172,7 +172,6 @@ fn selection(
 impl Store {
     /// Query one node page, its requested properties and the exact full count.
     /// Admission, summaries and selected properties still use this read snapshot.
-
     pub async fn item_query_page(
         &self,
         key: &ItemSpaceKey,

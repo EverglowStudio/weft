@@ -1957,12 +1957,10 @@ async fn candidate_query_contract(store: &Store) {
                                 && plan[driver_position].contains("value_int=?")),
                         "{plan:?}"
                     );
-                    for bound in ["owner_kind=?"] {
-                        assert!(
-                            plan[driver_position].contains(bound),
-                            "missing {bound}: {plan:?}"
-                        );
-                    }
+                    assert!(
+                        plan[driver_position].contains("owner_kind=?"),
+                        "missing owner_kind=?: {plan:?}"
+                    );
                 } else {
                     assert!(plan[driver_position].contains("owner_kind=?"), "{plan:?}");
                     assert!(plan[driver_position].contains("time_key<?"), "{plan:?}");

@@ -577,7 +577,6 @@ impl Store {
     }
 
     /// Read only the metadata header, including the retained file identity.
-
     pub async fn item_summary(
         &self,
         key: &ItemSpaceKey,

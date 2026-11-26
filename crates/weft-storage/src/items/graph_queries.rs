@@ -786,7 +786,6 @@ impl Store {
     /// the same selected SELECT (never ANALYZE). Ordered-prefix and forward-time
     /// decisions are labelled separately from backend plan rows. Logs neither
     /// SQL nor parameters.
-
     pub async fn item_query_explain(
         &self,
         key: &ItemSpaceKey,

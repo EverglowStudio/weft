@@ -949,7 +949,7 @@ pub(super) async fn ordered_candidate_plans(store: &Store) {
                 ItemQueryOrder::Title { .. } => a.cmp(b),
                 ItemQueryOrder::Time { .. } => (a % 5).cmp(&(b % 5)),
                 ItemQueryOrder::Shuffle { seed } => {
-                    shuffle::key(*seed, &id(a)).cmp(&shuffle::key(*seed, &id(b)))
+                    shuffle::key(*seed, id(a)).cmp(&shuffle::key(*seed, id(b)))
                 }
             };
             cmp.then_with(|| id(a).cmp(id(b)))
