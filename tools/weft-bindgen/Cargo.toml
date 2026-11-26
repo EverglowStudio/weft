@@ -9,8 +9,12 @@ rust-version = "1.98"
 license = "MIT"
 publish = false
 
+[features]
+default = []
+ohos = ["uniffi/cli-ohos"]
+
 [dependencies]
-uniffi = { path = "../../uniffi-rs/uniffi", default-features = false, features = ["cli-javascript", "cli-ohos"] }
+uniffi = { path = "../../uniffi-rs/uniffi", default-features = false, features = ["cli-javascript"] }
 
 [profile.dev]
 debug = 0

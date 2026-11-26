@@ -45,6 +45,8 @@ jobs:
           args = ["cargo", "fmt"] + [arg for pkg in pkgs for arg in ("-p", pkg)] + ["--", "--check"]
           subprocess.run(args, check=True)
           PY
+      - name: Build binding generator
+        run: cargo build --manifest-path tools/weft-bindgen/Cargo.toml --locked
       - name: Clippy
         run: |
           cargo clippy --workspace --all-targets --locked -- \
