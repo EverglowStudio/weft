@@ -493,10 +493,9 @@ impl Inner {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{
-        Config, FileHost,
-        mount::{MountOptions, extension_process_identity},
-    };
+    #[cfg(target_os = "macos")]
+    use crate::mount::extension_process_identity;
+    use crate::{Config, FileHost, mount::MountOptions};
     use std::{
         sync::{
             Arc, OnceLock,
@@ -504,7 +503,9 @@ mod tests {
         },
         time::Duration,
     };
-    use weft_mount_bridge::{self as wire, MountService};
+    use weft_mount_bridge as wire;
+    #[cfg(target_os = "macos")]
+    use weft_mount_bridge::MountService;
     use weft_mount_catalog::{
         CatalogStore, DerivedDirectory, DerivedEntry, DerivedFuture, DerivedInputVersion,
         DerivedNamespace, DerivedPage, DerivedPlan, DerivedTarget, EntryKind, GenerationExecution,
@@ -612,6 +613,7 @@ mod tests {
         Ok(())
     }
 
+    #[cfg(target_os = "macos")]
     fn item_target(session: &wire::MountSession, item: &wire::Snapshot) -> wire::ItemRequest {
         wire::ItemRequest {
             session: session.clone(),
@@ -620,6 +622,7 @@ mod tests {
         }
     }
 
+    #[cfg(target_os = "macos")]
     async fn read_view_leaf(
         mount: &MountHost,
         session: &wire::MountSession,
@@ -889,6 +892,7 @@ mod tests {
             .await
             .unwrap()
             .change_head;
+        #[cfg(target_os = "macos")]
         let info = mount
             .bootstrap(wire::BootstrapRequest {
                 mount_id: mount_id.clone(),
@@ -982,6 +986,7 @@ mod tests {
         assert_ne!(row_b.binding.generation_id, gen_b1.generation_id);
         assert_eq!(row_b.binding.input.version.change_head, head_2);
 
+        #[cfg(target_os = "macos")]
         assert_eq!(
             read_view_leaf(
                 &mount,
@@ -993,6 +998,7 @@ mod tests {
             .await,
             payload
         );
+        #[cfg(target_os = "macos")]
         assert_eq!(
             read_view_leaf(
                 &mount,
@@ -1096,6 +1102,7 @@ mod tests {
         .await
         .expect("A must recover and clear derived_failure on the next write");
 
+        #[cfg(target_os = "macos")]
         assert_eq!(
             read_view_leaf(
                 &mount,
@@ -1111,6 +1118,7 @@ mod tests {
         tokio::time::sleep(Duration::from_millis(50)).await;
         assert_eq!(views.a_plan_calls.load(Ordering::SeqCst), 3);
 
+        #[cfg(target_os = "macos")]
         mount.detach(info.session).await.unwrap();
         host.close().await.unwrap();
     }

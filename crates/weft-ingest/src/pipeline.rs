@@ -596,6 +596,7 @@ async fn download(
                     .size
                     .map(|size| (size - bytes).min(READ_WINDOW_BYTES));
                 let end = length.map(|length| bytes + length).or(size);
+                let final_window = end == size;
                 let (provider_attempt, receiver) = progress.provider_attempt(attempt);
                 let mut stream = match plugin.read(
                     &provider_attempt,
@@ -648,6 +649,11 @@ async fn download(
                                 );
                             }
                             complete = frame.complete;
+                            if complete && !final_window {
+                                // Polling for EOF also waits for remote lease cleanup. Commit the
+                                // staged range now; EOF must still succeed before the next Read.
+                                checkpoints.flush().await?;
+                            }
                         }
                         if !complete || end.is_some_and(|end| bytes != end) {
                             return Err(Error::SourceChanged);
@@ -665,8 +671,7 @@ async fn download(
                     .await
                     .map_err(Error::from);
                 // The loop also performs one zero-length Read for an empty file.
-                if received.is_err() || cleanup.is_err() || length.is_none() || Some(bytes) == size
-                {
+                if received.is_err() || cleanup.is_err() || final_window {
                     break (received, cleanup);
                 }
             };

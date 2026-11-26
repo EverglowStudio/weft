@@ -9,6 +9,7 @@ use events::until_event;
 
 use std::{fs, io::Read, sync::atomic::AtomicUsize};
 use support::*;
+use tokio::{io::AsyncWriteExt, net::UnixListener};
 use weft_core::{
     diagnostics::file_io::{self, Counter, Phase},
     files::FileError,
@@ -252,6 +253,26 @@ async fn checkpoint(h: &Harness, request: &SubmitJob, received: u64) -> TargetSn
     .expect("durable checkpoint deadline")
 }
 
+async fn resume_after_checkpoint(
+    h: &Harness,
+    request: &SubmitJob,
+    gate: &UnixListener,
+    bytes: u64,
+) {
+    let (mut socket, _) = tokio::time::timeout(WAIT, gate.accept())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(checkpoint(h, request, bytes).await.staged_bytes, bytes);
+    assert!(
+        !events(h)
+            .iter()
+            .any(|event| event == "window-cleanup-start 0")
+    );
+    assert_unpublished(h, request).await;
+    socket.write_u8(1).await.unwrap();
+}
+
 async fn progress_at(stream: &mut ProgressStream, received: u64, total: u64) -> ProgressSnapshot {
     tokio::time::timeout(WAIT, async {
         loop {
@@ -276,8 +297,9 @@ async fn progress_at(stream: &mut ProgressStream, received: u64, total: u64) -> 
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn complete_tail_waits_for_each_cleanup_and_preserves_both_progress_paths() {
-    for mode in ["window-gated", "window-frame-gated"] {
+    for mode in ["window-split-gated", "window-frame-gated"] {
         let h = Harness::open(mode, WAIT, 3 * WINDOW_BYTES).await;
+        let gate = UnixListener::bind(h.marker.with_extension("checkpoint")).unwrap();
         let request = submit(&h, "window-tail").await;
         let run = h
             .runtime
@@ -285,6 +307,15 @@ async fn complete_tail_waits_for_each_cleanup_and_preserves_both_progress_paths(
             .await
             .unwrap();
         let mut stream = run.progress();
+        // Force the interval to commit the prefix before the provider sends the last chunk.
+        // The remaining chunk cannot trigger a checkpoint by exhausting the byte budget.
+        let prefix = WINDOW_BYTES - MAX_CHUNK_BYTES as u64;
+        resume_after_checkpoint(&h, &request, &gate, prefix).await;
+        if mode == "window-frame-gated" {
+            // This provider holds transport EOF after the complete frame. Verify the SQL
+            // checkpoint while remote cleanup has not started and nothing can be published.
+            resume_after_checkpoint(&h, &request, &gate, WINDOW_BYTES).await;
+        }
         until_event(&h.marker, "window-cleanup-start 0").await;
         let first = progress_at(&mut stream, WINDOW_BYTES, WINDOW_BYTES).await;
         assert_eq!(first.received_total, Some(WINDOW_BYTES + WINDOW_TAIL));

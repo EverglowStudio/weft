@@ -31,6 +31,12 @@ fn mark(path: &Path, value: &str) {
     writeln!(output, "{value}").unwrap();
 }
 
+async fn wait_for_checkpoint(gate: &Path) {
+    use tokio::io::AsyncReadExt;
+    let mut socket = tokio::net::UnixStream::connect(gate).await.unwrap();
+    socket.read_u8().await.unwrap();
+}
+
 pub fn bytes(offset: u64, length: usize) -> Vec<u8> {
     (0..length)
         .map(|i| ((offset + i as u64) % 251) as u8)
@@ -88,6 +94,9 @@ impl Fixture {
         }
         let mode = self.mode.clone();
         let marker = self.marker.clone();
+        let checkpoint_gate = marker.with_extension("checkpoint");
+        let split_window = request.offset == 0
+            && matches!(mode.as_str(), "window-split-gated" | "window-frame-gated");
         Ok(Box::pin(async_stream::try_stream! {
             let _reading = Reading(marker.clone());
             let end = request.offset + length;
@@ -104,6 +113,9 @@ impl Fixture {
                     data: bytes(offset, count), ..Default::default() };
                 offset += count as u64;
                 sequence += 1;
+                if split_window && end - offset == MAX_CHUNK_BYTES as u64 {
+                    wait_for_checkpoint(&checkpoint_gate).await;
+                }
                 // One frame per invocation respects the SDK's 4 Hz ceiling.
                 if frame_progress && offset == end {
                     yield ReadFrame { invocation: Some(call.invocation.clone()).into(), sequence, offset,
@@ -128,6 +140,9 @@ impl Fixture {
             }
             yield ReadFrame { invocation: Some(call.invocation.clone()).into(), sequence, offset,
                 complete: true, ..Default::default() };
+            if split_window && frame_progress {
+                wait_for_checkpoint(&checkpoint_gate).await;
+            }
             if mode == "window-late-error" {
                 Err(ConnectError::data_loss("controlled failure after complete"))?;
             }
@@ -262,8 +277,10 @@ impl Plugin for Fixture {
         let offset: u64 = range.split_whitespace().next().unwrap().parse().unwrap();
         assert!(call.cancelled.is_cancelled());
         self.mark(&format!("window-cleanup-start {offset}"));
-        if matches!(self.mode.as_str(), "window-gated" | "window-frame-gated")
-            || (self.mode == "window-cancel" && offset == WINDOW_BYTES)
+        if matches!(
+            self.mode.as_str(),
+            "window-gated" | "window-split-gated" | "window-frame-gated"
+        ) || (self.mode == "window-cancel" && offset == WINDOW_BYTES)
         {
             let release = self.marker.with_extension(format!("release-{offset}"));
             while !release.exists() {
