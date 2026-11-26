@@ -34,23 +34,6 @@ pub struct ItemFileObligations {
 }
 
 impl Store {
-    /// Read one current space on the caller's lifecycle-fenced transaction.
-    /// Does not recover, create a space, begin a transaction, or call an Owner.
-    pub async fn item_state_in_transaction(
-        tx: &DatabaseTransaction,
-        key: &ItemSpaceKey,
-    ) -> ItemResult<ItemSpaceState> {
-        crdt::validate_key(key)?;
-        let row = super::entities::space::Entity::find_by_id((
-            key.app_id.clone(),
-            key.workspace_id.clone(),
-        ))
-        .one(tx)
-        .await?
-        .ok_or(ItemError::NotFound)?;
-        super::persistence::state(&row)
-    }
-
     /// Borrow a transaction whose outer caller already owns the lifecycle fence.
     /// No begin, lock, commit, local choice/fact mutation, or file I/O occurs here.
     /// Both independent indexes are read with limit+1; combined overflow is Capacity.

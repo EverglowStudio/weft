@@ -832,6 +832,18 @@ impl Store {
     pub async fn item_state(&self, key: &ItemSpaceKey) -> ItemResult<ItemSpaceState> {
         self.item_recover(key, MAX_ITEM_RECOVERY_OPERATIONS).await
     }
+
+    /// Read an existing space's state in the caller's transaction without running recovery.
+    pub async fn item_state_in_transaction(
+        tx: &DatabaseTransaction,
+        key: &ItemSpaceKey,
+    ) -> ItemResult<ItemSpaceState> {
+        crdt::validate_key(key)?;
+        let pk = (key.app_id.clone(), key.workspace_id.clone());
+        let row = db!(space::Entity::find_by_id(pk).one(tx))?.ok_or(ItemError::NotFound)?;
+        state(&row)
+    }
+
     pub async fn item_rebuild_required(&self, key: &ItemSpaceKey) -> ItemResult<bool> {
         crdt::validate_key(key)?;
         let row = db!(
