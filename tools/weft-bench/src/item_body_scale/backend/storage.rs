@@ -149,19 +149,56 @@ async fn inspect_totals(connection: &impl ConnectionTrait, space: &Space) -> Res
     let org = connection
         .query_one(
             Query::select()
-                .columns(
-                    ["head", "raw_bytes", "projection_bytes", "checkpoint_head"].map(Alias::new),
-                )
-                .expr_as(
-                    Func::cust(Alias::new("length")).arg(Expr::col(Alias::new("checkpoint"))),
-                    Alias::new("checkpoint_size"),
-                )
+                .columns(["head", "raw_bytes", "projection_bytes"].map(Alias::new))
                 .from(Alias::new("weft_item_space"))
                 .and_where(Expr::col(Alias::new("app_id")).eq(&space.app_id))
                 .and_where(Expr::col(Alias::new("workspace_id")).eq(&space.workspace_id)),
         )
         .await?
         .ok_or("missing organization header")?;
+    let shards = connection
+        .query_one(
+            Query::select()
+                .expr_as(
+                    Func::max(Expr::col(Alias::new("checkpoint_sequence"))),
+                    Alias::new("latest"),
+                )
+                .expr_as(
+                    Func::sum(Expr::col(Alias::new("snapshot_bytes"))),
+                    Alias::new("bytes"),
+                )
+                .from(Alias::new("weft_item_shard"))
+                .and_where(Expr::col(Alias::new("app_id")).eq(&space.app_id))
+                .and_where(Expr::col(Alias::new("workspace_id")).eq(&space.workspace_id)),
+        )
+        .await?
+        .ok_or("missing shard aggregate")?;
+    let checkpoints = connection
+        .query_one(
+            Query::select()
+                .expr_as(
+                    Func::sum(
+                        Func::cust(Alias::new("length")).arg(Expr::col(Alias::new("snapshot"))),
+                    ),
+                    Alias::new("bytes"),
+                )
+                .expr_as(
+                    Func::count(Expr::col(Alias::new("doc_id"))),
+                    Alias::new("shards"),
+                )
+                .from(Alias::new("weft_item_shard_checkpoint"))
+                .and_where(Expr::col(Alias::new("app_id")).eq(&space.app_id))
+                .and_where(Expr::col(Alias::new("workspace_id")).eq(&space.workspace_id)),
+        )
+        .await?
+        .ok_or("missing checkpoint aggregate")?;
+    let checkpoint_bytes = checkpoints
+        .try_get::<Option<i64>>("", "bytes")?
+        .unwrap_or(0);
+    require(
+        checkpoint_bytes == shards.try_get::<Option<i64>>("", "bytes")?.unwrap_or(0),
+        "organization shard headers differ from stored checkpoint bytes",
+    )?;
     let mut query = Query::select();
     query.expr_as(
         Func::count(Expr::col(Alias::new("item_id"))),
@@ -215,8 +252,9 @@ async fn inspect_totals(connection: &impl ConnectionTrait, space: &Space) -> Res
         json!({"organization": {"head": org.try_get::<i64>("", "head")?,
         "raw_blob_bytes": org.try_get::<i64>("", "raw_bytes")?,
         "projection_accounted_bytes": org.try_get::<i64>("", "projection_bytes")?,
-        "checkpoint_head": org.try_get::<i64>("", "checkpoint_head")?,
-        "checkpoint_blob_bytes": org.try_get::<i64>("", "checkpoint_size")?},
+        "max_shard_checkpoint_sequence": shards.try_get::<Option<i64>>("", "latest")?.unwrap_or(0),
+        "checkpoint_shards": checkpoints.try_get::<i64>("", "shards")?,
+        "checkpoint_blob_bytes": checkpoint_bytes},
         "bodies": {"count": get("body_count")?, "raw_batches": get("head")?,
         "raw_blob_bytes": get("raw_bytes")?, "receipt_count": get("receipt_count")?,
         "operations": get("operations")?, "body_projection_bytes": get("text_size")?,
