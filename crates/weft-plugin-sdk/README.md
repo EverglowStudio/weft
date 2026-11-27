@@ -84,8 +84,8 @@ contains `request_id`, `attempt`, `lease_id` and `instance_id`. Providers do
 not allocate leases, implement ACKs, or maintain a second scheduling system.
 
 Discovery accepts an opaque cursor and `page_size` from 1 through 128. Return
-at most that many targets; an empty `next_cursor` means exhaustion. Nonempty
-cursors must advance. The entry carries its provider-local stable target ID.
+at most that many children per frame. Each non-final cursor must advance.
+The final frame has an empty cursor and is followed by clean EOF. The entry carries its provider-local stable target ID.
 `display_name` is presentation data. A readable target must carry a pinned
 `version`; if an upstream file changes, reject the read instead of silently
 returning bytes from another version. `size` is optional. Directory targets
@@ -137,9 +137,8 @@ provider-specific action contracts may impose smaller payload and result limits
 (such as 32 KiB); that policy belongs to the provider rather than the SDK.
 
 `Manifest.capabilities` must explicitly contain `action`. Missing capability
-or the default trait method returns `Unimplemented`; there is no Resolve
-fallback. The protocol package is `weft.plugin.v1`, with numeric
-`PROTOCOL_VERSION = 2`; version 1 is rejected without negotiation or downgrade.
+or the default trait method returns `Unimplemented`. The protocol package
+is `weft.plugin.v1` and its required handshake version is 3.
 Consumers rebuild against the same pinned SDK/proto. Action names carry their
 provider contract version.
 
@@ -182,13 +181,13 @@ provider implementations do not need to call these control RPCs themselves.
    Counter frames have increasing, possibly coalesced sequences. The terminal
    frame has `finished = true`, a higher sequence and no payload; clean EOF must
    follow. This terminal proves Active.finished, never business success.
-4. For reads, `Acknowledge(AcknowledgeRequest)` is a **separate unary Connect
+4. For reads and discovery, `Acknowledge(AcknowledgeRequest)` is a **separate unary Connect
    RPC**, carrying the complete invocation and the last consumed sequence.
    It is cumulative, can repeat the current value, cannot decrease or exceed
    the emitted sequence, and frees that many frame credits. The host sends
-   it before its next `ReadStream::message` call, acknowledging the previous
+   it before requesting the next frame, acknowledging the previous
    frame only after the caller had an opportunity to consume it. The SDK
-   will poll at most eight unacknowledged frames from the provider. HTTP/2
+   allows one outstanding discovery batch or eight unacknowledged read frames. HTTP/2
    buffering cannot bypass this application window. A late ACK for an
    already retired lease is a harmless no-op; it cannot revive the lease or
    grant credit to another invocation.

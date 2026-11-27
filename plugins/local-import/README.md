@@ -79,8 +79,8 @@ call.
 Source problems are explicit records: `metadata.issue` identifies
 `non_utf8_name`, `unsupported_entry` (for an opened nonregular entry), or
 `unreadable` (including refused symlinks). Such a record has an empty version,
-no size and no read capability. Other entries can still be discovered. Resolve
-of a problem record fails with `FailedPrecondition`. An unreadable directory,
+no size and no read capability. Other entries can still be discovered. Describing
+a problem record fails with `FailedPrecondition`. An unreadable directory,
 directory iteration failure, concurrent source change, or a path/record exceeding
 the documented bound fails the page; it is never silently skipped. The last
 successful cursor does not imply that the remainder succeeded.
@@ -174,8 +174,7 @@ become product properties, and URLs are not fetched.
 paths. `sidecar: null` means no candidate was found/allowed. A sidecar's `source`
 is relative to the selected root; it is empty for a selected JSON root and null
 when the observation is ambiguous. Its own version is separate from the media
-version: changing just a sidecar does not invalidate the media's bytes. Resolve
-again for a fresh sidecar observation.
+version: changing just a sidecar does not invalidate the media's bytes. Describe the target again for a fresh sidecar observation.
 
 Only `status: parsed` carries `fields`. Other statuses retain the media as a
 readable file: `unsupported` for an unknown marker, `invalid` for damaged JSON or

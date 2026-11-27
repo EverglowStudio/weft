@@ -1,5 +1,5 @@
 #[path = "store.rs"]
-mod fixture_store;
+pub(super) mod fixture_store;
 use std::{
     io::Write,
     path::{Path, PathBuf},

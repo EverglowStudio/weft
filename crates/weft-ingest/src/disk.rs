@@ -284,6 +284,10 @@ impl Staging {
 
 // An unannounced length streams to durable scratch. Its EOF establishes the
 // size and digest for the SQL intent before the ordinary CAS import seals it.
+#[expect(
+    clippy::large_enum_variant,
+    reason = "one writer lives on its blocking worker stack"
+)]
 enum Output {
     Known(weft_core::files::OwnedFileWriter),
     Streaming { file: File, hash: blake3::Hasher },

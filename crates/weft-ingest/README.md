@@ -22,7 +22,7 @@ dirty data. Its persistent lock file is retained; the lock is released after
 (namespace + command ID), a stable opaque `publication_scope`, target node, plugin/artifact identity, Item space,
 optional parent Item UUID, provider source ID, optional `expected_root`, entry name and per-file byte limit.
 A prior inspection uses `Some(SourceTarget)` to bind canonical identity, kind,
-version and size into the command digest. Root Resolve must match before accepting
+version and size into the command digest. The root description must match before accepting
 a target. Display name is not a version invariant. File roots require a nonempty
 version. A provider can leave the size unknown until EOF. An existing command
 cannot change its expected root.
@@ -50,12 +50,12 @@ ContextPreparation)`. `ContextPreparation` is an `Arc<dyn Fn(weft_plugin_host::A
 weft_plugin_sdk::CancellationToken) -> BoxFuture<'static, Result<Vec<u8>,
 weft_core::ConnectError>> + Send + Sync>`. The token is the SDK's tokio-util token,
 not the Core/UniFFI token. The callback receives the actual durable claim attempt,
-after heartbeat starts and before the first Resolve. It holds no admission or SQL
+after heartbeat starts and before describing the root. It holds no admission or SQL
 lock across its await. Its result is bounded by `MAX_CONTROL_BYTES`.
 
 Preparation shares the same owned attempt as static context. Cancel/close signals
 its token and keeps polling/joining it; the callback must join its own IO before
-returning. A successful callback after cancellation cannot start Resolve. A
+returning. A successful callback after cancellation cannot start discovery. A
 `ContextPreparation(Arc<ConnectError>)` error preserves the typed source and any
 later cleanup error; only a fixed category and Connect code are persisted.
 Canceled uses the normal pause/interruption path. Completed jobs do not call the
@@ -104,7 +104,7 @@ identity is independent: each scope/parent/object tuple has one Entry. User move
 unlinks, renames or other projection edits conflict; missing/deleted/type-changed
 Items never trigger an automatic Restore or replacement Create.
 
-Before file Resolve/Read, `JobStore::pin_publication` stores the current object
+Before describing or reading a file, `JobStore::pin_publication` stores the current object
 revision and last published full Item projection (or Absent). No space version
 is held across IO. Preparing verified bytes binds source, pin, placement and full
 ItemFile into `PublishIntent { file, digest }`. Final authority lives in
@@ -294,8 +294,7 @@ obtains an admission permit.
 
 The projection lives on the original Active/RunHandle, within the existing
 8-running/128-queued admission. It identifies the real JobKey, Store node,
-optional durable claim attempt and current stored target key. Initial root
-Resolve has no target key. No context, provider metadata, URL, private claim
+optional durable claim attempt and current stored target key. The initial root description has no target key. No context, provider metadata, URL, private claim
 token or completed-target history is retained. Provider snapshots keep the
 complete invocation and observation availability; a fresh bounded Host sink is
 attached for each provider operation and polled in the original pipeline

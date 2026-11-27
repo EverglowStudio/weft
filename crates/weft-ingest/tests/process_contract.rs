@@ -9,8 +9,6 @@ mod context_preparation;
 mod events;
 #[path = "process_contract/file_io.rs"]
 mod file_io;
-#[path = "support/store.rs"]
-mod fixture_store;
 #[path = "process_contract/progress.rs"]
 mod progress;
 #[path = "process_contract/reclamation.rs"]

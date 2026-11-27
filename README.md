@@ -67,6 +67,8 @@ The [archive page API](crates/weft-archive/README.md) supplies one versioned `Me
 
 Standalone builds use relative path dependencies. Fixed Git consumers resolve the platform and nested dependencies from the same full Weft revision. Connect uses Tokio timers on native targets and gloo-timers directly on WASM, without depending on UniFFI. Binding generation must use the resolved platform's fork, keeping runtime, macros, generator, and generated host on one source. The UniFFI generator uses resolved package sources, removes Cargo's revision query from repository URLs, and pins host dependencies to the full resolved commit. No sibling product checkout is required to build Weft.
 
+Run `tools/ci.sh all` from a checkout with its pinned submodules to run the same checks as CI. Individual steps are `fmt`, `clippy`, `native`, `wasm`, and `tools`.
+
 The generator is a separate workspace so CLI features do not enter runtime builds. Build it with `cargo build --manifest-path tools/weft-bindgen/Cargo.toml --locked`. Its path dependency also makes the UniFFI facade and generator packages discoverable to Cargo Git consumers; Cargo does not automatically scan nested Git repositories.
 
 ## Storage composition

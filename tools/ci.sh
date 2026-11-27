@@ -1,0 +1,73 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+cd "$(dirname "$0")/.."
+export CARGO_INCREMENTAL=0
+export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$PWD/target}"
+
+format() {
+    # The virtual workspace selects its members. --all also follows external path dependencies.
+    cargo fmt -- --check
+    for manifest in plugins/{local-import,protocol-fixture}/Cargo.toml tools/{weft-bindgen,weft-bench}/Cargo.toml; do
+        cargo fmt --manifest-path "$manifest" -- --check
+    done
+}
+
+lint() {
+    cargo clippy --workspace --all-targets --locked -- -D warnings -D clippy::dbg_macro
+    cargo clippy --manifest-path plugins/local-import/Cargo.toml --all-targets --locked -- -D warnings
+}
+
+native() {
+    # FileHost must exercise the executable matching the provider artifact built from this checkout.
+    python3 - <<'PY'
+import json
+import os
+import subprocess
+
+build = subprocess.run(
+    ["cargo", "build", "--manifest-path", "plugins/local-import/Cargo.toml", "--locked",
+     "--bin", "weft-local-import", "--message-format=json-render-diagnostics"],
+    check=True, stdout=subprocess.PIPE, text=True,
+)
+messages = [json.loads(line) for line in build.stdout.splitlines()]
+[binary] = [m for m in messages if m["reason"] == "compiler-artifact"
+            and m["target"]["name"] == "weft-local-import" and m["executable"]]
+[artifact] = [value for m in messages if m["reason"] == "build-script-executed"
+              and m["package_id"] == binary["package_id"]
+              for key, value in m["env"] if key == "WEFT_LOCAL_IMPORT_ARTIFACT"]
+os.environ["WEFT_LOCAL_IMPORT_EXECUTABLE"] = binary["executable"]
+os.environ["WEFT_LOCAL_IMPORT_ARTIFACT"] = artifact
+os.execvp("cargo", ["cargo", "test", "--workspace", "--locked", "--no-fail-fast"])
+PY
+    cargo test --manifest-path plugins/local-import/Cargo.toml --locked
+    cargo test --manifest-path plugins/protocol-fixture/Cargo.toml --locked
+}
+
+wasm() {
+    cargo check --workspace --target wasm32-unknown-unknown --locked
+}
+
+check_tools() {
+    cargo build --manifest-path tools/weft-bindgen/Cargo.toml --locked
+    # The default Linux generator must link only the JavaScript N-API implementation.
+    local linux_graph
+    linux_graph=$(cargo tree --manifest-path tools/weft-bindgen/Cargo.toml --locked \
+        --target x86_64-unknown-linux-gnu -e normal,build --prefix none)
+    if grep -Eq '^napi-ohos v' <<< "$linux_graph"; then
+        echo 'The default Linux binding generator enables napi-ohos.' >&2
+        return 1
+    fi
+    cargo check --manifest-path tools/weft-bench/Cargo.toml --bins --locked
+    cargo check --manifest-path tools/weft-bench/Cargo.toml --bins --features postgres --locked
+}
+
+case "${1:-all}" in
+    fmt) format ;;
+    clippy) lint ;;
+    native) native ;;
+    wasm) wasm ;;
+    tools) check_tools ;;
+    all|check) format; lint; native; wasm; check_tools ;;
+    *) echo 'Usage: tools/ci.sh [all|check|fmt|clippy|native|wasm|tools]' >&2; exit 2 ;;
+esac

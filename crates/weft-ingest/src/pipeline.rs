@@ -151,10 +151,10 @@ impl Pipeline<'_> {
         while let Some(directory) = sql(self.inner.jobs.next_directory(key)).await? {
             self.attempt.ensure_current()?;
             let progress = self.progress.for_target(&directory.key);
-            if directory.item_id.is_none() {
-                if let Some(target) = self.prepare_target(directory.clone()).await? {
-                    self.commit_targets(std::slice::from_ref(&target)).await?;
-                }
+            if directory.item_id.is_none()
+                && let Some(target) = self.prepare_target(directory.clone()).await?
+            {
+                self.commit_targets(std::slice::from_ref(&target)).await?;
             }
             drop(files.reserve().await.map_err(|_| Error::Cancelled)?);
             progress.phase(ProgressPhase::Discover, ProgressStageState::Running);
@@ -325,11 +325,8 @@ impl Pipeline<'_> {
         let Self {
             inner,
             claim,
-            plugin,
-            context,
             progress,
             disk_stop,
-            writer_stop,
             ..
         } = self;
         let branch;
@@ -341,7 +338,6 @@ impl Pipeline<'_> {
         };
         let scoped = progress.for_target(&target.key);
         let progress = &scoped;
-        let observed = (attempt, progress);
         attempt.ensure_current()?;
         progress.target(Some(&target.key));
         if target.item_id.is_none() {
@@ -354,17 +350,8 @@ impl Pipeline<'_> {
                         .observe(inner.jobs.prepare(claim, &target.key, None))
                         .await?
                 } else {
-                    let (downloaded, candidate, in_cas) = download(
-                        inner,
-                        claim,
-                        plugin,
-                        context,
-                        observed,
-                        self.checkpoints,
-                        writer_stop,
-                        &target,
-                    )
-                    .await?;
+                    let (downloaded, candidate, in_cas) =
+                        download(self, attempt, progress, &target).await?;
                     owned = candidate;
                     ready = Some(in_cas);
                     downloaded
@@ -476,22 +463,21 @@ fn source(target: &Target) -> SourceTarget {
 }
 
 async fn download(
-    inner: &Inner,
-    claim: &JobClaim,
-    plugin: &PluginHandle,
-    context: &[u8],
-    observed: (&Attempt, &ProgressState),
-    checkpoints: &checkpoint::Checkpoints,
-    writer_stop: &CancellationToken,
+    pipeline: &Pipeline<'_>,
+    attempt: &Attempt,
+    progress: &ProgressState,
     previous: &TargetSnapshot,
 ) -> Result<(TargetSnapshot, Option<OwnedFile>, bool)> {
-    let (attempt, progress) = observed;
+    let inner = pipeline.inner;
+    let claim = pipeline.claim;
+    let checkpoints = pipeline.checkpoints;
+    let writer_stop = pipeline.writer_stop;
     file_io::phase(Phase::Download, WaitReason::Provider)
         .observe(async {
             let resolved = resolve(
                 inner,
-                plugin,
-                context,
+                pipeline.plugin,
+                pipeline.context,
                 attempt,
                 &previous.source.id,
                 progress,
@@ -535,14 +521,14 @@ async fn download(
                 let end = length.map(|length| bytes + length).or(size);
                 let final_window = end == size;
                 let (provider_attempt, receiver) = progress.provider_attempt(attempt);
-                let mut stream = match plugin.read(
+                let mut stream = match pipeline.plugin.read(
                     &provider_attempt,
                     ReadRequest {
                         // The resolved identity and full size remain pinned across calls.
                         target: Some(resolved.clone()).into(),
                         offset: bytes,
                         length,
-                        context: context.to_vec(),
+                        context: pipeline.context.to_vec(),
                         ..Default::default()
                     },
                     inner.config.call_timeout,

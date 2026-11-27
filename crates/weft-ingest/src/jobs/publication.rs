@@ -17,7 +17,7 @@ use weft_storage::{
 };
 
 enum Planned {
-    Existing(PublicationReceipt),
+    Existing(Box<PublicationReceipt>),
     Write(Box<TargetPublication>),
 }
 
@@ -128,7 +128,7 @@ async fn publish_targets(
                 plans
                     .into_iter()
                     .filter_map(|p| match p {
-                        Planned::Existing(r) => Some(r),
+                        Planned::Existing(r) => Some(*r),
                         _ => None,
                     })
                     .collect(),
@@ -148,7 +148,7 @@ async fn publish_targets(
         let mut bytes = 0i64;
         for plan in plans {
             let receipt = match plan {
-                Planned::Existing(receipt) => receipt,
+                Planned::Existing(receipt) => *receipt,
                 Planned::Write(target) => {
                     if let Some(file) = target.value.intent.as_ref().and_then(|i| i.file.as_ref()) {
                         files += 1;
@@ -495,7 +495,7 @@ async fn plan_target(
     let mut value = records::target(raw.clone())?;
     // Read the historical result before consulting today's ledger or space version.
     if let Some(receipt) = value.publication {
-        return Ok(Planned::Existing(receipt));
+        return Ok(Planned::Existing(Box::new(receipt)));
     }
     let intent = value
         .intent

@@ -2,7 +2,7 @@
 
 The native Unix host depends on the plugin SDK and process/transport support,
 not platform storage or a concrete provider. It supervises one registered
-process per plugin ID. `Host::new()` sets the plugin execution contract execution bounds: eight
+process per plugin ID. `Host::new()` sets the execution bounds of eight
 global slots, two per plugin and 128 waiting calls. There are at most 64
 registered plugin instances; remove closed instances before replacing them.
 
@@ -32,7 +32,8 @@ synchronously and returns a `ReadStream`; admission and operation failures
 are observed through `message`. Request invocation fields are filled by the
 host. A deadline starts at enqueue and includes queueing, Open, work and
 consumer backpressure. There is one local queued frame per active read and
-eight unacknowledged wire frames per SDK stream. This is a logical buffer
+eight unacknowledged wire frames per read. Listings admit one unacknowledged
+discovery batch per stream. This is a logical buffer
 budget, not a bound on total child/HTTP/runtime RSS.
 
 `PluginHandle::action(&self, attempt: &Attempt, request: ActionRequest,

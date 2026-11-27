@@ -37,44 +37,12 @@ jobs:
           rustup toolchain install "$version" --profile minimal --component rustfmt --component clippy --target wasm32-unknown-unknown
           echo "RUSTUP_TOOLCHAIN=$version" >> "$GITHUB_ENV"
       - name: Format check
-        run: |
-          python3 - <<'PY'
-          import pathlib, subprocess, tomllib
-          members = tomllib.loads(pathlib.Path("Cargo.toml").read_text())["workspace"]["members"]
-          pkgs = sorted(tomllib.loads(pathlib.Path(m, "Cargo.toml").read_text())["package"]["name"] for m in members)
-          args = ["cargo", "fmt"] + [arg for pkg in pkgs for arg in ("-p", pkg)] + ["--", "--check"]
-          subprocess.run(args, check=True)
-          PY
-      - name: Build binding generator
-        run: cargo build --manifest-path tools/weft-bindgen/Cargo.toml --locked
+        run: tools/ci.sh fmt
       - name: Clippy
-        run: |
-          cargo clippy --workspace --all-targets --locked -- \
-            -D clippy::await_holding_lock \
-            -D clippy::await_holding_refcell_ref \
-            -D clippy::dbg_macro
-      - name: Build local-import fixture provider
-        run: |
-          python3 - <<'PY'
-          import json, os, subprocess
-          proc = subprocess.run(
-              ["cargo", "build", "--manifest-path", "plugins/local-import/Cargo.toml",
-               "--locked", "--bin", "weft-local-import", "--message-format=json"],
-              text=True, capture_output=True, check=True,
-          )
-          msgs = [json.loads(line) for line in proc.stdout.splitlines() if line.strip().startswith("{")]
-          bins = [m for m in msgs if m.get("reason") == "compiler-artifact"
-                  and m.get("target", {}).get("name") == "weft-local-import" and m.get("executable")]
-          assert len(bins) == 1, f"expected 1 local-import bin, got {len(bins)}"
-          pkg_id = bins[0]["package_id"]
-          arts = [v for m in msgs if m.get("reason") == "build-script-executed" and m.get("package_id") == pkg_id
-                  for k, v in m.get("env", []) if k == "WEFT_LOCAL_IMPORT_ARTIFACT"]
-          assert len(arts) == 1, f"expected 1 artifact id, got {len(arts)}"
-          with open(os.environ["GITHUB_ENV"], "a") as fh:
-              fh.write(f"WEFT_LOCAL_IMPORT_EXECUTABLE={bins[0]['executable']}\n")
-              fh.write(f"WEFT_LOCAL_IMPORT_ARTIFACT={arts[0]}\n")
-          PY
+        run: tools/ci.sh clippy
       - name: Native tests
-        run: cargo test --workspace --locked --no-fail-fast
+        run: tools/ci.sh native
       - name: WASM check
-        run: cargo check --workspace --locked --target wasm32-unknown-unknown
+        run: tools/ci.sh wasm
+      - name: Binding generator and benchmark binaries
+        run: tools/ci.sh tools
