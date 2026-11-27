@@ -3,7 +3,7 @@ use serde_json::Value;
 
 #[cfg(not(feature = "postgres"))]
 pub async fn measure(_report: &mut Report, _resources: &mut Resources) -> Result<Value> {
-    Err("--pg-run requires the weft-core/postgres feature".into())
+    Err("--pg-run requires building weft-bench with --features postgres".into())
 }
 
 #[cfg(feature = "postgres")]

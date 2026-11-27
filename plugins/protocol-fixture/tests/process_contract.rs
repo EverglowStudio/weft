@@ -1284,7 +1284,7 @@ async fn a_queued_deadline_expires_without_invoking_the_provider() {
             .await,
         Err(Error::Timeout)
     ));
-    assert!(!events(&marker).iter().any(|line| line == "discover"));
+    assert!(!events(&marker).iter().any(|line| line == "resolve"));
     first.cancel_and_wait().await.unwrap();
     second.cancel_and_wait().await.unwrap();
     plugin
@@ -1298,6 +1298,13 @@ async fn a_queued_deadline_expires_without_invoking_the_provider() {
         )
         .await
         .unwrap();
+    assert_eq!(
+        events(&marker)
+            .iter()
+            .filter(|line| *line == "resolve")
+            .count(),
+        1
+    );
     host.close().await.unwrap();
     assert_reaped(&marker);
 }

@@ -24,11 +24,11 @@ Each invocation prints one JSON report on success; a PG sample with counted writ
 failures also prints its failed report and exits nonzero. Other errors emit no
 successful report. All paths below are fixture artifacts, not committed inputs.
 
-Build centrally, separately from measurements, with the existing `profiling`
-profile. `--pg-run` requires the `weft-core/postgres` feature. No manifest or
-dependency change is needed. The coordinator must record actual Weft revision,
-dirty diff, fork gitlinks/checkouts, toolchain, profile/features and binary hash.
-Build with at most two jobs and `CARGO_INCREMENTAL=0`.
+Build separately from measurements with the `profiling` profile. To enable
+`--pg-run`, build from the repository root with
+`CARGO_INCREMENTAL=0 cargo build -j 2 --manifest-path tools/weft-bench/Cargo.toml --locked --profile profiling --bin item_body_scale --features postgres`.
+Record the actual Weft revision, dirty diff, fork gitlinks/checkouts, toolchain,
+profile, features and binary hash.
 
 1. Prepare each case in an empty or absent directory in a separate process.
    Preparation creates `source.db` and `manifest.json`, closes storage, rejects a
