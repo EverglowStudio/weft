@@ -118,11 +118,11 @@ impl NativeItems {
         *self = Self::default();
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, target_os = "macos"))]
     pub(super) fn contains_key(&self, token: &str) -> bool {
         Uuid::parse_str(token).is_ok_and(|key| self.tokens.contains_key(&key))
     }
-    #[cfg(test)]
+    #[cfg(all(test, target_os = "macos"))]
     pub(super) fn len(&self) -> usize {
         self.tokens.len()
     }

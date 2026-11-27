@@ -11,6 +11,7 @@ fn verify_mount_type(actual: &[u8], expected: &FileSystemType) -> Result<()> {
     Ok(())
 }
 
+#[allow(clippy::useless_conversion)]
 pub(super) fn statistics(path: &Path) -> Result<VolumeStatistics> {
     let stat = nix::sys::statvfs::statvfs(path).map_err(std::io::Error::from)?;
     let unit = stat.fragment_size();
