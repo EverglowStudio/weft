@@ -19,31 +19,12 @@ lint() {
 
 prepare_fixture() {
     local exports
-    # FileHost must exercise the executable matching the provider artifact built from this checkout.
-    exports=$(python3 - <<'PY'
-import json
-import shlex
-import subprocess
-
-build = subprocess.run(
-    ["cargo", "build", "--manifest-path", "plugins/local-import/Cargo.toml", "--locked",
-     "--bin", "weft-local-import", "--message-format=json-render-diagnostics"],
-    check=True, stdout=subprocess.PIPE, text=True,
-)
-messages = [json.loads(line) for line in build.stdout.splitlines()]
-[binary] = [m for m in messages if m["reason"] == "compiler-artifact"
-            and m["target"]["name"] == "weft-local-import" and m["executable"]]
-[artifact] = [value for m in messages if m["reason"] == "build-script-executed"
-              and m["package_id"] == binary["package_id"]
-              for key, value in m["env"] if key == "WEFT_LOCAL_IMPORT_ARTIFACT"]
-print("export WEFT_LOCAL_IMPORT_EXECUTABLE=" + shlex.quote(binary["executable"]))
-print("export WEFT_LOCAL_IMPORT_ARTIFACT=" + shlex.quote(artifact))
-PY
-    )
+    exports=$(python3 tools/local_import_fixture.py --shell)
     eval "$exports"
 }
 
 native() {
+    python3 -B -m unittest discover -s tools -p 'test_local_import_fixture.py'
     prepare_fixture
     cargo test --workspace --locked --no-fail-fast
     cargo test --manifest-path plugins/local-import/Cargo.toml --locked
