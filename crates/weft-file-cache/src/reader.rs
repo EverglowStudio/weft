@@ -6,10 +6,6 @@ use crate::{
     remote::Remote,
     scheduler::{self, Request},
 };
-use futures::{
-    FutureExt,
-    future::{BoxFuture, Shared as SharedFuture},
-};
 use std::{
     path::Path,
     sync::{
@@ -19,6 +15,7 @@ use std::{
 };
 use tokio::sync::{Notify, mpsc, oneshot};
 use weft_core::files::{CHUNK_SIZE, FileReader};
+use weft_core::task::Owned;
 
 pub(crate) enum Source {
     Remote(Arc<Remote>),
@@ -30,7 +27,7 @@ pub(crate) enum Source {
 pub struct FileCache {
     pub(crate) shared: Arc<Shared>,
     tx: mpsc::Sender<Request>,
-    done: SharedFuture<BoxFuture<'static, CacheResult<()>>>,
+    done: Owned<CacheResult<()>>,
 }
 
 impl FileCache {
@@ -60,10 +57,9 @@ impl FileCache {
         });
         let (tx, rx) = mpsc::channel(MAX_REQUESTS);
         let state = shared.clone();
-        let worker = weft_core::spawn(scheduler::run(state, rx));
-        let done = async move { worker.wait().await.map_err(|_| CacheError::Worker)? }
-            .boxed()
-            .shared();
+        let done = Owned::spawn(state.stop.clone(), scheduler::run(state, rx), || {
+            Err(CacheError::Worker)
+        });
         Ok(Self { shared, tx, done })
     }
 
@@ -170,7 +166,7 @@ impl FileCache {
     /// CachePins before awaiting this barrier. Disk errors are retained even during cancellation.
     pub async fn close(&self) -> CacheResult<()> {
         self.begin_close();
-        self.done.clone().await
+        self.done.wait().await
     }
 }
 

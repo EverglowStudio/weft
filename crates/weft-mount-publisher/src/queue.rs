@@ -1,10 +1,8 @@
 use crate::{Error, QUEUE_CAPACITY, Result, Task};
-use futures::{
-    FutureExt,
-    future::{BoxFuture, Shared},
-};
+use futures::{FutureExt, future::BoxFuture};
 use std::sync::{Arc, Mutex};
 use tokio::sync::{mpsc, oneshot};
+use weft_core::task::Owned;
 
 type Work = Box<dyn FnOnce() -> BoxFuture<'static, Result<()>> + Send>;
 
@@ -25,7 +23,7 @@ impl<T> Completion<T> {
 
 struct Inner {
     admission: Mutex<Option<mpsc::Sender<Work>>>,
-    done: Shared<BoxFuture<'static, Result<()>>>,
+    done: Owned<Result<()>>,
 }
 
 /// Syscalls and callbacks use separate queues: a syscall can synchronously wait
@@ -37,7 +35,7 @@ impl Queue {
     pub(crate) fn new() -> Self {
         let (send, receive) = mpsc::channel(QUEUE_CAPACITY);
         let worker = tokio::spawn(run(receive));
-        let done = async move { worker.await? }.boxed().shared();
+        let done = Owned::observe(async move { worker.await? }, || Err(Error::Closed));
         Self(Arc::new(Inner {
             admission: Mutex::new(Some(send)),
             done,

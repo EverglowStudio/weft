@@ -85,7 +85,9 @@ fn paused_queue(store: FileStore) -> (ManagedFiles, oneshot::Sender<()>) {
             tx: Mutex::new(tx),
             reads,
             stop,
-            done: async move { task.wait().await? }.boxed().shared(),
+            done: Owned::observe(async move { task.wait().await? }, || {
+                Err(TaskError::ExecutorStopped)
+            }),
             writer_store: store,
         },
         start,

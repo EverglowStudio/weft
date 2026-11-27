@@ -4,10 +4,6 @@ use crate::{
     scratch::Scratch,
     work::{Stop, Work},
 };
-use futures::{
-    FutureExt,
-    future::{BoxFuture, Shared},
-};
 use serde::{Deserialize, Serialize};
 use std::{
     fs::File,
@@ -15,6 +11,7 @@ use std::{
     path::PathBuf,
     sync::{Arc, Mutex},
 };
+use weft_core::task::Owned;
 use weft_plugin_sdk::*;
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -26,7 +23,7 @@ pub struct WorkerConfig {
     pub tools: ToolPaths,
 }
 
-type Closed = Shared<BoxFuture<'static, Result<()>>>;
+type Closed = Owned<Result<()>>;
 struct Inner {
     scratch: Arc<Scratch>,
     prepared_only: bool,
@@ -103,9 +100,10 @@ impl MediaDerive {
                             (Err(error), Err(cleanup)) => Err(Error::combine(error, cleanup)),
                         }
                     });
-                    async move { task.await.map_err(|_| Error::Worker)? }
-                        .boxed()
-                        .shared()
+                    Owned::observe(
+                        async move { task.await.map_err(|_| Error::Worker)? },
+                        || Err(Error::Worker),
+                    )
                 })
                 .clone()
         };

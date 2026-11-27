@@ -1,11 +1,8 @@
 use super::*;
+use crate::task::Owned;
 use crate::{
     files::{FileRemote, Manifest, TransferPhase, fixed_file_remote},
     service::Operation,
-};
-use futures::{
-    FutureExt,
-    future::{BoxFuture, Shared},
 };
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -24,7 +21,7 @@ type Identity = (ItemSpaceKey, String);
 /// Keep the DB actor alive until close completes so final verified progress can be persisted.
 pub(crate) struct ItemFileRuntime {
     stop: CancellationToken,
-    done: Shared<BoxFuture<'static, Result<(), ConnectError>>>,
+    done: Owned<Result<(), ConnectError>>,
     failure: watch::Receiver<Option<ConnectError>>,
 }
 
@@ -41,23 +38,21 @@ impl ItemFileRuntime {
             verified: BTreeMap::new(),
             retries: BTreeMap::new(),
         };
-        let task = crate::spawn(async move {
-            let result = worker.run().await;
-            if let Err(error) = &result {
-                failed.send_replace(Some(error.clone()));
-            }
-            result
-        });
+        let done = Owned::spawn(
+            stop.clone(),
+            async move {
+                let result = worker.run().await;
+                if let Err(error) = &result {
+                    failed.send_replace(Some(error.clone()));
+                }
+                result
+            },
+            || Err(ConnectError::unavailable("Item file worker failed")),
+        );
         Self {
             stop,
             failure,
-            done: async move {
-                task.wait()
-                    .await
-                    .map_err(|_| ConnectError::unavailable("Item file worker failed"))?
-            }
-            .boxed()
-            .shared(),
+            done,
         }
     }
 
@@ -72,7 +67,7 @@ impl ItemFileRuntime {
     /// Dropping a close future does not detach the shutdown barrier from subsequent callers.
     pub(crate) async fn close(&self) -> Result<(), ConnectError> {
         self.begin_close();
-        self.done.clone().await
+        self.done.wait().await
     }
 }
 

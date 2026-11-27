@@ -5,6 +5,7 @@ use super::{
     discovery::{matches_scope, validate_identity},
     transport_error,
 };
+use crate::task::Owned;
 use crate::{
     ConnectError,
     client::Client,
@@ -12,11 +13,7 @@ use crate::{
     proto::weft::peers::v1::PeerIdentity,
     service::Owner,
 };
-use futures::{
-    FutureExt,
-    future::{BoxFuture, Shared},
-    stream::BoxStream,
-};
+use futures::{FutureExt, future::BoxFuture, stream::BoxStream};
 use std::{
     panic::AssertUnwindSafe,
     sync::{Arc, Mutex, Weak, atomic::Ordering},
@@ -60,7 +57,7 @@ pub struct RouteSession {
     configuration: Arc<Mutex<RouteConfig>>,
     stop: CancellationToken,
     owner_stop: CancellationToken,
-    completion: Shared<BoxFuture<'static, Result<(), RouteError>>>,
+    completion: Owned<Result<(), RouteError>>,
 }
 
 enum Command {
@@ -124,29 +121,28 @@ impl RouteSession {
             sync_access,
         );
         let configuration = worker.configuration.clone();
-        let task = crate::spawn(async move {
-            let _reservation = reservation;
-            let result = AssertUnwindSafe(worker.run(receive))
-                .catch_unwind()
-                .await
-                .unwrap_or(Err(RouteError::WorkerStopped));
-            worker.cleanup().await;
-            worker.publish.send_modify(|state| {
-                state.phase = if result.is_ok() {
-                    RoutePhase::Closed
-                } else {
-                    RoutePhase::Failed
-                };
-                state.last_error = result.err();
-                state.attempt_in_flight = false;
-            });
-            result
-        });
-        // A shared join preserves both worker and runtime cleanup failures for
-        // concurrent/repeated close calls, even when one close future is dropped.
-        let completion = async move { task.wait().await.map_err(|_| RouteError::WorkerStopped)? }
-            .boxed()
-            .shared();
+        let completion = Owned::spawn(
+            stop.clone(),
+            async move {
+                let _reservation = reservation;
+                let result = AssertUnwindSafe(worker.run(receive))
+                    .catch_unwind()
+                    .await
+                    .unwrap_or(Err(RouteError::WorkerStopped));
+                worker.cleanup().await;
+                worker.publish.send_modify(|state| {
+                    state.phase = if result.is_ok() {
+                        RoutePhase::Closed
+                    } else {
+                        RoutePhase::Failed
+                    };
+                    state.last_error = result.err();
+                    state.attempt_in_flight = false;
+                });
+                result
+            },
+            || Err(RouteError::WorkerStopped),
+        );
         Ok(Self {
             commands,
             state,
@@ -230,7 +226,7 @@ impl RouteSession {
 
     pub async fn close(&self) -> Result<(), RouteError> {
         self.stop.cancel();
-        self.completion.clone().await
+        self.completion.wait().await
     }
 }
 impl Drop for RouteSession {

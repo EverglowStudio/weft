@@ -74,7 +74,7 @@ pub struct ItemDocumentSession {
     body_inbox: mpsc::Sender<Input<ItemBodyMutationResult>>,
     state: watch::Receiver<ItemDocumentUiState>,
     stop: CancellationToken,
-    done: watch::Receiver<Option<Result<(), UiError>>>,
+    done: weft_core::task::Owned<Result<(), UiError>>,
 }
 
 impl ItemDocumentSession {
@@ -119,7 +119,6 @@ impl ItemDocumentSession {
         let (publish, state_rx) = watch::channel(state.clone());
         let (title_inbox, titles) = mpsc::channel(COMMAND_CAPACITY);
         let (body_inbox, bodies) = mpsc::channel(COMMAND_CAPACITY);
-        let (done_tx, done) = watch::channel(None);
         let stop = CancellationToken::new();
         let actor = Actor {
             client,
@@ -135,10 +134,10 @@ impl ItemDocumentSession {
             last_body: None,
         };
         let task = weft_core::spawn(actor.run());
-        weft_core::spawn(async move {
-            let result = task.wait().await.map_err(task_error).and_then(|v| v);
-            done_tx.send_replace(Some(result));
-        });
+        let done = weft_core::task::Owned::observe(
+            async move { task.wait().await.map_err(task_error)? },
+            || Err(UiError::new("Internal", "Item 文档 UI 任务意外退出")),
+        );
         Ok(Arc::new(Self {
             title_inbox,
             body_inbox,
@@ -251,15 +250,7 @@ impl ItemDocumentSession {
     /// Cancel and drain this session's calls and watches without closing the borrowed Client/Owner.
     pub async fn close(&self) -> Result<(), UiError> {
         self.stop.cancel();
-        let mut done = self.done.clone();
-        loop {
-            if let Some(result) = done.borrow_and_update().clone() {
-                return result;
-            }
-            done.changed()
-                .await
-                .map_err(|_| UiError::new("Internal", "Item 文档 UI 任务意外退出"))?;
-        }
+        self.done.wait().await
     }
 }
 impl Drop for ItemDocumentSession {

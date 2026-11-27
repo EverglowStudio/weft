@@ -2,10 +2,6 @@ use crate::{
     ARTIFACT, DerivationReport, DerivationRequest, Error, ImageFacts, PLUGIN_ID, Result,
     WorkerConfig,
 };
-use futures::{
-    FutureExt,
-    future::{BoxFuture, Shared},
-};
 use std::{
     os::fd::{AsFd, OwnedFd},
     path::PathBuf,
@@ -14,6 +10,7 @@ use std::{
 };
 use tokio::sync::Semaphore;
 use weft_core::files::FileUse;
+use weft_core::task::Owned;
 use weft_ingest::{
     CompletedJobReceipt, IngestRuntime, JobRecord, JobSnapshot, JobState, SubmitJob,
 };
@@ -64,7 +61,7 @@ pub enum DerivationOutcome {
     Compacted(CompletedJobReceipt),
 }
 
-pub(crate) type Completion = Shared<BoxFuture<'static, Result<DerivationOutcome>>>;
+pub(crate) type Completion = Owned<Result<DerivationOutcome>>;
 
 #[derive(Clone)]
 pub struct DerivationRun {
@@ -75,7 +72,6 @@ pub struct DerivationRun {
 
 impl DerivationRun {
     pub fn progress(&self) -> crate::DerivationProgress {
-        let _ = self.done.clone().now_or_never();
         self.progress.latest()
     }
 
@@ -84,7 +80,7 @@ impl DerivationRun {
     }
 
     pub async fn wait(&self) -> Result<DerivationOutcome> {
-        self.done.clone().await
+        self.done.wait().await
     }
     /// `weft-ingest` withdrawal/join, then provider shutdown and successful process reap.
     /// Cancelling the wait observer retains the owned completion and cleanup.
@@ -382,16 +378,17 @@ fn start_mode(
         combine(result, finish_worker(&host, registered).await)
     });
     let finished = progress.clone();
-    let done = async move {
-        let result = match task.await {
-            Ok(result) => result,
-            Err(_) => Err(Error::Worker),
-        };
-        finished.finish(&result);
-        result
-    }
-    .boxed()
-    .shared();
+    let done = Owned::observe(
+        async move {
+            let result = match task.await {
+                Ok(result) => result,
+                Err(_) => Err(Error::Worker),
+            };
+            finished.finish(&result);
+            result
+        },
+        || Err(Error::Worker),
+    );
     Ok(DerivationRun {
         progress,
         cancel,

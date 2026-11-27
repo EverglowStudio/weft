@@ -85,7 +85,7 @@ pub struct RouteRuntime {
     admission: Arc<Semaphore>,
     stop: CancellationToken,
     status: watch::Receiver<RouteStatus>,
-    done: watch::Receiver<Option<Result<(), RouteError>>>,
+    done: weft_core::task::Owned<Result<(), RouteError>>,
 }
 
 struct Pending {
@@ -136,9 +136,12 @@ impl RouteRuntime {
             closed: false,
             failure: None,
         });
-        let (done_tx, done) = watch::channel(None);
         let (ready_tx, ready) = oneshot::channel();
         let stop = CancellationToken::new();
+        let (done_tx, done) =
+            weft_core::task::Owned::channel(weft_core::CancellationToken::new(), || {
+                Err(RouteError::Engine)
+            });
         let runtime = Arc::new(Self {
             tx: tx.clone(),
             admission: Arc::new(Semaphore::new(MAX_QUEUED_LEASES)),
@@ -191,7 +194,7 @@ impl RouteRuntime {
                 status.queued_leases = 0;
                 status.failure = result.clone().err();
             });
-            done_tx.send_replace(Some(result));
+            done_tx.finish(result);
         };
         (runtime, ready, worker)
     }
@@ -310,13 +313,7 @@ impl RouteRuntime {
     }
     pub async fn close(&self) -> Result<(), RouteError> {
         self.begin_close();
-        let mut done = self.done.clone();
-        loop {
-            if let Some(result) = done.borrow_and_update().clone() {
-                return result;
-            }
-            done.changed().await.map_err(|_| RouteError::Engine)?;
-        }
+        self.done.wait().await
     }
     pub async fn failure(&self) -> RouteError {
         let mut status = self.status.clone();

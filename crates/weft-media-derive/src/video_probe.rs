@@ -3,13 +3,10 @@ use crate::{
     ToolIdentity, VideoSourceInfo, WorkerConfig,
     run::{RUNNING, checked_file_use, combine, finish_worker},
 };
-use futures::{
-    FutureExt,
-    future::{BoxFuture, Shared},
-};
 use serde::{Deserialize, Serialize};
 use std::{path::PathBuf, time::Duration};
 use weft_core::files::FileUse;
+use weft_core::task::Owned;
 use weft_plugin_host::{Attempt, Endpoint, Executable, Host, PluginHandle, Registration};
 use weft_plugin_sdk::{CancellationToken, DiscoverRequest, ErrorCode, Target};
 
@@ -20,12 +17,12 @@ pub(crate) const CONTEXT: &[u8] = b"weft.media-derive.video-probe.v1";
 #[derive(Clone)]
 pub struct VideoProbeRun {
     cancel: CancellationToken,
-    done: Shared<BoxFuture<'static, Result<VideoSourceInfo>>>,
+    done: Owned<Result<VideoSourceInfo>>,
 }
 
 impl VideoProbeRun {
     pub async fn wait(&self) -> Result<VideoSourceInfo> {
-        self.done.clone().await
+        self.done.wait().await
     }
 
     /// Cancel and join registration/resolve, then provider cleanup and process reap.
@@ -102,9 +99,10 @@ pub fn start_video_probe(
     });
     Ok(VideoProbeRun {
         cancel,
-        done: async move { task.await.map_err(|_| Error::Worker)? }
-            .boxed()
-            .shared(),
+        done: Owned::observe(
+            async move { task.await.map_err(|_| Error::Worker)? },
+            || Err(Error::Worker),
+        ),
     })
 }
 

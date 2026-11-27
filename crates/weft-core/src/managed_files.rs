@@ -17,10 +17,7 @@ use crate::files::{
     FileError, FileReader, FileRemote, FileResult, FileStore, FileUse, Manifest, OwnedFile,
     OwnedFileWriter, Transfer, TransferPhase, TransferState, validate_hash,
 };
-use futures::{
-    FutureExt,
-    future::{BoxFuture, Shared},
-};
+use crate::task::Owned;
 use std::{
     path::{Path, PathBuf},
     sync::{Arc, Mutex},
@@ -55,7 +52,7 @@ pub struct ManagedFiles {
     tx: Mutex<mpsc::Sender<Command>>,
     reads: mpsc::Sender<Command>,
     stop: CancellationToken,
-    done: Shared<BoxFuture<'static, Result<(), TaskError>>>,
+    done: Owned<Result<(), TaskError>>,
     writer_store: FileStore,
 }
 
@@ -70,9 +67,9 @@ impl ManagedFiles {
             tx: Mutex::new(tx),
             reads,
             stop,
-            // Shared preserves the join even when a close caller drops its future; the worker runs
-            // independently and subsequent close calls receive the same terminal result.
-            done: async move { task.wait().await? }.boxed().shared(),
+            done: Owned::observe(async move { task.wait().await? }, || {
+                Err(TaskError::ExecutorStopped)
+            }),
             writer_store: store,
         }
     }
@@ -275,7 +272,7 @@ impl ManagedFiles {
     /// a failed worker also stops the runtime and is retained in this result.
     pub async fn close(&self) -> ManagedFileResult<()> {
         self.begin_close();
-        self.done.clone().await.map_err(Into::into)
+        self.done.wait().await.map_err(Into::into)
     }
 
     fn submit(&self, command: Command) -> ManagedFileResult<()> {

@@ -4,10 +4,7 @@ use crate::{
     client::{Validate, bound},
     *,
 };
-use futures::{
-    FutureExt,
-    future::{BoxFuture, Shared},
-};
+use futures::{FutureExt, future::BoxFuture};
 use std::{
     collections::{BTreeMap, BTreeSet, VecDeque},
     future::Future,
@@ -15,6 +12,7 @@ use std::{
     sync::{Arc, Mutex, MutexGuard},
 };
 use tokio::sync::{Mutex as AsyncMutex, Notify};
+use weft_core::task::Owned;
 
 mod completion;
 mod directory;
@@ -24,7 +22,7 @@ mod resource_tests;
 
 use completion::{FailureStage, ReplyFailures};
 
-type Completion = Shared<BoxFuture<'static, Result<()>>>;
+type Completion = Owned<Result<()>>;
 type NativeKey = (u64, u64);
 
 fn native_key(snapshot: &Snapshot) -> NativeKey {
@@ -83,7 +81,7 @@ pub struct ReplyTask {
 impl ReplyTask {
     /// Observation only. Dropping it cannot cancel native delivery or Complete.
     pub async fn wait(&self) -> Result<()> {
-        self.completion.clone().await
+        self.completion.wait().await
     }
 }
 
@@ -364,9 +362,10 @@ impl Inner {
             }
             result
         });
-        Ok(async move { task.wait().await.map_err(|_| task_error())? }
-            .boxed()
-            .shared())
+        Ok(Owned::observe(
+            async move { task.wait().await.map_err(|_| task_error())? },
+            || Err(task_error()),
+        ))
     }
     fn owned<T, F>(
         self: &Arc<Self>,
@@ -600,9 +599,10 @@ impl MountBridge {
                         (None, result) => result,
                     }
                 });
-                let done = async move { task.wait().await.map_err(|_| task_error())? }
-                    .boxed()
-                    .shared();
+                let done = Owned::observe(
+                    async move { task.wait().await.map_err(|_| task_error())? },
+                    || Err(task_error()),
+                );
                 state.close = Some(done.clone());
                 done
             }
@@ -723,7 +723,7 @@ impl MountBridge {
             failures.error().map_or(Ok(()), Err)
         })?;
         Ok(Arc::new(ReplyTask {
-            completion: work.shared(),
+            completion: Owned::observe(work, || Err(task_error())),
         }))
     }
 }

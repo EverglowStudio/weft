@@ -9,10 +9,7 @@ use crate::{
     repository::Repository,
     worker::Worker,
 };
-use futures::{
-    FutureExt,
-    future::{BoxFuture, Shared},
-};
+use futures::{FutureExt, future::BoxFuture};
 use std::{
     collections::VecDeque,
     future::Future,
@@ -21,6 +18,7 @@ use std::{
 };
 use uuid::Uuid;
 use weft_core::service::Owner;
+use weft_core::task::Owned;
 use weft_mount_catalog::{
     CatalogCursor, CatalogError, EntryKind, MAX_PAGE, MountConfig, OccurrenceId,
     PendingPublication, PublicationCallback, PublicationCallbackResult, PublicationIntent,
@@ -29,7 +27,7 @@ use weft_mount_catalog::{
 
 const MAX_WORK_PER_ROUND: u32 = 64;
 const MAX_PUBLICATIONS_PER_ROUND: u32 = 16;
-type Completion = Shared<BoxFuture<'static, Result<()>>>;
+type Completion = Owned<Result<()>>;
 
 struct Binding {
     native: Native,
@@ -345,7 +343,9 @@ impl Publisher {
             }
             Error::combine(drained, callbacks)
         });
-        *closing = Some(async move { task.await? }.boxed().shared());
+        *closing = Some(Owned::observe(async move { task.await? }, || {
+            Err(Error::Closed)
+        }));
     }
 
     /// Drain before Owner::close. Repeated calls return the retained result, and

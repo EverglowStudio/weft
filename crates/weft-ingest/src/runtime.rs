@@ -8,7 +8,7 @@ use crate::{
 };
 use futures::{
     FutureExt,
-    future::{BoxFuture, FusedFuture, Shared},
+    future::{BoxFuture, FusedFuture},
 };
 use std::{
     collections::HashMap,
@@ -17,6 +17,7 @@ use std::{
     time::Duration,
 };
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
+use weft_core::task::Owned;
 use weft_core::{
     diagnostics::file_io::{self, Phase, Task, TaskKind, WaitReason},
     diagnostics::{Observation, Operation, Outcome},
@@ -28,12 +29,12 @@ use weft_storage::Store;
 
 tokio::task_local! { static IN_COMPLETION_OBSERVER: (); }
 
-type Completion = Shared<BoxFuture<'static, Result<JobRecord>>>;
+type Completion = Owned<Result<JobRecord>>;
 type SubmissionRecords = Arc<[JobResult<JobRecord>]>;
 
 struct SubmissionBatch {
     requests: Vec<SubmitJob>,
-    records: Shared<BoxFuture<'static, Result<SubmissionRecords>>>,
+    records: Owned<Result<SubmissionRecords>>,
 }
 
 const PROCESSING_SLOTS: usize = 2;
@@ -175,7 +176,7 @@ impl RunHandle {
     }
 
     pub async fn wait(&self) -> Result<JobSnapshot> {
-        Ok(self.done.clone().await?.into_full()?)
+        Ok(self.done.wait().await?.into_full()?)
     }
 
     /// Stop only this owned attempt and await its complete provider, disk, SQL
@@ -287,17 +288,15 @@ impl IngestRuntime {
                 return Err(Error::Invalid("job belongs to another node"));
             }
             request.validate()?;
-            admission
-                .submissions
-                .retain(|done| match done.clone().now_or_never() {
-                    None => true,
-                    Some(result) => {
-                        if let Err(error) = result {
-                            self.inner.retain_failure(error);
-                        }
-                        false
+            admission.submissions.retain(|done| match done.completed() {
+                None => true,
+                Some(result) => {
+                    if let Err(error) = result {
+                        self.inner.retain_failure(error);
                     }
-                });
+                    false
+                }
+            });
             if admission.submissions.len() >= MAX_QUEUED {
                 return Err(Error::Capacity);
             }
@@ -306,15 +305,15 @@ impl IngestRuntime {
                 let task = tokio::spawn(async move { inner.submit_pending().await });
                 SubmissionBatch {
                     requests: Vec::new(),
-                    records: async move { task.await? }.boxed().shared(),
+                    records: Owned::observe(async move { task.await? }, || Err(Error::Closed)),
                 }
             });
             let index = batch.requests.len();
             batch.requests.push(request);
             let records = batch.records.clone();
-            let done = async move { Ok(records.await?[index].clone()?) }
-                .boxed()
-                .shared();
+            let done = Owned::observe(async move { Ok(records.await?[index].clone()?) }, || {
+                Err(Error::Closed)
+            });
             admission.submissions.push(done.clone());
             done
         };
@@ -549,13 +548,14 @@ impl IngestRuntime {
                 return Err(Error::Closed);
             }
             let active = &mut admission.active;
-            if active.get(key).is_some_and(|entry| {
-                entry.compacting && entry.done.clone().now_or_never().is_none()
-            }) {
+            if active
+                .get(key)
+                .is_some_and(|entry| entry.compacting && entry.done.completed().is_none())
+            {
                 return Err(JobError::Conflict.into());
             }
             if let Some(entry) = active.get(key).filter(|entry| entry.cancelling)
-                && !matches!(entry.done.clone().now_or_never(), Some(Err(_)))
+                && !matches!(entry.done.completed(), Some(Err(_)))
             {
                 entry.done.clone()
             } else {
@@ -643,7 +643,7 @@ impl IngestRuntime {
             }
             let active = &mut admission.active;
             if let Some(entry) = active.get(key).filter(|e| e.compacting)
-                && !matches!(entry.done.clone().now_or_never(), Some(Err(_)))
+                && !matches!(entry.done.completed(), Some(Err(_)))
             {
                 entry.done.clone()
             } else {
@@ -715,7 +715,7 @@ impl IngestRuntime {
     pub fn begin_close(&self) {
         let admission = self.inner.admission.lock().expect("ingest admission");
         for entry in admission.active.values() {
-            if entry.done.clone().now_or_never().is_none() {
+            if entry.done.completed().is_none() {
                 entry.progress.draining();
             }
         }
@@ -829,7 +829,7 @@ impl Inner {
             if retain == Some(key) {
                 return true;
             }
-            match entry.done.clone().now_or_never() {
+            match entry.done.completed() {
                 None => true,
                 Some(result) => {
                     if let Err(error) = result
@@ -861,7 +861,7 @@ impl Inner {
         }
         let joined = match worker {
             Some(worker) => file_io::phase(Phase::Execute, WaitReason::OwnedDrain)
-                .observe(worker)
+                .observe(worker.wait())
                 .await
                 .map(|_| ()),
             None => Ok(()),
@@ -1144,16 +1144,17 @@ fn tracked_completion(
     task: tokio::task::JoinHandle<Result<JobRecord>>,
     progress: ProgressState,
 ) -> Completion {
-    async move {
-        match task.await {
-            Ok(result) => result,
-            Err(error) => {
-                let result = Err(Error::from(error));
-                progress.finish(&result);
-                result
+    Owned::observe(
+        async move {
+            match task.await {
+                Ok(result) => result,
+                Err(error) => {
+                    let result = Err(Error::from(error));
+                    progress.finish(&result);
+                    result
+                }
             }
-        }
-    }
-    .boxed()
-    .shared()
+        },
+        || Err(Error::Closed),
+    )
 }

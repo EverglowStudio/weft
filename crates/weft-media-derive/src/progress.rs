@@ -1,5 +1,4 @@
 use crate::{DerivationOutcome, Error, Result};
-use futures::FutureExt;
 use std::{future::Future, sync::Arc};
 use tokio::sync::watch;
 use weft_ingest::{JobKey, ProgressSnapshot, ProgressStream};
@@ -45,7 +44,6 @@ pub struct DerivationProgressStream {
 
 impl DerivationProgressStream {
     pub fn latest(&self) -> DerivationProgress {
-        let _ = self.done.clone().now_or_never();
         self.latest.borrow().clone()
     }
 
@@ -55,13 +53,12 @@ impl DerivationProgressStream {
         }
         if !self.initial {
             tokio::select! { biased;
-                _ = self.done.clone() => (),
+                _ = self.done.wait() => (),
                 changed = self.latest.changed() => { changed.ok()?; },
             }
             tokio::time::sleep_until(self.next).await;
         }
         self.initial = false;
-        let _ = self.done.clone().now_or_never();
         let value = self.latest.borrow_and_update().clone();
         self.terminal = value.outcome.terminal();
         self.next = tokio::time::Instant::now() + weft_plugin_sdk::PROGRESS_INTERVAL;

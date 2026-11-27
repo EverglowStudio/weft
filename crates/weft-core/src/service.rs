@@ -2,9 +2,11 @@
 use crate::stats::Stats;
 use connectrpc::ConnectError;
 use futures::StreamExt;
-use std::sync::{Arc, Mutex, atomic::Ordering};
+#[cfg(not(target_arch = "wasm32"))]
+use std::sync::Mutex;
+use std::sync::{Arc, atomic::Ordering};
 use tokio::sync::{mpsc, oneshot, watch};
-use uniffi_core::async_runtime::{self as rt, CancellationToken, TaskHandle};
+use uniffi_core::async_runtime::CancellationToken;
 use weft_storage::{Store, StoreError};
 
 /// Storage futures run inside the owning actor; browser SQLite stays in its local realm.
@@ -45,9 +47,8 @@ pub struct Owner {
     >,
     pub(crate) route_pairings: Vec<String>,
     pub(crate) route_in_use: std::sync::atomic::AtomicBool,
-    done: watch::Receiver<Option<Result<(), ConnectError>>>,
+    done: crate::task::Owned<Result<(), ConnectError>>,
     pub(crate) stop: CancellationToken,
-    task: Mutex<Option<TaskHandle<()>>>,
     pub stats: Arc<Stats>,
 }
 impl Owner {
@@ -113,41 +114,44 @@ impl Owner {
         let (tx, mut rx) = mpsc::channel(16);
         let (changed, change_version) = watch::channel(0u64);
         let (events, notifications) = watch::channel(Ok(()));
-        let (completed, done) = watch::channel(None);
         let stop = CancellationToken::new();
         let cancellation = stop.clone();
-        let task = rt::spawn(async move {
-            // Retain the listener future across actor requests, including LISTEN reconnection.
-            let mut changes =
-                Box::pin(futures::stream::unfold(changes, |mut changes| async move {
-                    let result = changes.changed().await.map_err(storage_error);
-                    Some((result, changes))
-                }));
-            loop {
-                let operation = tokio::select! { biased;
-                    _ = cancellation.cancelled() => break,
-                    Some(event) = changes.next() => {
-                        let _previous = events.send_replace(event);
+        let done = crate::task::Owned::spawn(
+            stop.clone(),
+            async move {
+                // Retain the listener future across actor requests, including LISTEN reconnection.
+                let mut changes =
+                    Box::pin(futures::stream::unfold(changes, |mut changes| async move {
+                        let result = changes.changed().await.map_err(storage_error);
+                        Some((result, changes))
+                    }));
+                loop {
+                    let operation = tokio::select! { biased;
+                        _ = cancellation.cancelled() => break,
+                        Some(event) = changes.next() => {
+                            let _previous = events.send_replace(event);
+                            changed.send_modify(|n| *n = n.wrapping_add(1));
+                            continue;
+                        },
+                        operation = rx.recv() => match operation { Some(v) => v, None => break },
+                    };
+                    let mutated = match operation {
+                        Operation::Pairing(command) => {
+                            crate::pairing::execute(&store, command).await;
+                            false
+                        }
+                        Operation::Storage(operation) => operation(&store).await,
+                    };
+                    if mutated {
+                        let _previous = events.send_replace(Ok(()));
                         changed.send_modify(|n| *n = n.wrapping_add(1));
-                        continue;
-                    },
-                    operation = rx.recv() => match operation { Some(v) => v, None => break },
-                };
-                let mutated = match operation {
-                    Operation::Pairing(command) => {
-                        crate::pairing::execute(&store, command).await;
-                        false
                     }
-                    Operation::Storage(operation) => operation(&store).await,
-                };
-                if mutated {
-                    let _previous = events.send_replace(Ok(()));
-                    changed.send_modify(|n| *n = n.wrapping_add(1));
                 }
-            }
-            drop(changes);
-            completed.send_replace(Some(store.close().await.map_err(storage_error)));
-        });
+                drop(changes);
+                store.close().await.map_err(storage_error)
+            },
+            || Err(closed()),
+        );
         let owner = Arc::new(Self {
             body_activities: Arc::new(Default::default()),
             body_sync_queues: Arc::new(Default::default()),
@@ -167,7 +171,6 @@ impl Owner {
             route_in_use: Default::default(),
             done,
             stop,
-            task: Mutex::new(Some(task)),
             stats: Arc::new(Stats::default()),
         });
         if let Err(error) = owner.restore_item_peers().await {
@@ -317,17 +320,7 @@ impl Owner {
         self.body_sync_queues.begin_close();
         self.stop.cancel();
         self.close_item_peers().await;
-        let mut done = self.done.clone();
-        let result = loop {
-            if let Some(result) = done.borrow().clone() {
-                break result;
-            }
-            done.changed().await.map_err(|_| closed())?;
-        };
-        let task = self.task.lock().unwrap().take();
-        if let Some(task) = task {
-            let _ = task.wait().await;
-        }
+        let result = self.done.wait().await;
         #[cfg(not(target_arch = "wasm32"))]
         if let Some(error) = hook_error {
             return Err(error);

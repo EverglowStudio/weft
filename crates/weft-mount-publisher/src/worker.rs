@@ -2,13 +2,11 @@ use crate::{
     Error, Result, Task,
     queue::{Completion as CallbackCompletion, Queue},
 };
-use futures::{
-    FutureExt,
-    future::{BoxFuture, Shared},
-};
+use futures::future::BoxFuture;
 use std::sync::{Arc, Mutex};
+use weft_core::task::Owned;
 
-type Completion = Shared<BoxFuture<'static, Result<()>>>;
+type Completion = Owned<Result<()>>;
 
 struct Inner {
     syscalls: Queue,
@@ -79,7 +77,9 @@ impl Worker {
             let replies = callbacks.close().await;
             Error::combine(calls, replies)
         });
-        *closing = Some(async move { task.await? }.boxed().shared());
+        *closing = Some(Owned::observe(async move { task.await? }, || {
+            Err(Error::Closed)
+        }));
     }
 
     pub(crate) async fn close(&self) -> Result<()> {

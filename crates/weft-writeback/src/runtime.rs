@@ -7,15 +7,13 @@ use crate::{
     worker::{Worker, blocking},
 };
 use bytes::Bytes;
-use futures::{
-    FutureExt,
-    future::{BoxFuture, Shared},
-};
+use futures::{FutureExt, future::BoxFuture};
 use std::{
     path::PathBuf,
     sync::{Arc, Mutex},
 };
 use tokio::sync::{mpsc, oneshot, watch};
+use weft_core::task::Owned;
 use weft_core::{
     CancellationToken,
     files::{FileStore, FileUse},
@@ -29,7 +27,7 @@ pub struct Writeback {
 }
 struct Inner {
     admission: Mutex<Option<mpsc::Sender<Job>>>,
-    done: Shared<BoxFuture<'static, Result<()>>>,
+    done: Owned<Result<()>>,
 }
 
 #[derive(Clone, Copy)]
@@ -142,7 +140,7 @@ impl Writeback {
             worker.recover().await?;
             let (sender, receiver) = mpsc::channel(QUEUE_CAPACITY);
             let task = tokio::spawn(run(worker, receiver));
-            let done = async move { task.await? }.boxed().shared();
+            let done = Owned::observe(async move { task.await? }, || Err(Error::WorkerLost));
             Ok(Self {
                 inner: Arc::new(Inner {
                     admission: Mutex::new(Some(sender)),

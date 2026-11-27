@@ -1,4 +1,5 @@
 use super::*;
+use futures::FutureExt;
 use std::fs;
 use tokio::sync::oneshot;
 

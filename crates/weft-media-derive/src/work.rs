@@ -1,8 +1,4 @@
 use crate::{Error, Result};
-use futures::{
-    FutureExt,
-    future::{BoxFuture, Shared},
-};
 use std::{
     collections::BTreeMap,
     sync::{
@@ -13,6 +9,7 @@ use std::{
 };
 use tokio::sync::{Semaphore, oneshot};
 use weft_core::files::FileUse;
+use weft_core::task::Owned;
 use weft_plugin_sdk::{Call, CancellationToken, ProgressReporter};
 
 #[derive(Clone)]
@@ -99,7 +96,7 @@ impl Drop for CancelOnDrop {
 }
 
 type Key = (String, String, u64, u64);
-type Done = Shared<BoxFuture<'static, Result<Option<Error>>>>;
+type Done = Owned<Result<Option<Error>>>;
 #[derive(Clone)]
 struct Job {
     abandoned: CancellationToken,
@@ -109,7 +106,7 @@ struct Job {
 
 impl Job {
     async fn finish(&self) -> Result<()> {
-        let failure = self.done.clone().await?;
+        let failure = self.done.wait().await?;
         if self.delivered.load(Ordering::Acquire) {
             Ok(())
         } else {
@@ -228,17 +225,18 @@ impl Work {
                 completion
             });
             let failure = self.failure.clone();
-            let done = async move {
-                task.await.map_err(|_| {
-                    failure
-                        .lock()
-                        .expect("media failure lock")
-                        .get_or_insert(Error::Worker);
-                    Error::Worker
-                })
-            }
-            .boxed()
-            .shared();
+            let done = Owned::observe(
+                async move {
+                    task.await.map_err(|_| {
+                        failure
+                            .lock()
+                            .expect("media failure lock")
+                            .get_or_insert(Error::Worker);
+                        Error::Worker
+                    })
+                },
+                || Err(Error::Worker),
+            );
             jobs.insert(
                 key,
                 Job {

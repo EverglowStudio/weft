@@ -158,9 +158,10 @@ impl Inner {
                         }
                         result
                     });
-                    let done = async move { task.wait().await.map_err(|_| task_error())? }
-                        .boxed()
-                        .shared();
+                    let done = Owned::observe(
+                        async move { task.wait().await.map_err(|_| task_error())? },
+                        || Err(task_error()),
+                    );
                     state.retain_release = Some(done.clone());
                     done
                 }
@@ -175,7 +176,7 @@ impl Inner {
             if state
                 .retain_release
                 .as_ref()
-                .is_some_and(|value| value.peek().is_some_and(Result::is_ok))
+                .is_some_and(|value| value.completed().is_some_and(|result| result.is_ok()))
             {
                 state.retain_release = None;
             }
