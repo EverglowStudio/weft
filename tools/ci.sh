@@ -17,11 +17,12 @@ lint() {
     cargo clippy --manifest-path plugins/local-import/Cargo.toml --all-targets --locked -- -D warnings
 }
 
-native() {
+prepare_fixture() {
+    local exports
     # FileHost must exercise the executable matching the provider artifact built from this checkout.
-    python3 - <<'PY'
+    exports=$(python3 - <<'PY'
 import json
-import os
+import shlex
 import subprocess
 
 build = subprocess.run(
@@ -35,10 +36,16 @@ messages = [json.loads(line) for line in build.stdout.splitlines()]
 [artifact] = [value for m in messages if m["reason"] == "build-script-executed"
               and m["package_id"] == binary["package_id"]
               for key, value in m["env"] if key == "WEFT_LOCAL_IMPORT_ARTIFACT"]
-os.environ["WEFT_LOCAL_IMPORT_EXECUTABLE"] = binary["executable"]
-os.environ["WEFT_LOCAL_IMPORT_ARTIFACT"] = artifact
-os.execvp("cargo", ["cargo", "test", "--workspace", "--locked", "--no-fail-fast"])
+print("export WEFT_LOCAL_IMPORT_EXECUTABLE=" + shlex.quote(binary["executable"]))
+print("export WEFT_LOCAL_IMPORT_ARTIFACT=" + shlex.quote(artifact))
 PY
+    )
+    eval "$exports"
+}
+
+native() {
+    prepare_fixture
+    cargo test --workspace --locked --no-fail-fast
     cargo test --manifest-path plugins/local-import/Cargo.toml --locked
     cargo test --manifest-path plugins/protocol-fixture/Cargo.toml --locked
 }
@@ -60,6 +67,22 @@ check_tools() {
     cargo check --manifest-path tools/weft-bench/Cargo.toml --bins --locked
     cargo check --manifest-path tools/weft-bench/Cargo.toml --bins --features postgres --locked
 }
+
+if [[ "${1:-}" == check && $# -gt 1 ]]; then
+    [[ "$2" == --packages && $# -gt 2 ]] || { echo 'Usage: tools/ci.sh check --packages <name>...' >&2; exit 2; }
+    shift 2
+    packages=(--manifest-path "${WEFT_CHECK_MANIFEST:-Cargo.toml}")
+    for package in "$@"; do packages+=(-p "$package"); done
+    cargo fmt "${packages[@]}" -- --check
+    if [[ -n "${WEFT_CHECK_FEATURES:-}" ]]; then packages+=(--features "$WEFT_CHECK_FEATURES"); fi
+    if [[ -n "${WEFT_CHECK_CONFIG:-}" ]]; then
+        cargo() { command cargo "$1" --config "$WEFT_CHECK_CONFIG" "${@:2}"; }
+    fi
+    cargo clippy "${packages[@]}" --all-targets --locked -- -D warnings -D clippy::dbg_macro
+    case " $* " in *" weft-ingest "*|*" weft-file-host "*) prepare_fixture ;; esac
+    cargo test "${packages[@]}" --locked --no-fail-fast
+    exit 0
+fi
 
 case "${1:-all}" in
     fmt) format ;;
