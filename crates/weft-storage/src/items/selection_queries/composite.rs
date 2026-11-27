@@ -1,20 +1,13 @@
 //! Thin public reads over the same admitted terminal-assertion relation.
 use super::*;
 
-pub(super) fn page(after: &str, limit: u32) -> ItemResult<()> {
-    if after.len() > MAX_CURSOR || !(1..=MAX_ITEM_PAGE).contains(&limit) {
-        return Err(ItemError::InvalidPage);
-    }
-    Ok(())
-}
 impl ItemAssertionGroupLookupRequest {
     pub fn validate(&self) -> ItemResult<()> {
         Scope::Assertions(&self.selection)
             .budget()?
             .selector(&self.selector)?;
         lookup_key(&self.selector, &self.value_kind, &self.value_hash)?;
-        transport::bounded_json(self, MAX_ITEM_COMMAND_BYTES)?;
-        Ok(())
+        command(self)
     }
 }
 impl ItemAssertionDateGroupRequest {
@@ -23,47 +16,40 @@ impl ItemAssertionDateGroupRequest {
         if self.selection.dates.is_none() {
             return Err(ItemError::InvalidPage);
         }
-        page(&self.after, self.limit)?;
-        transport::bounded_json(self, MAX_ITEM_COMMAND_BYTES)?;
-        Ok(())
+        query_dsl::validate_page(&self.after, self.limit)?;
+        command(self)
     }
 }
 
 fn lookup_key(selector: &ItemGroupSelector, kind: &str, hash: &str) -> ItemResult<()> {
     if !matches!(selector, ItemGroupSelector::Property { .. })
         || !matches!(kind, "null" | "bool" | "integer" | "float" | "string")
-        || hash.len() != 64
     {
         return Err(ItemError::InvalidPage);
     }
-    unhex(hash).map(drop)
+    query_dsl::hash_bytes(hash).map(drop)
 }
 
 impl ItemGroupLookupRequest {
     pub fn validate(&self) -> ItemResult<()> {
-        let mut budget = validate::Budget::default();
-        budget.scope(&self.scope)?;
-        budget.selector(&self.selector)?;
+        Scope::Units(&self.scope)
+            .budget()?
+            .selector(&self.selector)?;
         lookup_key(&self.selector, &self.value_kind, &self.value_hash)?;
         self.expected.validate()?;
-        transport::bounded_json(self, MAX_ITEM_COMMAND_BYTES)?;
-        Ok(())
+        command(self)
     }
 }
 
 impl ItemSelectionDateGroupRequest {
     pub fn validate(&self) -> ItemResult<()> {
-        let mut budget = validate::Budget::default();
-        budget.scope(&self.scope)?;
-        if !matches!(self.scope.selection, ItemSelection::Dated { .. })
-            || !(1..=MAX_ITEM_PAGE).contains(&self.limit)
-            || self.after.len() > MAX_CURSOR
-        {
+        Scope::Units(&self.scope).budget()?;
+        if !matches!(self.scope.selection, ItemSelection::Dated { .. }) {
             return Err(ItemError::InvalidPage);
         }
+        query_dsl::validate_page(&self.after, self.limit)?;
         self.expected.validate()?;
-        transport::bounded_json(self, MAX_ITEM_COMMAND_BYTES)?;
-        Ok(())
+        command(self)
     }
 }
 
@@ -165,7 +151,7 @@ impl<'a> Scope<'a> {
                 .calendar_groups(
                     read.tx,
                     units,
-                    &read.binding(&binding)?,
+                    &query_dsl::fingerprint(&binding)?,
                     request,
                     read.input.version().clone(),
                 )

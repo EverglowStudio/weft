@@ -345,21 +345,6 @@ pub(super) fn units() -> SelectStatement {
         .to_owned()
 }
 
-pub(in crate::items) fn summaries(query: &mut SelectStatement, alias: &str) {
-    for column in [
-        "item_id",
-        "kind",
-        "types",
-        "title",
-        "file_hash",
-        "file_size",
-        "media_type",
-        "alive",
-    ] {
-        query.expr_as(col(alias, column), Alias::new(column));
-    }
-}
-
 fn normalize_groups(groups: &[ItemGroupConstraint]) -> ItemResult<Vec<ItemGroupConstraint>> {
     let mut normalized = groups.to_vec();
     for group in &mut normalized {

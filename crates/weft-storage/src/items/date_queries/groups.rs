@@ -87,7 +87,7 @@ pub(super) async fn page(
             request.direction,
         ),
     )?;
-    let binding = queries::cursor_binding(&binding)?;
+    let binding = query_dsl::fingerprint(&binding)?;
     page_bound(reads, plan, request, stamp, binding).await
 }
 

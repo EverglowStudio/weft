@@ -6,7 +6,6 @@ use sea_orm::{
 };
 
 const CURSOR_VERSION: u8 = 6;
-const MAX_CURSOR_BYTES: usize = 4096;
 
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -143,10 +142,7 @@ pub(super) fn decode(after: &str, binding: &str, query: &ItemQuery) -> ItemResul
     if after.is_empty() {
         return Ok(None);
     }
-    if after.len() > MAX_CURSOR_BYTES {
-        return Err(ItemError::InvalidPage);
-    }
-    let cursor: Cursor = serde_json::from_str(after).map_err(|_| ItemError::InvalidPage)?;
+    let cursor: Cursor = query_dsl::decode(after)?;
     if cursor.version != CURSOR_VERSION || cursor.fingerprint != binding {
         return Err(ItemError::InvalidPage);
     }
@@ -173,13 +169,6 @@ pub(super) fn shuffle_key(backend: DbBackend, seed: u64) -> ItemResult<Expr> {
     ))
 }
 
-fn sql_direction(direction: ItemSortDirection) -> Order {
-    match direction {
-        ItemSortDirection::Asc => Order::Asc,
-        ItemSortDirection::Desc => Order::Desc,
-    }
-}
-
 // Each branch compares the next key only after every preceding key ties.
 // Time's explicit NULL rank is ascending independently of value direction.
 fn boundary(key: &Expr, saved: &SortKey, direction: ItemSortDirection) -> ItemResult<(Cond, Cond)> {
@@ -196,10 +185,7 @@ fn boundary(key: &Expr, saved: &SortKey, direction: ItemSortDirection) -> ItemRe
         ));
     };
     let equal = Cond::all().add(key.clone().eq(value.clone()));
-    let mut later = Cond::any().add(match direction {
-        ItemSortDirection::Asc => key.clone().gt(value),
-        ItemSortDirection::Desc => key.clone().lt(value),
-    });
+    let mut later = Cond::any().add(direction.after(key.clone(), value));
     if matches!(saved, SortKey::Time { .. } | SortKey::Integer { .. }) {
         later = later.add(key.clone().is_null());
     }
@@ -297,7 +283,7 @@ pub(super) fn prefix_select(
             "i",
         )?)
         .expr_as(sort_key.clone(), Alias::new("query_sort_key_0"))
-        .order_by_expr(sort_key, sql_direction(direction))
+        .order_by_expr(sort_key, direction.sql_order())
         .order_by_expr(identity, Order::Asc)
         .limit(4096);
 
@@ -316,7 +302,7 @@ pub(super) fn prefix_select(
         .with_cte(WithClause::new().cte(candidates).to_owned())
         .clear_order_by()
         .expr_as(sort_key.clone(), Alias::new("query_sort_key_0"))
-        .order_by_expr(sort_key, sql_direction(direction))
+        .order_by_expr(sort_key, direction.sql_order())
         .order_by_expr(col("i", "item_id"), Order::Asc);
     Ok(Some(select))
 }
@@ -489,7 +475,7 @@ pub(in crate::items) fn ordered_terms<T: PageOrder>(
         };
         select
             .expr_as(key.clone(), Alias::new(format!("{}_{index}", T::OUTPUT)))
-            .order_by_expr(key.clone(), sql_direction(direction));
+            .order_by_expr(key.clone(), direction.sql_order());
         if let Some((keys, _)) = &saved {
             let (equal, later) = boundary(&key, &keys[index], direction)?;
             resume = resume.add(prefix.clone().add(later));
@@ -534,9 +520,5 @@ pub(super) fn encode(
             .clone(),
         keys,
     };
-    let encoded = serde_json::to_string(&cursor).map_err(|_| ItemError::InvalidPage)?;
-    if encoded.len() > MAX_CURSOR_BYTES {
-        return Err(ItemError::InvalidPage);
-    }
-    Ok(encoded)
+    query_dsl::encode(&cursor, ItemError::InvalidPage)
 }

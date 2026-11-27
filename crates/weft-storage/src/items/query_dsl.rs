@@ -10,8 +10,8 @@ use crate::repository::db;
 use sea_orm::{
     ConnectionTrait, DatabaseTransaction, DbBackend,
     sea_query::{
-        Alias, BinOper, Cond, Expr, ExprTrait, Func, IntoIden, JoinType, Query, SelectStatement,
-        TableRef, UnionType,
+        Alias, BinOper, Cond, Expr, ExprTrait, Func, IntoCondition, IntoIden, IntoTableRef,
+        JoinType, Order, Query, SelectStatement, TableRef, UnionType,
     },
 };
 use sea_orm::{
@@ -21,6 +21,22 @@ use sea_orm::{
 
 pub(super) fn col(alias: &str, name: &str) -> Expr {
     Expr::col((Alias::new(alias), Alias::new(name)))
+}
+
+impl super::ItemSortDirection {
+    pub(super) fn sql_order(self) -> Order {
+        match self {
+            Self::Asc => Order::Asc,
+            Self::Desc => Order::Desc,
+        }
+    }
+
+    pub(super) fn after(self, key: Expr, saved: Expr) -> Expr {
+        match self {
+            Self::Asc => key.gt(saved),
+            Self::Desc => key.lt(saved),
+        }
+    }
 }
 
 /// The query templates only need named SELECT sources and ordinary, fenced,
@@ -92,6 +108,23 @@ pub(super) fn count_rows(
         .expr_as(Expr::val(1).count(), "n")
         .from_subquery(rows, Alias::new(alias))
         .take()
+}
+
+pub(super) const ITEM_SUMMARY: [&str; 8] = [
+    "item_id",
+    "kind",
+    "types",
+    "title",
+    "file_hash",
+    "file_size",
+    "media_type",
+    "alive",
+];
+
+pub(super) fn item_summary(query: &mut SelectStatement, alias: &str) {
+    for column in ITEM_SUMMARY {
+        query.expr_as(col(alias, column), Alias::new(column));
+    }
 }
 
 pub(super) const EDGE_SUMMARY: [&str; 7] = [
@@ -343,20 +376,22 @@ pub(super) fn valid_group_anchor(kind: &str, value: &[u8]) -> bool {
     }
 }
 
-pub(super) use super::value_lookup::values as hash_values;
+pub(super) use super::value_lookup::lookup as lookup_hash;
 
 pub(super) async fn explain(
     tx: &DatabaseTransaction,
-    select: &SelectStatement,
+    select: SelectStatement,
 ) -> ItemResult<Vec<String>> {
     let backend = tx.get_database_backend();
-    graph_queries::require_bindings(backend, select)?;
-    let explain = ExplainStatement::new().statement(select.clone());
+    let explain = ExplainStatement::new().statement(select);
     let ((sql, values), column) = match backend {
         DbBackend::Sqlite => (explain.query_plan().build(SqliteQueryBuilder), "detail"),
         DbBackend::Postgres => (explain.build(PostgresQueryBuilder), "QUERY PLAN"),
         _ => return Err(ItemError::Schema),
     };
+    if values.0.len() > graph_queries::MAX_BINDINGS {
+        return Err(ItemError::InvalidPage);
+    }
     let rows = db!(tx.query_all_raw(Statement::from_sql_and_values(backend, sql, values.0)))?;
     rows.into_iter()
         .map(|row| row.try_get("", column).map_err(ItemError::from))
@@ -504,6 +539,13 @@ pub(super) fn canonical_set<T: serde::Serialize>(values: &mut Vec<T>) -> ItemRes
 
 pub(super) const MAX_CURSOR: usize = 4096;
 
+pub(super) fn validate_page(after: &str, limit: u32) -> ItemResult<()> {
+    if after.len() > MAX_CURSOR || !(1..=super::MAX_ITEM_PAGE).contains(&limit) {
+        return Err(ItemError::InvalidPage);
+    }
+    Ok(())
+}
+
 pub(super) fn decode<T: serde::de::DeserializeOwned>(text: &str) -> ItemResult<T> {
     if text.len() > MAX_CURSOR {
         return Err(ItemError::InvalidPage);
@@ -519,6 +561,7 @@ pub(super) fn encode(value: &impl serde::Serialize, too_large: ItemError) -> Ite
     Ok(data)
 }
 
+/// Cursor identity binds the operation, its space and its normalized request.
 pub(super) fn fingerprint(value: &impl serde::Serialize) -> ItemResult<String> {
     let bytes = serde_json::to_vec(value).map_err(|_| ItemError::InvalidPage)?;
     Ok(blake3::hash(&bytes).to_hex().to_string())
@@ -606,10 +649,6 @@ pub(super) struct Snapshot<'a> {
 }
 
 impl Snapshot<'_> {
-    pub fn binding(self, identity: &impl serde::Serialize) -> ItemResult<String> {
-        super::queries::cursor_binding(identity)
-    }
-
     pub async fn all(self, query: &SelectStatement) -> ItemResult<Vec<sea_orm::QueryResult>> {
         graph_queries::require_bindings(self.input.backend(), query)?;
         Ok(db!(self.tx.query_all(query))?)
@@ -842,7 +881,16 @@ impl<'a> Graph<'a> {
         alias: &str,
         condition: Cond,
     ) {
-        let table = self.input.table_as(table, alias);
+        self.join_relation(q, self.input.table_as(table, alias), condition);
+    }
+
+    /// Keep the driver first when requested, including joins to CTEs and subqueries.
+    pub(super) fn join_relation(
+        self,
+        q: &mut SelectStatement,
+        table: impl IntoTableRef,
+        condition: impl IntoCondition,
+    ) {
         if self.ordered {
             q.cross_join(table).cond_where(condition);
         } else {
@@ -967,6 +1015,13 @@ pub(super) fn hex(bytes: &[u8]) -> String {
         })
         .collect()
 }
+pub(super) fn hash_bytes(value: &str) -> ItemResult<Vec<u8>> {
+    if value.len() != 64 {
+        return Err(ItemError::InvalidPage);
+    }
+    unhex(value)
+}
+
 pub(super) fn unhex(value: &str) -> ItemResult<Vec<u8>> {
     if !value.len().is_multiple_of(2)
         || !value

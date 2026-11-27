@@ -269,11 +269,8 @@ impl Witnesses<'_> {
             .from_as("source_child_candidates", "c")
             .and_where(col("c", "child_kind").eq(2_i32));
         let known = col("source_qualified", "item_id").eq(col("c", "witness_source"));
-        if self.plan.input.backend() == DbBackend::Sqlite {
-            query.cross_join("source_qualified").and_where(known);
-        } else {
-            query.join(JoinType::InnerJoin, "source_qualified", known);
-        }
+        self.graph()
+            .join_relation(&mut query, "source_qualified", known);
         let (path, edge) = self.follow_file(&mut query, "source_qualified")?;
         query
             .distinct()

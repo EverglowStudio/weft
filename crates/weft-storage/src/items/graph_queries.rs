@@ -18,23 +18,19 @@ use super::{
     crdt, graph_schema,
     physical_keys::OwnerKind,
     queries,
+    query_dsl::col,
     query_source::{OwnerRef, QuerySource, QueryTable},
     *,
 };
 use crate::{Store, repository::db};
 use sea_orm::{
-    AccessMode, ConnectionTrait, DatabaseTransaction, DbBackend, IsolationLevel, Statement,
-    TransactionTrait,
+    AccessMode, ConnectionTrait, DatabaseTransaction, DbBackend, IsolationLevel, TransactionTrait,
     sea_query::{
-        Alias, Cond, ExplainStatement, Expr, ExprTrait, Order, PostgresQueryBuilder, Query,
-        SelectStatement, SqliteQueryBuilder,
+        Alias, Cond, Expr, ExprTrait, Order, PostgresQueryBuilder, Query, SelectStatement,
+        SqliteQueryBuilder,
     },
 };
 use serde::{Deserialize, Serialize};
-
-fn col(table: &str, column: &str) -> Expr {
-    Expr::col((Alias::new(table), Alias::new(column)))
-}
 
 // Date paths reuse the canonical predicate compiler. Keep these small adapters
 // here so the compiler's implementation remains private to graph queries.
@@ -378,19 +374,7 @@ fn prepare_query(
             .cross_join(input.table_as(QueryTable::Item, "hydrated_item"))
             .cond_where(input.scope(key, "hydrated_item"))
             .and_where(col("hydrated_item", "local_id").eq(col("ranked", "local_id")))
-            .columns(
-                [
-                    "item_id",
-                    "kind",
-                    "types",
-                    "title",
-                    "file_hash",
-                    "file_size",
-                    "media_type",
-                    "alive",
-                ]
-                .map(|name| (Alias::new("hydrated_item"), Alias::new(name))),
-            )
+            .columns(query_dsl::ITEM_SUMMARY.map(|name| ("hydrated_item", name)))
             .expr(col("ranked", "query_sort_key_0"))
             .order_by_expr(col("ranked", "query_sort_key_0"), Order::Asc)
             .order_by_expr(col("ranked", "item_id"), Order::Asc);
@@ -793,22 +777,11 @@ impl Store {
         after: &str,
         limit: u32,
     ) -> ItemResult<Vec<String>> {
-        let backend = self.connection.get_database_backend();
         let (tx, prepared) = self
             .item_query_prepared(key, None, query, after, limit, QueryMode::Explain)
             .await?;
         let result = async {
-            let explain = ExplainStatement::new().statement(prepared.select);
-            let ((sql, values), column) = match backend {
-                DbBackend::Sqlite => (explain.query_plan().build(SqliteQueryBuilder), "detail"),
-                DbBackend::Postgres => (explain.build(PostgresQueryBuilder), "QUERY PLAN"),
-                _ => return Err(ItemError::Schema),
-            };
-            let statement = Statement::from_sql_and_values(backend, sql, values.0);
-            let rows = db!(tx.query_all_raw(statement))?;
-            let mut plan: Vec<String> = rows.into_iter()
-                .map(|row| row.try_get("", column).map_err(ItemError::from))
-                .collect::<ItemResult<_>>()?;
+            let mut plan = query_dsl::explain(&tx, prepared.select).await?;
             if let Some(sufficient) = prepared.prefix_proof {
                 plan.insert(0, if sufficient {
                     "WEFT PLAN: ordered prefix selected by same-snapshot SQL proof; prefix row cap 4096 is not a scan bound"

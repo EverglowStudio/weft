@@ -60,7 +60,7 @@ impl ItemSourceChildrenRequest {
         }
         plan.admit(tx).await?;
         // Page size is deliberately not an identity; a caller may change it on resume.
-        let context = queries::cursor_binding(&(
+        let context = query_dsl::fingerprint(&(
             "source_children_v3",
             &request.scope,
             &request.source_steps,
@@ -82,23 +82,17 @@ impl ItemSourceChildrenRequest {
         } else {
             None
         };
-        let mut hash_probe = None;
-        let components = if let Some(Identity::DirectoryHash {
+        let (hash_probe, components) = if let Some(Identity::DirectoryHash {
             value_hash,
             component_path,
         }) = &request.identity
         {
-            let hash = validate::component_hash(value_hash)?;
-            hash_probe = Some(value_lookup::probe(
-                input,
-                key,
-                component_path,
-                "string",
-                &hash,
-            )?);
-            query_dsl::hash_values(tx, input, key, component_path, "string", &hash).await?
+            let hash = query_dsl::hash_bytes(value_hash)?;
+            let (probe, values) =
+                query_dsl::lookup_hash(tx, input, key, component_path, "string", &hash).await?;
+            (Some(probe), values)
         } else {
-            Vec::new()
+            (None, Vec::new())
         };
         let select = sql::select(&plan, request, &cursor, namespace_relation, &components)?;
         graph_queries::require_bindings(tx.get_database_backend(), &select)?;
@@ -150,7 +144,7 @@ impl ItemSourceChildrenRequest {
     async fn explain_page(&self, read: Snapshot<'_>) -> ItemResult<Vec<String>> {
         let plan = self.prepared(read).await?;
         let mut details = vec![];
-        for q in plan.hash_probe.iter().chain([&plan.select]) {
+        for q in plan.hash_probe.into_iter().chain([plan.select]) {
             details.extend(query_dsl::explain(read.tx, q).await?);
         }
         transport::bounded_json(&details, MAX_ITEM_PAGE_BYTES)?;

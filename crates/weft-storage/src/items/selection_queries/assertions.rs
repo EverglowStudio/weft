@@ -69,7 +69,7 @@ pub(super) fn select(
             .live("e")
             .add(col("e", "edge_id").eq(col("a", "edge_id"))),
     );
-    plan::summaries(&mut select, "i");
+    query_dsl::item_summary(&mut select, "i");
     query_dsl::edge_summary(&mut select, "e");
     ordering::ordered_terms(input, &mut select, key, backend, &request.order, boundary)?;
     select

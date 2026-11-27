@@ -1,5 +1,6 @@
 //! Real Store contracts for complete small-scope admission and public pages.
 use super::*;
+use sea_orm::{Statement, sea_query::ExplainStatement};
 #[path = "../../../tests/item_support/shuffle.rs"]
 mod shuffle;
 use serde_json::json;

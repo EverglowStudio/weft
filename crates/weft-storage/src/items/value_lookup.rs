@@ -169,7 +169,7 @@ pub(super) fn numeric_address(value: &ItemScalar) -> ItemResult<i64> {
     address(digest(canonical.as_bytes()).as_bytes())
 }
 
-pub(super) fn probe(
+fn probe(
     input: &QuerySource,
     key: &ItemSpaceKey,
     path: &[String],
@@ -207,16 +207,18 @@ pub(super) fn probe(
     Ok(q)
 }
 
-pub(super) async fn values(
+/// Return the executed address probe as well as its exact matching values for EXPLAIN.
+pub(super) async fn lookup(
     tx: &DatabaseTransaction,
     input: &QuerySource,
     key: &ItemSpaceKey,
     path: &[String],
     kind: &str,
     hash: &[u8],
-) -> ItemResult<Vec<Vec<u8>>> {
+) -> ItemResult<(SelectStatement, Vec<Vec<u8>>)> {
+    let probe = probe(input, key, path, kind, hash)?;
     let mut exact = BTreeSet::new();
-    for row in db!(tx.query_all(&probe(input, key, path, kind, hash)?))? {
+    for row in db!(tx.query_all(&probe))? {
         if kind == "string" {
             string_matches(
                 tx,
@@ -244,7 +246,7 @@ pub(super) async fn values(
             }
         }
     }
-    Ok(exact.into_iter().collect())
+    Ok((probe, exact.into_iter().collect()))
 }
 
 async fn string_matches(

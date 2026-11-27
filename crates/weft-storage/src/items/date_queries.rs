@@ -355,7 +355,7 @@ impl Reads<'_> {
         graph_queries::require_bindings(self.tx.get_database_backend(), select)?;
         if let Some(plans) = &mut self.plans {
             plans.push(label.into());
-            plans.extend(explain(self.tx, select).await?);
+            plans.extend(explain(self.tx, select.clone()).await?);
         }
         Ok(db!(self.tx.query_all(select))?)
     }
@@ -374,7 +374,7 @@ impl DateMemberRequest {
         let order = graph_queries::date_order_query(&request.order)?;
         graph_schema::require_value_indexes(tx, key, &order, input).await?;
         let binding = fingerprint(key, plan, &("members", &request.filter, &order.order))?;
-        let binding = read.binding(&binding)?;
+        let binding = query_dsl::fingerprint(&binding)?;
         let cursor = MemberCursor::new(&request.after, binding, stamp(input)?)?;
         let ordering =
             graph_queries::DateOrdering::new(order, cursor.binding.clone(), &cursor.position)?;
@@ -476,9 +476,9 @@ impl DateExplainRequest {
             Self::Members { request } => {
                 page_limit(request.limit)?;
                 let (select, _, _) = request.prepare(read, &plan).await?;
-                explain(read.tx, &select).await
+                explain(read.tx, select).await
             }
-            Self::Count { request } => explain(read.tx, &sql::count(&plan, request)?).await,
+            Self::Count { request } => explain(read.tx, sql::count(&plan, request)?).await,
         }
     }
 }

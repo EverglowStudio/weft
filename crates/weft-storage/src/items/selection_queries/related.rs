@@ -85,7 +85,7 @@ fn select(plan: &plan::Plan, steps: &[DateRelationStep]) -> ItemResult<SelectSta
     // Hydrate at most one winning target per requested unit.
     let target_ids = field("related_winners", "target_id");
     let mut targets = Query::select();
-    plan::summaries(&mut targets, "target");
+    query_dsl::item_summary(&mut targets, "target");
     targets
         .and_where(col("target", "space_id").eq(input.dictionary_space(key)))
         .and_where(col("target", "item_id").in_subquery(target_ids))
@@ -104,7 +104,7 @@ fn select(plan: &plan::Plan, steps: &[DateRelationStep]) -> ItemResult<SelectSta
             "target",
             col("target", "item_id").eq(col("w", "target_id")),
         );
-    plan::summaries(&mut query, "target");
+    query_dsl::item_summary(&mut query, "target");
     Ok(query.with_cte(with).to_owned())
 }
 

@@ -36,8 +36,8 @@ impl Position {
     }
 
     pub(super) fn validate(&self) -> ItemResult<()> {
-        crdt::node_id(&self.namespace_id).map_err(|_| ItemError::InvalidPage)?;
-        crdt::node_id(&self.anchor_source).map_err(|_| ItemError::InvalidPage)?;
+        validate::valid_id(&self.namespace_id)?;
+        validate::valid_id(&self.anchor_source)?;
         match self.kind {
             0 | 1
                 if self.source_id.is_empty()
@@ -45,7 +45,7 @@ impl Position {
                     && self.edge_id.is_empty() => {}
             2 => {
                 for id in [&self.source_id, &self.path_id, &self.edge_id] {
-                    crdt::node_id(id).map_err(|_| ItemError::InvalidPage)?;
+                    validate::valid_id(id)?;
                 }
                 if self.anchor_source != self.source_id {
                     return Err(ItemError::InvalidPage);

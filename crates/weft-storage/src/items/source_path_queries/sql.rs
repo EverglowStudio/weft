@@ -38,7 +38,7 @@ fn directory_candidates(backend: DbBackend) -> ItemResult<SelectStatement> {
         .to_owned())
 }
 
-fn directories(backend: DbBackend) -> SelectStatement {
+fn directories(graph: Graph<'_>) -> SelectStatement {
     let first = Query::select()
         .column(("source_live", "item_id"))
         .from("source_live")
@@ -56,11 +56,7 @@ fn directories(backend: DbBackend) -> SelectStatement {
         // range scan instead of the equality probe supplied by this candidate.
         .and_where(col("c", "witness_source").ne(col("d", "first_source")));
     let known = col("source_live", "item_id").eq(col("c", "witness_source"));
-    if backend == DbBackend::Sqlite {
-        remaining.cross_join("source_live").and_where(known);
-    } else {
-        remaining.join(JoinType::InnerJoin, "source_live", known);
-    }
+    graph.join_relation(&mut remaining, "source_live", known);
     // Only an invalid minimum needs the remaining complete candidate set.
     // COALESCE is lazy on both backends. There is no witness scan cap: LIMIT 1
     // chooses the minimum after all same-Source qualification conditions.
@@ -168,7 +164,7 @@ fn hydration(input: &QuerySource, key: &ItemSpaceKey, with: &mut WithClause) {
         .and_where(Expr::col("child_kind").eq(0_i32))
         .union(UnionType::Distinct, field("source_page_edges", "child_key"));
     let mut items = Query::select();
-    plan::summaries(&mut items, "hydration_item");
+    query_dsl::item_summary(&mut items, "hydration_item");
     items
         .column(("hydration_item", "local_id"))
         .from_subquery(item_keys, "page_keys");
@@ -220,7 +216,7 @@ pub(super) fn select(
                     "source_directory_candidates",
                     directory_candidates(backend)?,
                 )
-                .materialize("source_directory_matches", directories(backend));
+                .materialize("source_directory_matches", directories(witnesses.graph()));
             directory_children()
         };
         if request.identity.is_none() {
@@ -278,7 +274,7 @@ pub(super) fn select(
         "page_item",
         col("page_item", "local_id").eq(key),
     );
-    plan::summaries(&mut result, "page_item");
+    query_dsl::item_summary(&mut result, "page_item");
     query_dsl::edge_summary(&mut result, "page_edge");
     order(&mut result, "c");
     Ok(result.with_cte(with).to_owned())

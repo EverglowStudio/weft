@@ -22,21 +22,8 @@ use sea_orm::{
 use serde::{Deserialize, Serialize};
 
 const CURSOR_VERSION: u8 = 4;
-use query_dsl::MAX_CURSOR;
 
 use query_dsl::{BindRelations, Graph, Snapshot, col, count_rows, field, rows};
-pub(in crate::items) fn direction_sql(value: ItemSortDirection) -> Order {
-    match value {
-        ItemSortDirection::Asc => Order::Asc,
-        ItemSortDirection::Desc => Order::Desc,
-    }
-}
-fn compare(key: Expr, saved: Expr, direction: ItemSortDirection) -> Expr {
-    match direction {
-        ItemSortDirection::Asc => key.gt(saved),
-        ItemSortDirection::Desc => key.lt(saved),
-    }
-}
 use query_dsl::{hex, unhex};
 
 #[derive(Clone, Default, Serialize, Deserialize)]
@@ -77,7 +64,7 @@ struct Request<'a> {
 
 impl Request<'_> {
     fn validate(self) -> ItemResult<()> {
-        composite::page(self.after, self.limit)?;
+        query_dsl::validate_page(self.after, self.limit)?;
         let mut budget = self.scope.budget()?;
         match self.op {
             Operation::Groups(selector, _) => budget.selector(selector),
@@ -96,7 +83,7 @@ impl Request<'_> {
         let cursor = |plan: &plan::Plan, binding: String| {
             Cursor::new(
                 self.after,
-                read.binding(&binding)?,
+                query_dsl::fingerprint(&binding)?,
                 plan.input.version().clone(),
             )
         };
@@ -286,7 +273,7 @@ impl Store {
         let query = request.query();
         self.read_item_query(key, query.scope.expected(), async |read| {
             let plan = query.prepare(read).await?;
-            bounded(query_dsl::explain(read.tx, &plan.select).await?)
+            bounded(query_dsl::explain(read.tx, plan.select).await?)
         })
         .await
     }
@@ -330,7 +317,7 @@ impl ItemSelectionMemberRequest {
             "item_id",
             Func::coalesce([unit.clone(), unit]).into(),
         );
-        plan::summaries(&mut page, "i");
+        query_dsl::item_summary(&mut page, "i");
         page.order_by(("i", "item_id"), Order::Asc)
             .limit(u64::from(self.limit) + 1);
         order.apply(&plan.input, &mut page, &plan.key, backend)?;

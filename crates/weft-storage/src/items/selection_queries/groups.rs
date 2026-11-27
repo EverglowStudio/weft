@@ -170,18 +170,11 @@ fn values(
             let matching = input
                 .owner_match("gp", &owner_ref)
                 .add(col("gp", "path_id").eq(physical_keys::path_expr(input.space(key), path)?));
-            if units_first {
-                // Keep the property owner/path probe behind its admitted witness.
-                query
-                    .cross_join(query_dsl::scalars(input, "gp"))
-                    .cond_where(matching);
-            } else {
-                query.join(
-                    JoinType::InnerJoin,
-                    query_dsl::scalars(input, "gp"),
-                    matching,
-                );
-            }
+            plan.graph(units_first).join_relation(
+                &mut query,
+                query_dsl::scalars(input, "gp"),
+                matching,
+            );
             query
                 .expr_as(col("gp", "value_kind"), "group_kind")
                 .expr_as(col("gp", "value_data"), "group_data")
@@ -358,12 +351,12 @@ pub(super) fn select(
         .columns(["group_kind", "group_data"].map(|column| ("g", column)))
         .from_as("selection_groups", "g")
         .order_by_expr(rank.clone(), Order::Asc)
-        .order_by(("g", "group_kind"), direction_sql(direction))
+        .order_by(("g", "group_kind"), direction.sql_order())
         .order_by_expr(
             query_dsl::float_order(backend, col("g", "group_kind"), col("g", "group_data")),
-            direction_sql(direction),
+            direction.sql_order(),
         )
-        .order_by(("g", "group_data"), direction_sql(direction))
+        .order_by(("g", "group_data"), direction.sql_order())
         .limit(u64::from(limit) + 1);
     // All three scalar subqueries pick the same deterministic witness. They
     // read projection keys only and do not hydrate product labels or count groups.
@@ -391,8 +384,9 @@ pub(super) fn select(
         };
         let missing = i32::from(after.kind == "missing");
         let kind = col("g", "group_kind");
-        let tail = compare(value, saved, direction);
-        let later = compare(kind.clone(), Expr::val(&after.kind), direction)
+        let tail = direction.after(value, saved);
+        let later = direction
+            .after(kind.clone(), Expr::val(&after.kind))
             .or(kind.eq(&after.kind).and(tail));
         select.and_where(rank.clone().gt(missing).or(rank.eq(missing).and(later)));
     }
@@ -411,7 +405,8 @@ pub(super) async fn lookup(
     let ItemGroupSelector::Property { path, .. } = selector else {
         return Err(ItemError::InvalidPage);
     };
-    let exact = query_dsl::hash_values(tx, input, key, path, kind, &unhex(hash)?).await?;
+    let (_, exact) =
+        query_dsl::lookup_hash(tx, input, key, path, kind, &query_dsl::hash_bytes(hash)?).await?;
     let mut values = values(plan, selector, false)?;
     values
         .and_where(col("gp", "value_kind").eq(kind))

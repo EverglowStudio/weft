@@ -14,7 +14,7 @@ fn selection(
     query: &ItemQuery,
     backend: DbBackend,
 ) -> ItemResult<(SelectStatement, String)> {
-    let binding = queries::cursor_binding(&(
+    let binding = query_dsl::fingerprint(&(
         "item-query-page-v2",
         normalize::fingerprint(key, query)?,
         &request.paths,
@@ -156,13 +156,7 @@ fn selection(
             }
             ItemQueryOrder::Shuffle { .. } => ItemSortDirection::Asc,
         };
-        select.order_by_expr(
-            key,
-            match direction {
-                ItemSortDirection::Asc => Order::Asc,
-                ItemSortDirection::Desc => Order::Desc,
-            },
-        );
+        select.order_by_expr(key, direction.sql_order());
     }
     select.order_by((Alias::new("p"), Alias::new("item_id")), Order::Asc);
     require_bindings(backend, &select)?;

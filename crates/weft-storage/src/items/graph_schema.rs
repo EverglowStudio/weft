@@ -1262,7 +1262,7 @@ mod reference_plans {
                 Expr::val(11_i64),
             ])),
         );
-        let plan = query_dsl::explain(&tx, &query).await.unwrap().join("\n");
+        let plan = query_dsl::explain(&tx, query).await.unwrap().join("\n");
         assert!(plan.contains("weft_item_eav_ref_lookup"), "{plan}");
         assert!(
             plan.contains("property_id") && plan.contains("target_id"),

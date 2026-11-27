@@ -354,7 +354,7 @@ async fn sqlite_source_and_group_witnesses_seek_the_known_owner_before_and_after
                     &correlation,
                 )
                 .unwrap();
-            let plan = query_dsl::explain(&tx, &select).await.unwrap();
+            let plan = query_dsl::explain(&tx, select).await.unwrap();
             assert_string_owner_seek(&plan, alias);
         }
         tx.rollback().await.unwrap();

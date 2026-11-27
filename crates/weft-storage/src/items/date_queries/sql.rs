@@ -140,8 +140,6 @@ impl Budget {
 fn choose_members(
     plan: &selection::Selection,
     filter: &DateMemberFilter,
-    local: Option<Expr>,
-    driver: impl FnOnce() -> ItemResult<Option<SelectStatement>>,
     finish: impl Fn(SelectStatement, WithClause) -> ItemResult<SelectStatement>,
     budget: Budget,
 ) -> ItemResult<SelectStatement> {
@@ -154,13 +152,18 @@ fn choose_members(
         };
         finish(units(filter)?, with)
     };
+    let local = if matches!(budget, Budget::Count) && !plan.has_required_ids() {
+        plan.unit_membership(filter)?
+    } else {
+        plan.member_membership(filter)?
+    };
     let Some(proof) = local else { return broad() };
     // Embedded membership must leave room for its consumer's own parameters.
     // Standalone pages only pay to build the global query if both drivers overflow.
     let general = matches!(budget, Budget::Embedded).then(broad).transpose()?;
     let mut narrowed = units(&DateMemberFilter::All)?;
     narrowed.and_where(proof);
-    if let Some(source) = driver()? {
+    if let Some(source) = plan.member_candidates(filter)? {
         let candidate = finish(narrowed.clone(), plan.admitted_units(Some(source))?)?;
         if budget.accepts(&candidate, general.as_ref()) {
             return Ok(candidate);
@@ -184,8 +187,6 @@ pub(super) fn members(
     choose_members(
         plan,
         filter,
-        plan.member_membership(filter)?,
-        || plan.member_candidates(filter),
         |page, with| member_page(plan, ordering, backend, limit, with, page),
         Budget::Direct(backend),
     )
@@ -209,7 +210,7 @@ fn member_page(
         // Keep summary lookup a point query even with a resumed UUID range.
         page.and_where(col("i", "local_id").eq(col("u", "unit_key")));
     }
-    selection_queries::plan::summaries(&mut page, "i");
+    query_dsl::item_summary(&mut page, "i");
     page.columns(["space_id", "local_id", "title_sort", "shuffle_key"].map(|c| ("i", c)));
     plan.unit_key.project(&mut page, "u", true);
     page.expr_as(col("i", "local_id"), "unit_key");
@@ -235,7 +236,7 @@ fn member_page(
         "d",
         plan.unit_key.equal("d", "i"),
     );
-    selection_queries::plan::summaries(&mut select, "i");
+    query_dsl::item_summary(&mut select, "i");
     select
         .expr_as(col("d", "priority"), "date_priority")
         .order_by(("i", "item_id"), Order::Asc);
@@ -255,8 +256,6 @@ pub(super) fn selection_members(
     choose_members(
         plan,
         filter,
-        plan.member_membership(filter)?,
-        || plan.member_candidates(filter),
         |mut query, with| Ok(query.with_cte(with).take()),
         Budget::Embedded,
     )
@@ -270,12 +269,6 @@ pub(super) fn count(
     choose_members(
         plan,
         filter,
-        if plan.has_required_ids() {
-            plan.member_membership(filter)?
-        } else {
-            plan.unit_membership(filter)?
-        },
-        || plan.member_candidates(filter),
         |units, with| {
             Ok(count_rows(units, request.mode, "count_units")
                 .with_cte(with)
@@ -331,7 +324,7 @@ pub(super) fn group_page(
         .column(column)
         .and_where(Expr::exists(matches))
         .group_by_col(column)
-        .order_by(column, selection_queries::direction_sql(direction))
+        .order_by(column, direction.sql_order())
         .limit(limit as u64 + 1)
         .with_cte(with)
         .take())

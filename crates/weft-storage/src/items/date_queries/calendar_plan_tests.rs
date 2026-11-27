@@ -215,7 +215,7 @@ async fn seek_mixed_three_related_two_unit_fields_match_general_and_use_time_ord
             .unwrap()
             .unwrap(),
     ] {
-        let details = explain(&tx, &select).await.unwrap();
+        let details = explain(&tx, select).await.unwrap();
         let candidates: Vec<_> = details
             .iter()
             .filter(|line| {
@@ -979,7 +979,7 @@ async fn five_field_calendar_probes_all_ten_time_paths_by_owner_primary_key() {
         "{sql}"
     );
     assert_eq!(sql.matches("FROM \"date_selected\" AS \"u\"").count(), 1);
-    let details = explain(&tx, &select).await.unwrap();
+    let details = explain(&tx, select).await.unwrap();
     let probes: Vec<_> = details
         .iter()
         .filter(|line| line.starts_with("SEARCH dt ") || line.starts_with("SCAN dt "))
@@ -1349,7 +1349,7 @@ async fn related_calendar_extent_groups_and_unknown_probe_targets_after_edges() 
                 10
             );
         }
-        let details = explain(&tx, &select).await.unwrap();
+        let details = explain(&tx, select).await.unwrap();
         let edge = details
             .iter()
             .position(|line| line.starts_with("SEARCH source_e0 "))
@@ -1580,7 +1580,7 @@ async fn year_root_live_seek_only_matching_items() {
                 assert_eq!(sql.contains("\"date_units\""), has_unknown_probe);
                 assert!(sql.contains("\"ft\".\"owner_key\" = \"seek_unit\".\"local_id\""));
             }
-            let details = explain(&tx, select).await.unwrap();
+            let details = explain(&tx, select.clone()).await.unwrap();
             assert!(
                 details
                     .iter()
@@ -2186,7 +2186,7 @@ mod incremental_members {
                     .contains("date_seek_paths")
             );
             if tx.get_database_backend() == DbBackend::Sqlite {
-                let details = explain(&tx, &chosen).await.unwrap();
+                let details = explain(&tx, chosen.clone()).await.unwrap();
                 assert!(
                     details
                         .iter()
@@ -2270,7 +2270,7 @@ mod incremental_members {
                 if dialect != backend {
                     continue;
                 }
-                let details = explain(tx, &chosen).await.unwrap();
+                let details = explain(tx, chosen.clone()).await.unwrap();
                 if backend == DbBackend::Sqlite {
                     let index = details
                         .iter()
@@ -2386,7 +2386,7 @@ mod incremental_members {
             !sql.contains("AS \"seek_unit\""),
             "each branch should emit only its local key"
         );
-        let details = explain(&tx, &candidates).await.unwrap();
+        let details = explain(&tx, candidates).await.unwrap();
         let date_seeks: Vec<_> = details
             .iter()
             .enumerate()
@@ -2927,7 +2927,7 @@ mod ordered_unknown_members {
                 assert!(!sql.contains(forbidden), "{forbidden}: {sql}");
             }
             if backend == DbBackend::Sqlite {
-                let eqp = explain(&tx, &page).await.unwrap();
+                let eqp = explain(&tx, page.clone()).await.unwrap();
                 if cold {
                     assert!(
                         eqp.iter()

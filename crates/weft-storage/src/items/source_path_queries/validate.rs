@@ -14,13 +14,6 @@ pub(super) fn component(value: &str) -> ItemResult<()> {
     Ok(())
 }
 
-pub(super) fn component_hash(value: &str) -> ItemResult<Vec<u8>> {
-    if value.len() != 64 {
-        return Err(ItemError::InvalidPage);
-    }
-    query_dsl::unhex(value)
-}
-
 impl ItemSourcePathPosition {
     pub fn validate(&self) -> ItemResult<()> {
         valid_id(&self.namespace_id)?;
@@ -29,6 +22,14 @@ impl ItemSourcePathPosition {
         }
         for value in &self.components {
             component(value)?;
+        }
+        Ok(())
+    }
+
+    fn validate_directory(&self) -> ItemResult<()> {
+        self.validate()?;
+        if self.components.is_empty() {
+            return Err(ItemError::InvalidPage);
         }
         Ok(())
     }
@@ -80,9 +81,7 @@ impl ItemSourceChildrenRequest {
     }
 
     fn validate_raw(&self) -> ItemResult<()> {
-        if !(1..=MAX_ITEM_PAGE).contains(&self.limit) || self.after.len() > MAX_CURSOR {
-            return Err(ItemError::InvalidPage);
-        }
+        query_dsl::validate_page(&self.after, self.limit)?;
         let mut budget = selection_validate::Budget::default();
         budget.scope(&self.scope)?;
         if let ItemSelection::Dated { selection, .. } = &self.scope.selection
@@ -127,13 +126,10 @@ impl ItemSourceChildrenRequest {
                     valid_id(namespace_id)?;
                 }
                 Identity::Directory { position } => {
-                    position.validate()?;
-                    if position.components.is_empty() {
-                        return Err(ItemError::InvalidPage);
-                    }
+                    position.validate_directory()?;
                 }
                 Identity::DirectoryHash { value_hash, .. } => {
-                    component_hash(value_hash)?;
+                    query_dsl::hash_bytes(value_hash)?;
                 }
                 Identity::DirectoryPrefix { value_prefix, .. } => {
                     // "." and ".." can be prefixes of valid complete components.
@@ -191,10 +187,7 @@ impl ItemSourceChildrenPage {
                     }
                 }
                 ItemSourceChild::Directory { position } => {
-                    position.validate()?;
-                    if position.components.is_empty() {
-                        return Err(ItemError::InvalidPage);
-                    }
+                    position.validate_directory()?;
                 }
                 ItemSourceChild::File {
                     identity,

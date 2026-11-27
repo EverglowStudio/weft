@@ -4,6 +4,7 @@ use super::{
     crdt,
     entities::{item, local_file},
     persistence,
+    query_dsl::col,
     query_source::{OwnerRef, QuerySource, QueryTable},
     *,
 };
@@ -17,17 +18,8 @@ use sea_orm::{
     },
 };
 
-fn col(table: &str, column: &str) -> Expr {
-    Expr::col((Alias::new(table), Alias::new(column)))
-}
 fn eq_col(left_table: &str, left: &str, right_table: &str, right: &str) -> SimpleExpr {
     col(left_table, left).eq(col(right_table, right))
-}
-
-/// Cursor identity binds the operation, its space and its normalized request.
-pub(super) fn cursor_binding(context: &impl serde::Serialize) -> ItemResult<String> {
-    let bytes = serde_json::to_vec(context).map_err(|_| ItemError::InvalidPage)?;
-    Ok(blake3::hash(&bytes).to_hex().to_string())
 }
 
 /// Close every owned short read explicitly, including validation failures on OPFS.
@@ -407,18 +399,7 @@ pub(super) fn select_query(
     let mut query = scope_query(input, key, scope)?;
     query.column((Alias::new("i"), Alias::new("local_id")));
     // Explicit columns exclude Item properties, bodies and CRDT checkpoints from listings.
-    for column in [
-        "item_id",
-        "kind",
-        "types",
-        "title",
-        "file_hash",
-        "file_size",
-        "media_type",
-        "alive",
-    ] {
-        query.expr_as(col("i", column), Alias::new(column));
-    }
+    query_dsl::item_summary(&mut query, "i");
     query.limit(u64::from(limit) + 1);
     if matches!(
         scope,
@@ -432,21 +413,7 @@ pub(super) fn select_query(
         } else {
             query.order_by((Alias::new("e"), Alias::new("edge_id")), Order::Asc);
         }
-        for column in [
-            "edge_id",
-            "parent_id",
-            "child_id",
-            "types",
-            "name",
-            "properties",
-            "position",
-        ] {
-            query.expr_as(col("e", column), Alias::new(format!("edge_{column}")));
-        }
-        query.expr_as(
-            physical_keys::name_value(col("e", "relation_id")),
-            Alias::new("edge_relation"),
-        );
+        query_dsl::edge_summary(&mut query, "e");
     } else {
         query.order_by((Alias::new("i"), Alias::new("item_id")), Order::Asc);
     }
@@ -589,19 +556,7 @@ impl Store {
         let result = async {
             let input = QuerySource::resolve(&tx, key).await?;
             let query = Query::select()
-                .columns(
-                    [
-                        "item_id",
-                        "kind",
-                        "types",
-                        "title",
-                        "file_hash",
-                        "file_size",
-                        "media_type",
-                        "alive",
-                    ]
-                    .map(Alias::new),
-                )
+                .columns(query_dsl::ITEM_SUMMARY)
                 .from(input.table(QueryTable::Item))
                 .cond_where(input.scope(key, QueryTable::Item.name()))
                 .and_where(Expr::col(Alias::new("item_id")).eq(physical_keys::uuid_bytes(item_id)?))

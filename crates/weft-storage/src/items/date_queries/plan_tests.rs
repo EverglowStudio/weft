@@ -751,7 +751,7 @@ mod unit_unknown {
                 &plan,
                 &("members", &request.filter, &order_query.order),
             )?;
-            let binding = queries::cursor_binding(&binding)?;
+            let binding = query_dsl::fingerprint(&binding)?;
             let mut cursor = MemberCursor::new(&request.after, binding, stamp(&input)?)?;
             let ordering = graph_queries::DateOrdering::new(
                 order_query,
