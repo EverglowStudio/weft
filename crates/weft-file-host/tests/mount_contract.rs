@@ -6,7 +6,7 @@ use weft_file_host::{
     Config, FileHost,
     mount::{MountHost, MountOptions},
 };
-use weft_mount_bridge::{self as wire, MountService};
+use weft_mount_bridge as wire;
 use weft_mount_catalog::{CatalogStore, MountConfig};
 use weft_storage::items::{ItemContentKind, ItemMutation, ItemSpaceKey};
 
@@ -268,6 +268,7 @@ async fn real_authenticated_connect_queries_the_composed_host() {
 mod macos {
     use super::*;
     use weft_file_host::mount::extension_process_identity;
+    use weft_mount_bridge::MountService;
 
     struct Process(std::process::Child);
     impl Process {
