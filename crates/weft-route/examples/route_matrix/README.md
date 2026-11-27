@@ -201,9 +201,9 @@ owned PID. Crash cancellation/reap/error retention through runtime and Owner clo
 must match the expected failure. No lease/client API is altered. No empty
 controller snapshot or timed quiet period is accepted as proof of shutdown.
 
-The MTProto probe uses the intermediate transport and a nonce exchange.
-It does not log in, exchange an auth key, access an account, or claim full
-provider compatibility. The fixture endpoint must support that transport.
+The MTProto probe uses the intermediate transport and an unencrypted envelope
+for a `req_pq_multi` / `resPQ` nonce exchange. The fixture endpoint must
+support that transport. The probe performs no login or auth-key exchange.
 
 ## Evidence and remaining boundaries
 
