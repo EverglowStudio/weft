@@ -19,43 +19,9 @@ pub fn check_invocation(value: &Invocation) -> Result<(), ConnectError> {
     Ok(())
 }
 
-/// Missing bounds describe a legacy singleton. Partial or inverted ranges cannot negotiate.
-pub fn protocol_range(
-    single: u32,
-    min: Option<u32>,
-    max: Option<u32>,
-) -> Result<std::ops::RangeInclusive<u32>, ConnectError> {
-    match (min, max) {
-        (None, None) if single > 0 => Ok(single..=single),
-        (Some(min), Some(max)) if min > 0 && min <= max => Ok(min..=max),
-        _ => Err(ConnectError::failed_precondition(
-            "invalid plugin protocol range",
-        )),
-    }
-}
-
-pub fn negotiate_protocol(
-    local: std::ops::RangeInclusive<u32>,
-    peer: std::ops::RangeInclusive<u32>,
-) -> Result<u32, ConnectError> {
-    let highest = *local.end().min(peer.end());
-    if local.contains(&highest) && peer.contains(&highest) {
-        Ok(highest)
-    } else {
-        Err(ConnectError::failed_precondition(
-            "disjoint plugin protocol ranges",
-        ))
-    }
-}
-
 pub fn check_manifest(value: &Manifest) -> Result<(), ConnectError> {
     check_control(value)?;
-    let versions = protocol_range(
-        value.protocol_version,
-        value.min_protocol_version,
-        value.max_protocol_version,
-    )?;
-    if !versions.contains(&value.protocol_version) {
+    if value.protocol_version != PROTOCOL_VERSION {
         return Err(ConnectError::failed_precondition(
             "unsupported plugin protocol version",
         ));
@@ -67,7 +33,7 @@ pub fn check_manifest(value: &Manifest) -> Result<(), ConnectError> {
         || value.instance_id.is_empty()
         || value.instance_id.len() > 256
         || value.capabilities.is_empty()
-        || value.capabilities.len() > 4
+        || value.capabilities.len() > 3
         || value.max_concurrent_jobs == Some(0)
     {
         return Err(ConnectError::invalid_argument("invalid plugin manifest"));
@@ -83,10 +49,8 @@ pub fn check_manifest(value: &Manifest) -> Result<(), ConnectError> {
         ));
     }
     for (index, capability) in value.capabilities.iter().enumerate() {
-        if !matches!(
-            capability.as_str(),
-            "discover" | "resolve" | "read" | "action"
-        ) || value.capabilities[..index].contains(capability)
+        if !matches!(capability.as_str(), "discover" | "read" | "action")
+            || value.capabilities[..index].contains(capability)
         {
             return Err(ConnectError::invalid_argument("invalid plugin capability"));
         }
@@ -112,19 +76,6 @@ pub fn check_target(value: &Target) -> Result<(), ConnectError> {
         return Err(ConnectError::invalid_argument(
             "invalid provider target identity",
         ));
-    }
-    Ok(())
-}
-
-pub fn check_page(value: &DiscoverResponse, limit: u32) -> Result<(), ConnectError> {
-    check_control(value)?;
-    if limit == 0 || limit as usize > MAX_PAGE_RECORDS || value.targets.len() > limit as usize {
-        return Err(ConnectError::resource_exhausted(
-            "plugin discovery page exceeds requested limit",
-        ));
-    }
-    for target in &value.targets {
-        check_target(target)?;
     }
     Ok(())
 }

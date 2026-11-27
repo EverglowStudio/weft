@@ -104,9 +104,7 @@ fn action_is_an_explicit_unique_manifest_capability() {
         plugin_id: "action-fixture".into(),
         artifact: "fixture-v1".into(),
         instance_id: "action-instance".into(),
-        capabilities: ["discover", "resolve", "read", "action"]
-            .map(str::to_owned)
-            .into(),
+        capabilities: ["discover", "read", "action"].map(str::to_owned).into(),
         ..Default::default()
     };
     check_manifest(&manifest).unwrap();

@@ -75,31 +75,6 @@ impl Runtime {
         F: FnOnce(Arc<UnixClient>, Invocation, CallOptions) -> Fut,
         Fut: Future<Output = Result<T, Error>>,
     {
-        // V2 keys admission by request and attempt. Hold its single lane through
-        // remote Cancel/Observe drain before allowing pagination or a sibling Read.
-        let legacy = self
-            .manifest
-            .get()
-            .expect("registered manifest")
-            .protocol_version
-            < 3;
-        let _legacy_lane = if legacy {
-            Some(
-                self.select(&attempt, &cancelled, Some(deadline), async {
-                    Ok(attempt.legacy_lane.lock().await)
-                })
-                .await?,
-            )
-        } else {
-            None
-        };
-        let admission_options = |options| {
-            if legacy {
-                options
-            } else {
-                attempt.admission_options(options)
-            }
-        };
         // Acquire a plugin slot first so one saturated plugin cannot occupy all
         // global slots while waiting. Waiting admissions retain a queue permit.
         let permits = self
@@ -143,7 +118,7 @@ impl Runtime {
                 attempt.ensure_current()?;
                 opened = true;
                 let admitted = match client
-                    .open_with_options(invocation.clone(), admission_options(options(deadline)))
+                    .open_with_options(invocation.clone(), attempt.admission_options(options(deadline)))
                     .await
                 {
                     Ok(response) => response.into_owned(),
@@ -262,7 +237,7 @@ impl Runtime {
                     invocation.clone(),
                     // The outer deadline owns this local timeout. An explicit
                     // deadline response from the plugin retains its remote origin.
-                    admission_options(CallOptions::default()),
+                    attempt.admission_options(CallOptions::default()),
                 ),
             )
             .await
@@ -411,8 +386,8 @@ impl Runtime {
         tokio::select! {
             biased;
             _ = attempt.cancelled.cancelled() => Err(attempt.invalid_error()),
-            _ = cancelled.cancelled() => Err(Error::Cancelled),
             _ = self.stop.cancelled() => Err(self.stopped_error()),
+            _ = cancelled.cancelled() => Err(Error::Cancelled),
             _ = async {
                 match deadline {
                     Some(deadline) => tokio::time::sleep_until(deadline).await,
@@ -446,96 +421,37 @@ fn options(deadline: Instant) -> CallOptions {
 }
 
 impl PluginHandle {
-    pub async fn discover(
+    /// Describe one target and wait for the stream's terminal frame, EOF and lease cleanup.
+    pub async fn describe(
         &self,
         attempt: &Attempt,
         mut request: DiscoverRequest,
         timeout: Duration,
-    ) -> Result<DiscoverResponse, Error> {
-        request.invocation = Some(attempt.invocation()).into();
-        check_control(&request)?;
-        if request.page_size == 0 || request.page_size as usize > MAX_PAGE_RECORDS {
-            return Err(Error::Invalid("page size must be between one and 128"));
+    ) -> Result<Target, Error> {
+        request.describe_only = true;
+        request.page_size = 1;
+        let mut stream = self.discover_stream(attempt, request, timeout)?;
+        let result = async {
+            let entry = stream
+                .message()
+                .await?
+                .and_then(|frame| frame.entry.into_option())
+                .ok_or_else(|| protocol(ConnectError::data_loss("missing discovery entry")))?;
+            if stream.message().await?.is_some() {
+                return Err(protocol(ConnectError::data_loss(
+                    "multiple describe-only batches",
+                )));
+            }
+            Ok(entry)
         }
-        let guard = CancelOnDrop(CancellationToken::new());
-        let result = self
-            .runtime
-            .launch(
-                attempt.clone(),
-                timeout,
-                guard.0.clone(),
-                false,
-                move |client, invocation, options| async move {
-                    request.invocation = Some(invocation.clone()).into();
-                    check_control(&request)?;
-                    let limit = request.page_size;
-                    let previous_cursor = request.cursor.clone();
-                    let response = client
-                        .discover_with_options(request, options)
-                        .await?
-                        .into_owned();
-                    check_echo(response.invocation.as_option(), &invocation).map_err(protocol)?;
-                    check_page(&response, limit).map_err(protocol)?;
-                    if !response.next_cursor.is_empty() && response.next_cursor == previous_cursor {
-                        return Err(protocol(ConnectError::data_loss(
-                            "plugin cursor did not advance",
-                        )));
-                    }
-                    Ok(response)
-                },
-            )?
-            .await
-            .map_err(|_| Error::WorkerStopped)?;
-        self.runtime
-            .finish_call(result.and_then(|response| {
-                self.runtime
-                    .validate_delivery(attempt, response.invocation.as_option())?;
-                Ok(response)
-            }))
-            .await
-    }
-
-    pub async fn resolve(
-        &self,
-        attempt: &Attempt,
-        mut request: ResolveRequest,
-        timeout: Duration,
-    ) -> Result<ResolveResponse, Error> {
-        request.invocation = Some(attempt.invocation()).into();
-        check_control(&request)?;
-        let guard = CancelOnDrop(CancellationToken::new());
-        let result = self
-            .runtime
-            .launch(
-                attempt.clone(),
-                timeout,
-                guard.0.clone(),
-                false,
-                move |client, invocation, options| async move {
-                    request.invocation = Some(invocation.clone()).into();
-                    check_control(&request)?;
-                    let response = client
-                        .resolve_with_options(request, options)
-                        .await?
-                        .into_owned();
-                    check_control(&response).map_err(protocol)?;
-                    check_echo(response.invocation.as_option(), &invocation).map_err(protocol)?;
-                    check_target(response.target.as_option().ok_or_else(|| {
-                        protocol(ConnectError::data_loss("resolved target missing"))
-                    })?)
-                    .map_err(protocol)?;
-                    Ok(response)
-                },
-            )?
-            .await
-            .map_err(|_| Error::WorkerStopped)?;
-        self.runtime
-            .finish_call(result.and_then(|response| {
-                self.runtime
-                    .validate_delivery(attempt, response.invocation.as_option())?;
-                Ok(response)
-            }))
-            .await
+        .await;
+        match result {
+            Ok(entry) => Ok(entry),
+            Err(cause) => match stream.cancel_and_wait().await {
+                Ok(()) | Err(Error::Cancelled) => Err(cause),
+                Err(drained) => Err(drained),
+            },
+        }
     }
 
     /// Execute one explicit action, using one Open and one Action RPC. No retry
@@ -596,12 +512,8 @@ impl PluginHandle {
         mut request: DiscoverRequest,
         timeout: Duration,
     ) -> Result<DiscoveryStream, Error> {
-        if !self.manifest().streaming_discover {
-            return Err(Error::Invalid("plugin does not offer streaming discovery"));
-        }
         request.invocation = Some(attempt.invocation()).into();
         DiscoveryValidator::new(&request)?;
-        let discovery = self.runtime.discovery.get().ok_or(Error::Closed)?.clone();
         let cancelled = CancellationToken::new();
         let (send, receive) = mpsc::channel(1);
         let (lease_tx, lease) = tokio::sync::watch::channel(None);
@@ -611,11 +523,13 @@ impl PluginHandle {
             timeout,
             cancelled.clone(),
             listing,
-            move |_, invocation, options| async move {
+            move |client, invocation, options| async move {
                 request.invocation = Some(invocation.clone()).into();
                 let mut validator = DiscoveryValidator::new(&request)?;
                 lease_tx.send_replace(Some(invocation));
-                let mut stream = discovery.discover_with_options(request, options).await?;
+                let mut stream = client
+                    .discover_stream_with_options(request, options)
+                    .await?;
                 loop {
                     let permit = send.reserve().await.map_err(|_| Error::Cancelled)?;
                     match stream.message().await? {

@@ -9,8 +9,7 @@ service PluginService {
   rpc Open(Invocation) returns (Invocation);
   // One observer of the existing lease; never admits or starts an operation.
   rpc ObserveProgress(Invocation) returns (stream ProgressFrame);
-  rpc Discover(DiscoverRequest) returns (DiscoverResponse);
-  rpc Resolve(ResolveRequest) returns (ResolveResponse);
+  rpc DiscoverStream(DiscoverRequest) returns (stream DiscoveryFrame);
   // Explicit opaque action. No idempotency guarantee or automatic replay.
   rpc Action(ActionRequest) returns (ActionResponse);
   rpc Read(ReadRequest) returns (stream ReadFrame);
@@ -20,34 +19,25 @@ service PluginService {
   rpc Shutdown(Empty) returns (Empty);
 }
 
-// The streaming service has its own Connect method path. The original unary
-// PluginService/Discover remains available to single-version providers.
-service DiscoveryService {
-  rpc Discover(DiscoverRequest) returns (stream DiscoveryFrame);
-}
-
 message Empty {}
 message Hello {
-  uint32 protocol_version = 1; // Single-version peers use this field alone.
-  optional uint32 min_protocol_version = 2;
-  optional uint32 max_protocol_version = 3;
+  uint32 protocol_version = 1;
+  reserved 2, 3;
 }
 message Manifest {
   uint32 protocol_version = 1;
   string plugin_id = 2;
   // An immutable build/revision identifier, checked against registration.
   string artifact = 3;
-  repeated string capabilities = 4; // discover, resolve, read, action
+  repeated string capabilities = 4; // discover, read, action
   // Assigned by SDK Server, unique to this serving process instance.
   string instance_id = 5;
   // Optional bounded UTF-8 JSON metadata declared by the plugin (view layout,
   // short code, diagnostic labels). Preserved opaquely by platform host.
   bytes metadata = 6;
-  optional uint32 min_protocol_version = 7;
-  optional uint32 max_protocol_version = 8;
+  reserved 7, 8, 10;
   // A provider can lower the default per-plugin ingest admission limit.
   optional uint32 max_concurrent_jobs = 9;
-  bool streaming_discover = 10;
 }
 message Invocation {
   string request_id = 1;
@@ -78,11 +68,6 @@ message DiscoverRequest {
   bytes context = 5;
   bool describe_only = 6; // Return the canonical entry without expanding a directory.
 }
-message DiscoverResponse {
-  Invocation invocation = 1;
-  repeated Target targets = 2;
-  bytes next_cursor = 3; // Empty means exhaustion; otherwise opaque.
-}
 message DiscoveryFrame {
   Invocation invocation = 1;
   Target entry = 2; // Canonical descriptor of the requested target.
@@ -91,12 +76,6 @@ message DiscoveryFrame {
   bool final = 5;
   uint64 sequence = 6; // Per-stream credit, including the final batch.
 }
-message ResolveRequest {
-  Invocation invocation = 1;
-  string target = 2;
-  bytes context = 3;
-}
-message ResolveResponse { Invocation invocation = 1; Target target = 2; }
 message ActionRequest {
   Invocation invocation = 1;
   // Provider-defined, versioned action name; 1..128 UTF-8 bytes.

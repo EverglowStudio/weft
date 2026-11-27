@@ -6,7 +6,7 @@ use crate::{
 use rustix::fs::Dir;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
-use weft_plugin_sdk::{ConnectError, DiscoverRequest, DiscoverResponse, MAX_PAGE_RECORDS};
+use weft_plugin_sdk::{ConnectError, DiscoverRequest, DiscoveryFrame, MAX_PAGE_RECORDS};
 
 pub const MAX_CURSOR_BYTES: usize = 8 * 1024;
 pub const MAX_PAGE_BYTES: usize = 512 * 1024;
@@ -22,10 +22,10 @@ struct Cursor {
 }
 
 pub(crate) fn discover(
-    root: Root,
-    request: DiscoverRequest,
+    root: &Root,
+    request: &DiscoverRequest,
     stop: &Stop,
-) -> Result<DiscoverResponse> {
+) -> Result<DiscoveryFrame> {
     if request.page_size == 0 || request.page_size as usize > MAX_PAGE_RECORDS {
         return Err(ConnectError::invalid_argument(
             "page size must be between one and 128",
@@ -37,19 +37,26 @@ pub(crate) fn discover(
             "non-UTF-8 paths cannot be imported",
         ));
     }
-    let file = root.open_relative(&relative, stop)?;
-    let before = file.metadata().map_err(io_error)?;
-    if before.is_file() {
+    let entry = metadata::target(root, &relative, stop)?;
+    if entry.version.is_empty() {
+        return Err(ConnectError::failed_precondition(
+            "entry is not a readable regular file or directory",
+        ));
+    }
+    if request.describe_only || !entry.directory {
         if !request.cursor.is_empty() {
             return Err(ConnectError::invalid_argument(
-                "file targets have no continuation cursor",
+                "single entries have no continuation cursor",
             ));
         }
-        return Ok(DiscoverResponse {
-            targets: vec![metadata::target(&root, &relative, stop)?],
+        return Ok(DiscoveryFrame {
+            entry: Some(entry).into(),
+            r#final: true,
             ..Default::default()
         });
     }
+    let file = root.open_relative(&relative, stop)?;
+    let before = file.metadata().map_err(io_error)?;
     if !before.is_dir() {
         return Err(ConnectError::failed_precondition(
             "discovery requires a regular file or directory",
@@ -108,7 +115,7 @@ pub(crate) fn discover(
     let mut last = Vec::new();
     for name in names.into_iter().take(request.page_size as usize) {
         stop.check()?;
-        let target = metadata::target(&root, &child(&relative, &name)?, stop)?;
+        let target = metadata::target(root, &child(&relative, &name)?, stop)?;
         // Conservative protobuf bound, with headroom for JSON transport and cursor/envelope.
         let bound = target.id.len()
             + target.display_name.len()
@@ -137,7 +144,7 @@ pub(crate) fn discover(
         }
         serde_json::to_vec(&Cursor {
             schema: 1,
-            scope: root.scope,
+            scope: root.scope.clone(),
             relative: hex(&relative),
             revision,
             after: hex(&last),
@@ -146,9 +153,11 @@ pub(crate) fn discover(
     } else {
         Vec::new()
     };
-    Ok(DiscoverResponse {
+    Ok(DiscoveryFrame {
+        entry: Some(entry).into(),
         targets,
-        next_cursor,
+        r#final: next_cursor.is_empty(),
+        cursor: next_cursor,
         ..Default::default()
     })
 }

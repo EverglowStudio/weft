@@ -11,7 +11,7 @@ use serde::{Deserialize, Serialize};
 use std::{path::PathBuf, time::Duration};
 use weft_core::files::FileUse;
 use weft_plugin_host::{Attempt, Endpoint, Executable, Host, PluginHandle, Registration};
-use weft_plugin_sdk::{CancellationToken, ErrorCode, ResolveRequest, Target};
+use weft_plugin_sdk::{CancellationToken, DiscoverRequest, ErrorCode, Target};
 
 pub(crate) const CONTEXT: &[u8] = b"weft.media-derive.video-probe.v1";
 
@@ -117,9 +117,9 @@ async fn inspect(
         return Err(Error::Cancelled);
     }
     let attempt = Attempt::new("video-probe", 1)?;
-    let resolving = plugin.resolve(
+    let resolving = plugin.describe(
         &attempt,
-        ResolveRequest {
+        DiscoverRequest {
             target: request.canonical()?,
             context: CONTEXT.to_vec(),
             ..Default::default()
@@ -142,12 +142,7 @@ async fn inspect(
     if stop.is_cancelled() {
         return Err(Error::Cancelled);
     }
-    request.facts(
-        response
-            .target
-            .into_option()
-            .ok_or(Error::Media("video facts target missing"))?,
-    )
+    request.facts(response)
 }
 
 // The private worker's bounded wire errors are part of this public probe result.

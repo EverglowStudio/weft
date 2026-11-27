@@ -90,7 +90,7 @@ fn options() -> CallOptions {
 }
 
 #[tokio::test]
-async fn progress_binds_once_before_unary_reply_and_does_not_own_child_cleanup() {
+async fn progress_binds_once_before_discovery_reply_and_does_not_own_child_cleanup() {
     for read_future in [false, true] {
         let mut h = Harness::new(Finish::Ok).await;
         let lease = h.open("progress", 1).await;
@@ -151,15 +151,7 @@ async fn progress_binds_once_before_unary_reply_and_does_not_own_child_cleanup()
                     .await?;
                 response.message().await.map(|_| ())
             } else {
-                client
-                    .resolve_with_options(
-                        ResolveRequest {
-                            invocation: Some(invocation).into(),
-                            target: "progress-pending".into(),
-                            ..Default::default()
-                        },
-                        options(),
-                    )
+                describe(&client, &invocation, "progress-pending")
                     .await
                     .map(|_| ())
             }
@@ -176,7 +168,7 @@ async fn progress_binds_once_before_unary_reply_and_does_not_own_child_cleanup()
         assert_eq!(frame.progress.total, Some(2));
         assert!(
             !call.is_finished(),
-            "progress must precede unary/Read future response"
+            "progress must precede discovery/Read future response"
         );
         // A slow consumer cannot backpressure a synchronous reporter.
         for _ in 0..1_000 {
@@ -235,13 +227,31 @@ async fn progress_binds_once_before_unary_reply_and_does_not_own_child_cleanup()
     }
 }
 
-fn discover(invocation: &Invocation, target: &str) -> DiscoverRequest {
-    DiscoverRequest {
-        invocation: Some(invocation.clone()).into(),
-        target: target.into(),
-        page_size: 1,
-        ..Default::default()
-    }
+async fn describe(
+    client: &UnixClient,
+    invocation: &Invocation,
+    target: &str,
+) -> Result<(), ConnectError> {
+    let mut stream = client
+        .discover_stream_with_options(
+            DiscoverRequest {
+                invocation: Some(invocation.clone()).into(),
+                describe_only: true,
+                target: target.into(),
+                page_size: 1,
+                ..Default::default()
+            },
+            options(),
+        )
+        .await?;
+    let frame = stream
+        .message()
+        .await?
+        .expect("discovery frame")
+        .to_owned_message();
+    assert!(frame.r#final && frame.targets.is_empty());
+    assert!(stream.message().await?.is_none());
+    Ok(())
 }
 
 fn read(invocation: &Invocation, context: &str) -> ReadRequest {
@@ -336,8 +346,7 @@ async fn repeated_cancel_and_open_wait_for_real_cleanup_after_observer_loss() {
     h.plugin.assert_hooks(1);
     // Late old-lease cancellation cannot cancel the replacement.
     cancel(&h.client, &lease).await.unwrap().unwrap();
-    h.client
-        .discover_with_options(discover(&replacement, "no-resource"), options())
+    describe(&h.client, &replacement, "no-resource")
         .await
         .unwrap();
     cancel(&h.client, &replacement).await.unwrap().unwrap();
@@ -378,8 +387,8 @@ async fn dropped_read_and_superseding_open_observers_do_not_own_cleanup() {
 }
 
 #[tokio::test]
-async fn unary_success_business_error_and_cancelled_read_future_all_finish_once() {
-    for operation in ["discover", "error", "resolve", "future-pending"] {
+async fn discovery_success_business_error_and_cancelled_read_future_all_finish_once() {
+    for operation in ["discover", "error", "future-pending"] {
         let mut h = Harness::new(Finish::Ok).await;
         let lease = h.open(operation, 1).await;
         let business = {
@@ -387,17 +396,6 @@ async fn unary_success_business_error_and_cancelled_read_future_all_finish_once(
             let lease = lease.clone();
             tokio::spawn(async move {
                 match operation {
-                    "resolve" => client
-                        .resolve_with_options(
-                            ResolveRequest {
-                                invocation: Some(lease).into(),
-                                target: "tool".into(),
-                                ..Default::default()
-                            },
-                            options(),
-                        )
-                        .await
-                        .map(|_| ()),
                     "future-pending" => {
                         let mut stream = client
                             .read_with_options(read(&lease, operation), options())
@@ -406,10 +404,7 @@ async fn unary_success_business_error_and_cancelled_read_future_all_finish_once(
                         // Observe Cancel through the body under the same deadline.
                         stream.message().await.map(|_| ())
                     }
-                    _ => client
-                        .discover_with_options(discover(&lease, operation), options())
-                        .await
-                        .map(|_| ()),
+                    _ => describe(&client, &lease, operation).await.map(|_| ()),
                 }
             })
         };
@@ -481,10 +476,7 @@ async fn cleanup_error_and_poll_panic_remain_typed_after_active_removal_and_clos
         let mut h = Harness::new(finish).await;
         let lease = h.open("failed-finish", 1).await;
         let reserved = h.open("not-started", 1).await;
-        h.client
-            .discover_with_options(discover(&lease, "success"), options())
-            .await
-            .unwrap();
+        describe(&h.client, &lease, "success").await.unwrap();
         let mut tool = started(&mut h.observers).await;
         assert_eq!(receive(&mut h.observers.finishing).await, lease);
         release(&mut tool).await;
@@ -511,9 +503,7 @@ async fn cleanup_error_and_poll_panic_remain_typed_after_active_removal_and_clos
             (fresh.code, fresh.message),
             (failure.code, failure.message.clone())
         );
-        let business = h
-            .client
-            .discover_with_options(discover(&reserved, "no-resource"), options())
+        let business = describe(&h.client, &reserved, "no-resource")
             .await
             .unwrap_err();
         assert_eq!(
@@ -538,10 +528,7 @@ async fn cleanup_error_and_poll_panic_remain_typed_after_active_removal_and_clos
 async fn cleanup_future_construction_panic_is_sticky_and_does_not_strand_close() {
     let h = Harness::new(Finish::PanicDuringConstruction).await;
     let lease = h.open("constructor-panic", 1).await;
-    h.client
-        .discover_with_options(discover(&lease, "no-resource"), options())
-        .await
-        .unwrap();
+    describe(&h.client, &lease, "no-resource").await.unwrap();
     for _ in 0..2 {
         let error = cancel(&h.client, &lease).await.unwrap().unwrap_err();
         assert_eq!(error.code, ErrorCode::Internal);
@@ -682,10 +669,7 @@ async fn unstarted_open_has_no_finish_hook_and_duplicate_open_does_not_revoke() 
             ErrorCode::Aborted
         );
     }
-    h.client
-        .discover_with_options(discover(&lease, "no-resource"), options())
-        .await
-        .unwrap();
+    describe(&h.client, &lease, "no-resource").await.unwrap();
     cancel(&h.client, &lease).await.unwrap().unwrap();
     let unused = h.open("unused", 1).await;
     cancel(&h.client, &unused).await.unwrap().unwrap();

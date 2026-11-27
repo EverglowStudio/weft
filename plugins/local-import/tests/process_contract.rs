@@ -28,9 +28,9 @@ async fn start(host: &Host) -> PluginHandle {
 
 async fn resolved(plugin: &PluginHandle, root: &Path, id: &str, request: &str) -> Target {
     plugin
-        .resolve(
+        .describe(
             &Attempt::new(request, 1).unwrap(),
-            ResolveRequest {
+            DiscoverRequest {
                 context: context(root),
                 target: id.into(),
                 ..Default::default()
@@ -39,10 +39,6 @@ async fn resolved(plugin: &PluginHandle, root: &Path, id: &str, request: &str) -
         )
         .await
         .unwrap()
-        .target
-        .as_option()
-        .unwrap()
-        .clone()
 }
 
 #[tokio::test]
@@ -65,25 +61,23 @@ async fn public_host_process_discovers_sidecars_and_reads_an_exact_large_range()
     assert!(root.directory);
     let attempt = Attempt::new("walk", 1).unwrap();
     let mut ids = HashSet::new();
-    let mut cursor = Vec::new();
     let mut sizes = Vec::new();
     let mut media = None;
     let mut empty = None;
-    loop {
-        let response = plugin
-            .discover(
-                &attempt,
-                DiscoverRequest {
-                    target: root.id.clone(),
-                    cursor,
-                    page_size: 128,
-                    context: context(dir.path()),
-                    ..Default::default()
-                },
-                TIMEOUT,
-            )
-            .await
-            .unwrap();
+    let mut listing = plugin
+        .discover_stream(
+            &attempt,
+            DiscoverRequest {
+                target: root.id.clone(),
+                page_size: 128,
+                context: context(dir.path()),
+                ..Default::default()
+            },
+            TIMEOUT,
+        )
+        .unwrap();
+    while let Some(response) = listing.message().await.unwrap() {
+        assert_eq!(response.entry.as_option(), Some(&root));
         assert_eq!(response.invocation.as_option().unwrap().request_id, "walk");
         sizes.push(response.targets.len());
         for target in response.targets {
@@ -95,17 +89,13 @@ async fn public_host_process_discovers_sidecars_and_reads_an_exact_large_range()
                 empty = Some(target);
             }
         }
-        cursor = response.next_cursor;
-        if cursor.is_empty() {
-            break;
-        }
     }
     assert_eq!(sizes, [128, 128, 4]);
     assert_eq!(ids.len(), 260);
     let empty = empty.unwrap();
     assert!(empty.directory);
-    let children = plugin
-        .discover(
+    let mut listing = plugin
+        .discover_stream(
             &attempt,
             DiscoverRequest {
                 target: empty.id,
@@ -115,9 +105,10 @@ async fn public_host_process_discovers_sidecars_and_reads_an_exact_large_range()
             },
             TIMEOUT,
         )
-        .await
         .unwrap();
-    assert!(children.targets.is_empty() && children.next_cursor.is_empty());
+    let children = listing.message().await.unwrap().unwrap();
+    assert!(children.targets.is_empty() && children.r#final);
+    assert!(listing.message().await.unwrap().is_none());
     let media = media.unwrap();
     let details: LocalMetadata = serde_json::from_slice(&media.metadata).unwrap();
     let sidecar = details.sidecar.unwrap();

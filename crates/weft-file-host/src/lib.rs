@@ -301,10 +301,10 @@ impl FileHost {
             return Err(Error::Invalid("local context exceeds 8 KiB"));
         }
         let attempt = Attempt::new(uuid::Uuid::now_v7().to_string(), 1)?;
-        let response = plugin
-            .resolve(
+        let target = plugin
+            .describe(
                 &attempt,
-                weft_plugin_sdk::ResolveRequest {
+                weft_plugin_sdk::DiscoverRequest {
                     target: String::new(),
                     context: context.clone(),
                     ..Default::default()
@@ -313,10 +313,6 @@ impl FileHost {
             )
             .with_subscriber(self.logging().dispatch())
             .await?;
-        let target = response
-            .target
-            .into_option()
-            .ok_or(Error::Invalid("provider target missing"))?;
         Ok((target, context))
     }
 

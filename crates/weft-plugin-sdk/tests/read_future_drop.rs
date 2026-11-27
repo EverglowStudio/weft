@@ -174,15 +174,11 @@ impl Plugin for ProbePlugin {
         }
     }
 
-    async fn discover(
+    async fn discover_stream(
         &self,
         _: Call,
         _: DiscoverRequest,
-    ) -> Result<DiscoverResponse, ConnectError> {
-        unreachable!("read-only contract")
-    }
-
-    async fn resolve(&self, _: Call, _: ResolveRequest) -> Result<ResolveResponse, ConnectError> {
+    ) -> Result<DiscoveryStream, ConnectError> {
         unreachable!("read-only contract")
     }
 

@@ -184,83 +184,83 @@ impl Plugin for Fixture {
     fn manifest(&self) -> Manifest {
         Manifest {
             protocol_version: PROTOCOL_VERSION,
-            min_protocol_version: Some(MIN_PROTOCOL_VERSION),
-            max_protocol_version: Some(MAX_PROTOCOL_VERSION),
             plugin_id: fixture_plugin_id(&self.mode).into(),
             artifact: "v1".into(),
             max_concurrent_jobs: (self.mode == "single-job").then_some(1),
-            capabilities: vec!["discover".into(), "resolve".into(), "read".into()],
+            capabilities: vec!["discover".into(), "read".into()],
             ..Default::default()
         }
     }
 
-    async fn resolve(
+    async fn discover_stream(
         &self,
         call: Call,
-        request: ResolveRequest,
-    ) -> Result<ResolveResponse, ConnectError> {
-        self.mark("resolve");
+        mut request: DiscoverRequest,
+    ) -> Result<DiscoveryStream, ConnectError> {
         self.check_context(&call, &request.context)?;
-        if self.mode == "progress-resolve" {
-            call.progress.begin(
-                ProgressPhase::Resolve,
-                ProgressUnit::Items,
-                Some(2),
-                ProgressTotalKind::Exact,
-            )?;
-            call.progress.report(Progress {
-                completed: 1,
-                ..call.progress.latest().unwrap()
-            })?;
+        let mut entry = target(&request.target);
+        if request.describe_only {
+            self.mark("resolve");
+            if self.mode == "progress-resolve" {
+                call.progress.begin(
+                    ProgressPhase::Resolve,
+                    ProgressUnit::Items,
+                    Some(2),
+                    ProgressTotalKind::Exact,
+                )?;
+                call.progress.report(Progress {
+                    completed: 1,
+                    ..call.progress.latest().unwrap()
+                })?;
+                call.cancelled.cancelled().await;
+                return Err(ConnectError::canceled("controlled resolve cancelled"));
+            }
+            if self.mode == "changed-root"
+                || (self.mode == "changed" && self.resolutions.fetch_add(1, Ordering::SeqCst) > 0)
+            {
+                entry.version = "v2".into();
+            }
+            if self.mode == "auth" {
+                return Err(ConnectError::unauthenticated(
+                    "secret-context-must-not-persist",
+                ));
+            }
+        }
+        let mode = self.mode.clone();
+        let marker = self.marker.clone();
+        Ok(Box::pin(async_stream::try_stream! {
+            let mut sequence = 0;
+            loop {
+                let (targets, cursor) = if request.describe_only || !entry.directory {
+                    (Vec::new(), Vec::new())
+                } else {
+        if mode == "crash-frontier" && request.target == "root" && !request.cursor.is_empty() {
             call.cancelled.cancelled().await;
-            return Err(ConnectError::canceled("controlled resolve cancelled"));
-        }
-        let mut target = target(&request.target);
-        if self.mode == "changed-root"
-            || (self.mode == "changed" && self.resolutions.fetch_add(1, Ordering::SeqCst) > 0)
-        {
-            target.version = "v2".into();
-        }
-        if self.mode == "auth" {
-            return Err(ConnectError::unauthenticated(
-                "secret-context-must-not-persist",
-            ));
-        }
-        Ok(ResolveResponse {
-            invocation: Some(call.invocation).into(),
-            target: Some(target).into(),
-            ..Default::default()
-        })
-    }
-
-    async fn discover(
-        &self,
-        call: Call,
-        request: DiscoverRequest,
-    ) -> Result<DiscoverResponse, ConnectError> {
-        assert!(request.page_size <= MAX_PAGE_RECORDS as u32);
-        if self.mode == "crash-frontier" && request.target == "root" && !request.cursor.is_empty() {
-            call.cancelled.cancelled().await;
-            return Err(ConnectError::canceled(
+            Err(ConnectError::canceled(
                 "discovery stopped at the persisted frontier",
-            ));
+            ))?;
         }
         let (ids, next) = match (request.target.as_str(), request.cursor.as_slice()) {
-            ("root", []) if self.mode == "mixed-sizes" => {
+            ("root", []) if mode == "mixed-sizes" => {
                 (vec!["a", "unannounced", "b", "c", "d"], Vec::new())
             }
             ("root", []) => (vec!["a", "sub"], vec![1]),
             ("root", [1]) => (vec!["a", "b"], Vec::new()),
             ("sub", []) => (vec!["a"], Vec::new()),
-            _ => return Err(ConnectError::invalid_argument("fixture cursor")),
+            _ => Err(ConnectError::invalid_argument("fixture cursor"))?,
         };
-        self.mark("page");
-        Ok(DiscoverResponse {
-            invocation: Some(call.invocation).into(),
-            targets: ids.into_iter().map(target).collect(),
-            next_cursor: next,
-            ..Default::default()
-        })
+        mark(&marker, "page");
+                    (ids.into_iter().map(target).collect(), next)
+                };
+                sequence += 1;
+                let done = cursor.is_empty();
+                request.cursor.clone_from(&cursor);
+                yield DiscoveryFrame { invocation: Some(call.invocation.clone()).into(),
+                    entry: Some(entry.clone()).into(), targets, cursor, r#final: done, sequence,
+                    ..Default::default() };
+                if done { break; }
+            }
+        }))
     }
 
     async fn finish_call(&self, call: Call) -> Result<(), ConnectError> {

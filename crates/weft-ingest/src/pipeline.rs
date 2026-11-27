@@ -10,8 +10,7 @@ use weft_core::diagnostics::file_io::{self, Counter, Phase, WaitReason};
 use weft_core::files::OwnedFile;
 use weft_plugin_host::{Attempt, PluginHandle};
 use weft_plugin_sdk::{
-    CancellationToken, DiscoverRequest, ProgressPhase, ProgressStageState, ReadRequest,
-    ResolveRequest, Target,
+    CancellationToken, DiscoverRequest, ProgressPhase, ProgressStageState, ReadRequest, Target,
 };
 use weft_storage::items::{ItemError, ItemFile};
 
@@ -169,68 +168,50 @@ impl Pipeline<'_> {
             };
             file_io::phase(Phase::Discover, WaitReason::Provider)
                 .observe(progress.observe(receiver, async {
-                    if self.plugin.manifest().streaming_discover {
-                        let mut stream = self.plugin.discover_stream(
-                            &attempt,
-                            request,
-                            self.inner.config.call_timeout,
-                        )?;
-                        let mut cursor = directory.cursor.clone();
-                        let result: Result<()> = async {
-                            loop {
-                                let frame = stream
-                                    .message()
-                                    .await?
-                                    .ok_or(Error::Invalid("directory stream ended early"))?;
-                                if frame.entry.id != directory.source.id
-                                    || frame.entry.version != directory.source.version
-                                    || !frame.entry.directory
-                                {
-                                    return Err(JobError::SourceChanged.into());
-                                }
-                                if frame.r#final {
-                                    // A trailing protocol error must not durably mark the directory exhausted.
-                                    if stream.message().await?.is_some() {
-                                        return Err(Error::Invalid(
-                                            "data after final discovery batch",
-                                        ));
-                                    }
-                                }
-                                self.record_batch(
-                                    &files,
-                                    &progress,
-                                    &directory.key,
-                                    &cursor,
-                                    frame.cursor.clone(),
-                                    &frame.targets,
-                                )
-                                .await?;
-                                if frame.r#final {
-                                    return Ok(());
-                                }
-                                cursor = frame.cursor;
-                                drop(files.reserve().await.map_err(|_| Error::Cancelled)?);
+                    let mut stream = self.plugin.discover_stream(
+                        &attempt,
+                        request,
+                        self.inner.config.call_timeout,
+                    )?;
+                    let mut cursor = directory.cursor.clone();
+                    let result: Result<()> = async {
+                        loop {
+                            let frame = stream
+                                .message()
+                                .await?
+                                .ok_or(Error::Invalid("directory stream ended early"))?;
+                            if frame.entry.id != directory.source.id
+                                || frame.entry.version != directory.source.version
+                                || !frame.entry.directory
+                            {
+                                return Err(JobError::SourceChanged.into());
                             }
-                        }
-                        .await;
-                        if let Err(error) = result {
-                            let cleanup = stream.cancel_and_wait().await.err().map(Error::from);
-                            return Err(with_cleanup(error, cleanup));
-                        }
-                    } else {
-                        let page = self
-                            .plugin
-                            .discover(&attempt, request, self.inner.config.call_timeout)
+                            if frame.r#final {
+                                // A trailing protocol error must not durably mark the directory exhausted.
+                                if stream.message().await?.is_some() {
+                                    return Err(Error::Invalid("data after final discovery batch"));
+                                }
+                            }
+                            self.record_batch(
+                                &files,
+                                &progress,
+                                &directory.key,
+                                &cursor,
+                                frame.cursor.clone(),
+                                &frame.targets,
+                            )
                             .await?;
-                        self.record_batch(
-                            &files,
-                            &progress,
-                            &directory.key,
-                            &directory.cursor,
-                            page.next_cursor,
-                            &page.targets,
-                        )
-                        .await?;
+                            if frame.r#final {
+                                return Ok(());
+                            }
+                            cursor = frame.cursor;
+                            drop(files.reserve().await.map_err(|_| Error::Cancelled)?);
+                        }
+                    }
+                    .await;
+                    if let Err(error) = result {
+                        let cleanup = stream.cancel_and_wait().await.err().map(Error::from);
+                        return Err(with_cleanup(error, cleanup));
                     }
                     Ok(())
                 }))
@@ -305,17 +286,12 @@ impl Pipeline<'_> {
         mut files: mpsc::Receiver<TargetSnapshot>,
         sealed: mpsc::Sender<TargetSnapshot>,
     ) -> Result<()> {
-        let concurrency = if self.plugin.manifest().protocol_version >= 3 {
-            TARGET_CONCURRENCY
-        } else {
-            1
-        };
         let mut active = FuturesUnordered::new();
         let mut open = true;
         let mut failure = None;
         while open || !active.is_empty() {
             tokio::select! {
-                target = files.recv(), if open && active.len() < concurrency => {
+                target = files.recv(), if open && active.len() < TARGET_CONCURRENCY => {
                     if let Some(target) = target {
                         active.push(self.prepare_target(target));
                     } else {
@@ -469,56 +445,17 @@ async fn resolve(
         .observe(
             receiver,
             file_io::phase(Phase::Resolve, WaitReason::Provider).observe(async {
-                if plugin.manifest().streaming_discover {
-                    let mut stream = plugin.discover_stream(
+                Ok(plugin
+                    .describe(
                         &provider_attempt,
                         DiscoverRequest {
-                            target: id.to_owned(),
-                            page_size: 1,
-                            context: context.to_vec(),
-                            describe_only: true,
-                            ..Default::default()
-                        },
-                        inner.config.call_timeout,
-                    )?;
-                    let result: Result<Target> = async {
-                        let frame = stream
-                            .message()
-                            .await?
-                            .ok_or(Error::Invalid("discovery entry missing"))?;
-                        let entry = frame
-                            .entry
-                            .into_option()
-                            .ok_or(Error::Invalid("discovery entry missing"))?;
-                        if stream.message().await?.is_some() {
-                            return Err(Error::Invalid("multiple describe-only batches"));
-                        }
-                        Ok(entry)
-                    }
-                    .await;
-                    return match result {
-                        Ok(entry) => Ok(entry),
-                        Err(error) => Err(with_cleanup(
-                            error,
-                            stream.cancel_and_wait().await.err().map(Error::from),
-                        )),
-                    };
-                }
-                let response = plugin
-                    .resolve(
-                        &provider_attempt,
-                        ResolveRequest {
                             target: id.to_owned(),
                             context: context.to_vec(),
                             ..Default::default()
                         },
                         inner.config.call_timeout,
                     )
-                    .await?;
-                response
-                    .target
-                    .into_option()
-                    .ok_or(Error::Invalid("provider omitted resolved target"))
+                    .await?)
             }),
         )
         .await;

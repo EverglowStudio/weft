@@ -32,15 +32,15 @@ sidecar is opened, and selecting one file does not grant access to its siblings.
 The root selection comes from the trusted local host; IDs are not authorization
 tokens and this process is not an operating-system sandbox.
 
-1. Resolve with an empty `target` to obtain the selected root's `Target`. This
+1. Request `describe_only = true` with an empty `target` to obtain the selected root's `Target`. This
    represents an empty selected directory even when discovery has no children.
 2. Discover with an empty target or a returned directory ID to list its immediate
-   children. Use `page_size` from 1 to 128 and pass `next_cursor` back unchanged.
-   An empty cursor in the response means exhaustion. A selected regular file
-   produces one record, with no continuation cursor.
+   children. Each frame contains up to `page_size` children (1 to 128). Resume
+   an interrupted stream with the last committed frame cursor. A selected regular
+   file returns one final frame containing its entry and no children.
 3. Walk directories by making separate discovery calls for their IDs. Empty
    directories remain records. The plugin never collects a recursive tree.
-4. Resolve a discovered ID again before reading if a fresh observation is needed.
+4. Describe a discovered ID again before reading if a fresh observation is needed.
    Pass the resulting whole `Target`, the same root context, and a byte range to
    Read. A successful discovery record already has a readable pinned version.
 

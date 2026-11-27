@@ -90,35 +90,6 @@ async fn setup(
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[ignore = "uses a strict single-admission protocol v2 process"]
-async fn legacy_multi_page_catalog() {
-    let (h, plugin, request, marker, _signal) =
-        setup(105, 10, None, false, "wire-legacy-strict").await;
-    assert_eq!(plugin.manifest().protocol_version, 2);
-    let completed = h
-        .runtime
-        .start(&request.key, plugin, vec![])
-        .await
-        .unwrap()
-        .wait()
-        .await
-        .unwrap();
-    assert_eq!(completed.published_files, 105);
-    let events = std::fs::read_to_string(marker).unwrap();
-    assert_eq!(
-        events
-            .lines()
-            .filter(|line| line.starts_with("page:"))
-            .count(),
-        2
-    );
-    assert_eq!(events.lines().filter(|line| *line == "read").count(), 105);
-    h.close(false).await;
-}
-
-/// Run against the separate F-plugin binary so both discovery and bytes cross
-/// real process boundaries. Its first Read is signalled by a Unix datagram.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "uses the separately built protocol fixture and publishes 1000 real files"]
 async fn pipelined_configurable_catalog() {
     let (h, plugin, request, marker, received) = setup(FILES, 500, None, false, "").await;
@@ -210,7 +181,10 @@ async fn persist_catalog(
     let attempt =
         Attempt::new(request.key.request_id().unwrap(), claim.snapshot().attempt).unwrap();
     let discovery = Instant::now();
-    assert!(plugin.manifest().streaming_discover);
+    assert_eq!(
+        plugin.manifest().protocol_version,
+        weft_plugin_sdk::PROTOCOL_VERSION
+    );
     let mut describe = plugin
         .discover_stream(
             &attempt,

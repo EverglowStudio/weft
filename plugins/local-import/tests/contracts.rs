@@ -58,19 +58,39 @@ fn discover_request(root: &Path, target: &str, cursor: Vec<u8>, page_size: u32) 
     }
 }
 
+async fn first_frame(
+    provider: &LocalImport,
+    call: Call,
+    mut request: DiscoverRequest,
+) -> Result<DiscoveryFrame, ConnectError> {
+    request.invocation = Some(call.invocation.clone()).into();
+    let mut validator = DiscoveryValidator::new(&request)?;
+    let mut stream = provider.discover_stream(call, request).await?;
+    let frame = stream.next().await.expect("discovery frame")?;
+    validator.accept(&frame)?;
+    if frame.r#final {
+        assert!(stream.next().await.is_none());
+        validator.finish()?;
+    }
+    Ok(frame)
+}
+
 async fn page(
     provider: &LocalImport,
     root: &Path,
     target: &str,
     cursor: Vec<u8>,
     size: u32,
-) -> DiscoverResponse {
-    let result = provider
-        .discover(call(), discover_request(root, target, cursor, size))
-        .await
-        .unwrap();
+) -> DiscoveryFrame {
+    let result = first_frame(
+        provider,
+        call(),
+        discover_request(root, target, cursor, size),
+    )
+    .await
+    .unwrap();
     assert_invocation(result.invocation.as_option().unwrap());
-    check_page(&result, size).unwrap();
+
     assert!(result.targets.len() <= size as usize);
     assert!(
         result
@@ -82,19 +102,21 @@ async fn page(
 }
 
 async fn resolve(provider: &LocalImport, root: &Path, id: &str) -> Target {
-    let response = provider
-        .resolve(
-            call(),
-            ResolveRequest {
-                target: id.into(),
-                context: context(root),
-                ..Default::default()
-            },
-        )
-        .await
-        .unwrap();
+    let response = first_frame(
+        provider,
+        call(),
+        DiscoverRequest {
+            describe_only: true,
+            page_size: 1,
+            target: id.into(),
+            context: context(root),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
     assert_invocation(response.invocation.as_option().unwrap());
-    response.target.as_option().unwrap().clone()
+    response.entry.into_option().unwrap()
 }
 
 async fn named(provider: &LocalImport, root: &Path, name: &str) -> Target {
@@ -179,18 +201,18 @@ async fn directory_pages_have_stable_ids_and_preserve_empty_directories() {
                 empty = Some(target);
             }
         }
-        if response.next_cursor.is_empty() {
+        if response.cursor.is_empty() {
             break;
         }
-        assert_ne!(response.next_cursor, cursor);
-        cursor = response.next_cursor;
+        assert_ne!(response.cursor, cursor);
+        cursor = response.cursor;
     }
     assert_eq!(sizes, [128, 128, 2]);
     assert_eq!(ids.len(), 258);
     let empty = empty.unwrap();
     assert!(empty.directory);
     let children = page(&provider, dir.path(), &empty.id, Vec::new(), 128).await;
-    assert!(children.targets.is_empty() && children.next_cursor.is_empty());
+    assert!(children.targets.is_empty() && children.cursor.is_empty());
     let restarted = LocalImport::new();
     let same = resolve(&restarted, &fs::canonicalize(dir.path()).unwrap(), &root.id).await;
     assert_eq!(same.id, root.id);
@@ -209,24 +231,27 @@ async fn selected_file_and_empty_root_have_explicit_discovery_contracts() {
     let dir = tempfile::tempdir().unwrap();
     let provider = LocalImport::new();
     let empty = page(&provider, dir.path(), "", Vec::new(), 1).await;
-    assert!(empty.targets.is_empty() && empty.next_cursor.is_empty());
+    assert!(empty.targets.is_empty() && empty.cursor.is_empty());
     let file = dir.path().join("empty.bin");
     fs::write(&file, []).unwrap();
     let target = resolve(&provider, &file, "").await;
     assert_eq!(target.size, Some(0));
     let discovered = page(&provider, &file, "", Vec::new(), 1).await;
-    assert_eq!(discovered.targets.len(), 1);
-    assert_eq!(discovered.targets[0].id, target.id);
-    assert!(discovered.next_cursor.is_empty());
+    assert!(discovered.targets.is_empty() && discovered.r#final);
+    assert_eq!(discovered.entry.id, target.id);
+    assert!(discovered.cursor.is_empty());
     assert!(
         bytes(&provider, read_request(&file, target, 0, None))
             .await
             .is_empty()
     );
-    let error = provider
-        .discover(call(), discover_request(&file, "", b"cursor".to_vec(), 1))
-        .await
-        .unwrap_err();
+    let error = first_frame(
+        &provider,
+        call(),
+        discover_request(&file, "", b"cursor".to_vec(), 1),
+    )
+    .await
+    .unwrap_err();
     assert_eq!(error.code, ErrorCode::InvalidArgument);
     provider.close().await.unwrap();
 }
@@ -239,17 +264,17 @@ async fn changed_directories_and_cross_scope_or_malformed_cursors_are_rejected()
     fs::create_dir(dir.path().join("sub")).unwrap();
     let provider = LocalImport::new();
     let first = page(&provider, dir.path(), "", Vec::new(), 1).await;
-    assert!(!first.next_cursor.is_empty());
+    assert!(!first.cursor.is_empty());
     let sub = named(&provider, dir.path(), "sub").await;
     let other = tempfile::tempdir().unwrap();
     for (root, target) in [(other.path(), ""), (dir.path(), sub.id.as_str())] {
-        let error = provider
-            .discover(
-                call(),
-                discover_request(root, target, first.next_cursor.clone(), 1),
-            )
-            .await
-            .unwrap_err();
+        let error = first_frame(
+            &provider,
+            call(),
+            discover_request(root, target, first.cursor.clone(), 1),
+        )
+        .await
+        .unwrap_err();
         assert_eq!(error.code, ErrorCode::FailedPrecondition);
     }
     fs::write(dir.path().join("c"), b"c").unwrap();
@@ -257,31 +282,37 @@ async fn changed_directories_and_cross_scope_or_malformed_cursors_are_rejected()
         .unwrap()
         .set_times(fs::FileTimes::new().set_modified(UNIX_EPOCH + Duration::from_secs(123)))
         .unwrap();
-    let error = provider
-        .discover(
-            call(),
-            discover_request(dir.path(), "", first.next_cursor, 1),
-        )
-        .await
-        .unwrap_err();
+    let error = first_frame(
+        &provider,
+        call(),
+        discover_request(dir.path(), "", first.cursor, 1),
+    )
+    .await
+    .unwrap_err();
     assert_eq!(error.code, ErrorCode::FailedPrecondition);
     for cursor in [b"not json".to_vec(), vec![b'x'; 8193]] {
         assert_eq!(
-            provider
-                .discover(call(), discover_request(dir.path(), "", cursor, 1))
-                .await
-                .unwrap_err()
-                .code,
+            first_frame(
+                &provider,
+                call(),
+                discover_request(dir.path(), "", cursor, 1)
+            )
+            .await
+            .unwrap_err()
+            .code,
             ErrorCode::InvalidArgument
         );
     }
     for size in [0, 129] {
         assert_eq!(
-            provider
-                .discover(call(), discover_request(dir.path(), "", Vec::new(), size))
-                .await
-                .unwrap_err()
-                .code,
+            first_frame(
+                &provider,
+                call(),
+                discover_request(dir.path(), "", Vec::new(), size)
+            )
+            .await
+            .unwrap_err()
+            .code,
             ErrorCode::InvalidArgument
         );
     }
@@ -307,17 +338,19 @@ async fn context_ids_and_symlinks_cannot_escape_the_root() {
         .unwrap();
     assert_eq!(metadata(link).issue, Some(SourceIssue::Unreadable));
     assert!(link.version.is_empty());
-    let error = provider
-        .resolve(
-            call(),
-            ResolveRequest {
-                target: link.id.clone(),
-                context: context(dir.path()),
-                ..Default::default()
-            },
-        )
-        .await
-        .unwrap_err();
+    let error = first_frame(
+        &provider,
+        call(),
+        DiscoverRequest {
+            describe_only: true,
+            page_size: 1,
+            target: link.id.clone(),
+            context: context(dir.path()),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap_err();
     assert_eq!(error.code, ErrorCode::FailedPrecondition);
     for suffix in [
         "2e2e2f736563726574",
@@ -326,31 +359,35 @@ async fn context_ids_and_symlinks_cannot_escape_the_root() {
         "00",
         "zz",
     ] {
-        let error = provider
-            .resolve(
-                call(),
-                ResolveRequest {
-                    target: format!("{}{suffix}", root.id),
-                    context: context(dir.path()),
-                    ..Default::default()
-                },
-            )
-            .await
-            .unwrap_err();
-        assert_eq!(error.code, ErrorCode::InvalidArgument);
-    }
-    // A syntactically valid ID traversing an intermediate symlink is also rejected.
-    let error = provider
-        .resolve(
+        let error = first_frame(
+            &provider,
             call(),
-            ResolveRequest {
-                target: format!("{}6c696e6b2f736563726574", root.id),
+            DiscoverRequest {
+                describe_only: true,
+                page_size: 1,
+                target: format!("{}{suffix}", root.id),
                 context: context(dir.path()),
                 ..Default::default()
             },
         )
         .await
         .unwrap_err();
+        assert_eq!(error.code, ErrorCode::InvalidArgument);
+    }
+    // A syntactically valid ID traversing an intermediate symlink is also rejected.
+    let error = first_frame(
+        &provider,
+        call(),
+        DiscoverRequest {
+            describe_only: true,
+            page_size: 1,
+            target: format!("{}6c696e6b2f736563726574", root.id),
+            context: context(dir.path()),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap_err();
     assert_eq!(error.code, ErrorCode::FailedPrecondition);
     let linked_root = dir.path().join("link");
     for root_path in [
@@ -358,17 +395,19 @@ async fn context_ids_and_symlinks_cannot_escape_the_root() {
         Path::new(&format!("{}/", linked_root.display())).to_owned(),
     ] {
         assert_eq!(
-            provider
-                .resolve(
-                    call(),
-                    ResolveRequest {
-                        context: context(&root_path),
-                        ..Default::default()
-                    }
-                )
-                .await
-                .unwrap_err()
-                .code,
+            first_frame(
+                &provider,
+                call(),
+                DiscoverRequest {
+                    describe_only: true,
+                    page_size: 1,
+                    context: context(&root_path),
+                    ..Default::default()
+                }
+            )
+            .await
+            .unwrap_err()
+            .code,
             ErrorCode::FailedPrecondition
         );
     }
@@ -380,31 +419,35 @@ async fn context_ids_and_symlinks_cannot_escape_the_root() {
         serde_json::to_vec(&json!({"root": dir.path().join(".."), "extra": 1})).unwrap(),
     ] {
         assert_eq!(
-            provider
-                .resolve(
-                    call(),
-                    ResolveRequest {
-                        context,
-                        ..Default::default()
-                    }
-                )
-                .await
-                .unwrap_err()
-                .code,
+            first_frame(
+                &provider,
+                call(),
+                DiscoverRequest {
+                    describe_only: true,
+                    page_size: 1,
+                    context,
+                    ..Default::default()
+                }
+            )
+            .await
+            .unwrap_err()
+            .code,
             ErrorCode::InvalidArgument
         );
     }
-    let foreign = provider
-        .resolve(
-            call(),
-            ResolveRequest {
-                target: root.id,
-                context: context(outside.path()),
-                ..Default::default()
-            },
-        )
-        .await
-        .unwrap_err();
+    let foreign = first_frame(
+        &provider,
+        call(),
+        DiscoverRequest {
+            describe_only: true,
+            page_size: 1,
+            target: root.id,
+            context: context(outside.path()),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap_err();
     assert_eq!(foreign.code, ErrorCode::FailedPrecondition);
     provider.close().await.unwrap();
 }
@@ -645,11 +688,14 @@ async fn cancellation_and_provider_close_end_reads_and_stop_admission() {
     let cancelled = call();
     cancelled.cancelled.cancel();
     assert_eq!(
-        provider
-            .discover(cancelled, discover_request(dir.path(), "", Vec::new(), 128))
-            .await
-            .unwrap_err()
-            .code,
+        first_frame(
+            &provider,
+            cancelled,
+            discover_request(dir.path(), "", Vec::new(), 128)
+        )
+        .await
+        .unwrap_err()
+        .code,
         ErrorCode::Canceled
     );
     let target = resolve(&provider, &path, "").await;
@@ -685,11 +731,14 @@ async fn cancellation_and_provider_close_end_reads_and_stop_admission() {
     assert!(held.next().await.is_none());
     provider.close().await.unwrap();
     assert_eq!(
-        provider
-            .discover(call(), discover_request(dir.path(), "", Vec::new(), 1))
-            .await
-            .unwrap_err()
-            .code,
+        first_frame(
+            &provider,
+            call(),
+            discover_request(dir.path(), "", Vec::new(), 1)
+        )
+        .await
+        .unwrap_err()
+        .code,
         ErrorCode::Canceled
     );
 }
@@ -855,7 +904,7 @@ async fn metadata_byte_budget_can_shorten_pages_without_losing_entries() {
     let provider = LocalImport::new();
     let first = page(&provider, dir.path(), "", Vec::new(), 128).await;
     assert!(!first.targets.is_empty() && first.targets.len() < 128);
-    assert!(!first.next_cursor.is_empty());
+    assert!(!first.cursor.is_empty());
     let mut ids: HashSet<_> = first
         .targets
         .iter()
@@ -867,16 +916,16 @@ async fn metadata_byte_budget_can_shorten_pages_without_losing_entries() {
             .iter()
             .all(|target| metadata(target).sidecar.unwrap().status == SidecarStatus::Parsed)
     );
-    let mut cursor = first.next_cursor;
+    let mut cursor = first.cursor;
     loop {
         let response = page(&provider, dir.path(), "", cursor, 128).await;
         for target in response.targets {
             assert!(ids.insert(target.id));
         }
-        if response.next_cursor.is_empty() {
+        if response.cursor.is_empty() {
             break;
         }
-        cursor = response.next_cursor;
+        cursor = response.cursor;
     }
     assert_eq!(ids.len(), 128);
     provider.close().await.unwrap();

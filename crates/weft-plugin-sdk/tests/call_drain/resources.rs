@@ -296,44 +296,33 @@ impl Plugin for ToolPlugin {
             protocol_version: PROTOCOL_VERSION,
             plugin_id: "call-drain".into(),
             artifact: "source-contract".into(),
-            capabilities: vec!["discover".into(), "resolve".into(), "read".into()],
+            capabilities: vec!["discover".into(), "read".into()],
             ..Default::default()
         }
     }
 
-    async fn discover(
+    async fn discover_stream(
         &self,
         call: Call,
         request: DiscoverRequest,
-    ) -> Result<DiscoverResponse, ConnectError> {
+    ) -> Result<DiscoveryStream, ConnectError> {
         if request.target != "no-resource" {
             let _provider = self.start(&call);
             match request.target.as_str() {
-                "pending" => std::future::pending::<()>().await,
+                "pending" | "progress-pending" => std::future::pending::<()>().await,
                 "error" => return Err(ConnectError::data_loss("provider business error")),
                 _ => {}
             }
         }
-        Ok(DiscoverResponse {
-            invocation: Some(call.invocation).into(),
-            ..Default::default()
-        })
-    }
-
-    async fn resolve(
-        &self,
-        call: Call,
-        request: ResolveRequest,
-    ) -> Result<ResolveResponse, ConnectError> {
-        let _provider = self.start(&call);
-        if request.target == "progress-pending" {
-            std::future::pending::<()>().await;
-        }
-        Ok(ResolveResponse {
-            invocation: Some(call.invocation).into(),
-            target: Some(target()).into(),
-            ..Default::default()
-        })
+        Ok(Box::pin(futures::stream::once(async move {
+            Ok(DiscoveryFrame {
+                invocation: Some(call.invocation).into(),
+                entry: Some(target()).into(),
+                sequence: 1,
+                r#final: true,
+                ..Default::default()
+            })
+        })))
     }
 
     async fn read(&self, call: Call, request: ReadRequest) -> Result<PluginStream, ConnectError> {

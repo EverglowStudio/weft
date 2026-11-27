@@ -9,7 +9,7 @@ use std::{path::PathBuf, time::Duration};
 use support::*;
 use weft_media_derive::*;
 use weft_plugin_host::{Attempt, Host};
-use weft_plugin_sdk::{ReadRequest, ResolveRequest};
+use weft_plugin_sdk::{DiscoverRequest, ReadRequest};
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "central queue: fixed media fixture corpus and real FFmpeg/FFprobe required"]
@@ -344,24 +344,15 @@ async fn two_resolves_pin_one_output_and_cache_capacity_is_reclaimed_on_close() 
     let host = Host::new();
     let plugin = register(&host, &h.config).await;
     let attempt = Attempt::new("m10-two-resolves", 1).unwrap();
-    let resolve = ResolveRequest {
+    let resolve = DiscoverRequest {
         target: request.canonical().unwrap(),
         ..Default::default()
     };
     let first = plugin
-        .resolve(&attempt, resolve.clone(), WAIT)
+        .describe(&attempt, resolve.clone(), WAIT)
         .await
-        .unwrap()
-        .target
-        .into_option()
         .unwrap();
-    let second = plugin
-        .resolve(&attempt, resolve, WAIT)
-        .await
-        .unwrap()
-        .target
-        .into_option()
-        .unwrap();
+    let second = plugin.describe(&attempt, resolve, WAIT).await.unwrap();
     assert_eq!(
         (first.version.clone(), first.size, first.metadata.clone()),
         (second.version, second.size, second.metadata)
@@ -398,9 +389,9 @@ async fn two_resolves_pin_one_output_and_cache_capacity_is_reclaimed_on_close() 
             max_edge: 256 + i as u32,
         };
         plugin
-            .resolve(
+            .describe(
                 &attempt,
-                ResolveRequest {
+                DiscoverRequest {
                     target: candidate.canonical().unwrap(),
                     ..Default::default()
                 },
@@ -412,9 +403,9 @@ async fn two_resolves_pin_one_output_and_cache_capacity_is_reclaimed_on_close() 
     let mut overflow = request.clone();
     overflow.operation = Operation::Thumbnail { max_edge: 300 };
     let first_cause = match plugin
-        .resolve(
+        .describe(
             &attempt,
-            ResolveRequest {
+            DiscoverRequest {
                 target: overflow.canonical().unwrap(),
                 ..Default::default()
             },

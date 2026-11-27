@@ -58,49 +58,11 @@ impl Fixture {
             .ok_or_else(|| ConnectError::not_found("fixture target not found"))?;
         Ok(target(index, self.file_size))
     }
-    fn mark(&self, event: &str) {
-        if let Some(marker) = &self.marker {
-            // The event is visible before this call (or stream destructor) returns.
-            // Filesystem pressure must leave the RPC executor free to service Cancel.
-            tokio::task::block_in_place(|| {
-                marker
-                    .lock()
-                    .expect("fixture marker lock")
-                    .write_all(format!("{event}\n").as_bytes())
-                    .expect("fixture marker event");
-            });
-        }
-    }
-}
-fn target(index: u64, size: u64) -> Target {
-    Target {
-        id: format!("file-{index}"),
-        display_name: format!("File {index}"),
-        version: "synthetic-v1".into(),
-        size: Some(size),
-        ..Default::default()
-    }
-}
-impl Plugin for Fixture {
-    fn manifest(&self) -> Manifest {
-        Manifest {
-            protocol_version: PROTOCOL_VERSION,
-            min_protocol_version: (self.mode != "legacy" && !self.mode.starts_with("wire-"))
-                .then_some(MIN_PROTOCOL_VERSION),
-            max_protocol_version: (self.mode != "legacy" && !self.mode.starts_with("wire-"))
-                .then_some(MAX_PROTOCOL_VERSION),
-            streaming_discover: self.mode != "legacy" && !self.mode.starts_with("wire-"),
-            plugin_id: self.plugin_id.clone(),
-            artifact: "fixture-v1".into(),
-            capabilities: vec!["discover".into(), "resolve".into(), "read".into()],
-            ..Default::default()
-        }
-    }
-    async fn discover(
+    async fn page(
         &self,
         call: Call,
         request: DiscoverRequest,
-    ) -> Result<DiscoverResponse, ConnectError> {
+    ) -> Result<(Vec<Target>, Vec<u8>), ConnectError> {
         self.mark("discover");
         if self.mode == "stall" {
             std::future::pending::<()>().await;
@@ -140,48 +102,49 @@ impl Plugin for Fixture {
         }
         let end = (start + u64::from(request.page_size).min(self.page_size)).min(self.records);
         self.mark(&format!("page:{start}:{end}"));
-        Ok(DiscoverResponse {
-            invocation: Some(call.invocation).into(),
-            targets: (start..end)
+        Ok((
+            (start..end)
                 .map(|index| target(index, self.file_size))
                 .collect(),
-            next_cursor: if end < self.records {
+            if end < self.records {
                 end.to_le_bytes().to_vec()
             } else {
                 Vec::new()
             },
-            ..Default::default()
-        })
+        ))
     }
-    async fn resolve(
-        &self,
-        call: Call,
-        request: ResolveRequest,
-    ) -> Result<ResolveResponse, ConnectError> {
-        self.mark("resolve");
-        if matches!(
-            self.mode.as_str(),
-            "progress-resolve" | "progress-finish-stall"
-        ) {
-            let stage = call.progress.begin(
-                ProgressPhase::Resolve,
-                ProgressUnit::Items,
-                Some(2),
-                ProgressTotalKind::Exact,
-            )?;
-            call.progress.report(Progress {
-                stage_instance: stage,
-                completed: 1,
-                ..call.progress.latest().expect("started stage")
-            })?;
-            self.mark("progress-resolve");
-            std::future::pending::<()>().await;
+    fn mark(&self, event: &str) {
+        if let Some(marker) = &self.marker {
+            // The event is visible before this call (or stream destructor) returns.
+            // Filesystem pressure must leave the RPC executor free to service Cancel.
+            tokio::task::block_in_place(|| {
+                marker
+                    .lock()
+                    .expect("fixture marker lock")
+                    .write_all(format!("{event}\n").as_bytes())
+                    .expect("fixture marker event");
+            });
         }
-        Ok(ResolveResponse {
-            invocation: Some(call.invocation).into(),
-            target: Some(self.describe(&request.target)?).into(),
+    }
+}
+fn target(index: u64, size: u64) -> Target {
+    Target {
+        id: format!("file-{index}"),
+        display_name: format!("File {index}"),
+        version: "synthetic-v1".into(),
+        size: Some(size),
+        ..Default::default()
+    }
+}
+impl Plugin for Fixture {
+    fn manifest(&self) -> Manifest {
+        Manifest {
+            protocol_version: PROTOCOL_VERSION,
+            plugin_id: self.plugin_id.clone(),
+            artifact: "fixture-v1".into(),
+            capabilities: vec!["discover".into(), "read".into()],
             ..Default::default()
-        })
+        }
     }
     async fn discover_stream(
         &self,
@@ -189,6 +152,27 @@ impl Plugin for Fixture {
         mut request: DiscoverRequest,
     ) -> Result<DiscoveryStream, ConnectError> {
         self.mark("stream");
+        if request.describe_only {
+            self.mark("resolve");
+            if matches!(
+                self.mode.as_str(),
+                "progress-resolve" | "progress-finish-stall"
+            ) {
+                let stage = call.progress.begin(
+                    ProgressPhase::Resolve,
+                    ProgressUnit::Items,
+                    Some(2),
+                    ProgressTotalKind::Exact,
+                )?;
+                call.progress.report(Progress {
+                    stage_instance: stage,
+                    completed: 1,
+                    ..call.progress.latest().expect("started stage")
+                })?;
+                self.mark("progress-resolve");
+                std::future::pending::<()>().await;
+            }
+        }
         let fixture = self.clone();
         let entry = fixture.describe(&request.target)?;
         Ok(Box::pin(async_stream::try_stream! {
@@ -197,8 +181,7 @@ impl Plugin for Fixture {
                 let (targets, cursor) = if request.describe_only || !entry.directory {
                     (Vec::new(), Vec::new())
                 } else {
-                    let page = fixture.discover(call.clone(), request.clone()).await?;
-                    (page.targets, page.next_cursor)
+                    fixture.page(call.clone(), request.clone()).await?
                 };
                 sequence += 1;
                 let done = cursor.is_empty();

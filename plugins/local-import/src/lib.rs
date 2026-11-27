@@ -50,51 +50,39 @@ impl Plugin for LocalImport {
             protocol_version: PROTOCOL_VERSION,
             plugin_id: PLUGIN_ID.into(),
             artifact: ARTIFACT.into(),
-            capabilities: vec!["discover".into(), "resolve".into(), "read".into()],
+            capabilities: vec!["discover".into(), "read".into()],
             ..Default::default()
         }
     }
 
-    async fn discover(
+    async fn discover_stream(
         &self,
         call: Call,
-        request: DiscoverRequest,
-    ) -> Result<DiscoverResponse, ConnectError> {
-        let mut response = self
-            .work
-            .run(&call.cancelled, move |stop| {
-                let root = Root::open(&request.context, stop)?;
-                discover::discover(root, request, stop)
-            })
+        mut request: DiscoverRequest,
+    ) -> Result<DiscoveryStream, ConnectError> {
+        let work = self.work.clone();
+        let context = request.context.clone();
+        let mut root = work
+            .run(&call.cancelled, move |stop| Root::open(&context, stop))
             .await?;
-        response.invocation = Some(call.invocation).into();
-        Ok(response)
-    }
-
-    async fn resolve(
-        &self,
-        call: Call,
-        request: ResolveRequest,
-    ) -> Result<ResolveResponse, ConnectError> {
-        let target = self
-            .work
-            .run(&call.cancelled, move |stop| {
-                let root = Root::open(&request.context, stop)?;
-                let relative = root.relative(&request.target)?;
-                let target = metadata::target(&root, &relative, stop)?;
-                if target.version.is_empty() {
-                    return Err(ConnectError::failed_precondition(
-                        "entry is not a readable regular file or directory",
-                    ));
-                }
-                Ok(target)
-            })
-            .await?;
-        Ok(ResolveResponse {
-            invocation: Some(call.invocation).into(),
-            target: Some(target).into(),
-            ..Default::default()
-        })
+        Ok(Box::pin(async_stream::try_stream! {
+            let mut sequence = 0;
+            loop {
+                let (next_root, next_request, mut frame) = work.run(&call.cancelled, move |stop| {
+                    let frame = discover::discover(&root, &request, stop)?;
+                    request.cursor.clone_from(&frame.cursor);
+                    Ok((root, request, frame))
+                }).await?;
+                root = next_root;
+                request = next_request;
+                sequence += 1;
+                frame.invocation = Some(call.invocation.clone()).into();
+                frame.sequence = sequence;
+                let finished = frame.r#final;
+                yield frame;
+                if finished { break; }
+            }
+        }))
     }
 
     async fn read(&self, call: Call, request: ReadRequest) -> Result<PluginStream, ConnectError> {

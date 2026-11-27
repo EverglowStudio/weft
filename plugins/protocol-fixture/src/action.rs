@@ -108,28 +108,12 @@ impl Plugin for ActionFixture {
         manifest
     }
 
-    async fn discover(
-        &self,
-        call: Call,
-        request: DiscoverRequest,
-    ) -> Result<DiscoverResponse, ConnectError> {
-        self.fixture.discover(call, request).await
-    }
-
     async fn discover_stream(
         &self,
         call: Call,
         request: DiscoverRequest,
     ) -> Result<DiscoveryStream, ConnectError> {
         self.fixture.discover_stream(call, request).await
-    }
-
-    async fn resolve(
-        &self,
-        call: Call,
-        request: ResolveRequest,
-    ) -> Result<ResolveResponse, ConnectError> {
-        self.fixture.resolve(call, request).await
     }
 
     async fn read(&self, call: Call, request: ReadRequest) -> Result<PluginStream, ConnectError> {

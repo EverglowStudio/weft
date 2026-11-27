@@ -13,15 +13,12 @@ impl Plugin for UnpolledProvider {
             ..Default::default()
         }
     }
-    async fn discover(
+    async fn discover_stream(
         &self,
         _: Call,
         _: DiscoverRequest,
-    ) -> Result<DiscoverResponse, ConnectError> {
+    ) -> Result<DiscoveryStream, ConnectError> {
         panic!("provider future must not be polled in this contract")
-    }
-    async fn resolve(&self, _: Call, _: ResolveRequest) -> Result<ResolveResponse, ConnectError> {
-        unreachable!()
     }
     async fn read(&self, _: Call, _: ReadRequest) -> Result<PluginStream, ConnectError> {
         unreachable!()
@@ -57,7 +54,7 @@ async fn begun_lease_finishes_once_even_when_provider_future_was_not_polled() {
     let guard = server.begin(Some(&lease), "discover").unwrap();
     let future = server
         .plugin
-        .discover(guard.call(), DiscoverRequest::default());
+        .discover_stream(guard.call(), DiscoverRequest::default());
     drop(future);
     drop(guard);
     server.state.close();

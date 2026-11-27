@@ -113,8 +113,8 @@ async fn real_provider_nested_sidecars_ready_bounded_reads_refresh_and_reopen() 
     let identity = host.owner().identity().to_owned();
     let plugin = plugin(&host).await;
     let (target, context) = host.resolve_local_source(&plugin, &source).await.unwrap();
-    let page = plugin
-        .discover(
+    let mut stream = plugin
+        .discover_stream(
             &Attempt::new("sidecar-observation", 1).unwrap(),
             weft_plugin_sdk::DiscoverRequest {
                 target: target.id.clone(),
@@ -124,8 +124,9 @@ async fn real_provider_nested_sidecars_ready_bounded_reads_refresh_and_reopen() 
             },
             WAIT,
         )
-        .await
         .unwrap();
+    let page = stream.message().await.unwrap().unwrap();
+    assert!(stream.message().await.unwrap().is_none());
     let observed = page
         .targets
         .iter()

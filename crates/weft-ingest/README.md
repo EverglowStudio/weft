@@ -136,8 +136,8 @@ targets in provider order. Additional parents point to the same Item. A restart
 first replays unfinished files in key order and then resumes directory cursors.
 The download queue holds 256 targets. A full queue makes the producer wait
 before requesting another page. Up to four targets can be active within one job.
-For protocol v2, the host serializes each job's provider calls through remote
-lease retirement. Protocol v3 admits independent child operations on that job.
+Each file operation acquires its own lease. Directory listings use a separate
+bounded slot so a full download queue can drain.
 
 ## Byte path, recovery and bounds
 

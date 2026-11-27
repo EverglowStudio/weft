@@ -12,13 +12,13 @@ let plugin = host.register(Registration::executable(
     "local-import", "pinned-build-id", "/absolute/path/to/plugin",
 )).await?;
 let attempt = Attempt::new("job-request-id", 1)?;
-let response = plugin.resolve(&attempt, ResolveRequest {
+let target = plugin.describe(&attempt, DiscoverRequest {
     target: "/path/to/input".into(),
     context: provider_context,
     ..Default::default()
 }, Duration::from_secs(30)).await?;
 let mut stream = plugin.read(&attempt, ReadRequest {
-    target: response.target,
+    target: Some(target).into(),
     ..Default::default()
 }, Duration::from_secs(300))?;
 while let Some(frame) = stream.message().await? {
@@ -27,7 +27,7 @@ while let Some(frame) = stream.message().await? {
 host.close().await?;
 ```
 
-`discover`/`resolve`/`action` await their result and remote cleanup. `read` enqueues
+`describe` and `action` await their result and remote cleanup. `read` enqueues
 synchronously and returns a `ReadStream`; admission and operation failures
 are observed through `message`. Request invocation fields are filled by the
 host. A deadline starts at enqueue and includes queueing, Open, work and
@@ -41,8 +41,7 @@ advertised `action` capability; otherwise it returns Unimplemented. The host
 fills the complete invocation after Open and validates the response echo and
 1 MiB control envelope before delivery. The action name is 1..128 UTF-8 bytes;
 providers enforce their own action whitelist, version and smaller payload
-limits (32 KiB input/result for the Trove management site actions). It never routes an
-action through Resolve.
+limits (32 KiB input/result for the Trove management site actions).
 
 Action reuses the existing owned call worker, queue/slot limits, cancellation,
 finish acknowledgement and timeout handling. There is one Open and one Action
@@ -95,7 +94,7 @@ host SIGKILL and runtime destruction cannot guarantee a completed close.
 Use `host.remove(id).await` to wait for/release the old process before
 registering a replacement. Removal still removes an already failed instance
 after reaping it, while returning its failure. The old handle stays closed.
-Buffered discover/resolve/action responses recheck the current attempt and process
+Buffered discovery frames and action responses recheck the current attempt and process
 instance at delivery, so resuming an old call after replacement rejects its
 previously buffered success. No retries or restarts are automatic. A
 protocol/output violation detected at the host wire boundary terminates only

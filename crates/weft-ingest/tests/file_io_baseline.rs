@@ -18,7 +18,7 @@ use weft_core::{
 use weft_ingest::jobs::SourceTarget;
 use weft_ingest::{Config, IngestRuntime, JobKey, JobState, SubmitJob};
 use weft_plugin_host::{Attempt, Host, Registration};
-use weft_plugin_sdk::ResolveRequest;
+use weft_plugin_sdk::DiscoverRequest;
 use weft_storage::items::{ItemSpaceKey, LocalFileStatus};
 
 const CALL_TIMEOUT: Duration = Duration::from_secs(3600);
@@ -86,18 +86,15 @@ async fn local_import_new_object_baseline() {
     .await
     .unwrap();
     let resolved = plugin
-        .resolve(
+        .describe(
             &Attempt::new("p21-inspect", 1).unwrap(),
-            ResolveRequest {
+            DiscoverRequest {
                 context: context.clone(),
                 ..Default::default()
             },
             CALL_TIMEOUT,
         )
         .await
-        .unwrap()
-        .target
-        .into_option()
         .unwrap();
     assert!(!resolved.directory);
     assert_eq!(resolved.size, Some(size));

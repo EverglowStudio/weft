@@ -22,18 +22,10 @@ use tokio_util::task::{TaskTracker, task_tracker::TaskTrackerToken};
 
 pub type PluginStream = connectrpc::ServiceStream<ReadFrame>;
 pub type DiscoveryStream = connectrpc::ServiceStream<DiscoveryFrame>;
-pub type UnixDiscoveryClient = DiscoveryServiceClient<connectrpc::client::SharedHttp2Connection>;
 pub type UnixClient = PluginServiceClient<connectrpc::client::SharedHttp2Connection>;
 
 /// Connect eagerly so startup failures are observed before registration.
 pub async fn connect(path: impl AsRef<Path>) -> Result<UnixClient, ConnectError> {
-    Ok(connect_services(path).await?.0)
-}
-
-/// Share a single HTTP/2 connection between control, file and discovery calls.
-pub async fn connect_services(
-    path: impl AsRef<Path>,
-) -> Result<(UnixClient, UnixDiscoveryClient), ConnectError> {
     let uri: hyper::Uri = "http://weft.plugin"
         .parse()
         .expect("constant plugin authority");
@@ -44,10 +36,7 @@ pub async fn connect_services(
     let config = connectrpc::client::ClientConfig::new(uri)
         .with_default_max_message_size(MAX_CONTROL_BYTES)
         .with_default_element_memory_limit(MAX_CONTROL_BYTES * 2);
-    Ok((
-        PluginServiceClient::new(connection.clone(), config.clone()),
-        DiscoveryServiceClient::new(connection, config),
-    ))
+    Ok(PluginServiceClient::new(connection, config))
 }
 
 #[derive(Clone)]
@@ -63,26 +52,11 @@ pub struct Call {
 /// The SDK owns wire validation, credit and transport shutdown, never ingest.
 pub trait Plugin: Send + Sync + 'static {
     fn manifest(&self) -> Manifest;
-    fn discover(
+    fn discover_stream(
         &self,
         call: Call,
         request: DiscoverRequest,
-    ) -> impl Future<Output = Result<DiscoverResponse, ConnectError>> + Send;
-    /// Advertise streaming_discover only when this authoritative stream is implemented.
-    fn discover_stream(
-        &self,
-        _call: Call,
-        _request: DiscoverRequest,
-    ) -> impl Future<Output = Result<DiscoveryStream, ConnectError>> + Send {
-        std::future::ready(Err(ConnectError::unimplemented(
-            "streaming discovery unavailable",
-        )))
-    }
-    fn resolve(
-        &self,
-        call: Call,
-        request: ResolveRequest,
-    ) -> impl Future<Output = Result<ResolveResponse, ConnectError>> + Send;
+    ) -> impl Future<Output = Result<DiscoveryStream, ConnectError>> + Send;
     /// Explicit, bounded provider action. Advertise the `action` capability to
     /// enable it. A transport error cannot prove that an external action was
     /// not sent; callers own durable fencing and reconciliation. The SDK and
@@ -349,18 +323,15 @@ impl<P: Plugin> Server<P> {
         let state = self.state.clone();
         let _stop_on_drop = state.stop.clone().drop_guard();
         let server = Arc::new(self);
-        let router = PluginServiceExt::register(server.clone(), connectrpc::Router::new());
-        let service =
-            connectrpc::ConnectRpcService::new(DiscoveryServiceExt::register(server, router))
-                .with_limits(
-                    connectrpc::Limits::default()
-                        .with_max_request_body_size(MAX_CONTROL_BYTES)
-                        .with_max_message_size(MAX_CONTROL_BYTES)
-                        .with_element_memory_limit(MAX_CONTROL_BYTES * 2),
-                )
-                .with_deadline_policy(
-                    connectrpc::DeadlinePolicy::new().with_enforce_on_streams(true),
-                );
+        let router = PluginServiceExt::register(server, connectrpc::Router::new());
+        let service = connectrpc::ConnectRpcService::new(router)
+            .with_limits(
+                connectrpc::Limits::default()
+                    .with_max_request_body_size(MAX_CONTROL_BYTES)
+                    .with_max_message_size(MAX_CONTROL_BYTES)
+                    .with_element_memory_limit(MAX_CONTROL_BYTES * 2),
+            )
+            .with_deadline_policy(connectrpc::DeadlinePolicy::new().with_enforce_on_streams(true));
         let mut connections = JoinSet::new();
         let result = loop {
             tokio::select! {
@@ -412,20 +383,12 @@ impl<P: Plugin> PluginService for Server<P> {
         _: RequestContext,
         request: ServiceRequest<'_, Hello>,
     ) -> ServiceResult<Manifest> {
-        let mut manifest = self.manifest.clone();
-        manifest.protocol_version = negotiate_protocol(
-            protocol_range(
-                manifest.protocol_version,
-                manifest.min_protocol_version,
-                manifest.max_protocol_version,
-            )?,
-            protocol_range(
-                request.protocol_version,
-                request.min_protocol_version,
-                request.max_protocol_version,
-            )?,
-        )?;
-        Ok(Response::new(manifest))
+        if request.protocol_version != PROTOCOL_VERSION {
+            return Err(ConnectError::failed_precondition(
+                "unsupported plugin protocol version",
+            ));
+        }
+        Ok(Response::new(self.manifest.clone()))
     }
     async fn open(
         &self,
@@ -478,11 +441,7 @@ impl<P: Plugin> PluginService for Server<P> {
                 };
                 if pending.is_empty() {
                     let listing = invocation.discovery_listing;
-                    let limit = if listing {
-                        usize::from(self.manifest.streaming_discover)
-                    } else {
-                        PLUGIN_SLOTS
-                    };
+                    let limit = if listing { 1 } else { PLUGIN_SLOTS };
                     if active
                         .values()
                         .filter(|entry| entry.listing == listing)
@@ -595,55 +554,52 @@ impl<P: Plugin> PluginService for Server<P> {
             });
         Ok(Response::new(stream))
     }
-    async fn discover(
+    async fn discover_stream(
         &self,
         _: RequestContext,
         request: ServiceRequest<'_, DiscoverRequest>,
-    ) -> ServiceResult<DiscoverResponse> {
+    ) -> ServiceResult<DiscoveryStream> {
         let request = request.to_owned_message();
-        check_control(&request)?;
-        if request.page_size == 0 || request.page_size as usize > MAX_PAGE_RECORDS {
-            return Err(ConnectError::invalid_argument(
-                "page size must be between one and 128",
-            ));
-        }
-        let guard = self.begin(request.invocation.as_option(), "discover")?;
-        let call = guard.call();
-        let expected = call.invocation.clone();
-        let limit = request.page_size;
-        let response = tokio::select! {
-            biased;
-            _ = call.cancelled.cancelled() => return Err(ConnectError::canceled("plugin call cancelled")),
-            result = self.plugin.discover(call.clone(), request) => result?
-        };
-        check_page(&response, limit)?;
-        check_echo(response.invocation.as_option(), &expected)?;
-        Ok(Response::new(response))
-    }
-    async fn resolve(
-        &self,
-        _: RequestContext,
-        request: ServiceRequest<'_, ResolveRequest>,
-    ) -> ServiceResult<ResolveResponse> {
-        let request = request.to_owned_message();
-        check_control(&request)?;
-        let guard = self.begin(request.invocation.as_option(), "resolve")?;
-        let call = guard.call();
-        let expected = call.invocation.clone();
-        let response = tokio::select! {
-            biased;
-            _ = call.cancelled.cancelled() => return Err(ConnectError::canceled("plugin call cancelled")),
-            result = self.plugin.resolve(call.clone(), request) => result?
-        };
-        check_control(&response)?;
-        check_echo(response.invocation.as_option(), &expected)?;
-        check_target(
-            response
-                .target
-                .as_option()
-                .ok_or_else(|| ConnectError::data_loss("resolved target missing"))?,
+        let mut validator = DiscoveryValidator::new(&request)?;
+        let guard = self.begin_lane(
+            request.invocation.as_option(),
+            "discover",
+            !request.describe_only,
         )?;
-        Ok(Response::new(response))
+        let call = guard.call();
+        let provider = {
+            let work = self.plugin.discover_stream(call.clone(), request);
+            tokio::pin!(work);
+            let cancel_before_drop = call.cancelled.clone().drop_guard();
+            let stream = tokio::select! { biased;
+                _ = call.cancelled.cancelled() => return Err(ConnectError::canceled("discovery cancelled")),
+                result = &mut work => result?,
+            };
+            drop(cancel_before_drop.disarm());
+            stream
+        };
+        let lease = StreamLease {
+            provider,
+            call: guard,
+        };
+        let stream: DiscoveryStream = Box::pin(async_stream::try_stream! {
+            let mut lease = lease;
+            let mut final_batch = false;
+            loop {
+                if !final_batch { lease.call.credit(1).await?; }
+                let frame = tokio::select! { biased;
+                    _ = lease.call.active.cancelled.cancelled() => Err(ConnectError::canceled("discovery cancelled")),
+                    frame = lease.provider.next() => Ok(frame),
+                }?;
+                let Some(frame) = frame else { validator.finish()?; break };
+                let frame = frame?;
+                validator.accept(&frame)?;
+                final_batch = frame.r#final;
+                lease.call.active.credit.lock().expect("plugin credit lock").sent = frame.sequence;
+                yield frame;
+            }
+        });
+        Ok(Response::new(stream))
     }
     async fn action(
         &self,
@@ -843,59 +799,3 @@ fn retire(
 #[cfg(test)]
 #[path = "runtime_contract.rs"]
 mod contract;
-
-#[allow(refining_impl_trait)]
-impl<P: Plugin> DiscoveryService for Server<P> {
-    async fn discover(
-        &self,
-        _: RequestContext,
-        request: ServiceRequest<'_, DiscoverRequest>,
-    ) -> ServiceResult<DiscoveryStream> {
-        let request = request.to_owned_message();
-        if !self.manifest.streaming_discover {
-            return Err(ConnectError::unimplemented(
-                "streaming discovery unavailable",
-            ));
-        }
-        let mut validator = DiscoveryValidator::new(&request)?;
-        let guard = self.begin_lane(
-            request.invocation.as_option(),
-            "discover",
-            !request.describe_only,
-        )?;
-        let call = guard.call();
-        let provider = {
-            let work = self.plugin.discover_stream(call.clone(), request);
-            tokio::pin!(work);
-            let cancel_before_drop = call.cancelled.clone().drop_guard();
-            let stream = tokio::select! { biased;
-                _ = call.cancelled.cancelled() => return Err(ConnectError::canceled("discovery cancelled")),
-                result = &mut work => result?,
-            };
-            drop(cancel_before_drop.disarm());
-            stream
-        };
-        let lease = StreamLease {
-            provider,
-            call: guard,
-        };
-        let stream: DiscoveryStream = Box::pin(async_stream::try_stream! {
-            let mut lease = lease;
-            let mut final_batch = false;
-            loop {
-                if !final_batch { lease.call.credit(1).await?; }
-                let frame = tokio::select! { biased;
-                    _ = lease.call.active.cancelled.cancelled() => Err(ConnectError::canceled("discovery cancelled")),
-                    frame = lease.provider.next() => Ok(frame),
-                }?;
-                let Some(frame) = frame else { validator.finish()?; break };
-                let frame = frame?;
-                validator.accept(&frame)?;
-                final_batch = frame.r#final;
-                lease.call.active.credit.lock().expect("plugin credit lock").sent = frame.sequence;
-                yield frame;
-            }
-        });
-        Ok(Response::new(stream))
-    }
-}

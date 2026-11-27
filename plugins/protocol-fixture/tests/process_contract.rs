@@ -102,6 +102,27 @@ fn discover(cursor: Vec<u8>) -> DiscoverRequest {
         ..Default::default()
     }
 }
+async fn list(
+    plugin: &PluginHandle,
+    attempt: &Attempt,
+    request: DiscoverRequest,
+    timeout: Duration,
+) -> Result<(), Error> {
+    let mut stream = plugin.discover_stream(attempt, request, timeout)?;
+    let business = async {
+        while stream.message().await?.is_some() {}
+        Ok(())
+    }
+    .await;
+    if let Err(cause) = business {
+        return match stream.cancel_and_wait().await {
+            Ok(()) | Err(Error::Cancelled) => Err(cause),
+            Err(error) => Err(error),
+        };
+    }
+    Ok(())
+}
+
 fn read_request() -> ReadRequest {
     ReadRequest {
         target: Some(Target {
@@ -159,11 +180,13 @@ async fn replacement_rejects_buffered_discover_and_resolve_results() {
     let (plugin, marker) = start(&host, dir.path(), "", "fixture").await;
     let discover_attempt = Attempt::new("buffered-discover", 1).unwrap();
     let resolve_attempt = Attempt::new("buffered-resolve", 1).unwrap();
-    let mut old_discover =
-        Box::pin(plugin.discover(&discover_attempt, discover(Vec::new()), CALL_TIMEOUT));
-    let mut old_resolve = Box::pin(plugin.resolve(
+    let mut listing = plugin
+        .discover_stream(&discover_attempt, discover(Vec::new()), CALL_TIMEOUT)
+        .unwrap();
+    let mut old_discover = Box::pin(listing.message());
+    let mut old_resolve = Box::pin(plugin.describe(
         &resolve_attempt,
-        ResolveRequest {
+        DiscoverRequest {
             target: "file-0".into(),
             ..Default::default()
         },
@@ -187,10 +210,14 @@ async fn replacement_rejects_buffered_discover_and_resolve_results() {
     resolve_attempt.ensure_current().unwrap();
     assert!(matches!(old_discover.await, Err(Error::Closed)));
     assert!(matches!(old_resolve.await, Err(Error::Closed)));
-    replacement
-        .discover(&discover_attempt, discover(Vec::new()), CALL_TIMEOUT)
-        .await
-        .unwrap();
+    list(
+        &replacement,
+        &discover_attempt,
+        discover(Vec::new()),
+        CALL_TIMEOUT,
+    )
+    .await
+    .unwrap();
     host.close().await.unwrap();
     assert_reaped(&replacement_marker);
 }
@@ -227,14 +254,14 @@ async fn remote_read_deadline_retains_origin_and_does_not_poison_the_host() {
     assert!(Arc::ptr_eq(rpc, &repeated));
     // A successful independent call on the same instance proves this did not
     // take the fatal RPC path. It does not retry the failed Read.
-    plugin
-        .discover(
-            &Attempt::new("after-remote-read-deadline", 1).unwrap(),
-            discover(Vec::new()),
-            CALL_TIMEOUT,
-        )
-        .await
-        .unwrap();
+    list(
+        &plugin,
+        &Attempt::new("after-remote-read-deadline", 1).unwrap(),
+        discover(Vec::new()),
+        CALL_TIMEOUT,
+    )
+    .await
+    .unwrap();
     let lines = events(&marker);
     assert_eq!(
         lines.iter().filter(|line| line.as_str() == "read").count(),
@@ -362,7 +389,7 @@ async fn cancel_rpc_failures_are_reported_after_process_reaping() {
 }
 
 #[tokio::test]
-async fn unary_cleanup_failure_is_reported_after_process_reaping() {
+async fn discovery_cleanup_failure_is_reported_after_process_reaping() {
     for method in ["discover", "resolve"] {
         let dir = tempfile::tempdir().unwrap();
         let host = Host::new();
@@ -370,15 +397,14 @@ async fn unary_cleanup_failure_is_reported_after_process_reaping() {
         let attempt = Attempt::new("unary-cleanup", 1).unwrap();
         let result = tokio::time::timeout(CALL_TIMEOUT, async {
             if method == "discover" {
-                plugin
-                    .discover(&attempt, discover(Vec::new()), CALL_TIMEOUT)
+                list(&plugin, &attempt, discover(Vec::new()), CALL_TIMEOUT)
                     .await
                     .map(|_| ())
             } else {
                 plugin
-                    .resolve(
+                    .describe(
                         &attempt,
-                        ResolveRequest {
+                        DiscoverRequest {
                             target: "file-0".into(),
                             ..Default::default()
                         },
@@ -389,7 +415,7 @@ async fn unary_cleanup_failure_is_reported_after_process_reaping() {
             }
         })
         .await
-        .expect("unary cleanup must not wait on its own tracked worker");
+        .expect("discovery cleanup must not wait on its own tracked worker");
         assert!(matches!(result, Err(Error::Cleanup(_))), "{method}");
         assert_reaped(&marker);
         assert!(matches!(host.close().await, Err(Error::Cleanup(_))));
@@ -439,29 +465,23 @@ async fn independent_process_pages_resolves_and_streams_a_pinned_range() {
     let (plugin, marker) = start(&host, dir.path(), "", "fixture").await;
     assert_ne!(pid(&marker), std::process::id());
     let attempt = Attempt::new("paged-discovery", 1).unwrap();
-    let mut cursor = Vec::new();
     let mut ids = HashSet::new();
     let mut pages = Vec::new();
-    loop {
-        let page = plugin
-            .discover(&attempt, discover(cursor), CALL_TIMEOUT)
-            .await
-            .unwrap();
+    let mut listing = plugin
+        .discover_stream(&attempt, discover(Vec::new()), CALL_TIMEOUT)
+        .unwrap();
+    while let Some(page) = listing.message().await.unwrap() {
         pages.push(page.targets.len());
         for target in page.targets {
             assert!(ids.insert(target.id));
-        }
-        cursor = page.next_cursor;
-        if cursor.is_empty() {
-            break;
         }
     }
     assert_eq!(pages, [128, 128, 1]);
     assert_eq!(ids.len(), 257);
     let resolved = plugin
-        .resolve(
+        .describe(
             &attempt,
-            ResolveRequest {
+            DiscoverRequest {
                 target: "file-7".into(),
                 ..Default::default()
             },
@@ -472,7 +492,7 @@ async fn independent_process_pages_resolves_and_streams_a_pinned_range() {
     let offset = 233;
     let length = 2 * MAX_CHUNK_BYTES as u64 + 47;
     let request = ReadRequest {
-        target: resolved.target,
+        target: Some(resolved).into(),
         offset,
         length: Some(length),
         ..Default::default()
@@ -508,12 +528,11 @@ async fn independent_process_pages_resolves_and_streams_a_pinned_range() {
 }
 
 #[tokio::test]
-async fn streaming_catalog_negotiates_the_highest_version_and_resumes_the_exact_cursor() {
+async fn streaming_catalog_requires_version_three_and_resumes_the_exact_cursor() {
     let dir = tempfile::tempdir().unwrap();
     let host = Host::new();
     let (plugin, marker) = start(&host, dir.path(), "", "catalog").await;
-    assert_eq!(plugin.manifest().protocol_version, MAX_PROTOCOL_VERSION);
-    assert!(plugin.manifest().streaming_discover);
+    assert_eq!(plugin.manifest().protocol_version, PROTOCOL_VERSION);
     let attempt = Attempt::new("stream-contract", 1).unwrap();
     let mut stream = plugin
         .discover_stream(&attempt, discover(Vec::new()), CALL_TIMEOUT)
@@ -534,35 +553,21 @@ async fn streaming_catalog_negotiates_the_highest_version_and_resumes_the_exact_
     assert_eq!(last.targets[0].id, "file-256");
     assert!(resumed.message().await.unwrap().is_none());
     let client = connect(socket(&marker)).await.unwrap();
-    for (min, max, expected) in [(1, 2, Some(2)), (2, 8, Some(3)), (4, 6, None)] {
-        let result = client
+    for version in [0, 1, 2, 4] {
+        let error = client
             .handshake(Hello {
-                protocol_version: PROTOCOL_VERSION,
-                min_protocol_version: Some(min),
-                max_protocol_version: Some(max),
+                protocol_version: version,
                 ..Default::default()
             })
-            .await;
-        match expected {
-            Some(version) => assert_eq!(result.unwrap().into_owned().protocol_version, version),
-            None => assert_eq!(result.unwrap_err().code, ErrorCode::FailedPrecondition),
-        }
+            .await
+            .unwrap_err();
+        assert_eq!(error.code, ErrorCode::FailedPrecondition);
     }
-    let (legacy, _) = start(&host, dir.path(), "legacy", "legacy").await;
-    assert_eq!(legacy.manifest().protocol_version, PROTOCOL_VERSION);
-    assert!(!legacy.manifest().streaming_discover);
-    let root = legacy
-        .resolve(
-            &attempt,
-            ResolveRequest {
-                target: "root".into(),
-                ..Default::default()
-            },
-            CALL_TIMEOUT,
-        )
+    let root = plugin
+        .describe(&attempt, discover(Vec::new()), CALL_TIMEOUT)
         .await
         .unwrap();
-    assert!(root.target.directory);
+    assert!(root.directory);
     host.close().await.unwrap();
 }
 
@@ -604,32 +609,98 @@ async fn sdk_rejects_versions_retired_leases_and_old_in_flight_attempts() {
     let old = raw_lease(&client, "same-request", 1).await;
     let new = raw_lease(&client, "same-request", 2).await;
     let error = client
-        .discover(DiscoverRequest {
+        .discover_stream(DiscoverRequest {
+            describe_only: true,
             invocation: Some(old).into(),
             ..discover(Vec::new())
         })
         .await
+        .unwrap()
+        .message()
+        .await
         .unwrap_err();
     assert_eq!(error.code, ErrorCode::Aborted);
     let page = client
-        .discover(DiscoverRequest {
+        .discover_stream(DiscoverRequest {
             invocation: Some(new.clone()).into(),
+            describe_only: true,
             ..discover(Vec::new())
         })
+        .await;
+    let frame = page
+        .unwrap()
+        .message()
         .await
-        .unwrap();
-    assert_eq!(page.into_owned().targets.len(), 128);
+        .unwrap()
+        .unwrap()
+        .to_owned_message();
+    assert!(frame.r#final && frame.targets.is_empty());
     let error = client
-        .resolve(ResolveRequest {
+        .discover_stream(DiscoverRequest {
+            describe_only: true,
+            page_size: 1,
             invocation: Some(new).into(),
             target: "file-0".into(),
             ..Default::default()
         })
         .await
+        .unwrap()
+        .message()
+        .await
         .unwrap_err();
     assert_eq!(error.code, ErrorCode::Aborted);
     host.close().await.unwrap();
     assert_reaped(&marker);
+}
+
+#[tokio::test]
+async fn listing_requires_credit_from_its_own_lease() {
+    let dir = tempfile::tempdir().unwrap();
+    let host = Host::new();
+    let (plugin, marker) = start(&host, dir.path(), "", "fixture").await;
+    let client = connect(socket(&marker)).await.unwrap();
+    let invocation = client
+        .open(Invocation {
+            request_id: "listing-credit".into(),
+            attempt: 1,
+            instance_id: plugin.manifest().instance_id.clone(),
+            discovery_listing: true,
+            ..Default::default()
+        })
+        .await
+        .unwrap()
+        .into_owned();
+    let mut frames = client
+        .discover_stream(DiscoverRequest {
+            invocation: Some(invocation.clone()).into(),
+            page_size: 1,
+            ..discover(Vec::new())
+        })
+        .await
+        .unwrap();
+    let first = frames.message().await.unwrap().unwrap().to_owned_message();
+    assert_eq!(first.sequence, 1);
+    let mut next = Box::pin(frames.message());
+    assert!(
+        next.as_mut()
+            .poll(&mut Context::from_waker(Waker::noop()))
+            .is_pending()
+    );
+    client
+        .acknowledge(AcknowledgeRequest {
+            invocation: Some(invocation.clone()).into(),
+            sequence: first.sequence,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(next.await.unwrap().unwrap().to_owned_message().sequence, 2);
+    client.cancel(invocation).await.unwrap();
+    assert_eq!(
+        frames.message().await.unwrap_err().code,
+        ErrorCode::Canceled
+    );
+    host.close().await.unwrap();
 }
 
 #[tokio::test]
@@ -737,14 +808,14 @@ async fn superseding_an_attempt_rejects_buffered_output_and_cancels_provider() {
     );
     assert!(matches!(
         plugin
-            .resolve(&old, ResolveRequest::default(), CALL_TIMEOUT)
+            .describe(&old, DiscoverRequest::default(), CALL_TIMEOUT)
             .await,
         Err(Error::StaleAttempt)
     ));
     plugin
-        .resolve(
+        .describe(
             &new,
-            ResolveRequest {
+            DiscoverRequest {
                 target: "file-0".into(),
                 ..Default::default()
             },
@@ -767,20 +838,24 @@ async fn deadlines_and_dropped_call_futures_release_real_remote_work() {
     let (plugin, marker) = start(&host, dir.path(), "stall", "fixture").await;
     let attempt = Attempt::new("deadline", 1).unwrap();
     assert!(matches!(
-        plugin
-            .discover(&attempt, discover(Vec::new()), Duration::from_millis(100))
-            .await,
+        list(
+            &plugin,
+            &attempt,
+            discover(Vec::new()),
+            Duration::from_millis(100)
+        )
+        .await,
         Err(Error::Timeout)
     ));
     let task_plugin = plugin.clone();
     let task = tokio::spawn(async move {
-        task_plugin
-            .discover(
-                &Attempt::new("dropped", 1).unwrap(),
-                discover(Vec::new()),
-                CALL_TIMEOUT,
-            )
-            .await
+        list(
+            &task_plugin,
+            &Attempt::new("dropped", 1).unwrap(),
+            discover(Vec::new()),
+            CALL_TIMEOUT,
+        )
+        .await
     });
     wait_for(&marker, |lines| {
         lines
@@ -794,9 +869,9 @@ async fn deadlines_and_dropped_call_futures_release_real_remote_work() {
     assert!(task.await.unwrap_err().is_cancelled());
     // The independent request exercises the unaffected slot after cancellation.
     plugin
-        .resolve(
+        .describe(
             &Attempt::new("after-cancel", 1).unwrap(),
-            ResolveRequest {
+            DiscoverRequest {
                 target: "file-0".into(),
                 ..Default::default()
             },
@@ -917,9 +992,9 @@ async fn crash_isolated_from_other_plugins_and_restart_fences_old_instance() {
         matches!(failed.wait_exit().await, Err(Error::Crashed(status)) if status.code() == Some(23))
     );
     healthy
-        .resolve(
+        .describe(
             &Attempt::new("healthy", 1).unwrap(),
-            ResolveRequest {
+            DiscoverRequest {
                 target: "file-0".into(),
                 ..Default::default()
             },
@@ -940,18 +1015,22 @@ async fn crash_isolated_from_other_plugins_and_restart_fences_old_instance() {
     );
     let new_client = connect(socket(&new_marker)).await.unwrap();
     let error = new_client
-        .discover(DiscoverRequest {
+        .discover_stream(DiscoverRequest {
+            describe_only: true,
             invocation: Some(old_lease).into(),
             ..discover(Vec::new())
         })
+        .await
+        .unwrap()
+        .message()
         .await
         .unwrap_err();
     assert_eq!(error.code, ErrorCode::Aborted);
     assert!(
         failed
-            .resolve(
+            .describe(
                 &Attempt::new("cannot-revive-old-handle", 1).unwrap(),
-                ResolveRequest::default(),
+                DiscoverRequest::default(),
                 CALL_TIMEOUT
             )
             .await
@@ -976,9 +1055,7 @@ async fn host_rejects_untrusted_wire_frames_and_pages_before_delivery() {
         let (plugin, marker) = start(&host, dir.path(), mode, "fixture").await;
         let attempt = Attempt::new("invalid-output", 1).unwrap();
         if mode == "wire-page" {
-            let result = plugin
-                .discover(&attempt, discover(Vec::new()), CALL_TIMEOUT)
-                .await;
+            let result = list(&plugin, &attempt, discover(Vec::new()), CALL_TIMEOUT).await;
             assert!(matches!(result, Err(Error::Protocol(_))), "{result:?}");
         } else {
             let mut stream = plugin.read(&attempt, read_request(), CALL_TIMEOUT).unwrap();
@@ -1076,9 +1153,9 @@ async fn development_socket_close_leaves_the_external_process_running() {
     spec.endpoint = Endpoint::DevelopmentSocket(socket.clone());
     let plugin = host.register(spec).await.unwrap();
     plugin
-        .resolve(
+        .describe(
             &Attempt::new("external", 1).unwrap(),
-            ResolveRequest {
+            DiscoverRequest {
                 target: "file-0".into(),
                 ..Default::default()
             },
@@ -1199,7 +1276,7 @@ async fn a_queued_deadline_expires_without_invoking_the_provider() {
     second.message().await.unwrap().unwrap();
     assert!(matches!(
         plugin
-            .discover(
+            .describe(
                 &Attempt::new("queue-timeout", 1).unwrap(),
                 discover(Vec::new()),
                 Duration::from_millis(50)
@@ -1211,9 +1288,9 @@ async fn a_queued_deadline_expires_without_invoking_the_provider() {
     first.cancel_and_wait().await.unwrap();
     second.cancel_and_wait().await.unwrap();
     plugin
-        .resolve(
+        .describe(
             &Attempt::new("slots-released", 1).unwrap(),
-            ResolveRequest {
+            DiscoverRequest {
                 target: "file-0".into(),
                 ..Default::default()
             },

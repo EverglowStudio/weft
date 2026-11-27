@@ -525,9 +525,9 @@ async fn unsupported_action_is_unimplemented_without_resolve_fallback() {
     );
     // The unsupported method has not poisoned ordinary resolve calls.
     plugin
-        .resolve(
+        .describe(
             &attempt,
-            ResolveRequest {
+            DiscoverRequest {
                 target: "file-0".into(),
                 ..Default::default()
             },

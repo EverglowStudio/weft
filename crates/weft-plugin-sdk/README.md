@@ -12,10 +12,8 @@ Implement `Plugin`, using owned generated protocol messages:
 
 ```rust,ignore
 fn manifest(&self) -> Manifest;
-async fn discover(&self, call: Call, request: DiscoverRequest)
-    -> Result<DiscoverResponse, ConnectError>;
-async fn resolve(&self, call: Call, request: ResolveRequest)
-    -> Result<ResolveResponse, ConnectError>;
+async fn discover_stream(&self, call: Call, request: DiscoverRequest)
+    -> Result<DiscoveryStream, ConnectError>;
 // Optional; defaults to Unimplemented. Requires the explicit action capability.
 async fn action(&self, call: Call, request: ActionRequest)
     -> Result<ActionResponse, ConnectError>;
@@ -53,16 +51,15 @@ Dropping an RPC waiting for the hook does not drop the SDK-owned cleanup.
 
 Set `Manifest.protocol_version` to `PROTOCOL_VERSION`, a stable `plugin_id`, an
 immutable artifact/build identifier, and the implemented capabilities from
-`discover`, `resolve`, `read`, `action`. Unsupported methods can return
+`discover`, `read`, `action`. Unsupported methods can return
 `ConnectError::unimplemented`. `Server::new` fills `Manifest.instance_id` with
 a random UUID; providers should leave that field at its default.
 
-The handshake selects the highest version common to both peers' inclusive
-protocol ranges. A legacy single version represents a one-version range.
-Providers implementing `discover_stream` advertise `streaming_discover`. Each
-acknowledged batch includes the canonical entry, ordered children, continuation
-cursor and terminal flag. A describe-only request returns the entry as one final
-batch. Hosts use Resolve for providers that only support the previous protocol.
+The handshake requires protocol version 3 on both peers. Use `connect(socket)`
+for a protocol-only Unix client. Each discovery batch carries the canonical
+entry, an ordered page of children, a continuation cursor and a sequence.
+A describe-only request or single file produces one final entry with empty
+children. The next request can resume from the last committed cursor.
 Providers may lower the default two simultaneous ingest jobs through
 `Manifest.max_concurrent_jobs`.
 
@@ -88,7 +85,7 @@ not allocate leases, implement ACKs, or maintain a second scheduling system.
 
 Discovery accepts an opaque cursor and `page_size` from 1 through 128. Return
 at most that many targets; an empty `next_cursor` means exhaustion. Nonempty
-cursors must advance. Resolve returns one provider-local stable target ID.
+cursors must advance. The entry carries its provider-local stable target ID.
 `display_name` is presentation data. A readable target must carry a pinned
 `version`; if an upstream file changes, reject the read instead of silently
 returning bytes from another version. `size` is optional. Directory targets
@@ -165,15 +162,15 @@ durable action deduplication or exactly-once receipt.
 The SDK server and `weft-plugin-host` implement the following RPC sequence;
 provider implementations do not need to call these control RPCs themselves.
 
-1. `Handshake(Hello { protocol_version: 2 }) -> Manifest`. The host requires
+1. `Handshake(Hello { protocol_version: 3 }) -> Manifest`. The host requires
    the exact protocol, registered plugin ID and artifact. The SDK's random
    `instance_id` changes for each new server instance. The identity comparison
    is a registration contract, not cryptographic executable attestation.
-2. `Open(Invocation)` before each discover, resolve, action or read. The host supplies
+2. `Open(Invocation)` before each discovery, action or read. The host supplies
    its active request/attempt, the handshake's instance ID and `lease_id = 0`.
    The SDK returns a fresh nonzero process-local lease. Every business RPC
    must present this active lease and may execute it only once. There are at
-   most two active leases per plugin. Opening a newer attempt revokes an
+   most two file/action leases and one directory listing per plugin. Opening a newer attempt revokes an
    in-flight older attempt for the same request and waits for its finish hook;
    a duplicate/older in-flight attempt is rejected without cancelling a newer
    call. If the same request is already finishing, that refusal waits for its

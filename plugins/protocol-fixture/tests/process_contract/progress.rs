@@ -38,9 +38,9 @@ async fn owned_process_reports_before_resolve_and_read_future_return() {
         let task = tokio::spawn(async move {
             if mode == "progress-resolve" {
                 plugin
-                    .resolve(
+                    .describe(
                         &task_attempt,
-                        ResolveRequest {
+                        DiscoverRequest {
                             target: "file-0".into(),
                             ..Default::default()
                         },
@@ -122,9 +122,9 @@ async fn malformed_observation_is_typed_and_retains_original_cleanup_failure() {
         let host = Host::new();
         let (plugin, marker) = start(&host, dir.path(), mode, "fixture").await;
         let error = plugin
-            .resolve(
+            .describe(
                 &Attempt::new("bad-progress", 1).unwrap(),
-                ResolveRequest {
+                DiscoverRequest {
                     target: "file-0".into(),
                     ..Default::default()
                 },
@@ -151,9 +151,9 @@ async fn business_failure_observation_tail_and_cleanup_remain_three_typed_causes
     let host = Host::new();
     let (plugin, marker) = start(&host, dir.path(), "wire-progress-tail-error", "fixture").await;
     let error = plugin
-        .resolve(
+        .describe(
             &Attempt::new("three-causes", 1).unwrap(),
-            ResolveRequest {
+            DiscoverRequest {
                 target: "missing".into(),
                 ..Default::default()
             },
@@ -183,9 +183,9 @@ async fn lost_or_stuck_observation_is_unavailable_without_replaying_business() {
             .unwrap()
             .with_progress(sink);
         plugin
-            .resolve(
+            .describe(
                 &attempt,
-                ResolveRequest {
+                DiscoverRequest {
                     target: "file-0".into(),
                     ..Default::default()
                 },
@@ -222,9 +222,9 @@ async fn superseded_progress_view_cannot_cancel_or_replace_new_attempt() {
     let run = |attempt: Attempt, plugin: PluginHandle| {
         tokio::spawn(async move {
             plugin
-                .resolve(
+                .describe(
                     &attempt,
-                    ResolveRequest {
+                    DiscoverRequest {
                         target: "file-0".into(),
                         ..Default::default()
                     },
@@ -274,9 +274,9 @@ async fn cancelled_attempt_validates_tail_without_publishing_late_counters() {
         let call_attempt = attempt.clone();
         let task = tokio::spawn(async move {
             plugin
-                .resolve(
+                .describe(
                     &call_attempt,
-                    ResolveRequest {
+                    DiscoverRequest {
                         target: "file-0".into(),
                         ..Default::default()
                     },
@@ -385,9 +385,9 @@ async fn failed_cancel_with_unfinished_observe_reaps_before_long_business_deadli
         let call_attempt = attempt.clone();
         let task = tokio::spawn(async move {
             plugin
-                .resolve(
+                .describe(
                     &call_attempt,
-                    ResolveRequest {
+                    DiscoverRequest {
                         target: "file-0".into(),
                         ..Default::default()
                     },
@@ -445,9 +445,9 @@ async fn sdk_stuck_finish_releases_host_tracker_for_original_shutdown_and_reap()
         let caller = plugin.clone();
         let task = tokio::spawn(async move {
             caller
-                .resolve(
+                .describe(
                     &call_attempt,
-                    ResolveRequest {
+                    DiscoverRequest {
                         target: "file-0".into(),
                         ..Default::default()
                     },
@@ -513,9 +513,9 @@ async fn observe_only_stage_regression_is_protocol_even_with_increasing_sequence
         .unwrap()
         .with_progress(sink);
     let error = plugin
-        .resolve(
+        .describe(
             &attempt,
-            ResolveRequest {
+            DiscoverRequest {
                 target: "file-0".into(),
                 ..Default::default()
             },

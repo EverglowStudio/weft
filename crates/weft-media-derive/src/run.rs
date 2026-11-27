@@ -481,9 +481,9 @@ async fn inspect_image(
         1,
     )?
     .with_progress(sink);
-    let resolving = plugin.resolve(
+    let resolving = plugin.describe(
         &attempt,
-        weft_plugin_sdk::ResolveRequest {
+        weft_plugin_sdk::DiscoverRequest {
             target: request.canonical()?,
             context: crate::image::IMAGE_INFO_CONTEXT.to_vec(),
             ..Default::default()
@@ -510,12 +510,7 @@ async fn inspect_image(
     if stop.is_cancelled() {
         return Err(Error::Cancelled);
     }
-    request.facts(
-        response
-            .target
-            .into_option()
-            .ok_or(Error::Media("image facts target missing"))?,
-    )
+    request.facts(response)
 }
 
 async fn completed(

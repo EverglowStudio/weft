@@ -20,8 +20,6 @@ struct Raw {
 }
 #[derive(Clone, Default)]
 struct RawObservation {
-    request_id: String,
-    attempt: u64,
     finished: CancellationToken,
     acknowledged: CancellationToken,
 }
@@ -47,12 +45,9 @@ impl PluginService for Raw {
         _: ServiceRequest<'_, Hello>,
     ) -> ServiceResult<Manifest> {
         let mut manifest = self.fixture.manifest();
-        manifest.streaming_discover = false;
-        manifest.min_protocol_version = None;
-        manifest.max_protocol_version = None;
         manifest.instance_id = "adversarial-fixture-instance".into();
         if self.fixture.mode == "version" {
-            manifest.protocol_version = MAX_PROTOCOL_VERSION + 1;
+            manifest.protocol_version = PROTOCOL_VERSION - 1;
         }
         Ok(Response::new(manifest))
     }
@@ -64,21 +59,7 @@ impl PluginService for Raw {
         let mut invocation = request.to_owned_message();
         invocation.lease_id = self.leases.fetch_add(1, Ordering::Relaxed);
         let mut active = self.observations.lock().unwrap();
-        if self.fixture.mode == "legacy-strict"
-            && active.values().any(|other| {
-                other.request_id == invocation.request_id && other.attempt >= invocation.attempt
-            })
-        {
-            return Err(ConnectError::aborted("duplicate or stale plugin attempt"));
-        }
-        active.insert(
-            invocation.lease_id,
-            RawObservation {
-                request_id: invocation.request_id.clone(),
-                attempt: invocation.attempt,
-                ..Default::default()
-            },
-        );
+        active.insert(invocation.lease_id, RawObservation::default());
         Ok(Response::new(invocation))
     }
     async fn observe_progress(
@@ -187,35 +168,23 @@ impl PluginService for Raw {
         );
         Ok(Response::new(stream))
     }
-    async fn discover(
+    async fn discover_stream(
         &self,
         _: RequestContext,
         request: ServiceRequest<'_, DiscoverRequest>,
-    ) -> ServiceResult<DiscoverResponse> {
+    ) -> ServiceResult<DiscoveryStream> {
         let mut request = request.to_owned_message();
         let call = self.call(&request.invocation);
         let mut fixture = self.fixture.clone();
+        if fixture.mode.starts_with("progress-cancel-") && request.describe_only {
+            fixture.mark("resolve");
+            std::future::pending::<()>().await;
+        }
         if fixture.mode == "page" {
             request.page_size += 1;
             fixture.page_size = u64::from(request.page_size);
         }
-        Ok(Response::new(fixture.discover(call, request).await?))
-    }
-    async fn resolve(
-        &self,
-        _: RequestContext,
-        request: ServiceRequest<'_, ResolveRequest>,
-    ) -> ServiceResult<ResolveResponse> {
-        let request = request.to_owned_message();
-        if self.fixture.mode.starts_with("progress-cancel-") {
-            self.fixture.mark("resolve");
-            std::future::pending::<()>().await;
-        }
-        Ok(Response::new(
-            self.fixture
-                .resolve(self.call(&request.invocation), request)
-                .await?,
-        ))
+        Ok(Response::new(fixture.discover_stream(call, request).await?))
     }
     async fn action(
         &self,

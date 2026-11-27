@@ -112,6 +112,42 @@ impl MediaDerive {
         done.await
     }
 
+    async fn describe_target(
+        &self,
+        call: &Call,
+        input: &DiscoverRequest,
+    ) -> std::result::Result<Target, ConnectError> {
+        if input.context.as_slice() == crate::video_probe::CONTEXT {
+            let request =
+                crate::video_probe::ProbeRequest::parse(&input.target).map_err(Error::wire)?;
+            let scratch = self.inner.scratch.clone();
+            let work_request = request.clone();
+            let info = self
+                .inner
+                .work
+                .run(call, move |stop| scratch.inspect_video(&work_request, stop))
+                .await
+                .map_err(Error::wire)?;
+            return request.target(&info).map_err(Error::wire);
+        }
+        if input.context.as_slice() == crate::image::IMAGE_INFO_CONTEXT {
+            let request =
+                crate::image::ImageInfoRequest::parse(&input.target).map_err(Error::wire)?;
+            let scratch = self.inner.scratch.clone();
+            let work_request = request.clone();
+            let info = self
+                .inner
+                .work
+                .run(call, move |stop| scratch.inspect(&work_request, stop))
+                .await
+                .map_err(Error::wire)?;
+            return request.target(&info).map_err(Error::wire);
+        }
+        let request = request(&input.target, &input.context).map_err(Error::wire)?;
+        let report = self.prepare(request, call).await.map_err(Error::wire)?;
+        target(&report).map_err(Error::wire)
+    }
+
     async fn prepare(&self, request: DerivationRequest, call: &Call) -> Result<DerivationReport> {
         let scratch = self.inner.scratch.clone();
         let prepared = self.inner.prepared_only;
@@ -157,69 +193,31 @@ impl Plugin for MediaDerive {
             protocol_version: PROTOCOL_VERSION,
             plugin_id: PLUGIN_ID.into(),
             artifact: ARTIFACT.into(),
-            capabilities: vec!["resolve".into(), "read".into()],
+            capabilities: vec!["discover".into(), "read".into()],
             ..Default::default()
         }
     }
 
-    async fn discover(
-        &self,
-        _: Call,
-        _: DiscoverRequest,
-    ) -> std::result::Result<DiscoverResponse, ConnectError> {
-        Err(ConnectError::unimplemented(
-            "media derivation produces one explicitly requested artifact",
-        ))
-    }
-
-    async fn resolve(
+    async fn discover_stream(
         &self,
         call: Call,
-        input: ResolveRequest,
-    ) -> std::result::Result<ResolveResponse, ConnectError> {
-        if input.context.as_slice() == crate::video_probe::CONTEXT {
-            let request =
-                crate::video_probe::ProbeRequest::parse(&input.target).map_err(Error::wire)?;
-            let scratch = self.inner.scratch.clone();
-            let work_request = request.clone();
-            let info = self
-                .inner
-                .work
-                .run(&call, move |stop| {
-                    scratch.inspect_video(&work_request, stop)
-                })
-                .await
-                .map_err(Error::wire)?;
-            return Ok(ResolveResponse {
-                invocation: Some(call.invocation).into(),
-                target: Some(request.target(&info).map_err(Error::wire)?).into(),
-                ..Default::default()
-            });
+        input: DiscoverRequest,
+    ) -> std::result::Result<DiscoveryStream, ConnectError> {
+        if !input.cursor.is_empty() {
+            return Err(ConnectError::invalid_argument(
+                "media targets have no continuation",
+            ));
         }
-        if input.context.as_slice() == crate::image::IMAGE_INFO_CONTEXT {
-            let request =
-                crate::image::ImageInfoRequest::parse(&input.target).map_err(Error::wire)?;
-            let scratch = self.inner.scratch.clone();
-            let work_request = request.clone();
-            let info = self
-                .inner
-                .work
-                .run(&call, move |stop| scratch.inspect(&work_request, stop))
-                .await
-                .map_err(Error::wire)?;
-            return Ok(ResolveResponse {
+        let entry = self.describe_target(&call, &input).await?;
+        Ok(Box::pin(futures::stream::once(async move {
+            Ok(DiscoveryFrame {
                 invocation: Some(call.invocation).into(),
-                target: Some(request.target(&info).map_err(Error::wire)?).into(),
+                entry: Some(entry).into(),
+                sequence: 1,
+                r#final: true,
                 ..Default::default()
-            });
-        }
-        let request = request(&input.target, &input.context).map_err(Error::wire)?;
-        let report = self.prepare(request, &call).await.map_err(Error::wire)?;
-        Ok(ResolveResponse {
-            invocation: Some(call.invocation).into(),
-            target: Some(target(&report).map_err(Error::wire)?).into(),
-            ..Default::default()
-        })
+            })
+        })))
     }
 
     async fn read(
