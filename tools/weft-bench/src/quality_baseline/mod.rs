@@ -16,7 +16,7 @@ use std::{
     time::{Duration, Instant},
 };
 use tokio::sync::Notify;
-use uniffi_core::async_runtime::CancellationToken;
+use weft_core::CancellationToken;
 use weft_core::{
     ConnectError,
     client::Client,

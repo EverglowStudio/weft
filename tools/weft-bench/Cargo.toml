@@ -13,7 +13,51 @@ publish = false
 name = "metadata_scale"
 path = "src/metadata_scale.rs"
 
+[[bin]]
+name = "document_storage_footprint"
+path = "src/document_storage_footprint.rs"
+
+[[bin]]
+name = "file_scale"
+path = "src/file_scale.rs"
+
+[[bin]]
+name = "item_body_scale"
+path = "src/item_body_scale.rs"
+
+[[bin]]
+name = "item_scale"
+path = "src/item_scale.rs"
+
+[[bin]]
+name = "metadata_query_explain"
+path = "src/metadata_query_explain.rs"
+
+[[bin]]
+name = "metadata_query_probe"
+path = "src/metadata_query_probe.rs"
+
+[[bin]]
+name = "metadata_selection_member_probe"
+path = "src/metadata_selection_member_probe.rs"
+
+[[bin]]
+name = "metadata_transfer"
+path = "src/metadata_transfer.rs"
+
+[[bin]]
+name = "quality_baseline"
+path = "src/quality_baseline.rs"
+
+[features]
+postgres = ["weft-core/postgres"]
+
 [dependencies]
+bytes = "1"
+connectrpc = { path = "../../connect-rust/connectrpc", default-features = false, features = ["client", "json"] }
+futures = "0.3"
+http = "1"
+http-body-util = "0.1"
 blake3 = "1"
 libsqlite3-sys = { version = "=0.36.0", default-features = false }
 loro = { path = "../../loro/crates/loro", default-features = false }
@@ -29,6 +73,9 @@ tracing-subscriber = { version = "0.3", default-features = false, features = ["r
 uuid = { version = "1", features = ["v7"] }
 weft-core = { path = "../../crates/weft-core" }
 weft-storage = { path = "../../crates/weft-storage" }
+
+[target.'cfg(unix)'.dependencies]
+nix = { version = "0.31", default-features = false, features = ["fs"] }
 
 [profile.dev]
 debug = 0

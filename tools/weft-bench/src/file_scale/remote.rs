@@ -5,7 +5,7 @@ use std::{
     collections::BTreeSet,
     sync::{Arc, Mutex},
 };
-use uniffi_core::async_runtime::CancellationToken;
+use weft_core::CancellationToken;
 use weft_core::files::{
     FileClient, FileError, FileRemote, FileResult, MAX_MANIFEST_PAGE_CHUNKS, Manifest, ManifestPage,
 };

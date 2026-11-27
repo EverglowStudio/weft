@@ -13,7 +13,7 @@ use std::{
     io::Write,
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
-use uniffi_core::async_runtime::CancellationToken;
+use weft_core::CancellationToken;
 use weft_core::{
     items::*,
     lan::{self, AccessConfig},

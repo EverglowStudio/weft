@@ -4,7 +4,7 @@ use std::{
     collections::BTreeSet,
     sync::{Arc, atomic::Ordering},
 };
-use uniffi_core::async_runtime::CancellationToken;
+use weft_core::CancellationToken;
 use weft_core::{
     client::Client,
     items::*,

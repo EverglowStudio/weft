@@ -3,7 +3,7 @@ use std::{
     fs::File,
     sync::{Arc, atomic::Ordering},
 };
-use uniffi_core::async_runtime::CancellationToken;
+use weft_core::CancellationToken;
 use weft_core::{client::Client, service::Owner, stats::Stats};
 
 pub(super) struct Server {

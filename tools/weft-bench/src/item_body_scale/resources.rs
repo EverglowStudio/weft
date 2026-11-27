@@ -5,7 +5,7 @@ use super::{
 };
 use serde_json::{Value, json};
 use std::sync::{Arc, atomic::Ordering};
-use uniffi_core::async_runtime::CancellationToken;
+use weft_core::CancellationToken;
 use weft_core::lan::{self, AccessConfig};
 
 const TOKEN: &str = "item-body-scale-fixture-0123456789abcdef";

@@ -13,9 +13,9 @@ quality_baseline --scenario lifecycle --samples 3 --warmup 1
 Omitting `--scenario` runs the first two scenarios only. `--samples` accepts
 1–100 (default 3); `--warmup` accepts 0–10 (default 1). Unknown, repeated, missing,
 and out-of-range arguments fail. `--help` writes help to stderr. The obsolete
-positional sample count is not supported. Build this example from the Weft root with
-`cargo build --locked -p weft-core --example quality_baseline --profile profiling`.
-Run the binary from `${CARGO_TARGET_DIR:-target}/profiling/examples/quality_baseline`;
+positional sample count is not supported. Build this benchmark from the Weft root with
+`cargo build --locked --manifest-path tools/weft-bench/Cargo.toml --bin quality_baseline --profile profiling`.
+Run the binary from `${CARGO_TARGET_DIR:-tools/weft-bench/target}/profiling/quality_baseline`;
 keep compilation outside measured runs.
 
 Successful stdout is exactly one schema 2 JSON object with `suite: core`,
