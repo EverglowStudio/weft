@@ -54,8 +54,7 @@ wasm() {
     cargo check --workspace --target wasm32-unknown-unknown --locked
 }
 
-check_tools() {
-    cargo build --manifest-path tools/weft-bindgen/Cargo.toml --locked
+check_generator_linux_graph() {
     # The default Linux generator must link only the JavaScript N-API implementation.
     local linux_graph
     linux_graph=$(cargo tree --manifest-path tools/weft-bindgen/Cargo.toml --locked \
@@ -64,6 +63,11 @@ check_tools() {
         echo 'The default Linux binding generator enables napi-ohos.' >&2
         return 1
     fi
+}
+
+check_tools() {
+    cargo build --manifest-path tools/weft-bindgen/Cargo.toml --locked
+    check_generator_linux_graph
     cargo check --manifest-path tools/weft-bench/Cargo.toml --bins --locked
     cargo check --manifest-path tools/weft-bench/Cargo.toml --bins --features postgres --locked
 }
@@ -81,6 +85,13 @@ if [[ "${1:-}" == check && $# -gt 1 ]]; then
     cargo clippy "${packages[@]}" --all-targets --locked -- -D warnings -D clippy::dbg_macro
     case " $* " in *" weft-ingest "*|*" weft-file-host "*) prepare_fixture ;; esac
     cargo test "${packages[@]}" --locked --no-fail-fast
+    if [[ "${WEFT_CHECK_MANIFEST:-Cargo.toml}" -ef Cargo.toml ]]; then
+        cargo check "${packages[@]}" --locked --target wasm32-unknown-unknown
+    elif [[ " $* " == *" weft-bench "* ]]; then
+        cargo check "${packages[@]}" --locked --bins --features postgres
+    elif [[ " $* " == *" weft-bindgen "* ]]; then
+        check_generator_linux_graph
+    fi
     exit 0
 fi
 
