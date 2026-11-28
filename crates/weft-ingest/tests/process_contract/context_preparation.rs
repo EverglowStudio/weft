@@ -56,23 +56,30 @@ async fn assert_unresolved(h: &Harness, request: &SubmitJob) {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn concurrent_directory_targets_use_the_same_prepared_job_identity() {
-    let h = Harness::open("bound-context", WAIT, SIZE * 4).await;
-    let request = h.request("root").await;
-    h.runtime.submit(request.clone()).await.unwrap();
+    let h = Harness::open("bound-account", WAIT, SIZE * 8).await;
     let prepare: ContextPreparation = Arc::new(|attempt, _| {
         Box::pin(async move {
+            attempt.bind_account_ref(Some(FIXTURE_ACCOUNT)).unwrap();
             let invocation = attempt.invocation();
             Ok(format!("{}:{}", invocation.request_id, invocation.attempt).into_bytes())
         })
     });
-    let run = h
-        .runtime
-        .start_with_context(&request.key, h.plugin.clone(), prepare)
-        .await
-        .unwrap();
-    let result = run.wait().await.unwrap();
-    assert_eq!(result.published_files, 2);
-    assert_eq!(run.progress().latest().bytes_done_total, 2 * SIZE);
+    let mut runs = Vec::new();
+    for _ in 0..2 {
+        let request = h.request("root").await;
+        h.runtime.submit(request.clone()).await.unwrap();
+        runs.push(
+            h.runtime
+                .start_with_context(&request.key, h.plugin.clone(), prepare.clone())
+                .await
+                .unwrap(),
+        );
+    }
+    for run in runs {
+        let result = run.wait().await.unwrap();
+        assert_eq!(result.published_files, 2);
+        assert_eq!(run.progress().latest().bytes_done_total, 2 * SIZE);
+    }
     h.close(false).await;
 }
 

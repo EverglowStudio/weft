@@ -107,6 +107,10 @@ mod reporter {
         latest: watch::Sender<Option<ProgressFrame>>,
     }
     impl ProgressReporter {
+        pub(crate) fn invocation(&self) -> &Invocation {
+            &self.invocation
+        }
+
         /// Construct a local reporter for an explicit invocation. Server creates
         /// the production reporter at Open; providers use Call.progress instead.
         pub fn new(invocation: Invocation) -> Result<Self, ConnectError> {

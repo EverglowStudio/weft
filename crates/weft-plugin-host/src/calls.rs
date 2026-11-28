@@ -146,6 +146,7 @@ impl Runtime {
                     || admitted.request_id != invocation.request_id
                     || admitted.attempt != invocation.attempt
                     || admitted.instance_id != invocation.instance_id
+                    || admitted.account_ref != invocation.account_ref
                 {
                     return Err(protocol(ConnectError::aborted(
                         "invalid plugin invocation lease",

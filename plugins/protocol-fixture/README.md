@@ -51,7 +51,7 @@ interrupted cleanup waits now also assert `CallCleanup` and retain both causes
 across repeated observations. Ordinary business errors with successful cleanup
 remain covered by the existing Action contract.
 
-The fixture requires protocol 3. Its raw service implements ObserveProgress binding
+The fixture requires protocol 4. Its raw service implements ObserveProgress binding
 and the Active-finished terminal. The progress contracts cover counters before
 the first discovery or read frame, both Read reporting paths, dropped/slow readers, supersede,
 malformed binding/payload/sequence, lost/stuck observation and a simultaneous

@@ -19,6 +19,7 @@ pub const SIZE: u64 = MAX_CHUNK_BYTES as u64 * 10 + 17;
 pub const WINDOW_BYTES: u64 = 64 * 1024 * 1024;
 pub const WINDOW_TAIL: u64 = 17;
 pub const WAIT: Duration = Duration::from_secs(15);
+pub const FIXTURE_ACCOUNT: &str = "ba680d2a-4141-4aec-baac-000000000001";
 static EVENTS: Mutex<()> = Mutex::new(());
 
 fn mark(path: &Path, value: &str) {
@@ -55,7 +56,11 @@ impl Fixture {
     }
 
     fn check_context(&self, call: &Call, context: &[u8]) -> Result<(), ConnectError> {
-        if (self.mode == "bound-context" || self.mode.starts_with("capacity-provider-"))
+        if self.mode == "bound-account" && call.account_ref() != Some(FIXTURE_ACCOUNT) {
+            return Err(ConnectError::permission_denied("fixture account mismatch"));
+        }
+        if (matches!(self.mode.as_str(), "bound-context" | "bound-account")
+            || self.mode.starts_with("capacity-provider-"))
             && context
                 != format!("{}:{}", call.invocation.request_id, call.invocation.attempt).as_bytes()
         {

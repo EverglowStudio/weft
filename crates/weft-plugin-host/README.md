@@ -11,6 +11,12 @@ environment entries. For development sockets, set that value when starting
 the server. `Host::new()` defaults to 12 global and four per provider in each
 pool. At most 64 plugin processes can be registered at once.
 
+To scope a provider call to a public account UUID, call
+`attempt.bind_account_ref(selector.as_deref())?` before reading its invocation
+or using it with a plugin. Ingest hosts can bind the same `Attempt` inside
+`ContextPreparation`. Its clones, child targets and superseding attempts
+inherit the binding. An unbound attempt uses anonymous scope on first use.
+
 ```rust,ignore
 let host = Host::new();
 let plugin = host.register(Registration::executable(

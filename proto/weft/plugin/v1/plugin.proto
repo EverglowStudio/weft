@@ -49,6 +49,8 @@ message Invocation {
   string instance_id = 4;
   // One bounded listing admission stays independent from per-file work.
   bool discovery_listing = 5;
+  // Public, canonical nonnil UUID selected by the host. Absent for anonymous calls.
+  optional string account_ref = 6;
 }
 message Target {
   // Provider-local stable identity. Neither a path nor an Item ID is implied.

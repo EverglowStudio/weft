@@ -581,7 +581,7 @@ async fn incremental_listing_separates_page_cursors_ranges_and_checkpoints() {
 }
 
 #[tokio::test]
-async fn streaming_catalog_requires_version_three_and_resumes_the_exact_cursor() {
+async fn streaming_catalog_requires_current_protocol_and_resumes_the_exact_cursor() {
     let dir = tempfile::tempdir().unwrap();
     let host = Host::new();
     let (plugin, marker) = start(&host, dir.path(), "", "catalog").await;
@@ -606,7 +606,7 @@ async fn streaming_catalog_requires_version_three_and_resumes_the_exact_cursor()
     assert_eq!(last.targets[0].id, "file-256");
     assert!(resumed.message().await.unwrap().is_none());
     let client = connect(socket(&marker)).await.unwrap();
-    for version in [0, 1, 2, 4] {
+    for version in [0, PROTOCOL_VERSION - 1, PROTOCOL_VERSION + 1] {
         let error = client
             .handshake(Hello {
                 protocol_version: version,
@@ -643,6 +643,55 @@ async fn raw_lease(client: &UnixClient, request_id: &str, attempt: u64) -> Invoc
         .await
         .unwrap()
         .into_owned()
+}
+
+#[tokio::test]
+async fn account_reference_is_validated_and_bound_to_the_open_lease() {
+    const ACCOUNT: &str = "ba680d2a-4141-4aec-baac-000000000001";
+    let dir = tempfile::tempdir().unwrap();
+    let host = Host::new();
+    let (plugin, marker) = start(&host, dir.path(), "", "fixture").await;
+    let client = connect(socket(&marker)).await.unwrap();
+    let mut invocation = Invocation {
+        request_id: "account-bound".into(),
+        attempt: 1,
+        instance_id: plugin.manifest().instance_id.clone(),
+        ..Default::default()
+    };
+    for invalid in [
+        "",
+        "not-a-uuid",
+        "00000000-0000-0000-0000-000000000000",
+        &ACCOUNT.to_uppercase(),
+    ] {
+        invocation.account_ref = Some(invalid.into());
+        assert_eq!(
+            client.open(invocation.clone()).await.unwrap_err().code,
+            ErrorCode::InvalidArgument
+        );
+    }
+    invocation.account_ref = Some(ACCOUNT.into());
+    let lease = client.open(invocation).await.unwrap().into_owned();
+    let mut changed = lease.clone();
+    changed.account_ref = None;
+    let describe = |invocation| DiscoverRequest {
+        invocation: Some(invocation).into(),
+        describe_only: true,
+        ..discover(Vec::new())
+    };
+    let error = client
+        .discover_stream(describe(changed))
+        .await
+        .unwrap()
+        .message()
+        .await
+        .unwrap_err();
+    assert_eq!(error.code, ErrorCode::Aborted);
+    let mut stream = client.discover_stream(describe(lease)).await.unwrap();
+    let frame = stream.message().await.unwrap().unwrap().to_owned_message();
+    assert_eq!(frame.invocation.account_ref.as_deref(), Some(ACCOUNT));
+    assert!(stream.message().await.unwrap().is_none());
+    host.close().await.unwrap();
 }
 
 #[tokio::test]

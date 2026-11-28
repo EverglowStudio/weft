@@ -1,10 +1,14 @@
 use crate::{Error, ProgressSink, progress::ObserveValidator};
-use std::sync::{Arc, Mutex};
+use std::{
+    cell::OnceCell,
+    sync::{Arc, Mutex},
+};
 use weft_plugin_sdk::{CancellationToken, Invocation, ProgressFrame, check_invocation};
 
 struct Current {
     number: u64,
     cancelled: CancellationToken,
+    account_ref: OnceCell<Option<String>>,
 }
 
 /// A live request authority. Reuse its lineage for retries; do not recreate an
@@ -35,11 +39,31 @@ impl Attempt {
             current: Arc::new(Mutex::new(Current {
                 number,
                 cancelled: cancelled.clone(),
+                account_ref: OnceCell::new(),
             })),
             cancelled,
             progress: ProgressSink::channel().0,
         })
     }
+    /// Bind the public account UUID before first reading the invocation or calling the plugin.
+    /// Context preparation and its target operations share this binding. Rebinding it fails.
+    pub fn bind_account_ref(&self, account_ref: Option<&str>) -> Result<(), Error> {
+        let invocation = self.make_invocation(account_ref.map(str::to_owned));
+        check_invocation(&invocation)?;
+        let current = self.current.lock().expect("plugin attempt lock");
+        if current.number != self.number {
+            return Err(Error::StaleAttempt);
+        }
+        if self.cancelled.is_cancelled() {
+            return Err(Error::Cancelled);
+        }
+        let bound = current.account_ref.get_or_init(|| invocation.account_ref);
+        if bound.as_deref() != account_ref {
+            return Err(Error::Invalid("attempt account reference is already bound"));
+        }
+        Ok(())
+    }
+
     /// Atomically fences all old queued, in-flight and already-buffered results.
     pub fn supersede(&self, number: u64) -> Result<Self, Error> {
         let mut current = self.current.lock().expect("plugin attempt lock");
@@ -51,10 +75,8 @@ impl Attempt {
         }
         current.cancelled.cancel();
         let cancelled = CancellationToken::new();
-        *current = Current {
-            number,
-            cancelled: cancelled.clone(),
-        };
+        current.number = number;
+        current.cancelled = cancelled.clone();
         Ok(Self {
             request_id: self.request_id.clone(),
             operation: self.operation.clone(),
@@ -155,13 +177,49 @@ impl Attempt {
         }
     }
     pub fn invocation(&self) -> Invocation {
+        let current = self.current.lock().expect("plugin attempt lock");
+        self.make_invocation(current.account_ref.get_or_init(|| None).clone())
+    }
+    fn make_invocation(&self, account_ref: Option<String>) -> Invocation {
         Invocation {
             request_id: self.request_id.to_string(),
             attempt: self.number,
+            account_ref,
             ..Default::default()
         }
     }
     pub(crate) fn invalid_error(&self) -> Error {
         self.ensure_current().err().unwrap_or(Error::Cancelled)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn account_binding_is_shared_by_the_attempt_lineage() {
+        let account = Some("ba680d2a-4141-4aec-baac-000000000001");
+        let attempt = Attempt::new("scoped", 1).unwrap();
+        let child = attempt.child(&"a".repeat(64)).unwrap();
+        assert!(attempt.bind_account_ref(Some("invalid")).is_err());
+        attempt.bind_account_ref(account).unwrap();
+        child.bind_account_ref(account).unwrap();
+        assert_eq!(child.invocation().account_ref.as_deref(), account);
+        assert!(child.bind_account_ref(None).is_err());
+        assert_eq!(
+            attempt
+                .supersede(2)
+                .unwrap()
+                .invocation()
+                .account_ref
+                .as_deref(),
+            account
+        );
+
+        let anonymous = Attempt::new("anonymous", 1).unwrap();
+        assert!(anonymous.invocation().account_ref.is_none());
+        assert!(anonymous.bind_account_ref(account).is_err());
+        anonymous.bind_account_ref(None).unwrap();
     }
 }

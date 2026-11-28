@@ -59,6 +59,13 @@ pub struct Call {
     pub progress: ProgressReporter,
 }
 
+impl Call {
+    /// The host-selected public UUID validated at Open, or None for an anonymous call.
+    pub fn account_ref(&self) -> Option<&str> {
+        self.invocation.account_ref.as_deref()
+    }
+}
+
 /// Providers own their external I/O. Return lazy streams and stop any owned
 /// background work when `Call::cancelled` fires or the returned future is dropped.
 /// Join that work and release per-call resources in `Plugin::finish_call`.
@@ -196,13 +203,7 @@ impl<P: Plugin> Drop for CallGuard<P> {
 impl<P: Plugin> CallGuard<P> {
     fn call(&self) -> Call {
         Call {
-            invocation: Invocation {
-                request_id: self.key.0.clone(),
-                attempt: self.key.1,
-                lease_id: self.key.2,
-                instance_id: self.state.instance_id.clone(),
-                ..Default::default()
-            },
+            invocation: self.active.progress.invocation().clone(),
             cancelled: self.active.cancelled.clone(),
             progress: self.active.progress.clone(),
         }
@@ -307,6 +308,7 @@ impl<P: Plugin> Server<P> {
             .get(&key)
             .cloned()
             .ok_or_else(|| ConnectError::aborted("plugin invocation lease is not active"))?;
+        check_echo(Some(invocation), entry.progress.invocation())?;
         if entry.listing != listing {
             return Err(ConnectError::failed_precondition(
                 "incorrect discovery admission lane",
@@ -534,6 +536,7 @@ impl<P: Plugin> PluginService for Server<P> {
                 ))
                 .cloned()
                 .ok_or_else(|| ConnectError::aborted("progress lease is not active"))?;
+            check_echo(Some(&invocation), active.progress.invocation())?;
             if active.cancelled.is_cancelled() {
                 return Err(ConnectError::aborted("progress lease is retiring"));
             }
@@ -727,6 +730,7 @@ impl<P: Plugin> PluginService for Server<P> {
             .cloned();
         // The final frame may have been followed by EOF and guard cleanup.
         if let Some(active) = active {
+            check_echo(Some(invocation), active.progress.invocation())?;
             let mut credit = active.credit.lock().expect("plugin credit lock");
             if request.sequence > credit.sent || request.sequence < credit.consumed {
                 return Err(ConnectError::out_of_range(
@@ -755,6 +759,7 @@ impl<P: Plugin> PluginService for Server<P> {
             retire(&mut calls.active, |key, active| {
                 key.0 == invocation.request_id
                     && key.1 == invocation.attempt
+                    && active.progress.invocation().account_ref == invocation.account_ref
                     && if invocation.lease_id == 0 {
                         active.operation.as_deref() == operation
                     } else {

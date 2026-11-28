@@ -16,6 +16,13 @@ pub fn check_invocation(value: &Invocation) -> Result<(), ConnectError> {
             "request ID and nonzero attempt required",
         ));
     }
+    if let Some(value) = &value.account_ref
+        && !uuid::Uuid::parse_str(value).is_ok_and(|id| !id.is_nil() && id.to_string() == *value)
+    {
+        return Err(ConnectError::invalid_argument(
+            "account reference requires a canonical nonnil UUID",
+        ));
+    }
     Ok(())
 }
 
@@ -317,6 +324,7 @@ pub fn check_echo(actual: Option<&Invocation>, expected: &Invocation) -> Result<
             || actual.attempt != expected.attempt
             || actual.lease_id != expected.lease_id
             || actual.instance_id != expected.instance_id
+            || actual.account_ref != expected.account_ref
     }) {
         return Err(ConnectError::aborted("stale or mismatched plugin attempt"));
     }

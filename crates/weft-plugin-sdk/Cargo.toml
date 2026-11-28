@@ -14,6 +14,7 @@ route = ["dep:thiserror", "dep:bytes", "dep:reqwest", "dep:tokio-socks"]
 connectrpc.workspace = true
 buffa.workspace = true
 serde.workspace = true
+uuid = { version = "1", default-features = false }
 thiserror = { workspace = true, optional = true }
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]

@@ -55,7 +55,7 @@ immutable artifact/build identifier, and the implemented capabilities from
 `ConnectError::unimplemented`. `Server::new` fills `Manifest.instance_id` with
 a random UUID; providers should leave that field at its default.
 
-The handshake requires protocol version 3 on both peers. Use `connect(socket)`
+The handshake requires protocol version 4 on both peers. Use `connect(socket)`
 for a protocol-only Unix client. Each discovery batch carries the canonical
 entry, an ordered page of children, a continuation cursor and a sequence.
 A describe-only request or single file produces one final entry with empty
@@ -170,12 +170,16 @@ durable action deduplication or exactly-once receipt.
 The SDK server and `weft-plugin-host` implement the following RPC sequence;
 provider implementations do not need to call these control RPCs themselves.
 
-1. `Handshake(Hello { protocol_version: 3 }) -> Manifest`. The host requires
+1. `Handshake(Hello { protocol_version: 4 }) -> Manifest`. The host requires
    the exact protocol, registered plugin ID and artifact. The SDK's random
    `instance_id` changes for each new server instance. The identity comparison
    is a registration contract, not cryptographic executable attestation.
 2. `Open(Invocation)` before each discovery, action or read. The host supplies
    its active request/attempt, the handshake's instance ID and `lease_id = 0`.
+   The optional `Invocation.account_ref` carries the host-selected public
+   account UUID. The SDK validates its lowercase hyphenated nonnil form and
+   binds it to the lease. Providers read `Call::account_ref() -> Option<&str>`;
+   an absent reference identifies anonymous work.
    The SDK returns a fresh nonzero process-local lease. Every business RPC
    must present this active lease and may execute it only once. There are at
    most `WEFT_PLUGIN_SLOTS` active leases in each of two separate process-wide
