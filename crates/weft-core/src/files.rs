@@ -1,7 +1,8 @@
 //! Native CAS with bounded manifest pages, verified reads and resumable durable transfers.
 //! Objects use `objects/aa/bb/hash`; WEFTFL02 tables use `manifests/aa/bb/hash`.
 //! Resumable bytes/tables live under `progress/aa/bb/`, and imports use `staging/`.
-//! Flat legacy files are never consulted, migrated or collected. No object GC runs here.
+//! Readers resolve current-layout paths. Offline adoption accepts one explicitly named immutable source.
+//! No object GC runs here.
 //! The caller exclusively owns the storage directory; identifiers are BLAKE3 hashes, never remote filenames.
 //! Call synchronous file methods on a native blocking worker.
 
@@ -28,7 +29,7 @@ pub use network::{
 };
 pub use offline::check_ready_read_only;
 #[cfg(unix)]
-pub use offline::{check_manifest_read_only, write_manifest_from_object};
+pub use offline::{Adoption, check_manifest_read_only, write_manifest_from_object};
 pub use owned::{OwnedFile, OwnedFileWriter};
 pub use reader::FileReader;
 pub use recovery::{HeldRecoveryGuard, RecoveredFile, RecoveryState};

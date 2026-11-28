@@ -78,3 +78,9 @@ The file I/O observation same-device source contracts assert whole/chunk 1/1, co
 writes 1x and copies 0 for a new stream; dedup/cross-device/recovery report their
 actual additional work. These are candidate assertions, not performance results.
 Central validation and the fixed before/after samples remain required.
+
+## Offline adoption of one immutable object on Unix
+
+Run `cargo run --locked --manifest-path tools/weft-bench/Cargo.toml --bin cas_adopt -- CAS_ROOT IMMUTABLE_SOURCE BLAKE3 BYTES` from the Weft repository. The source inode must stay immutable while either store retains a link. The command prints `linked` or `reused` in its JSON receipt.
+
+`FileStore::adopt_immutable_object` verifies the declared length and whole BLAKE3, generates a WEFTFL02 table of 256 KiB chunk hashes, and publishes through the CAS writer for that hash. A new object shares the source device and inode. An existing object keeps its inode after full verification. Conflicting bytes or tables fail without replacement. A different source device returns the filesystem cross-device error. Retry the same hash after interruption to reclaim its adoption scratch and finish publication.

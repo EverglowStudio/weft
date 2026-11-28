@@ -42,6 +42,10 @@ name = "metadata_selection_member_probe"
 path = "src/metadata_selection_member_probe.rs"
 
 [[bin]]
+name = "cas_adopt"
+path = "src/cas_adopt.rs"
+
+[[bin]]
 name = "metadata_transfer"
 path = "src/metadata_transfer.rs"
 

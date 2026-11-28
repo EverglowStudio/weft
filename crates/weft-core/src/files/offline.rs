@@ -1,5 +1,10 @@
 #![forbid(unsafe_code)]
 
+#[cfg(unix)]
+mod adopt;
+#[cfg(unix)]
+pub use adopt::Adoption;
+
 use super::{
     FileError, FileResult, Manifest, disk::verify_file, layout::sharded_path,
     manifest::ManifestFile,
