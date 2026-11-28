@@ -227,7 +227,7 @@ async fn five_files_with_an_unannounced_length_keep_byte_and_retry_totals() {
         (done.targets_done, done.targets_known, done.targets_final),
         (5, 5, true)
     );
-    assert!(done.bytes_retried >= weft_plugin_sdk::MAX_CHUNK_BYTES as u64);
+    assert_eq!(done.bytes_retried, 0);
     let (_, saved) = h
         .runtime
         .jobs()

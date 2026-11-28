@@ -217,11 +217,22 @@ and checking the blob length. Recovery fully verifies an existing object with
 the prepared scratch file is imported and checked against its pinned hash and size.
 A sealed CAS object may remain unreferenced until SQL publication.
 
+The recovery name has a small node-local block log bound to its UUID, target
+key and immutable version. Each complete 256 KiB block contributes one 32-byte
+digest from the live writer. Data and the log are synced in groups. A recovery
+scan compares every retained block against the log, including any complete
+blocks beyond the last SQL flush. Short, corrupt or unlogged tails are
+discarded. Missing scratch or a missing log starts the provider at zero.
+The claim transaction reconciles the verified offset with the previous high
+water. Only bytes actually requested again below that high water count as
+retried. Recovery appends to the existing exclusive raw reservation. The
+stopped raw file follows the ordinary verified CAS import path at EOF.
+
 Recovery is explicit:
 
 | Interruption point | Explicit resumed attempt |
 | --- | --- |
-| Before the complete frame/EOF, file sync or intent commit | Remove the previous unprepared scratch file and restart that file from offset zero. Saved progress is diagnostic, not a claim of byte-range resume. |
+| Before the complete frame/EOF or intent commit | Resolve the same immutable target and rehash its retained full 256 KiB blocks. Start the next Read at the first missing, short or mismatched block. A changed version fails before Read. |
 | Intent committed, CAS absent | Recover the fixed intent and its synced scratch file; verify/import to CAS. Missing scratch fails visibly. |
 | CAS sealed, SQL not committed | Use matching local Ready evidence or verify the complete physical object. Publish against the original ledger pin in one guarded transaction. |
 | SQL committed, acknowledgement lost | Read the exact historical result and return its original UUIDs/receipt without another mutation or count. |

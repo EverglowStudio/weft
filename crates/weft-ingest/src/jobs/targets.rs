@@ -248,7 +248,7 @@ impl JobStore {
                 } else {
                     read(&tx, key, &id).await?
                 };
-                same_source(&child.source, source)?;
+                child.source.check_resolution(source)?;
                 if child.parent_item_id.as_ref() == Some(&parent_id) {
                     if child.name != source.name {
                         return Err(JobError::SourceChanged);
@@ -341,12 +341,13 @@ impl JobStore {
         key: &str,
         source: SourceTarget,
         stage: &str,
+        verified: u64,
     ) -> JobResult<TargetSnapshot> {
         validate_stage(stage)?;
         if source.directory {
             return Err(JobError::Invalid("only files can be staged"));
         }
-        self.record_resolution(claim, key, source, Some(stage))
+        self.record_resolution(claim, key, source, Some((stage, verified)))
             .await
     }
 
@@ -355,7 +356,7 @@ impl JobStore {
         claim: &JobClaim,
         key: &str,
         mut source: SourceTarget,
-        stage: Option<&str>,
+        stage: Option<(&str, u64)>,
     ) -> JobResult<TargetSnapshot> {
         source.validate()?;
         if !source.directory && source.version.is_empty() {
@@ -382,7 +383,7 @@ impl JobStore {
             } else {
                 read(&tx, job, key).await?
             };
-            same_source(&previous.source, &source)?;
+            previous.source.check_resolution(&source)?;
             if !previous.source.public_metadata.is_empty() {
                 source
                     .public_metadata
@@ -392,10 +393,38 @@ impl JobStore {
                 .col_expr(C::Source, Expr::val(source.encode_control()?))
                 .filter(target_key(job))
                 .filter(C::TargetKey.eq(key));
-            if let Some(name) = stage {
+            if let Some((name, verified)) = stage {
+                if verified > claim.snapshot.request.max_file_bytes
+                    || source.size.is_some_and(|size| verified > size)
+                    || (verified != 0
+                        && (previous.stage_name.as_deref() != Some(name)
+                            || previous.source.version != source.version))
+                {
+                    return Err(JobError::Conflict);
+                }
+                // A killed worker can leave validated blocks beyond the last SQL
+                // flush, or SQL can lead storage after power loss. Reconcile the
+                // frontier without counting any local verification as a retry.
+                if verified > previous.high_water_bytes {
+                    use job::Column as J;
+                    let fresh = (verified - previous.high_water_bytes) as i64;
+                    let changed = job::Entity::update_many()
+                        .col_expr(J::BytesDoneTotal, Expr::col(J::BytesDoneTotal).add(fresh))
+                        .filter(job_key(job))
+                        .filter(J::BytesDoneTotal.lte(i64::MAX - fresh))
+                        .exec(&tx)
+                        .await?;
+                    if changed.rows_affected != 1 {
+                        return Err(JobError::Capacity);
+                    }
+                }
                 update = update
                     .col_expr(C::StageName, Expr::val(name))
-                    .col_expr(C::StagedBytes, Expr::val(0_i64))
+                    .col_expr(C::StagedBytes, Expr::val(verified as i64))
+                    .col_expr(
+                        C::HighWaterBytes,
+                        Expr::val(std::cmp::max(previous.high_water_bytes, verified) as i64),
+                    )
                     .filter(C::PublicationBase.is_not_null())
                     .filter(C::Intent.is_null())
                     .filter(C::ItemId.is_null());
@@ -441,8 +470,7 @@ impl JobStore {
         Ok(())
     }
 
-    /// An unsealed transfer restarts from zero in its new attempt's private
-    /// file. A prepared intent is immutable and must instead be recovered.
+    /// Register new, empty scratch. A prepared intent is immutable.
     pub async fn start_staging(&self, claim: &JobClaim, key: &str, name: &str) -> JobResult<()> {
         validate_stage(name)?;
         let tx = super::store::begin_metadata(&self.connection).await?;
@@ -868,7 +896,7 @@ async fn insert(
         Some(row) => Ok((super::records::target(row)?, true)),
         None => {
             let previous = read(tx, key, &id).await?;
-            same_source(&previous.source, source)?;
+            previous.source.check_resolution(source)?;
             Ok((previous, false))
         }
     }
@@ -980,15 +1008,17 @@ async fn count_discoveries(
     Ok(())
 }
 
-fn same_source(previous: &SourceTarget, next: &SourceTarget) -> JobResult<()> {
-    if previous.id != next.id
-        || previous.directory != next.directory
-        || (!previous.version.is_empty()
-            && !next.version.is_empty()
-            && previous.version != next.version)
-        || previous.size.zip(next.size).is_some_and(|(a, b)| a != b)
-    {
-        return Err(JobError::SourceChanged);
+impl SourceTarget {
+    pub(crate) fn check_resolution(&self, next: &Self) -> JobResult<()> {
+        if self.id != next.id
+            || self.directory != next.directory
+            || (!self.version.is_empty()
+                && !next.version.is_empty()
+                && self.version != next.version)
+            || self.size.zip(next.size).is_some_and(|(a, b)| a != b)
+        {
+            return Err(JobError::SourceChanged);
+        }
+        Ok(())
     }
-    Ok(())
 }

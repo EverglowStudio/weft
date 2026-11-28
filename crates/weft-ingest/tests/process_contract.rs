@@ -1575,7 +1575,7 @@ fn ingest_worker_child() {
                     lease_ms: 1_000,
                     call_timeout: WAIT,
                     provider_capacity: Default::default(),
-                    max_staging_bytes: single_file.unwrap_or(SIZE * 2) * 2,
+                    max_staging_bytes: single_file.unwrap_or(SIZE * 4),
                 },
             )
             .await

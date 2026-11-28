@@ -72,6 +72,19 @@ impl OwnedFileWriter {
 
     /// Any failed write poisons this candidate, even if its caller ignores the error.
     pub fn write(&mut self, bytes: &[u8], stop: &CancellationToken) -> FileResult<()> {
+        self.write_with_chunk_hashes(bytes, stop, |_| Ok(()))
+    }
+
+    /// Report each full CHUNK_SIZE digest after its bytes and manifest entry have
+    /// been written. A short EOF chunk has no resume boundary. The caller owns
+    /// checkpoint durability and must revalidate retained bytes after a crash.
+    /// A callback error poisons the writer just like a failed data write.
+    pub fn write_with_chunk_hashes(
+        &mut self,
+        bytes: &[u8],
+        stop: &CancellationToken,
+        mut completed: impl FnMut(&[u8; 32]) -> io::Result<()>,
+    ) -> FileResult<()> {
         if self.failed {
             return Err(FileError::Invalid("owned writer previously failed"));
         }
@@ -89,7 +102,8 @@ impl OwnedFileWriter {
             if let Some(mirror) = &mut self.mirror {
                 Io::new(mirror, IoKind::Content).write_all(chunk)?;
             }
-            self.hashes.update(&mut self.table.file, chunk)?;
+            self.hashes
+                .update_with_chunks(&mut self.table.file, chunk, &mut completed)?;
             self.written += chunk.len() as u64;
         }
         self.failed = false;
@@ -281,6 +295,29 @@ impl FileStore {
         self.publish_object(&owned.blob.path, &owned.summary, stop)?;
         Ok(owned.summary.clone())
     }
+}
+
+#[cfg(test)]
+#[test]
+fn a_failed_full_block_receipt_poisons_the_owned_candidate() {
+    let root = tempfile::tempdir().unwrap();
+    let store = FileStore::open(root.path().join("cas")).unwrap();
+    let path = root.path().join("partial");
+    let stop = CancellationToken::new();
+    let mut writer = store.create_owned_file(&path, CHUNK_SIZE as u64).unwrap();
+    let block = vec![7; CHUNK_SIZE];
+    writer
+        .write_with_chunk_hashes(&block[..17], &stop, |_| panic!("short block"))
+        .unwrap();
+    let error = writer
+        .write_with_chunk_hashes(&block[17..], &stop, |digest| {
+            assert_eq!(digest, blake3::hash(&block).as_bytes());
+            Err(io::Error::other("block receipt failed"))
+        })
+        .unwrap_err();
+    assert!(matches!(error, FileError::Io(_)));
+    assert!(writer.finish(&stop).is_err());
+    assert_eq!(fs::read(path).unwrap(), block);
 }
 
 #[cfg(all(test, target_vendor = "apple"))]

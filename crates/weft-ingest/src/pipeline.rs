@@ -532,21 +532,45 @@ async fn prepare_file(
             };
             let mut pinned = source(&resolved);
             pinned.size = pinned.size.or(previous.source.size);
-            let name = format!("{}.part", uuid::Uuid::now_v7());
-            let target = sql(inner
-                .jobs
-                .resolve_for_transfer(claim, &previous.key, pinned, &name))
-            .await?;
-            remove_previous.await?;
+            let name = previous
+                .stage_name
+                .clone()
+                .unwrap_or_else(|| format!("{}.part", uuid::Uuid::now_v7()));
+            let recovered = if previous.stage_name.is_some() {
+                previous.source.check_resolution(&pinned)?;
+                let limit = claim.snapshot().request.max_file_bytes;
+                inner
+                    .staging
+                    .recover(&name, &pinned, limit, writer_stop.clone())
+                    .await?
+            } else {
+                None
+            };
+            let mut bytes = recovered.as_ref().map_or(0, |prefix| prefix.bytes);
+            let target =
+                sql(inner
+                    .jobs
+                    .resolve_for_transfer(claim, &previous.key, pinned, &name, bytes))
+                .await?;
+            if recovered.is_none() {
+                remove_previous.await?;
+            }
             let size = target.source.size;
             if previous.source.size.is_none()
                 && let Some(size) = size
             {
                 progress.resolved_size(size);
             }
-            let writer = inner.staging.writer(&name, size, writer_stop.clone())?;
-            progress.transfer(0, 0, size, target.high_water_bytes);
-            let mut bytes = 0_u64;
+            let writer =
+                inner
+                    .staging
+                    .writer(&name, &target.source, recovered, writer_stop.clone())?;
+            progress.transfer(
+                previous.high_water_bytes.min(bytes),
+                bytes,
+                size,
+                previous.high_water_bytes,
+            );
             let checkpoint_target: Arc<str> = Arc::from(target.key.as_str());
             let checkpoint_stage: Arc<str> = Arc::from(name.as_str());
             let (received, cleanup) = loop {

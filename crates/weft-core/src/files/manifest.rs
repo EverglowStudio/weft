@@ -43,6 +43,15 @@ impl ManifestWriter {
     }
 
     pub fn update(&mut self, table: &mut File, bytes: &[u8]) -> FileResult<()> {
+        self.update_with_chunks(table, bytes, &mut |_| Ok(()))
+    }
+
+    pub(super) fn update_with_chunks(
+        &mut self,
+        table: &mut File,
+        bytes: &[u8],
+        completed: &mut impl FnMut(&[u8; 32]) -> std::io::Result<()>,
+    ) -> FileResult<()> {
         self.size = self
             .size
             .checked_add(bytes.len() as u64)
@@ -58,7 +67,7 @@ impl ManifestWriter {
             self.chunk_len += length;
             remaining = &remaining[length..];
             if self.chunk_len == CHUNK_SIZE {
-                self.flush_chunk(table)?;
+                completed(self.flush_chunk(table)?.as_bytes())?;
             }
         }
         // Flush the last short chunk before copy_source writes/progresses it,
@@ -69,11 +78,12 @@ impl ManifestWriter {
         Ok(())
     }
 
-    fn flush_chunk(&mut self, table: &mut File) -> FileResult<()> {
-        Io::new(table, IoKind::Manifest).write_all(self.chunk.finalize().as_bytes())?;
+    fn flush_chunk(&mut self, table: &mut File) -> FileResult<blake3::Hash> {
+        let hash = self.chunk.finalize();
+        Io::new(table, IoKind::Manifest).write_all(hash.as_bytes())?;
         self.chunk.reset();
         self.chunk_len = 0;
-        Ok(())
+        Ok(hash)
     }
 
     pub fn finish(self) -> FileResult<Manifest> {

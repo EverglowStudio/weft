@@ -1,4 +1,7 @@
+mod prefix;
 use crate::{Error, Result};
+pub(crate) use prefix::Recovered;
+use prefix::{ChunkLog, Streamed};
 use std::{
     collections::BTreeMap,
     fs::{self, File, OpenOptions},
@@ -9,7 +12,7 @@ use std::{
 use tokio::{sync::mpsc, task::JoinHandle};
 use weft_core::{
     diagnostics::file_io::{self, Phase, WaitReason},
-    files::{FileError, OwnedFile},
+    files::{CHECKPOINT_BYTES, FileError, OwnedFile},
     managed_files::{ManagedFileError, ManagedFiles},
 };
 use weft_plugin_sdk::CancellationToken;
@@ -97,12 +100,17 @@ impl Staging {
                     .file_name()
                     .into_string()
                     .map_err(|_| Error::Invalid("unknown staging entry"))?;
-                validate_name(&name)?;
+                let raw = name.strip_suffix(".chunks").map(|id| format!("{id}.part"));
+                let stage = raw.as_ref().unwrap_or(&name);
+                validate_name(stage)?;
                 regular_or_missing(&entry.path())?;
-                if reservations.len() == MAX_STAGE_FILES {
+                let reserved = reservations.entry(stage.to_owned()).or_insert(0);
+                if raw.is_none() {
+                    *reserved = entry.metadata()?.len();
+                }
+                if reservations.len() > MAX_STAGE_FILES {
                     return Err(Error::Capacity);
                 }
-                reservations.insert(name, entry.metadata()?.len());
             }
             Ok(Arc::new(Self {
                 root,
@@ -146,10 +154,17 @@ impl Staging {
                 .files
                 .discard_owned_file(&path)
                 .map_err(staging_error)?;
-            match fs::remove_file(path) {
-                Ok(()) => File::open(&staging.root)?.sync_all()?,
-                Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-                Err(error) => return Err(error.into()),
+            let mut removed = false;
+            for path in [path.with_extension("chunks"), path] {
+                regular_or_missing(&path)?;
+                match fs::remove_file(path) {
+                    Ok(()) => removed = true,
+                    Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                    Err(error) => return Err(error.into()),
+                }
+            }
+            if removed {
+                File::open(&staging.root)?.sync_all()?;
             }
             staging
                 .reservations
@@ -182,10 +197,10 @@ impl Staging {
             return Err(Error::Capacity);
         }
         let old = previous.unwrap_or(0);
-        let growth = bytes.checked_sub(old).ok_or(Error::Capacity)?;
         let total = reservations
             .values()
-            .try_fold(growth, |sum, size| sum.checked_add(*size));
+            .try_fold(0_u64, |sum, size| sum.checked_add(*size))
+            .and_then(|sum| (sum - old).checked_add(bytes));
         if total.is_none_or(|sum| sum > self.limit) {
             return Err(Error::Capacity);
         }
@@ -193,37 +208,77 @@ impl Staging {
         Ok(())
     }
 
+    /// Private work names may outlive a killed writer, including when its raw
+    /// name was lost. Only the exclusively owned recovery bytes can be adopted.
+    pub async fn recover(
+        &self,
+        name: &str,
+        source: &crate::jobs::SourceTarget,
+        limit: u64,
+        stop: CancellationToken,
+    ) -> Result<Option<Recovered>> {
+        let path = self.path(name)?;
+        let log = ChunkLog::new(&path, &source.key(), &source.version);
+        let limit = limit.min(source.size.unwrap_or(limit));
+        let files = self.files.clone();
+        let verify = file_io::phase(Phase::Verify, WaitReason::BlockingIo);
+        tokio::task::spawn_blocking(move || {
+            verify.observe_sync(|| {
+                files.discard_owned_file(&path).map_err(staging_error)?;
+                log.recover(&path, limit, &stop)
+            })
+        })
+        .await?
+    }
+
     pub fn writer(
         self: &Arc<Self>,
         name: &str,
-        size: Option<u64>,
+        source: &crate::jobs::SourceTarget,
+        recovered: Option<Recovered>,
         stop: CancellationToken,
     ) -> Result<Writer> {
         let path = self.path(name)?;
-        self.reserve(name, size.unwrap_or(0), true)?;
+        let size = source.size;
+        let log = ChunkLog::new(&path, &source.key(), &source.version);
+        let mut written = recovered.as_ref().map_or(0, |prefix| prefix.bytes);
+        if recovered.is_none() {
+            self.reserve(name, size.unwrap_or(0), true)?;
+        }
         let staging = self.clone();
         let name = name.to_owned();
         let (send, mut receive) = mpsc::channel::<Vec<u8>>(1);
         let observation = file_io::phase(Phase::StageWrite, WaitReason::BlockingIo);
         let done = tokio::task::spawn_blocking(move || {
             observation.observe_sync(|| {
-                let mut file = match size {
-                    Some(size) => Output::Known(
-                        staging
-                            .files
-                            .create_owned_file(&path, size)
-                            .map_err(staging_error)?,
+                let (mut file, mut log) = match (recovered, size) {
+                    (Some(prefix), _) => {
+                        let (file, log) = prefix.into_writer()?;
+                        // Release space for a damaged tail only after truncation.
+                        staging.reserve(&name, size.unwrap_or(written), false)?;
+                        (Output::Streaming(file), log)
+                    }
+                    (None, Some(size)) => (
+                        Output::Known(
+                            staging
+                                .files
+                                .create_owned_file(&path, size)
+                                .map_err(staging_error)?,
+                        ),
+                        log,
                     ),
-                    None => Output::Streaming {
-                        file: OpenOptions::new()
+                    (None, None) => {
+                        let file = OpenOptions::new()
                             .write(true)
                             .create_new(true)
-                            .open(&path)?,
-                        hash: blake3::Hasher::new(),
-                    },
+                            .open(&path)?;
+                        (
+                            Output::Streaming(Streamed::new(file, blake3::Hasher::new())),
+                            log,
+                        )
+                    }
                 };
                 let disk_stop = weft_core::CancellationToken::new();
-                let mut written = 0_u64;
                 file_io::current().waiting(WaitReason::WriterInput);
                 while let Some(bytes) = receive.blocking_recv() {
                     file_io::current().waiting(WaitReason::BlockingIo);
@@ -240,13 +295,19 @@ impl Staging {
                     }
                     match &mut file {
                         Output::Known(file) => file
-                            .write(&bytes, &disk_stop)
+                            .write_with_chunk_hashes(&bytes, &disk_stop, |digest| {
+                                log.append(digest)
+                            })
                             .map_err(|error| staging_error(error.into()))?,
-                        Output::Streaming { file, hash } => {
-                            staging.reserve(&name, end, false)?;
-                            file.write_all(&bytes)?;
-                            hash.update(&bytes);
+                        Output::Streaming(file) => {
+                            if size.is_none() {
+                                staging.reserve(&name, end, false)?;
+                            }
+                            file.write(&bytes, &mut log)?;
                         }
+                    }
+                    if end / CHECKPOINT_BYTES > written / CHECKPOINT_BYTES && size != Some(end) {
+                        log.sync(&path)?;
                     }
                     written = end;
                     file_io::current().waiting(WaitReason::WriterInput);
@@ -265,10 +326,10 @@ impl Staging {
                             .map_err(|error| staging_error(error.into()))?;
                         (owned.manifest().hash.clone(), Some(owned))
                     }
-                    Output::Streaming { file, hash } => {
-                        file.sync_all()?;
+                    Output::Streaming(file) => {
+                        file.file.sync_all()?;
                         File::open(&staging.root)?.sync_all()?;
-                        (hash.finalize().to_hex().to_string(), None)
+                        (file.whole.finalize().to_hex().to_string(), None)
                     }
                 };
                 Ok(Verified {
@@ -282,15 +343,11 @@ impl Staging {
     }
 }
 
-// An unannounced length streams to durable scratch. Its EOF establishes the
-// size and digest for the SQL intent before the ordinary CAS import seals it.
-#[expect(
-    clippy::large_enum_variant,
-    reason = "one writer lives on its blocking worker stack"
-)]
+// A recovered prefix or an unannounced length uses the stopped raw scratch
+// and ordinary CAS import. A fresh known length keeps its live owned candidate.
 enum Output {
     Known(weft_core::files::OwnedFileWriter),
-    Streaming { file: File, hash: blake3::Hasher },
+    Streaming(Streamed),
 }
 
 fn staging_error(error: ManagedFileError) -> Error {
@@ -365,7 +422,19 @@ mod tests {
         // disk or relying on permission denial when the test runs as root.
         std::fs::create_dir(staging.path(&name).unwrap()).unwrap();
         let writer = staging
-            .writer(&name, Some(8), CancellationToken::new())
+            .writer(
+                &name,
+                &crate::jobs::SourceTarget {
+                    id: "file".into(),
+                    version: "v1".into(),
+                    name: "file".into(),
+                    directory: false,
+                    size: Some(8),
+                    public_metadata: Vec::new(),
+                },
+                None,
+                CancellationToken::new(),
+            )
             .unwrap();
         assert!(matches!(writer.finish().await, Err(Error::Io(_))));
         std::fs::remove_dir(staging.path(&name).unwrap()).unwrap();

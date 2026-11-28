@@ -580,7 +580,7 @@ async fn cancellation_joins_the_partial_window_and_writer_after_the_observer_is_
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn reopen_after_partial_window_requires_explicit_attempt_and_restarts_from_zero() {
+async fn reopen_after_partial_window_resumes_at_first_corrupt_block() {
     let mut h = Harness::open("window-cancel", WAIT, 3 * WINDOW_BYTES).await;
     let request = submit(&h, "window-three").await;
     let interrupted = h
@@ -625,6 +625,16 @@ async fn reopen_after_partial_window_requires_explicit_attempt_and_restarts_from
 
     // Reuse the existing passive reopen lifecycle. Only the explicit start
     // below supplies context and authorizes another attempt of this Paused job.
+    let resume = WINDOW_BYTES - weft_core::files::CHUNK_SIZE as u64;
+    let old_path = h.root.path().join("staging").join(old_stage);
+    // Keep the length and the SQL checkpoint intact. Only rehashing the
+    // prefix discovers the damage one block before the second Read window.
+    std::os::unix::fs::FileExt::write_all_at(
+        &fs::OpenOptions::new().write(true).open(&old_path).unwrap(),
+        &[0xff],
+        resume + 7,
+    )
+    .unwrap();
     h.marker = h.root.path().join("resumed.events");
     h.plugin = register(&h.host, "window-gated", &h.marker).await;
     h.runtime = IngestRuntime::open(
@@ -667,12 +677,8 @@ async fn reopen_after_partial_window_requires_explicit_attempt_and_restarts_from
     let queued = stream.latest();
     assert!(queued.restored && queued.bytes_done_total >= high_water);
     let mut last_bytes = queued.bytes_done_total;
-    let mut stage_name = None;
-    for (offset, received) in [
-        (0, WINDOW_BYTES),
-        (WINDOW_BYTES, 2 * WINDOW_BYTES),
-        (2 * WINDOW_BYTES, 2 * WINDOW_BYTES),
-    ] {
+    for offset in [resume, resume + WINDOW_BYTES] {
+        let received = resume + WINDOW_BYTES;
         until_event(&h.marker, &format!("window-cleanup-start {offset}")).await;
         let current = checkpoint(&h, &request, received).await;
         let progress = stream.latest();
@@ -682,17 +688,13 @@ async fn reopen_after_partial_window_requires_explicit_attempt_and_restarts_from
         assert_eq!(progress.bytes_total, Some(2 * WINDOW_BYTES + WINDOW_TAIL));
         last_bytes = progress.bytes_done_total;
         assert_eq!(current.source, previous.source);
-        assert!(current.stage_name.is_some());
-        assert_ne!(current.stage_name, previous.stage_name);
-        match &stage_name {
-            Some(name) => assert_eq!(current.stage_name.as_ref(), Some(name)),
-            None => stage_name = current.stage_name,
-        }
-        assert!(!h.root.path().join("staging").join(old_stage).exists());
+        assert_eq!(current.stage_name, previous.stage_name);
+        assert!(old_path.exists());
         assert_unpublished(&h, &request).await;
         release(&h, offset);
     }
-    let complete = tokio::time::timeout(WAIT, run.wait())
+    // The recovered raw file is verified by ordinary CAS import after the RPCs drain.
+    let complete = tokio::time::timeout(WAIT * 6, run.wait())
         .await
         .unwrap()
         .unwrap();
@@ -702,7 +704,7 @@ async fn reopen_after_partial_window_requires_explicit_attempt_and_restarts_from
         final_progress.bytes_done_total,
         2 * WINDOW_BYTES + WINDOW_TAIL
     );
-    assert_eq!(final_progress.bytes_retried, high_water);
+    assert_eq!(final_progress.bytes_retried, high_water - resume);
     let (_, saved) = h
         .runtime
         .jobs()
@@ -724,13 +726,21 @@ async fn reopen_after_partial_window_requires_explicit_attempt_and_restarts_from
     assert_ranges(
         &h,
         &[
-            (0, WINDOW_BYTES),
-            (WINDOW_BYTES, WINDOW_BYTES),
-            (2 * WINDOW_BYTES, WINDOW_TAIL),
+            (resume, WINDOW_BYTES),
+            (resume + WINDOW_BYTES, WINDOW_BYTES + WINDOW_TAIL - resume),
         ],
         1,
     );
-    assert_drained(run.observation_run_id(), 3, true);
+    let observed = file_io::snapshot()
+        .completed
+        .into_iter()
+        .find(|r| r.run_id == run.observation_run_id())
+        .unwrap();
+    assert!(observed.drained);
+    assert_eq!(
+        observed.count(Counter::ReceivedBytes),
+        2 * WINDOW_BYTES + WINDOW_TAIL - resume
+    );
     h.close(false).await;
 }
 
