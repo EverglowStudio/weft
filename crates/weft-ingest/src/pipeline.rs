@@ -88,6 +88,7 @@ pub(crate) async fn run(
         (_, result) => result,
     };
     match (work, flushed) {
+        (Err(error), Err(flush)) if error.interrupted() => return Err(flush),
         (Err(error), flush) => return Err(with_cleanup(error, flush.err())),
         (Ok(()), flush) => flush?,
     }

@@ -139,14 +139,15 @@ enum Event {
     Prepare {
         target: String,
         file: ItemFile,
-        reply: oneshot::Sender<Result<(TargetSnapshot, bool)>>,
+        reply: oneshot::Sender<(TargetSnapshot, bool)>,
     },
-    Flush(Option<oneshot::Sender<Result<()>>>),
+    Flush(Option<oneshot::Sender<()>>),
     Pressure,
 }
 
 /// One outstanding byte budget for all targets in the job.
 /// Credits return after commit, even when several streams fill the budget together.
+/// A closed channel interrupts producers. The pipeline joins the worker for its SQL result.
 pub(super) struct Checkpoints {
     tx: mpsc::Sender<Event>,
     budget: Arc<Semaphore>,
@@ -183,14 +184,14 @@ impl Checkpoints {
         let bytes = u32::try_from(bytes).map_err(|_| Error::Capacity)?;
         match self.budget.clone().try_acquire_many_owned(bytes) {
             Ok(credit) => Ok(credit),
-            Err(TryAcquireError::Closed) => Err(Error::Invalid("progress flusher ended")),
+            Err(TryAcquireError::Closed) => Err(Error::Cancelled),
             Err(TryAcquireError::NoPermits) => {
                 self.send(Event::Pressure).await?;
                 self.budget
                     .clone()
                     .acquire_many_owned(bytes)
                     .await
-                    .map_err(|_| Error::Invalid("progress flusher ended"))
+                    .map_err(|_| Error::Cancelled)
             }
         }
     }
@@ -219,24 +220,17 @@ impl Checkpoints {
             reply,
         })
         .await?;
-        receive
-            .await
-            .map_err(|_| Error::Invalid("progress flusher ended"))?
+        receive.await.map_err(|_| Error::Cancelled)
     }
 
     pub async fn flush(&self) -> Result<()> {
         let (reply, receive) = oneshot::channel();
         self.send(Event::Flush(Some(reply))).await?;
-        receive
-            .await
-            .map_err(|_| Error::Invalid("progress flusher ended"))?
+        receive.await.map_err(|_| Error::Cancelled)
     }
 
     async fn send(&self, event: Event) -> Result<()> {
-        self.tx
-            .send(event)
-            .await
-            .map_err(|_| Error::Invalid("progress flusher ended"))
+        self.tx.send(event).await.map_err(|_| Error::Cancelled)
     }
 }
 
@@ -322,26 +316,23 @@ async fn run(
                         .prepare_with_progress(&claim, &target, file, &batch, lease_ms),
                 )
                 .await;
-                if let Err(error) = prepared {
-                    budget.close();
-                    // Preparation rolled back. Retain received progress on errors just as at a
-                    // failed provider EOF, while the current attempt is still authorized.
-                    let flush = flush_batch(&writes, &claim, batch, lease_ms).await;
-                    let error = super::with_cleanup(error.into(), flush.err());
-                    let _ = reply.send(Err(error.clone()));
-                    return Err(error);
+                match prepared {
+                    Ok(prepared) => {
+                        let _ = reply.send(prepared);
+                    }
+                    Err(error) => {
+                        budget.close();
+                        // Preparation rolled back. Retain received progress while the claim is live.
+                        let flush = flush_batch(&writes, &claim, batch, lease_ms).await;
+                        return Err(super::with_cleanup(error.into(), flush.err()));
+                    }
                 }
-                let _ = reply.send(prepared.map_err(Error::from));
             }
             Event::Flush(reply) => {
-                let result = flush_batch(&writes, &claim, batch, lease_ms).await;
-                if result.is_err() {
-                    budget.close();
-                }
+                flush_batch(&writes, &claim, batch, lease_ms).await?;
                 if let Some(reply) = reply {
-                    let _ = reply.send(result.clone());
+                    let _ = reply.send(());
                 }
-                result?;
             }
             Event::Received { .. } | Event::Pressure => unreachable!(),
         }
@@ -370,9 +361,76 @@ async fn flush_batch(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::jobs::{JobKey, SourceTarget, SubmitJob};
+    use crate::jobs::{JobError, JobKey, SourceTarget, SubmitJob};
     use futures::future::join_all;
     use weft_storage::items::ItemSpaceKey;
+
+    fn request(node: &str, max_file_bytes: u64) -> SubmitJob {
+        let id = uuid::Uuid::now_v7().to_string();
+        SubmitJob {
+            key: JobKey {
+                namespace: "flush-contract".into(),
+                command_id: id.clone(),
+            },
+            publication_scope: id.clone(),
+            target_node: node.into(),
+            plugin_id: "fixture".into(),
+            artifact: "fixture".into(),
+            space: ItemSpaceKey {
+                app_id: "fixture".into(),
+                workspace_id: id,
+            },
+            parent_item_id: None,
+            source: "file".into(),
+            incremental: None,
+            expected_root: None,
+            name: "file".into(),
+            max_file_bytes,
+        }
+    }
+
+    #[tokio::test]
+    async fn checkpoint_failure_interrupts_producers_and_returns_its_cause_to_the_owner() {
+        let root = tempfile::tempdir().unwrap();
+        let store =
+            fixture_store::open(&format!("sqlite:{}", root.path().join("jobs.db").display()))
+                .await
+                .unwrap();
+        let jobs = JobStore::new(&store);
+        let node = store.identity().await.unwrap();
+        let writes = ProgressWrites::new(jobs.clone());
+        for withdraw in [true, false] {
+            let request = request(&node, 1);
+            jobs.submit(request.clone()).await.unwrap();
+            let claim = jobs
+                .claim(&request.key, &node, "worker", 60_000)
+                .await
+                .unwrap();
+            if withdraw {
+                jobs.cancel(&request.key).await.unwrap();
+            }
+            let (checkpoints, worker) =
+                Checkpoints::start(&writes, claim, 60_000, watch::channel(Instant::now()).0);
+            let credit = checkpoints.reserve(1).await.unwrap();
+            checkpoints
+                .received(&Arc::from("missing"), &Arc::from("part"), 1, credit)
+                .await
+                .unwrap();
+            assert!(matches!(checkpoints.flush().await, Err(Error::Cancelled)));
+            let result = worker.await.unwrap();
+            if withdraw {
+                assert!(matches!(result, Err(Error::Job(JobError::LeaseLost))));
+            } else {
+                assert!(matches!(result, Err(Error::Job(JobError::NotFound))));
+            }
+            // A producer finishing its own cancellation can flush after the worker has exited.
+            assert!(matches!(checkpoints.flush().await, Err(Error::Cancelled)));
+            assert!(matches!(
+                checkpoints.reserve(1).await,
+                Err(Error::Cancelled)
+            ));
+        }
+    }
 
     async fn measure_eight_jobs(url: &str) {
         const JOBS: usize = 8;
@@ -384,27 +442,7 @@ mod tests {
         let node = store.identity().await.unwrap();
         let mut prepared = Vec::new();
         for _ in 0..JOBS {
-            let id = uuid::Uuid::now_v7().to_string();
-            let request = SubmitJob {
-                key: JobKey {
-                    namespace: "flush-contract".into(),
-                    command_id: id.clone(),
-                },
-                publication_scope: id.clone(),
-                target_node: node.clone(),
-                plugin_id: "fixture".into(),
-                artifact: "fixture".into(),
-                space: ItemSpaceKey {
-                    app_id: "fixture".into(),
-                    workspace_id: id,
-                },
-                parent_item_id: None,
-                source: "file".into(),
-                incremental: None,
-                expected_root: None,
-                name: "file".into(),
-                max_file_bytes: (FRAMES * BYTES) as u64,
-            };
+            let request = request(&node, (FRAMES * BYTES) as u64);
             jobs.submit(request.clone()).await.unwrap();
             let claim = jobs
                 .claim(&request.key, &node, "flush-worker", 60_000)
