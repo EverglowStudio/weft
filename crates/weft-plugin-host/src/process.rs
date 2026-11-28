@@ -225,6 +225,12 @@ impl Host {
             }),
         }
     }
+
+    /// The admission limits shared by this host and its owned plugin processes.
+    pub fn capacity(&self) -> ProviderCapacity {
+        self.scheduler.capacity
+    }
+
     pub async fn register(&self, registration: Registration) -> Result<PluginHandle, Error> {
         if registration.plugin_id.is_empty()
             || registration.plugin_id.len() > 256

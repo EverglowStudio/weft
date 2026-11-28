@@ -241,6 +241,7 @@ async fn routed_jobs_read_while_every_provider_listing_is_open() {
             max_staging_bytes: SIZE * (capacity.global() as u64 + 1),
         };
         let h = Harness::database_config("normal", config, None).await;
+        assert_eq!(h.host.capacity(), capacity);
         weft_route::ensure_schema(h.store.connection())
             .await
             .unwrap();
