@@ -61,7 +61,13 @@ impl IncrementalDiscovery {
         match self {
             Self::Initial => Ok(()),
             Self::Checkpoint(value) if valid(value) => Ok(()),
-            Self::Backfill { after, through } if valid(after) && valid(through) => Ok(()),
+            Self::Backfill { after, through }
+                if valid(after)
+                    && valid(through)
+                    && after.len() + through.len() <= MAX_CONTROL_BYTES =>
+            {
+                Ok(())
+            }
             _ => Err(JobError::Invalid("invalid incremental discovery bounds")),
         }
     }
@@ -152,7 +158,7 @@ impl SubmitJob {
 
     pub fn digest(&self) -> JobResult<String> {
         self.validate()?;
-        Ok(blake3::hash(&encode(self)?).to_hex().to_string())
+        Ok(blake3::hash(&self.encode_control()?).to_hex().to_string())
     }
 }
 
@@ -313,6 +319,40 @@ pub struct DiscoveryPage<'a> {
     pub confirmed_skips: u64,
 }
 
+impl DiscoveryPage<'_> {
+    pub(super) fn check_size(&self) -> JobResult<()> {
+        let invalid = || JobError::Invalid("discovery page exceeds 1 MiB");
+        let mut frame = weft_plugin_sdk::DiscoveryFrame {
+            cursor: self.next_cursor.to_vec(),
+            candidate_checkpoint: self.candidate_checkpoint.to_vec(),
+            confirmed_skips: self.confirmed_skips,
+            ..Default::default()
+        };
+        let mut payload = self.next_cursor.len() + self.candidate_checkpoint.len();
+        for source in self.targets {
+            source.validate()?;
+            payload += source.id.len()
+                + source.name.len()
+                + source.version.len()
+                + source.public_metadata.len();
+            // Bound allocation before copying even for a direct native submitter.
+            if payload > MAX_CONTROL_BYTES {
+                return Err(invalid());
+            }
+            frame.targets.push(weft_plugin_sdk::Target {
+                id: source.id.clone(),
+                display_name: source.name.clone(),
+                version: source.version.clone(),
+                directory: source.directory,
+                size: source.size,
+                public_metadata: source.public_metadata.clone(),
+                ..Default::default()
+            });
+        }
+        weft_plugin_sdk::check_control(&frame).map_err(|_| invalid())
+    }
+}
+
 impl SourceTarget {
     pub fn key(&self) -> String {
         blake3::hash(self.id.as_bytes()).to_hex().to_string()
@@ -441,6 +481,38 @@ pub(super) fn encode(value: &impl Serialize) -> JobResult<Vec<u8>> {
         return Err(JobError::Invalid("job record exceeds 1 MiB"));
     }
     Ok(bytes)
+}
+
+/// Only the three records carrying opaque provider bytes use binary encoding.
+/// Their bounded IDs, names, sizes and field lengths fit in the extra 16 KiB.
+pub(super) trait ControlRecord: Serialize + serde::de::DeserializeOwned {
+    const MAX_BYTES: usize = MAX_CONTROL_BYTES + 16 * 1024;
+
+    fn encode_control(&self) -> JobResult<Vec<u8>> {
+        let bytes = postcard::to_allocvec(self).map_err(|_| JobError::Schema)?;
+        if bytes.len() > Self::MAX_BYTES {
+            return Err(JobError::Invalid("provider record exceeds its budget"));
+        }
+        Ok(bytes)
+    }
+
+    fn decode_control(bytes: &[u8]) -> JobResult<Self> {
+        if bytes.len() > Self::MAX_BYTES {
+            return Err(JobError::Schema);
+        }
+        let value: Self = postcard::from_bytes(bytes).map_err(|_| JobError::Schema)?;
+        if value.encode_control().map_err(|_| JobError::Schema)? != bytes {
+            return Err(JobError::Schema);
+        }
+        Ok(value)
+    }
+}
+
+impl ControlRecord for SourceTarget {}
+impl ControlRecord for CompletedJobReceipt {}
+impl ControlRecord for SubmitJob {
+    // The expected root and listing bounds originate in two independent wire messages.
+    const MAX_BYTES: usize = 2 * (MAX_CONTROL_BYTES + 16 * 1024);
 }
 
 pub(super) fn decode<T: serde::de::DeserializeOwned + Serialize>(bytes: &[u8]) -> JobResult<T> {

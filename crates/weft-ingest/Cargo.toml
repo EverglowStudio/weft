@@ -20,6 +20,7 @@ weft-plugin-host = { path = "../weft-plugin-host" }
 weft-plugin-sdk = { path = "../weft-plugin-sdk" }
 tokio = { workspace = true, features = ["rt-multi-thread", "time", "sync"] }
 futures.workspace = true
+postcard = { version = "1", features = ["alloc"] }
 thiserror.workspace = true
 blake3 = "1"
 uuid = { version = "1", features = ["v7"] }

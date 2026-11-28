@@ -211,12 +211,7 @@ impl JobStore {
         {
             return Err(JobError::Invalid("invalid discovery page"));
         }
-        for source in sources {
-            source.validate()?;
-        }
-        // Direct native callers have the same aggregate page budget as the
-        // SDK path; bounded record count alone does not bound all strings.
-        let _ = encode(&sources)?;
+        page.check_size()?;
         let tx = self.begin_reference_write().await?;
         let result = async {
             self.guard_in_transaction(&tx, claim).await?;
@@ -394,7 +389,7 @@ impl JobStore {
                     .clone_from(&previous.source.public_metadata);
             }
             let mut update = E::update_many()
-                .col_expr(C::Source, Expr::val(encode(&source)?))
+                .col_expr(C::Source, Expr::val(source.encode_control()?))
                 .filter(target_key(job))
                 .filter(C::TargetKey.eq(key));
             if let Some(name) = stage {
@@ -743,7 +738,7 @@ impl JobStore {
             ));
         }
         let mut update = E::update_many()
-            .col_expr(C::Source, Expr::val(encode(&previous.source)?))
+            .col_expr(C::Source, Expr::val(previous.source.encode_control()?))
             .col_expr(C::StageName, Expr::val(previous.stage_name))
             .col_expr(C::StagedBytes, Expr::val(previous.staged_bytes as i64))
             .col_expr(C::Intent, Expr::val(encode(&intent)?))
@@ -909,7 +904,7 @@ fn new_target(
         namespace: Set(key.namespace.clone()),
         command_id: Set(key.command_id.clone()),
         target_key: Set(id.to_owned()),
-        source: Set(encode(source)?),
+        source: Set(source.encode_control()?),
         parent_item_id: Set(parent.map(str::to_owned)),
         name: Set(name.to_owned()),
         directory: Set(source.directory),

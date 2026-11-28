@@ -2,7 +2,6 @@ use super::{
     entities::{job, placement, quota, target},
     records,
     store::{begin, finish, job_key, lock_job, placement_key, target_key},
-    types::decode,
     *,
 };
 use sea_orm::{
@@ -88,7 +87,7 @@ pub(super) async fn compact(
             }
             // A separate transaction releases quota in quota -> job order,
             // matching submit; never upgrade from job to quota here.
-            Ok(Some(decode(
+            Ok(Some(CompletedJobReceipt::decode_control(
                 row.result.as_deref().ok_or(JobError::Schema)?,
             )?))
         }

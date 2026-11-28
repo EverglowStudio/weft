@@ -77,7 +77,11 @@ pub(super) fn record(row: job::Model) -> JobResult<JobRecord> {
     {
         return Err(JobError::Schema);
     }
-    let result: Option<CompletedJobReceipt> = row.result.as_deref().map(decode).transpose()?;
+    let result = row
+        .result
+        .as_deref()
+        .map(CompletedJobReceipt::decode_control)
+        .transpose()?;
     if (row.state == "completed") != result.is_some() {
         return Err(JobError::Schema);
     }
@@ -120,7 +124,7 @@ pub(super) fn record(row: job::Model) -> JobResult<JobRecord> {
     }
 }
 pub(super) fn full(row: job::Model) -> JobResult<JobSnapshot> {
-    let request: SubmitJob = decode(row.request.as_deref().ok_or(JobError::Schema)?)?;
+    let request = SubmitJob::decode_control(row.request.as_deref().ok_or(JobError::Schema)?)?;
     if request.key.namespace != row.namespace
         || request.key.command_id != row.command_id
         || request.target_node != row.target_node
@@ -273,7 +277,7 @@ pub(super) fn target(row: target::Model) -> JobResult<TargetSnapshot> {
 }
 
 fn target_checked(row: target::Model) -> JobResult<TargetSnapshot> {
-    let source: SourceTarget = decode(&row.source)?;
+    let source = SourceTarget::decode_control(&row.source)?;
     source.validate()?;
     validate_name(&row.name)?;
     if source.key() != row.target_key
@@ -508,9 +512,16 @@ pub(super) fn intent_digest(
     base: &PublicationBase,
     file: &Option<ItemFile>,
 ) -> JobResult<String> {
-    Ok(blake3::hash(&encode(&(source, parent, name, base, file))?)
-        .to_hex()
-        .to_string())
+    let source_digest = blake3::hash(&source.encode_control()?);
+    Ok(blake3::hash(&encode(&(
+        source_digest.as_bytes(),
+        parent,
+        name,
+        base,
+        file,
+    ))?)
+    .to_hex()
+    .to_string())
 }
 pub(super) fn edge_baseline(bytes: &[u8]) -> JobResult<ItemEdge> {
     let edge: ItemEdge = decode(bytes)?;

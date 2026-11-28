@@ -473,6 +473,149 @@ async fn discovery_pages(url: &str) {
     store.close().await.unwrap();
 }
 
+async fn replay_large_control_frame(metadata_sizes: &[usize], candidate_bytes: usize) {
+    use weft_plugin_sdk::{
+        DiscoverRequest, DiscoveryFrame, DiscoveryValidator, Invocation, Target,
+    };
+    let temp = tempfile::tempdir().unwrap();
+    let url = format!("sqlite:{}", temp.path().join("control.db").display());
+    let store = fixture_store::open(&url).await.unwrap();
+    let jobs = JobStore::new(&store);
+    let mut request = request(&store).await;
+    request.incremental = Some(IncrementalDiscovery::Initial);
+    jobs.submit(request.clone()).await.unwrap();
+    let claim = jobs
+        .claim(&request.key, &request.target_node, "worker", 60_000)
+        .await
+        .unwrap();
+    let directory = |id: &str, metadata: usize| SourceTarget {
+        id: id.into(),
+        name: id.into(),
+        version: "v1".into(),
+        directory: true,
+        size: None,
+        public_metadata: vec![0xff; metadata],
+    };
+    let root = jobs
+        .record_root(&claim, directory("root", 0))
+        .await
+        .unwrap();
+    jobs.pin_publication(&claim, &root.key).await.unwrap();
+    jobs.prepare(&claim, &root.key, None).await.unwrap();
+    publish_job_target(&store, &claim, &root.key).await.unwrap();
+    let sources: Vec<_> = metadata_sizes
+        .iter()
+        .enumerate()
+        .map(|(i, size)| directory(&format!("entry-{i}"), *size))
+        .collect();
+    let candidate = vec![0xff; candidate_bytes];
+    let wire = |source: &SourceTarget| Target {
+        id: source.id.clone(),
+        display_name: source.name.clone(),
+        directory: true,
+        version: source.version.clone(),
+        public_metadata: source.public_metadata.clone(),
+        ..Default::default()
+    };
+    let invocation = Invocation {
+        request_id: "large-controls".into(),
+        attempt: 1,
+        ..Default::default()
+    };
+    let mut validator = DiscoveryValidator::new(&DiscoverRequest {
+        invocation: Some(invocation.clone()).into(),
+        incremental: Some(Default::default()).into(),
+        target: "root".into(),
+        page_size: MAX_PAGE,
+        ..Default::default()
+    })
+    .unwrap();
+    validator
+        .accept(&DiscoveryFrame {
+            invocation: Some(invocation).into(),
+            entry: Some(wire(&root.source)).into(),
+            targets: sources.iter().map(wire).collect(),
+            candidate_checkpoint: candidate.clone(),
+            r#final: true,
+            sequence: 1,
+            confirmed_skips: 7,
+            ..Default::default()
+        })
+        .unwrap();
+    let children = jobs
+        .record_page(
+            &claim,
+            &root.key,
+            &[],
+            DiscoveryPage {
+                targets: &sources,
+                candidate_checkpoint: &candidate,
+                confirmed_skips: 7,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(children.len(), sources.len());
+    for (child, source) in children.iter().zip(&sources) {
+        assert_eq!(
+            jobs.target(&request.key, &child.key).await.unwrap().source,
+            *source
+        );
+        jobs.pin_publication(&claim, &child.key).await.unwrap();
+        jobs.prepare(&claim, &child.key, None).await.unwrap();
+        publish_job_target(&store, &claim, &child.key)
+            .await
+            .unwrap();
+        jobs.record_page(&claim, &child.key, &[], DiscoveryPage::default())
+            .await
+            .unwrap();
+    }
+    let completed = jobs.complete(&claim).await.unwrap();
+    assert_eq!(completed.candidate_checkpoint.as_ref(), Some(&candidate));
+    let receipt = jobs.compact_completed(&request.key).await.unwrap();
+    assert_eq!(receipt.candidate_checkpoint.as_ref(), Some(&candidate));
+    assert_eq!(receipt.confirmed_skips, 7);
+    drop(jobs);
+    store.close().await.unwrap();
+    let store = Store::open_existing(&url).await.unwrap();
+    let jobs = JobStore::new(&store);
+    assert_eq!(
+        jobs.submit(request.clone()).await.unwrap(),
+        JobRecord::Compacted(receipt)
+    );
+    request.key.command_id = uuid::Uuid::now_v7().to_string();
+    request.incremental = Some(IncrementalDiscovery::Checkpoint(candidate));
+    jobs.submit(request.clone()).await.unwrap();
+    assert_eq!(
+        jobs.query(&request.key)
+            .await
+            .unwrap()
+            .into_full()
+            .unwrap()
+            .request,
+        request
+    );
+    fixture_store::check(store.connection()).await.unwrap();
+    drop(jobs);
+    store.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn large_control_page_keeps_public_metadata() {
+    replay_large_control_frame(&[8 * 1024; 48], 300 * 1024).await;
+}
+
+#[tokio::test]
+async fn large_control_checkpoint_survives_completion_compaction_and_new_submission() {
+    replay_large_control_frame(&[], MAX_CONTROL_BYTES - 256).await;
+}
+
+#[tokio::test]
+async fn large_control_target_fits_its_durable_source_and_publish_intent() {
+    replay_large_control_frame(&[MAX_CONTROL_BYTES - 512], 1).await;
+}
+
 #[tokio::test]
 async fn sqlite_discovery_pages_only_enqueue_new_targets_and_rollback_changed_sources() {
     discovery_pages("sqlite::memory:").await;

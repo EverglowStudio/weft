@@ -220,7 +220,7 @@ impl JobStore {
             let completion = row
                 .result
                 .as_deref()
-                .map(decode::<CompletedJobReceipt>)
+                .map(CompletedJobReceipt::decode_control)
                 .transpose()?;
             let role = if job.state() == JobState::Completed {
                 if projected.as_deref() != Some(hash) || target.publication.is_none() {

@@ -4745,6 +4745,7 @@ dependencies = [
  "async-stream",
  "blake3",
  "futures",
+ "postcard",
  "sea-orm",
  "sea-orm-macros",
  "serde",

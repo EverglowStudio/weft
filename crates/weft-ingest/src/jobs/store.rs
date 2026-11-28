@@ -232,7 +232,7 @@ impl JobStore {
         let row = job::ActiveModel {
             namespace: Set(request.key.namespace.clone()),
             command_id: Set(request.key.command_id.clone()),
-            request: Set(Some(encode(request)?)),
+            request: Set(Some(request.encode_control()?)),
             publication_scope: Set(request.publication_scope.clone()),
             plugin_id: Set(request.plugin_id.clone()),
             app_id: Set(request.space.app_id.clone()),
@@ -654,7 +654,7 @@ impl JobStore {
                 published_bytes: current.published_bytes,
             };
             E::update_many()
-                .col_expr(C::Result, Expr::val(encode(&receipt)?))
+                .col_expr(C::Result, Expr::val(receipt.encode_control()?))
                 .col_expr(C::State, Expr::val("completed"))
                 .col_expr(C::ClaimToken, Expr::val(Option::<String>::None))
                 .col_expr(C::LeaseUntilMs, Expr::val(Option::<i64>::None))

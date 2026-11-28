@@ -2,7 +2,7 @@
 use super::{
     entities::{job, object, placement, publication_placement, quota, scope, target},
     records,
-    types::{decode, validate_text},
+    types::validate_text,
     *,
 };
 use sea_orm::{
@@ -181,7 +181,7 @@ async fn inspect(connection: &impl ConnectionTrait, recovery_node: Option<&str>)
             return Err(JobError::Schema);
         }
         if let Some(bytes) = row.result {
-            let receipt: CompletedJobReceipt = decode(&bytes)?;
+            let receipt = CompletedJobReceipt::decode_control(&bytes)?;
             let object = db!(object::Entity::find_by_id((
                 receipt.root.namespace.clone(),
                 receipt.root.publication_scope.clone(),

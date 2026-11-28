@@ -122,7 +122,7 @@ async fn complete(store: &Store, request: &SubmitJob) -> CompletedJobReceipt {
     assert_eq!(completed.state, JobState::Completed);
     assert_eq!(completed.targets, 3);
     assert_eq!(completed.placements, 1);
-    serde_json::from_slice(&receipt_bytes(store.connection(), &request.key).await).unwrap()
+    postcard::from_bytes(&receipt_bytes(store.connection(), &request.key).await).unwrap()
 }
 
 async fn publish_folder(store: &Store, jobs: &JobStore, claim: &JobClaim, key: &str) {
