@@ -41,12 +41,14 @@ impl Runtime {
         if *gate || self.stop.is_cancelled() {
             return Err(self.stopped_error());
         }
-        let queued = self
-            .scheduler
-            .queue
-            .clone()
-            .try_acquire_owned()
-            .map_err(|_| Error::Capacity)?;
+        let queued = if listing {
+            &self.scheduler.listing_queue
+        } else {
+            &self.scheduler.queue
+        }
+        .clone()
+        .try_acquire_owned()
+        .map_err(|_| Error::Capacity)?;
         let (send, receive) = oneshot::channel();
         let runtime = self.clone();
         let deadline = Instant::now()

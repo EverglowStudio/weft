@@ -184,10 +184,10 @@ async fn untracked_release_and_node_stop_reap_only_target_lease_engines() {
 }
 
 #[tokio::test]
-async fn node_limit_is_two_independent_engines_and_waiting_does_not_consume_attempt() {
+async fn node_limit_bounds_independent_engines_and_waiting_does_not_consume_attempt() {
     let (directory, owner, runtime, node) = fixture("normal").await;
     let mut permits = Vec::new();
-    for index in 0..MAX_NODE_LEASES {
+    for index in 0..ProviderCapacity::DEFAULT.per_provider() {
         permits.push(
             runtime
                 .acquire(
@@ -242,18 +242,18 @@ async fn node_limit_is_two_independent_engines_and_waiting_does_not_consume_atte
 }
 
 #[tokio::test]
-async fn eight_proxy_leases_own_eight_processes_without_an_idle_validation_engine() {
-    let (directory, owner, runtime, nodes) = fixture_nodes("normal", 4).await;
+async fn three_providers_hold_four_proxy_processes_each_without_an_idle_validation_engine() {
+    let (directory, owner, runtime, nodes) = fixture_nodes("normal", 3).await;
     let mut leases = Vec::new();
     let mut pids = BTreeSet::new();
     let mut generations = BTreeSet::new();
     for (index, node) in nodes.into_iter().enumerate() {
-        for request_id in ["one", "two"] {
+        for task in 0..4 {
             let permit = runtime
                 .acquire(
                     request(
                         &format!("provider-{index}"),
-                        request_id,
+                        &format!("request-{task}"),
                         1,
                         RouteSelection::Node(node.clone()),
                     ),
@@ -266,13 +266,13 @@ async fn eight_proxy_leases_own_eight_processes_without_an_idle_validation_engin
             leases.push(permit);
         }
     }
-    assert_eq!(pids.len(), MAX_ACTIVE_LEASES);
+    assert_eq!(pids.len(), 12);
     assert_eq!(
         std::fs::read_dir(directory.path())
             .unwrap()
             .filter(|entry| entry.as_ref().unwrap().path().is_dir())
             .count(),
-        MAX_ACTIVE_LEASES
+        12
     );
     owner.close().await.unwrap();
     for pid in pids {

@@ -126,6 +126,7 @@ impl Harness {
                 Config {
                     lease_ms: 1_000,
                     call_timeout: WAIT,
+                    provider_capacity: Default::default(),
                     max_staging_bytes: 512 * 1024 * 1024,
                 },
             )

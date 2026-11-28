@@ -84,6 +84,7 @@ impl Harness {
                 weft_ingest::Config {
                     lease_ms: 1_000,
                     call_timeout: WAIT,
+                    provider_capacity: Default::default(),
                     max_staging_bytes: MAX_SOURCE_BYTES,
                 },
             )

@@ -133,7 +133,10 @@ async fn progress_binds_once_before_discovery_reply_and_does_not_own_child_clean
             .err()
             .unwrap();
         assert_eq!(error.code, ErrorCode::AlreadyExists);
-        let spare = h.open("spare", 1).await;
+        let mut spares = Vec::new();
+        for index in 1..ProviderCapacity::DEFAULT.per_provider() {
+            spares.push(h.open(&format!("spare-{index}"), 1).await);
+        }
         assert_eq!(
             h.client
                 .open_with_options(h.invocation("full", 1), options())
@@ -221,7 +224,9 @@ async fn progress_binds_once_before_discovery_reply_and_does_not_own_child_clean
                 .code,
             ErrorCode::Aborted
         );
-        cancel(&h.client, &spare).await.unwrap().unwrap();
+        for spare in spares {
+            cancel(&h.client, &spare).await.unwrap().unwrap();
+        }
         h.plugin.assert_hooks(1);
         h.close().await.unwrap();
     }
@@ -319,7 +324,10 @@ async fn repeated_cancel_and_open_wait_for_real_cleanup_after_observer_loss() {
     let mut duplicate = open(&h.client, h.invocation("read", 1));
     let mut newer = open(&h.client, h.invocation("read", 2));
     // A finalizing call continues to occupy its original slot.
-    let unused = h.open("unused", 1).await;
+    let mut unused = Vec::new();
+    for index in 1..ProviderCapacity::DEFAULT.per_provider() {
+        unused.push(h.open(&format!("unused-{index}"), 1).await);
+    }
     assert_eq!(
         h.client
             .open_with_options(h.invocation("full", 1), options())
@@ -350,7 +358,9 @@ async fn repeated_cancel_and_open_wait_for_real_cleanup_after_observer_loss() {
         .await
         .unwrap();
     cancel(&h.client, &replacement).await.unwrap().unwrap();
-    cancel(&h.client, &unused).await.unwrap().unwrap();
+    for lease in unused {
+        cancel(&h.client, &lease).await.unwrap().unwrap();
+    }
     h.plugin.assert_hooks(2);
     drop(stream);
     h.close().await.unwrap();

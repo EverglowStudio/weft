@@ -136,7 +136,9 @@ publications. For each directory, the producer persists each bounded Discover fr
 targets in provider order. Additional parents point to the same Item. A restart
 first replays unfinished files in key order and then resumes directory cursors.
 The download queue holds 256 targets. A full queue makes the producer wait
-before requesting another page. Up to four targets can be active within one job.
+before requesting another page. Each job prepares at most
+`Config.provider_capacity.per_provider()` targets concurrently. Its checkpoint
+queue uses the same bound.
 Each file operation acquires its own lease. Directory listings use a separate
 bounded slot so a full download queue can drain.
 
@@ -225,13 +227,25 @@ Recovery is explicit:
 | SQL committed, acknowledgement lost | Read the exact historical result and return its original UUIDs/receipt without another mutation or count. |
 | Old response buffered after cancellation/takeover | The SQL guard rejects its old token/attempt even if all bytes and CAS checks succeeded. |
 
-The runtime acquires a provider permit before a worker permit. Downloads admit
-at most eight active jobs and 128 waiters. The provider limit defaults to two
-and the manifest can lower it. Trusted host media workers use `start_processing`
-to publish derivatives with two independent slots and 32 waiters. They share the
-same job ledger, CAS publication and cancellation barriers. Plugin
-SDK/host independently keeps its 8 host slots, 2 slots per plugin, 128 queued
-calls and cumulative eight-frame credit. Raw data frames are at most 256 KiB.
+The runtime acquires a provider permit before a worker permit. Pass one
+`ProviderCapacity` to ingest, the plugin host and `weft_route::attach_routes`.
+Downloads admit 12 running jobs by default, up to four per provider, and
+128 waiters. The manifest may lower its provider's running job limit. Directory
+listings have their own call slots and waiting queue so file reads can proceed
+while listings await the next page. A Direct route counts against the global
+and provider limits. A proxy lease also counts against a per-node limit equal
+to `per_provider`. Each proxy lease owns a separate engine process. Trusted
+media workers retain two independent processing slots and 32 waiters.
+Read credit is eight frames per stream, with at most 256 KiB per data frame.
+
+`IngestRuntime::open_with_hooks` accepts an optional `DownloadAdmission`
+callback. A download acquires both job permits, runs the synchronous host check
+on the blocking pool, then claims its job. During the check it holds no SQL
+transaction or lease. A low-space check returns a ResourceExhausted Connect
+error through `RunHandle::wait()` as `Error::DownloadAdmission`. The job keeps
+its prior state and attempt, and a caller can submit another start when space
+is available. Processing and completed replays bypass the check.
+
 Discovery and durable query pages
 contain at most 128 entries and bounded control records (1 MiB). Each Item
 publication is a small existing command, not a whole directory transaction.
@@ -326,8 +340,8 @@ cache or subscription to future runs. After reap or reopen, use
 The SQL projection can restore counters before an explicitly resumed attempt
 obtains an admission permit.
 
-The projection lives on the original Active/RunHandle, within the existing
-8-running/128-queued admission. It identifies the real JobKey, Store node,
+The projection lives on the original Active/RunHandle within the configured
+admission limits. It identifies the real JobKey, Store node,
 optional durable claim attempt and current stored target key. The initial root description has no target key. No context, provider metadata, URL, private claim
 token or completed-target history is retained. Provider snapshots keep the
 complete invocation and observation availability; a fresh bounded Host sink is

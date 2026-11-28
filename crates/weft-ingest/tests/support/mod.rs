@@ -55,7 +55,7 @@ impl Fixture {
     }
 
     fn check_context(&self, call: &Call, context: &[u8]) -> Result<(), ConnectError> {
-        if self.mode == "bound-context"
+        if (self.mode == "bound-context" || self.mode.starts_with("capacity-provider-"))
             && context
                 != format!("{}:{}", call.invocation.request_id, call.invocation.attempt).as_bytes()
         {
@@ -233,6 +233,18 @@ impl Plugin for Fixture {
             loop {
                 let (targets, cursor) = if request.describe_only || !entry.directory {
                     (Vec::new(), Vec::new())
+                } else if mode.starts_with("capacity-provider-") {
+                    if request.cursor.is_empty() {
+                        let targets = if mode == "capacity-provider-targets" {
+                            (0..7).map(|i| target(&format!("file-{i}"))).collect()
+                        } else {
+                            vec![target("a")]
+                        };
+                        (targets, vec![1])
+                    } else {
+                        wait_for_checkpoint(&marker.with_extension("listing")).await;
+                        (Vec::new(), Vec::new())
+                    }
                 } else {
         if mode == "crash-frontier" && request.target == "root" && !request.cursor.is_empty() {
             call.cancelled.cancelled().await;
@@ -337,6 +349,9 @@ impl Plugin for Fixture {
                     data: bytes(offset, length), ..Default::default() };
                 offset += length as u64;
                 sequence += 1;
+                if mode.starts_with("capacity-provider-") && sequence == 2 {
+                    wait_for_checkpoint(&marker.with_extension("read")).await;
+                }
                 if mode == "progress-read-frame" {
                     yield ReadFrame { invocation: Some(call.invocation.clone()).into(), sequence, offset,
                         progress: Some(Progress {
@@ -387,6 +402,7 @@ impl Harness {
             Config {
                 lease_ms: 3_000,
                 call_timeout: timeout,
+                provider_capacity: Default::default(),
                 max_staging_bytes: budget,
             },
             url,
@@ -400,7 +416,7 @@ impl Harness {
         let store = Arc::new(fixture_store::open(url.unwrap_or(&local)).await.unwrap());
         let cas = FileStore::open(root.path().join("cas")).unwrap();
         let files = Arc::new(ManagedFiles::new(cas));
-        let host = Host::new();
+        let host = Host::with_capacity(config.provider_capacity);
         let marker = root.path().join("provider.events");
         let plugin = register(&host, mode, &marker).await;
         let runtime = IngestRuntime::open(
@@ -466,7 +482,10 @@ impl Harness {
 }
 
 fn fixture_plugin_id(mode: &str) -> &str {
-    if mode == "second-provider" || mode.starts_with("stall-provider-") {
+    if mode == "second-provider"
+        || mode.starts_with("stall-provider-")
+        || mode.starts_with("capacity-provider-")
+    {
         mode
     } else {
         "ingest-fixture"

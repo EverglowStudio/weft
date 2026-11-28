@@ -76,6 +76,7 @@ async fn completion(h: &mut Harness, callback: CompletionObserver) {
         Config {
             lease_ms: 3_000,
             call_timeout: WAIT,
+            provider_capacity: Default::default(),
             max_staging_bytes: SIZE * 4,
         },
         callback,

@@ -60,7 +60,7 @@ for a protocol-only Unix client. Each discovery batch carries the canonical
 entry, an ordered page of children, a continuation cursor and a sequence.
 A describe-only request or single file produces one final entry with empty
 children. The next request can resume from the last committed cursor.
-Providers may lower the default two simultaneous ingest jobs through
+Providers may lower the host's per-provider ingest job limit through
 `Manifest.max_concurrent_jobs`.
 
 Providers that implement bounded incremental listings set
@@ -178,11 +178,15 @@ provider implementations do not need to call these control RPCs themselves.
    its active request/attempt, the handshake's instance ID and `lease_id = 0`.
    The SDK returns a fresh nonzero process-local lease. Every business RPC
    must present this active lease and may execute it only once. There are at
-   most two file/action leases and one directory listing per plugin. Opening a newer attempt revokes an
+   most `WEFT_PLUGIN_SLOTS` active leases in each of two separate process-wide
+   pools. One serves file descriptions, reads and actions. The other serves
+   directory listings. The host sets this value on spawn. An independently
+   started development server defaults to four slots per pool and accepts
+   1 through 128. Opening a newer attempt revokes an
    in-flight older attempt for the same request and waits for its finish hook;
    a duplicate/older in-flight attempt is rejected without cancelling a newer
    call. If the same request is already finishing, that refusal waits for its
-   cleanup too. A finalizing lease still occupies one of the two slots.
+   cleanup too. A finalizing lease still occupies its slot.
 3. `ObserveProgress(Invocation)` attaches once to that same Active lease,
    without another Open, started bit, slot or task owner. Its first frame echoes
    the exact invocation with sequence zero, no payload and `finished = false`.

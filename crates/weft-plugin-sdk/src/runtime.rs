@@ -23,6 +23,19 @@ use tokio_util::task::{TaskTracker, task_tracker::TaskTrackerToken};
 pub type PluginStream = connectrpc::ServiceStream<ReadFrame>;
 pub type DiscoveryStream = connectrpc::ServiceStream<DiscoveryFrame>;
 pub type UnixClient = PluginServiceClient<connectrpc::client::SharedHttp2Connection>;
+const MAX_CONNECTIONS: usize = 8;
+
+/// Per-lane capacity for an SDK server and provider-owned worker pools in this process.
+pub fn process_slots() -> Result<usize, ConnectError> {
+    match std::env::var_os(PLUGIN_SLOTS_ENV) {
+        None => Ok(ProviderCapacity::DEFAULT.per_provider()),
+        Some(value) => value
+            .to_str()
+            .and_then(|s| s.parse::<usize>().ok())
+            .filter(|n| (1..=ProviderCapacity::MAX).contains(n))
+            .ok_or_else(|| ConnectError::invalid_argument("invalid WEFT_PLUGIN_SLOTS")),
+    }
+}
 
 /// Connect eagerly so startup failures are observed before registration.
 pub async fn connect(path: impl AsRef<Path>) -> Result<UnixClient, ConnectError> {
@@ -230,9 +243,11 @@ pub struct Server<P> {
     plugin: Arc<P>,
     manifest: Manifest,
     state: Arc<State>,
+    slots: usize,
 }
 impl<P: Plugin> Server<P> {
     pub fn new(plugin: P) -> Result<Self, ConnectError> {
+        let slots = process_slots()?;
         let mut manifest = plugin.manifest();
         manifest.instance_id = uuid::Uuid::now_v7().to_string();
         check_manifest(&manifest)?;
@@ -240,6 +255,7 @@ impl<P: Plugin> Server<P> {
         Ok(Self {
             plugin: Arc::new(plugin),
             manifest,
+            slots,
             state: Arc::new(State {
                 stop: CancellationToken::new(),
                 instance_id,
@@ -322,6 +338,9 @@ impl<P: Plugin> Server<P> {
     pub async fn serve(self, listener: UnixListener, stop: CancellationToken) -> io::Result<()> {
         let state = self.state.clone();
         let _stop_on_drop = state.stop.clone().drop_guard();
+        // Each lane can hold a business stream and its progress observer per
+        // lease. Leave room for credit, cancellation and process control.
+        let max_streams = (2 * self.slots * 3 + 1) as u32;
         let server = Arc::new(self);
         let router = PluginServiceExt::register(server, connectrpc::Router::new());
         let service = connectrpc::ConnectRpcService::new(router)
@@ -339,13 +358,13 @@ impl<P: Plugin> Server<P> {
                 _ = stop.cancelled() => break Ok(()),
                 _ = state.stop.cancelled() => break Ok(()),
                 Some(_) = connections.join_next() => {},
-                accepted = listener.accept(), if connections.len() < HOST_SLOTS => {
+                accepted = listener.accept(), if connections.len() < MAX_CONNECTIONS => {
                     let (stream, _) = match accepted { Ok(value) => value, Err(error) => break Err(error) };
                     let service = service.clone();
                     let cancelled = state.stop.clone();
                     connections.spawn(async move {
                         let mut builder = hyper::server::conn::http2::Builder::new(TokioExecutor::new());
-                        builder.max_concurrent_streams(16);
+                        builder.max_concurrent_streams(max_streams);
                         let connection = builder.serve_connection(TokioIo::new(stream), TowerToHyperService::new(service));
                         tokio::pin!(connection);
                         tokio::select! {
@@ -441,12 +460,11 @@ impl<P: Plugin> PluginService for Server<P> {
                 };
                 if pending.is_empty() {
                     let listing = invocation.discovery_listing;
-                    let limit = if listing { 1 } else { PLUGIN_SLOTS };
                     if active
                         .values()
                         .filter(|entry| entry.listing == listing)
                         .count()
-                        >= limit
+                        >= self.slots
                     {
                         return Err(ConnectError::resource_exhausted(
                             "plugin execution slots exhausted",

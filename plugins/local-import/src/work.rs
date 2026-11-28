@@ -7,7 +7,7 @@ use tokio::{
     sync::{Semaphore, oneshot},
     task::JoinSet,
 };
-use weft_plugin_sdk::{CancellationToken, ConnectError, PLUGIN_SLOTS};
+use weft_plugin_sdk::{CancellationToken, ConnectError};
 
 pub(crate) type Result<T> = std::result::Result<T, ConnectError>;
 
@@ -45,10 +45,10 @@ pub(crate) struct Work {
 }
 
 impl Work {
-    pub fn new() -> Self {
+    pub fn new(slots: usize) -> Self {
         Self {
             jobs: Mutex::new(JoinSet::new()),
-            slots: Arc::new(Semaphore::new(PLUGIN_SLOTS)),
+            slots: Arc::new(Semaphore::new(slots)),
             lifetime: CancellationToken::new(),
             failed: AtomicBool::new(false),
             close: tokio::sync::Mutex::new(()),
@@ -171,7 +171,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_new_call_waits_for_an_abandoned_worker_without_failing_a_healthy_call() {
-        let work = Arc::new(Work::new());
+        let work = Arc::new(Work::new(2));
         let (abandoned, release_abandoned) = gated_worker(&work).await;
         let (healthy, release_healthy) = gated_worker(&work).await;
         assert_eq!(work.slots.available_permits(), 0);
@@ -201,13 +201,13 @@ mod tests {
         assert_eq!(work.slots.available_permits(), 1);
         release_healthy.send(()).unwrap();
         healthy.await.unwrap().unwrap();
-        assert_eq!(work.slots.available_permits(), PLUGIN_SLOTS);
+        assert_eq!(work.slots.available_permits(), 2);
         work.close().await.unwrap();
     }
 
     #[tokio::test]
     async fn cancelling_or_dropping_a_permit_waiter_does_not_start_work() {
-        let work = Arc::new(Work::new());
+        let work = Arc::new(Work::new(2));
         let (first, release_first) = gated_worker(&work).await;
         let (second, release_second) = gated_worker(&work).await;
         let call = CancellationToken::new();
@@ -242,7 +242,7 @@ mod tests {
         first.await.unwrap().unwrap();
         second.await.unwrap().unwrap();
         assert!(!entered.load(Ordering::Acquire));
-        assert_eq!(work.slots.available_permits(), PLUGIN_SLOTS);
+        assert_eq!(work.slots.available_permits(), 2);
         // Cancelled waiters must not consume future capacity or close the provider.
         work.run(&CancellationToken::new(), |_| Ok(()))
             .await
@@ -252,7 +252,7 @@ mod tests {
 
     #[tokio::test]
     async fn close_cancels_a_permit_waiter_before_blocking_workers_exit() {
-        let work = Arc::new(Work::new());
+        let work = Arc::new(Work::new(2));
         let (first, release_first) = gated_worker(&work).await;
         let (second, release_second) = gated_worker(&work).await;
         let call = CancellationToken::new();
@@ -283,7 +283,7 @@ mod tests {
         assert_eq!(first.await.unwrap().unwrap_err().code, ErrorCode::Canceled);
         assert_eq!(second.await.unwrap().unwrap_err().code, ErrorCode::Canceled);
         assert!(!entered.load(Ordering::Acquire));
-        assert_eq!(work.slots.available_permits(), PLUGIN_SLOTS);
+        assert_eq!(work.slots.available_permits(), 2);
         assert!(work.jobs.lock().unwrap().is_empty());
     }
 
@@ -292,7 +292,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let output = dir.path().join("must-not-exist");
         let worker_output = output.clone();
-        let work = Arc::new(Work::new());
+        let work = Arc::new(Work::new(2));
         let worker = work.clone();
         let (started, ready) = oneshot::channel();
         let (release, gate) = mpsc::channel();
@@ -323,7 +323,7 @@ mod tests {
 
     #[tokio::test]
     async fn cancelling_close_preserves_the_join_for_the_next_close() {
-        let work = Arc::new(Work::new());
+        let work = Arc::new(Work::new(2));
         let worker = work.clone();
         let (started, ready) = oneshot::channel();
         let (release, gate) = mpsc::channel();

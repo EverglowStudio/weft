@@ -136,6 +136,7 @@ async fn reopened_claim_prepares_exact_route_attempt_keeps_heartbeat_and_skips_c
         Config {
             lease_ms: 3_000,
             call_timeout: WAIT,
+            provider_capacity: Default::default(),
             max_staging_bytes: SIZE * 4,
         },
     )
@@ -153,7 +154,9 @@ async fn reopened_claim_prepares_exact_route_attempt_keeps_heartbeat_and_skips_c
     ))
     .await
     .unwrap();
-    let routes = weft_route::attach_routes(&owner, None).await.unwrap();
+    let routes = weft_route::attach_routes(&owner, None, Default::default())
+        .await
+        .unwrap();
     let route: Arc<Mutex<Option<RoutePermit>>> = Arc::new(Mutex::new(None));
     let prepared = Arc::new(Semaphore::new(0));
     let release = Arc::new(Semaphore::new(0));

@@ -35,6 +35,7 @@ async fn fixed_mihomo_archive_configuration_and_readiness() {
             directory: directory.path().to_path_buf(),
             controller: address,
         }),
+        Default::default(),
     )
     .await
     .unwrap();

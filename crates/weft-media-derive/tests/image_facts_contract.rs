@@ -101,6 +101,7 @@ os.execv(real,[real]+args)
                 weft_ingest::Config {
                     lease_ms: 1_000,
                     call_timeout: WAIT,
+                    provider_capacity: Default::default(),
                     max_staging_bytes: MAX_SOURCE_BYTES,
                 },
             )
@@ -400,6 +401,7 @@ async fn interactive_attempt_cancel_reopens_and_resumes_same_recipe() {
             weft_ingest::Config {
                 lease_ms: 1_000,
                 call_timeout: WAIT,
+                provider_capacity: Default::default(),
                 max_staging_bytes: MAX_SOURCE_BYTES,
             },
         )

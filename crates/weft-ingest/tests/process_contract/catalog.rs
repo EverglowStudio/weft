@@ -29,6 +29,7 @@ async fn setup(
         weft_ingest::Config {
             lease_ms: 30_000,
             call_timeout: WAIT,
+            provider_capacity: Default::default(),
             max_staging_bytes: SIZE * 4,
         },
         database,
@@ -488,6 +489,7 @@ async fn killed_at_page_five_recovers_unique_publications() {
         Config {
             lease_ms: 3_000,
             call_timeout: WAIT,
+            provider_capacity: Default::default(),
             max_staging_bytes: SIZE * 4,
         },
     )
@@ -724,6 +726,7 @@ async fn four_postgres_transfers() {
             Config {
                 lease_ms: 10_000,
                 call_timeout: WAIT,
+                provider_capacity: Default::default(),
                 max_staging_bytes: (mib * jobs as u64 + 1) << 20,
             },
         )

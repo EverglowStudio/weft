@@ -420,7 +420,9 @@ impl Services {
         }
         owner.attach_files(files)?;
         self.files = Some(owner.files()?);
-        self.plugins = Some(Arc::new(Host::new()));
+        self.plugins = Some(Arc::new(Host::with_capacity(
+            config.ingest.provider_capacity,
+        )));
         let refresh = Arc::downgrade(owner);
         let completion: weft_ingest::CompletionObserver = Arc::new(move || {
             let owner = refresh.clone();

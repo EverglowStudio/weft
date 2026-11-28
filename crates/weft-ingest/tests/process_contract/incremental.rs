@@ -236,6 +236,7 @@ async fn verify_recovery(url: Option<String>) {
             lease_ms: 3_000,
             call_timeout: WAIT,
             max_staging_bytes: FILE_BYTES * 10,
+            provider_capacity: Default::default(),
         },
         Arc::new(move || {
             observed.fetch_add(1, Ordering::SeqCst);

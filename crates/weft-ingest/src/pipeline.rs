@@ -18,7 +18,6 @@ use weft_storage::items::{ItemError, ItemFile};
 // Each Read keeps the existing per-call deadline, including provider work and
 // backpressure. Windowing bounds a call without limiting the whole-file duration.
 const READ_WINDOW_BYTES: u64 = 64 * 1024 * 1024;
-const TARGET_CONCURRENCY: usize = 4;
 
 pub(crate) async fn run(
     inner: &Arc<Inner>,
@@ -58,6 +57,7 @@ pub(crate) async fn run(
         claim.clone(),
         inner.config.lease_ms,
         renewed.clone(),
+        inner.config.provider_capacity.per_provider(),
     );
     let pipeline = Pipeline {
         checkpoints: &checkpoints,
@@ -303,7 +303,7 @@ impl Pipeline<'_> {
         let mut failure = None;
         while open || !active.is_empty() {
             tokio::select! {
-                target = files.recv(), if open && active.len() < TARGET_CONCURRENCY => {
+                target = files.recv(), if open && active.len() < self.inner.config.provider_capacity.per_provider() => {
                     if let Some(target) = target {
                         active.push(self.prepare_target(target));
                     } else {

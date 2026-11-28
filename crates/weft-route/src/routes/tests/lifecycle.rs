@@ -65,7 +65,12 @@ async fn dropped_attach_and_concurrent_close_reap_validation_before_owner_return
         let (directory, owner, source, catalog) = setup("hold-validation").await;
         let attaching_owner = owner.clone();
         let attaching = tokio::spawn(async move {
-            crate::routes::runtime::attach_route_source(&attaching_owner, Some(source)).await
+            crate::routes::runtime::attach_route_source(
+                &attaching_owner,
+                Some(source),
+                Default::default(),
+            )
+            .await
         });
         let pid = validation_pid(directory.path()).await;
         assert!(owner.close_hook::<RouteRuntime>().is_some());
@@ -150,9 +155,13 @@ async fn failed_candidate_preserves_last_good_and_can_be_explicitly_restored_aft
         ("wrong-version.invalid", RouteError::Artifact),
     ] {
         let (directory, owner, source, good) = setup("normal").await;
-        let runtime = crate::routes::runtime::attach_route_source(&owner, Some(source.clone()))
-            .await
-            .unwrap();
+        let runtime = crate::routes::runtime::attach_route_source(
+            &owner,
+            Some(source.clone()),
+            Default::default(),
+        )
+        .await
+        .unwrap();
         let permit = runtime
             .acquire(
                 request(
@@ -205,9 +214,10 @@ async fn failed_candidate_preserves_last_good_and_can_be_explicitly_restored_aft
         // Recovery is an explicit host action using the existing storage API.
         // No request is replayed and no alternate node is selected.
         stage(&owner, state.active).await;
-        let restored = crate::routes::runtime::attach_route_source(&owner, Some(source))
-            .await
-            .unwrap();
+        let restored =
+            crate::routes::runtime::attach_route_source(&owner, Some(source), Default::default())
+                .await
+                .unwrap();
         let state = crate::routes::route_catalog(&owner).await.unwrap();
         assert!(state.active == good);
         assert!(state.candidate.is_none());

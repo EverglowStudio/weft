@@ -23,8 +23,10 @@ pub use jobs::{
     JobSnapshot, JobState, JobStore, SubmitJob,
 };
 pub use progress::{ProgressOutcome, ProgressSnapshot, ProgressStream};
-pub use runtime::{CompletionObserver, Config, ContextPreparation, IngestRuntime, RunHandle};
-pub use weft_plugin_sdk::ProgressTotalKind;
+pub use runtime::{
+    CompletionObserver, Config, ContextPreparation, DownloadAdmission, IngestRuntime, RunHandle,
+};
+pub use weft_plugin_sdk::{ProgressTotalKind, ProviderCapacity};
 
 #[cfg(test)]
 mod publication_contracts;

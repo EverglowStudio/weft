@@ -619,6 +619,7 @@ fn ingest_child_entry() {
                 weft_ingest::Config {
                     lease_ms: 1_000,
                     call_timeout: WAIT,
+                    provider_capacity: Default::default(),
                     max_staging_bytes: 512 * 1024 * 1024,
                 },
             )
@@ -768,6 +769,7 @@ async fn abrupt_ingest_stop_requires_explicit_reopen() {
             Config {
                 lease_ms: 1_000,
                 call_timeout: WAIT,
+                provider_capacity: Default::default(),
                 max_staging_bytes: 512 * 1024 * 1024,
             },
         )

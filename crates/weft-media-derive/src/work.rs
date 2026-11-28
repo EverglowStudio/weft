@@ -146,12 +146,14 @@ pub(crate) struct Work {
 }
 
 impl Work {
+    const MAX_CALLERS: usize = 2;
+
     pub fn new() -> Self {
         Self {
             jobs: Mutex::new(BTreeMap::new()),
             failure: Arc::new(Mutex::new(None)),
             slots: Arc::new(Semaphore::new(1)),
-            callers: Semaphore::new(2),
+            callers: Semaphore::new(Self::MAX_CALLERS),
             stop: CancellationToken::new(),
             close: tokio::sync::Mutex::new(()),
         }
@@ -196,7 +198,7 @@ impl Work {
         let done = {
             let mut jobs = self.jobs.lock().expect("media jobs lock");
             stop.check()?;
-            if !jobs.contains_key(&key) && jobs.len() >= weft_plugin_sdk::PLUGIN_SLOTS {
+            if !jobs.contains_key(&key) && jobs.len() >= Self::MAX_CALLERS {
                 return Err(Error::Capacity);
             }
             let failure = self.failure.clone();

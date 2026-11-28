@@ -80,6 +80,7 @@ async fn local_import_new_object_baseline() {
         Config {
             lease_ms: 3_000,
             call_timeout: CALL_TIMEOUT,
+            provider_capacity: Default::default(),
             max_staging_bytes: size,
         },
     )

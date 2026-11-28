@@ -183,7 +183,7 @@ async fn directory_pages_have_stable_ids_and_preserve_empty_directories() {
         .unwrap();
     }
     fs::create_dir(dir.path().join("empty")).unwrap();
-    let provider = LocalImport::new();
+    let provider = LocalImport::new().unwrap();
     let root = resolve(&provider, dir.path(), "").await;
     assert!(root.directory);
     assert!(root.size.is_none());
@@ -213,7 +213,7 @@ async fn directory_pages_have_stable_ids_and_preserve_empty_directories() {
     assert!(empty.directory);
     let children = page(&provider, dir.path(), &empty.id, Vec::new(), 128).await;
     assert!(children.targets.is_empty() && children.cursor.is_empty());
-    let restarted = LocalImport::new();
+    let restarted = LocalImport::new().unwrap();
     let same = resolve(&restarted, &fs::canonicalize(dir.path()).unwrap(), &root.id).await;
     assert_eq!(same.id, root.id);
     assert_eq!(same.version, root.version);
@@ -229,7 +229,7 @@ async fn directory_pages_have_stable_ids_and_preserve_empty_directories() {
 #[tokio::test]
 async fn selected_file_and_empty_root_have_explicit_discovery_contracts() {
     let dir = tempfile::tempdir().unwrap();
-    let provider = LocalImport::new();
+    let provider = LocalImport::new().unwrap();
     let empty = page(&provider, dir.path(), "", Vec::new(), 1).await;
     assert!(empty.targets.is_empty() && empty.cursor.is_empty());
     let file = dir.path().join("empty.bin");
@@ -262,7 +262,7 @@ async fn changed_directories_and_cross_scope_or_malformed_cursors_are_rejected()
     fs::write(dir.path().join("a"), b"a").unwrap();
     fs::write(dir.path().join("b"), b"b").unwrap();
     fs::create_dir(dir.path().join("sub")).unwrap();
-    let provider = LocalImport::new();
+    let provider = LocalImport::new().unwrap();
     let first = page(&provider, dir.path(), "", Vec::new(), 1).await;
     assert!(!first.cursor.is_empty());
     let sub = named(&provider, dir.path(), "sub").await;
@@ -327,7 +327,7 @@ async fn context_ids_and_symlinks_cannot_escape_the_root() {
     symlink(outside.path(), dir.path().join("link")).unwrap();
     fs::write(dir.path().join("ordinary"), b"ordinary name").unwrap();
     fs::write(dir.path().join("good"), b"inside").unwrap();
-    let provider = LocalImport::new();
+    let provider = LocalImport::new().unwrap();
     let root = resolve(&provider, dir.path(), "").await;
     let page = page(&provider, dir.path(), "", Vec::new(), 128).await;
     assert_eq!(page.targets.len(), 3);
@@ -464,7 +464,7 @@ async fn real_non_utf8_filename_is_reported_without_a_readable_version() {
         b"opaque name",
     )
     .expect("this real-filesystem fixture requires support for non-UTF-8 filenames");
-    let provider = LocalImport::new();
+    let provider = LocalImport::new().unwrap();
     let page = page(&provider, dir.path(), "", Vec::new(), 128).await;
     assert_eq!(page.targets.len(), 1);
     assert!(page.targets.iter().any(|target| metadata(target).issue
@@ -481,7 +481,7 @@ async fn ranges_are_exact_including_zero_length_eof_and_overflow() {
         .map(|index| (index % 251) as u8)
         .collect();
     fs::write(&path, &content).unwrap();
-    let provider = LocalImport::new();
+    let provider = LocalImport::new().unwrap();
     let target = resolve(&provider, &path, "").await;
     let length = MAX_CHUNK_BYTES as u64 + 17;
     assert_eq!(
@@ -550,7 +550,7 @@ async fn large_file_streams_in_bounded_chunks_without_collecting_the_file() {
     file.seek(SeekFrom::End(-3)).unwrap();
     file.write_all(b"end").unwrap();
     drop(file);
-    let provider = LocalImport::new();
+    let provider = LocalImport::new().unwrap();
     let target = resolve(&provider, &path, "").await;
     assert_eq!(target.size, Some(size));
     let mut stream = provider
@@ -597,7 +597,7 @@ async fn resolve_read_changes_and_midstream_replacement_fail_without_completion(
     let path = dir.path().join("data.bin");
     let file = File::create(&path).unwrap();
     file.set_len(3 * MAX_CHUNK_BYTES as u64).unwrap();
-    let provider = LocalImport::new();
+    let provider = LocalImport::new().unwrap();
     let old = named(&provider, dir.path(), "data.bin").await;
     // Force an in-place version change without relying on clock granularity.
     file.set_times(fs::FileTimes::new().set_modified(UNIX_EPOCH + Duration::from_secs(123)))
@@ -652,7 +652,7 @@ async fn a_changed_open_file_is_rejected_before_the_next_data_or_completion_fram
     let path = dir.path().join("data");
     let mut file = File::create(&path).unwrap();
     file.set_len(2 * MAX_CHUNK_BYTES as u64).unwrap();
-    let provider = LocalImport::new();
+    let provider = LocalImport::new().unwrap();
     let target = resolve(&provider, &path, "").await;
     let mut stream = provider
         .read(
@@ -684,7 +684,7 @@ async fn cancellation_and_provider_close_end_reads_and_stop_admission() {
         .unwrap()
         .set_len(4 * MAX_CHUNK_BYTES as u64)
         .unwrap();
-    let provider = LocalImport::new();
+    let provider = LocalImport::new().unwrap();
     let cancelled = call();
     cancelled.cancelled.cancel();
     assert_eq!(
@@ -753,7 +753,7 @@ async fn downie4_and_yt_dlp_sidecars_offer_fields_without_consuming_sources() {
     fs::write(dir.path().join("downie.json"), &downie_bytes).unwrap();
     fs::write(dir.path().join("yt.mp4"), b"other media").unwrap();
     fs::write(dir.path().join("yt.info.json"), serde_json::to_vec(&json!({"extractor_key": "Youtube", "title": "Video", "webpage_url": "https://example.test/watch/2", "uploader": "Uploader", "tags": ["one", "two"], "upload_date": "20260920"})).unwrap()).unwrap();
-    let provider = LocalImport::new();
+    let provider = LocalImport::new().unwrap();
     let downie_target = named(&provider, dir.path(), "downie.mp4").await;
     let observation = metadata(&downie_target).sidecar.unwrap();
     assert_eq!(observation.status, SidecarStatus::Parsed);
@@ -843,7 +843,7 @@ async fn damaged_unsupported_and_oversized_sidecars_are_explicit_partial_results
         fs::write(dir.path().join(format!("{name}.bin")), b"readable").unwrap();
         fs::write(dir.path().join(format!("{name}.json")), content).unwrap();
     }
-    let provider = LocalImport::new();
+    let provider = LocalImport::new().unwrap();
     for (name, content, expected) in cases {
         let target = named(&provider, dir.path(), &format!("{name}.bin")).await;
         let observation = metadata(&target).sidecar.unwrap();
@@ -877,7 +877,7 @@ async fn ambiguous_or_symlink_sidecars_do_not_override_or_read_outside_metadata(
     fs::write(dir.path().join("both.mp4"), b"media").unwrap();
     fs::write(dir.path().join("both.json"), sidecar).unwrap();
     fs::write(dir.path().join("both.info.json"), sidecar).unwrap();
-    let provider = LocalImport::new();
+    let provider = LocalImport::new().unwrap();
     for (name, expected) in [
         ("link.mp4", SidecarStatus::Unreadable),
         ("both.mp4", SidecarStatus::Ambiguous),
@@ -901,7 +901,7 @@ async fn metadata_byte_budget_can_shorten_pages_without_losing_entries() {
     for index in 0..128 {
         fs::write(dir.path().join(format!("{index:03}.json")), &content).unwrap();
     }
-    let provider = LocalImport::new();
+    let provider = LocalImport::new().unwrap();
     let first = page(&provider, dir.path(), "", Vec::new(), 128).await;
     assert!(!first.targets.is_empty() && first.targets.len() < 128);
     assert!(!first.cursor.is_empty());

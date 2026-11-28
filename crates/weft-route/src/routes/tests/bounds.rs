@@ -1,12 +1,15 @@
 use super::*;
 
 #[tokio::test]
-async fn scheduler_enforces_eight_execution_slots_and_128_waiters() {
+async fn scheduler_enforces_configured_execution_slots_and_128_waiters() {
     let owner = fixture_store::owner("sqlite::memory:").await.unwrap();
-    let runtime = crate::routes::attach_routes(&owner, None).await.unwrap();
+    let capacity = ProviderCapacity::new(6, 3).unwrap();
+    let runtime = crate::routes::attach_routes(&owner, None, capacity)
+        .await
+        .unwrap();
     let mut active = Vec::new();
-    for plugin in 0..4 {
-        for task in 0..2 {
+    for plugin in 0..capacity.global() / capacity.per_provider() {
+        for task in 0..capacity.per_provider() {
             active.push(
                 runtime
                     .acquire(
@@ -46,7 +49,7 @@ async fn scheduler_enforces_eight_execution_slots_and_128_waiters() {
     tokio::time::timeout(Duration::from_secs(5), async {
         loop {
             let value = status.borrow_and_update().clone();
-            assert_eq!(value.active_leases, MAX_ACTIVE_LEASES);
+            assert_eq!(value.active_leases, capacity.global());
             if value.queued_leases == MAX_QUEUED_LEASES {
                 break;
             }
@@ -75,7 +78,9 @@ async fn scheduler_enforces_eight_execution_slots_and_128_waiters() {
 #[tokio::test]
 async fn new_attempt_can_supersede_its_lease_when_both_plugin_slots_are_full() {
     let owner = fixture_store::owner("sqlite::memory:").await.unwrap();
-    let runtime = crate::routes::attach_routes(&owner, None).await.unwrap();
+    let runtime = crate::routes::attach_routes(&owner, None, ProviderCapacity::new(8, 2).unwrap())
+        .await
+        .unwrap();
     let first = runtime
         .acquire(
             request("provider", "first", 1, RouteSelection::Direct),

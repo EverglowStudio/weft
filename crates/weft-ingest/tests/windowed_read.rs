@@ -634,6 +634,7 @@ async fn reopen_after_partial_window_requires_explicit_attempt_and_restarts_from
         Config {
             lease_ms: 3_000,
             call_timeout: WAIT,
+            provider_capacity: Default::default(),
             max_staging_bytes: 3 * WINDOW_BYTES,
         },
     )

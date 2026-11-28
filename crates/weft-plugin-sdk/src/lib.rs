@@ -21,9 +21,53 @@ pub const MAX_CONTROL_BYTES: usize = 1024 * 1024;
 pub const MAX_ACTION_NAME_BYTES: usize = 128;
 pub const MAX_CHUNK_BYTES: usize = 256 * 1024;
 pub const MAX_IN_FLIGHT: usize = 8;
-pub const PLUGIN_SLOTS: usize = 2;
-pub const HOST_SLOTS: usize = 8;
 pub const MAX_QUEUED: usize = 128;
+
+/// The host sets this on every owned plugin executable. Independently started
+/// development servers use the same setting for their process-wide admission.
+pub const PLUGIN_SLOTS_ENV: &str = "WEFT_PLUGIN_SLOTS";
+
+/// Concurrent provider work across a host and within one provider process.
+/// File operations and directory listings each have a separate pool of this size.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ProviderCapacity {
+    global: usize,
+    per_provider: usize,
+}
+
+impl ProviderCapacity {
+    pub const MAX: usize = 128;
+    pub const DEFAULT: Self = Self {
+        global: 12,
+        per_provider: 4,
+    };
+
+    pub fn new(global: usize, per_provider: usize) -> Result<Self, ConnectError> {
+        if !(1..=Self::MAX).contains(&global) || !(1..=global).contains(&per_provider) {
+            return Err(ConnectError::invalid_argument(
+                "provider capacity requires 1 <= per_provider <= global <= 128",
+            ));
+        }
+        Ok(Self {
+            global,
+            per_provider,
+        })
+    }
+
+    pub const fn global(self) -> usize {
+        self.global
+    }
+
+    pub const fn per_provider(self) -> usize {
+        self.per_provider
+    }
+}
+
+impl Default for ProviderCapacity {
+    fn default() -> Self {
+        Self::DEFAULT
+    }
+}
 
 mod validate;
 pub use validate::*;
@@ -39,6 +83,8 @@ pub mod route;
 #[cfg(unix)]
 mod runtime;
 #[cfg(unix)]
-pub use runtime::{Call, DiscoveryStream, Plugin, PluginStream, Server, UnixClient, connect};
+pub use runtime::{
+    Call, DiscoveryStream, Plugin, PluginStream, Server, UnixClient, connect, process_slots,
+};
 #[cfg(unix)]
 pub use tokio_util::sync::CancellationToken;

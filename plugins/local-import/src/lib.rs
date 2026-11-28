@@ -22,25 +22,23 @@ pub const ARTIFACT: &str = env!("WEFT_LOCAL_IMPORT_ARTIFACT");
 /// A provider and its blocking-I/O lifecycle. Call close after Server::serve has stopped.
 #[derive(Clone)]
 pub struct LocalImport {
-    work: Arc<work::Work>,
-}
-
-impl Default for LocalImport {
-    fn default() -> Self {
-        Self::new()
-    }
+    files: Arc<work::Work>,
+    listings: Arc<work::Work>,
 }
 
 impl LocalImport {
-    pub fn new() -> Self {
-        Self {
-            work: Arc::new(work::Work::new()),
-        }
+    pub fn new() -> Result<Self, ConnectError> {
+        let slots = process_slots()?;
+        Ok(Self {
+            files: Arc::new(work::Work::new(slots)),
+            listings: Arc::new(work::Work::new(slots)),
+        })
     }
 
     /// Stop admission, cancel and drain I/O. Repeated/cancelled close calls retain all joins.
     pub async fn close(&self) -> Result<(), ConnectError> {
-        self.work.close().await
+        let (files, listings) = tokio::join!(self.files.close(), self.listings.close());
+        files.and(listings)
     }
 }
 
@@ -60,7 +58,12 @@ impl Plugin for LocalImport {
         call: Call,
         mut request: DiscoverRequest,
     ) -> Result<DiscoveryStream, ConnectError> {
-        let work = self.work.clone();
+        let work = if request.describe_only {
+            &self.files
+        } else {
+            &self.listings
+        }
+        .clone();
         let context = request.context.clone();
         let mut root = work
             .run(&call.cancelled, move |stop| Root::open(&context, stop))
@@ -87,7 +90,7 @@ impl Plugin for LocalImport {
 
     async fn read(&self, call: Call, request: ReadRequest) -> Result<PluginStream, ConnectError> {
         let mut state = self
-            .work
+            .files
             .run(&call.cancelled, move |stop| {
                 let root = Root::open(&request.context, stop)?;
                 let target = request
@@ -97,7 +100,7 @@ impl Plugin for LocalImport {
                 ReadState::open(root, target, request.offset, request.length, stop)
             })
             .await?;
-        let work = self.work.clone();
+        let work = self.files.clone();
         let stream: PluginStream = Box::pin(async_stream::try_stream! {
             let mut sequence = 1;
             loop {

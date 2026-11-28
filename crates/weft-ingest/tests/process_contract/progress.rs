@@ -76,6 +76,7 @@ async fn root_resolve_progress_uses_claim_and_store_identity_then_reopen_is_unob
         Config {
             lease_ms: 3_000,
             call_timeout: WAIT,
+            provider_capacity: Default::default(),
             max_staging_bytes: SIZE * 4,
         },
     )

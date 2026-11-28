@@ -2,9 +2,14 @@
 
 The native Unix host depends on the plugin SDK and process/transport support,
 not platform storage or a concrete provider. It supervises one registered
-process per plugin ID. `Host::new()` sets the execution bounds of eight
-global slots, two per plugin and 128 waiting calls. There are at most 64
-registered plugin instances; remove closed instances before replacing them.
+process per plugin ID. `Host::with_capacity(ProviderCapacity::new(global,
+per_provider)?)` sets the file-operation and directory-listing limits. Each
+pool independently admits up to `global` calls across the host, up to
+`per_provider` calls per plugin and 128 waiters across the host. The host
+sets `WEFT_PLUGIN_SLOTS` on the owned executable, overriding registration
+environment entries. For development sockets, set that value when starting
+the server. `Host::new()` defaults to 12 global and four per provider in each
+pool. At most 64 plugin processes can be registered at once.
 
 ```rust,ignore
 let host = Host::new();

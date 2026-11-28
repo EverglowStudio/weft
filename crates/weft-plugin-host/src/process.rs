@@ -18,15 +18,15 @@ use tokio::{
 };
 use tokio_util::task::TaskTracker;
 use weft_plugin_sdk::{
-    CancellationToken, Empty, HOST_SLOTS, Hello, MAX_QUEUED, Manifest, PLUGIN_SLOTS,
-    PROTOCOL_VERSION, UnixClient,
+    CancellationToken, Empty, Hello, MAX_QUEUED, Manifest, PLUGIN_SLOTS_ENV, PROTOCOL_VERSION,
+    ProviderCapacity, UnixClient,
 };
 
 pub(crate) const CONTROL_TIMEOUT: Duration = Duration::from_secs(1);
 const MAX_REGISTERED: usize = 64;
 
 /// Environment inheritance is deliberately explicit. The host always sets
-/// WEFT_PLUGIN_SOCKET, WEFT_PLUGIN_PROTOCOL_VERSION and its descriptor locator
+/// WEFT_PLUGIN_SOCKET, WEFT_PLUGIN_PROTOCOL_VERSION, WEFT_PLUGIN_SLOTS and its descriptor locator
 /// after these entries. Registration owns the optional native descriptor.
 pub struct Executable {
     pub path: PathBuf,
@@ -120,9 +120,11 @@ pub struct ExitReport {
 }
 
 pub(crate) struct Scheduler {
+    capacity: ProviderCapacity,
     pub slots: Arc<Semaphore>,
     pub listings: Arc<Semaphore>,
     pub queue: Arc<Semaphore>,
+    pub listing_queue: Arc<Semaphore>,
 }
 struct Registry {
     closing: bool,
@@ -206,15 +208,20 @@ impl Default for Host {
 }
 impl Host {
     pub fn new() -> Self {
+        Self::with_capacity(ProviderCapacity::default())
+    }
+    pub fn with_capacity(capacity: ProviderCapacity) -> Self {
         Self {
             registry: Mutex::new(Registry {
                 closing: false,
                 plugins: HashMap::new(),
             }),
             scheduler: Arc::new(Scheduler {
-                slots: Arc::new(Semaphore::new(HOST_SLOTS)),
-                listings: Arc::new(Semaphore::new(HOST_SLOTS)),
+                capacity,
+                slots: Arc::new(Semaphore::new(capacity.global())),
+                listings: Arc::new(Semaphore::new(capacity.global())),
                 queue: Arc::new(Semaphore::new(MAX_QUEUED)),
+                listing_queue: Arc::new(Semaphore::new(MAX_QUEUED)),
             }),
         }
     }
@@ -242,9 +249,9 @@ impl Host {
             tracker: TaskTracker::new(),
             client: Mutex::new(None),
             manifest: OnceLock::new(),
-            listings: Arc::new(Semaphore::new(1)),
+            listings: Arc::new(Semaphore::new(self.scheduler.capacity.per_provider())),
             scheduler: self.scheduler.clone(),
-            slots: Arc::new(Semaphore::new(PLUGIN_SLOTS)),
+            slots: Arc::new(Semaphore::new(self.scheduler.capacity.per_provider())),
             failure: Mutex::new(None),
             done,
         });
@@ -408,7 +415,12 @@ async fn supervise(
 ) {
     let mut child = None;
     let mut directory = None;
-    let prepared = prepare(&mut registration, &mut child, &mut directory);
+    let prepared = prepare(
+        &mut registration,
+        runtime.scheduler.capacity,
+        &mut child,
+        &mut directory,
+    );
     let startup = match prepared {
         Err(error) => Err(error),
         Ok(path) => tokio::select! {
@@ -479,6 +491,7 @@ async fn supervise(
 
 fn prepare(
     registration: &mut Registration,
+    capacity: ProviderCapacity,
     child: &mut Option<Child>,
     directory: &mut Option<tempfile::TempDir>,
 ) -> Result<PathBuf, Error> {
@@ -498,6 +511,7 @@ fn prepare(
                 .env_remove(Executable::INHERITED_FD_ENV)
                 .env("WEFT_PLUGIN_SOCKET", &path)
                 .env("WEFT_PLUGIN_PROTOCOL_VERSION", PROTOCOL_VERSION.to_string())
+                .env(PLUGIN_SLOTS_ENV, capacity.per_provider().to_string())
                 .stdin(Stdio::null())
                 .stdout(Stdio::null())
                 .stderr(Stdio::null())

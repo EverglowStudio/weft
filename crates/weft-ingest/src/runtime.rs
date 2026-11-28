@@ -24,7 +24,7 @@ use weft_core::{
     managed_files::ManagedFiles,
 };
 use weft_plugin_host::{Attempt, PluginHandle};
-use weft_plugin_sdk::{CancellationToken, HOST_SLOTS, MAX_QUEUED, PLUGIN_SLOTS};
+use weft_plugin_sdk::{CancellationToken, MAX_QUEUED, ProviderCapacity};
 use weft_storage::Store;
 
 tokio::task_local! { static IN_COMPLETION_OBSERVER: (); }
@@ -39,18 +39,19 @@ struct SubmissionBatch {
 
 const PROCESSING_SLOTS: usize = 2;
 const PROCESSING_QUEUE: usize = 32;
-const MAX_ACTIVE: usize = HOST_SLOTS + MAX_QUEUED + PROCESSING_SLOTS + PROCESSING_QUEUE;
 
 struct WorkPool {
     running: Arc<Semaphore>,
     waiting: Arc<Semaphore>,
+    check: Option<DownloadAdmission>,
 }
 
 impl WorkPool {
-    fn new(running: usize, waiting: usize) -> Self {
+    fn new(running: usize, waiting: usize, check: Option<DownloadAdmission>) -> Self {
         Self {
             running: Arc::new(Semaphore::new(running)),
             waiting: Arc::new(Semaphore::new(waiting)),
+            check,
         }
     }
 }
@@ -61,6 +62,7 @@ struct QueuedRun {
     provider: Arc<Semaphore>,
     ready: Option<(OwnedSemaphorePermit, OwnedSemaphorePermit, ClaimInspection)>,
     observation: file_io::PhaseGuard,
+    check: Option<DownloadAdmission>,
 }
 
 /// A host wakeup after an owned attempt/control task has drained. This is not a
@@ -69,6 +71,12 @@ struct QueuedRun {
 pub type CompletionObserver = Arc<
     dyn Fn() -> BoxFuture<'static, std::result::Result<(), weft_core::ConnectError>> + Send + Sync,
 >;
+
+/// A synchronous host resource check after download permits are acquired and
+/// before claiming a job. Runs on the blocking pool without a SQL transaction.
+/// Return ResourceExhausted to let the caller retry the unclaimed job later.
+pub type DownloadAdmission =
+    Arc<dyn Fn() -> std::result::Result<(), weft_core::ConnectError> + Send + Sync>;
 
 /// Host-owned preparation after the durable claim exists. Keep any RoutePermit
 /// alive through the original RunHandle completion; returned bytes do not own it.
@@ -89,6 +97,9 @@ enum ContextInput {
 
 #[derive(Clone, Debug)]
 pub struct Config {
+    /// Shared with the plugin host and route runtime. Manifests may lower the
+    /// number of running jobs for an individual provider.
+    pub provider_capacity: ProviderCapacity,
     /// Database-clock claim duration; heartbeat runs every third of this value.
     pub lease_ms: u32,
     /// Each Connect call has this deadline, including Read backpressure. It is
@@ -100,6 +111,10 @@ pub struct Config {
 }
 
 impl Config {
+    fn max_active(&self) -> usize {
+        self.provider_capacity.global() + MAX_QUEUED + PROCESSING_SLOTS + PROCESSING_QUEUE
+    }
+
     fn validate(&self) -> Result<()> {
         validate_lease(self.lease_ms)?;
         if self.call_timeout.is_zero()
@@ -198,7 +213,7 @@ impl IngestRuntime {
         staging_root: impl Into<PathBuf>,
         config: Config,
     ) -> Result<Self> {
-        Self::open_inner(store, files, staging_root.into(), config, None).await
+        Self::open_with_hooks(store, files, staging_root, config, None, None).await
     }
 
     pub async fn open_with_completion(
@@ -208,20 +223,22 @@ impl IngestRuntime {
         config: Config,
         completion: CompletionObserver,
     ) -> Result<Self> {
-        Self::open_inner(store, files, staging_root.into(), config, Some(completion)).await
+        Self::open_with_hooks(store, files, staging_root, config, Some(completion), None).await
     }
 
-    async fn open_inner(
+    pub async fn open_with_hooks(
         store: Arc<Store>,
         files: Arc<ManagedFiles>,
-        staging_root: PathBuf,
+        staging_root: impl Into<PathBuf>,
         config: Config,
         completion: Option<CompletionObserver>,
+        download_admission: Option<DownloadAdmission>,
     ) -> Result<Self> {
         config.validate()?;
         JobStore::validate_schema(store.connection()).await?;
         let jobs = JobStore::new(&store);
-        let staging = Staging::open(staging_root, config.max_staging_bytes, files.clone()).await?;
+        let staging =
+            Staging::open(staging_root.into(), config.max_staging_bytes, files.clone()).await?;
         for name in staging.names() {
             if !jobs.stage_recoverable(&name).await? {
                 staging.remove(&name).await?;
@@ -238,13 +255,17 @@ impl IngestRuntime {
                 jobs,
                 files,
                 staging,
-                config,
                 completion,
                 node,
                 worker,
                 stop: CancellationToken::new(),
-                downloads: WorkPool::new(HOST_SLOTS, MAX_QUEUED),
-                processing: WorkPool::new(PROCESSING_SLOTS, PROCESSING_QUEUE),
+                downloads: WorkPool::new(
+                    config.provider_capacity.global(),
+                    MAX_QUEUED,
+                    download_admission,
+                ),
+                config,
+                processing: WorkPool::new(PROCESSING_SLOTS, PROCESSING_QUEUE, None),
                 admission: Mutex::new(Admission::default()),
                 failure: Mutex::new(None),
             }),
@@ -382,17 +403,23 @@ impl IngestRuntime {
         // job retains its inspection through claim; waiting workers hold no SQL connection.
         let file_use = self.inner.files.acquire_use().await?;
         let provider = self.inner.plugin_slots(&plugin);
-        let permits = provider
-            .clone()
-            .try_acquire_owned()
-            .ok()
-            .and_then(|provider| {
-                pool.running
-                    .clone()
-                    .try_acquire_owned()
-                    .ok()
-                    .map(|host| (provider, host))
-            });
+        // A host check can do filesystem IO. Only the unchecked fast path
+        // retains its SQL inspection through claim.
+        let permits = if pool.check.is_some() {
+            None
+        } else {
+            provider
+                .clone()
+                .try_acquire_owned()
+                .ok()
+                .and_then(|provider| {
+                    pool.running
+                        .clone()
+                        .try_acquire_owned()
+                        .ok()
+                        .map(|host| (provider, host))
+                })
+        };
         let (record, transfer, ready) = if let Some((provider, host)) = permits {
             let (record, transfer, tx) = self.inner.jobs.query_for_claim(key).await?;
             (record, transfer, Some((provider, host, tx)))
@@ -423,7 +450,7 @@ impl IngestRuntime {
         if snapshot.state == JobState::Cancelled {
             return Err(JobError::LeaseLost.into());
         }
-        if active.len() >= MAX_ACTIVE {
+        if active.len() >= self.inner.config.max_active() {
             return Err(Error::Capacity);
         }
         let queued = pool
@@ -432,6 +459,7 @@ impl IngestRuntime {
             .try_acquire_owned()
             .map_err(|_| Error::Capacity)?;
         let running = pool.running.clone();
+        let check = pool.check.clone();
         let stop = CancellationToken::new();
         let inner = self.inner.clone();
         let task_key = key.clone();
@@ -477,6 +505,7 @@ impl IngestRuntime {
                                     provider,
                                     ready,
                                     observation: queue,
+                                    check,
                                 },
                                 &task_progress,
                             )
@@ -562,7 +591,7 @@ impl IngestRuntime {
                 // A completed failure can include scratch cleanup failure.
                 // Retry withdrawal/cleanup while retaining its prior error.
                 self.inner.reap_completed(active, Some(key));
-                if !active.contains_key(key) && active.len() >= MAX_ACTIVE {
+                if !active.contains_key(key) && active.len() >= self.inner.config.max_active() {
                     return Err(Error::Capacity);
                 }
                 let progress = active
@@ -651,7 +680,7 @@ impl IngestRuntime {
                 entry.done.clone()
             } else {
                 self.inner.reap_completed(active, Some(key));
-                if !active.contains_key(key) && active.len() >= MAX_ACTIVE {
+                if !active.contains_key(key) && active.len() >= self.inner.config.max_active() {
                     return Err(Error::Capacity);
                 }
                 let progress = ProgressState::new(key.clone(), self.inner.node.clone(), true);
@@ -947,10 +976,11 @@ impl Inner {
             .entry(plugin.manifest().plugin_id.clone())
             .or_default();
         entry.upgrade().unwrap_or_else(|| {
+            let capacity = self.config.provider_capacity.per_provider();
             let limit = plugin
                 .manifest()
                 .max_concurrent_jobs
-                .map_or(PLUGIN_SLOTS, |limit| (limit as usize).min(PLUGIN_SLOTS));
+                .map_or(capacity, |limit| (limit as usize).min(capacity));
             let slots = Arc::new(Semaphore::new(limit));
             *entry = Arc::downgrade(&slots);
             slots
@@ -982,6 +1012,13 @@ impl Inner {
             }
         }).await?;
         drop(queued.waiting);
+        if let Some(check) = queued.check {
+            let result = tokio::task::spawn_blocking(move || check()).await?;
+            if self.stop.is_cancelled() || stop.is_cancelled() {
+                return Err(Error::Cancelled);
+            }
+            result.map_err(|error| Error::DownloadAdmission(Arc::new(error)))?;
+        }
         let claim = file_io::phase(Phase::Claim, WaitReason::Database)
             .observe(async {
                 let claim = match inspection {

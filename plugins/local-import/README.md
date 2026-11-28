@@ -110,7 +110,8 @@ is not a durable ingest receipt.
 
 Reading is lazy: a new chunk is read only when the stream is polled, with no
 provider prefetch queue. The SDK allows at most eight unacknowledged frames.
-Blocking filesystem work uses at most two provider-owned worker slots. Calls
+Blocking filesystem work has separate file and listing pools, each bounded by
+the SDK process setting `WEFT_PLUGIN_SLOTS` (four by default). Calls
 admitted by the SDK wait asynchronously for a permit when an abandoned OS worker
 still occupies a slot. This wait starts no worker and exits with `Canceled` if the call is
 cancelled or the provider closes; temporary slot occupancy is not a
@@ -232,7 +233,7 @@ byte bounds, empty roots/directories, root and symlink boundaries, stable IDs,
 changed sources, exact ranges, a 12 MiB stream, damaged/oversized sidecars,
 cancellation and graceful process close. Lifecycle unit tests also verify that
 dropped work cannot continue writing, a cancelled close retains joins, and permit
-waiters resume or cancel without exceeding the two-worker limit or affecting
+waiters resume or cancel within the configured worker limit without affecting
 another healthy call.
 No test publishes product data. The implementing worker prepares these tests;
 the integrating agent must record actual execution results separately.

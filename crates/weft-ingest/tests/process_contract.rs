@@ -1,4 +1,6 @@
 #![cfg(unix)]
+#[path = "process_contract/capacity.rs"]
+mod capacity;
 #[path = "process_contract/catalog.rs"]
 mod catalog;
 #[path = "process_contract/checkpoint_crash.rs"]
@@ -35,6 +37,7 @@ async fn install_completion(h: &mut Harness, callback: weft_ingest::CompletionOb
         Config {
             lease_ms: 3_000,
             call_timeout: WAIT,
+            provider_capacity: Default::default(),
             max_staging_bytes: SIZE * 4,
         },
         callback,
@@ -1099,6 +1102,7 @@ async fn close_pauses_then_reopen_requires_explicit_context_and_attempt() {
         Config {
             lease_ms: 3_000,
             call_timeout: WAIT,
+            provider_capacity: Default::default(),
             max_staging_bytes: SIZE * 4,
         },
     )
@@ -1238,7 +1242,11 @@ async fn authentication_and_staging_capacity_are_queryable_without_context() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_blocked_provider_leaves_global_slots_for_other_providers() {
-    blocked_provider_limit("normal", 2).await;
+    blocked_provider_limit(
+        "normal",
+        weft_ingest::ProviderCapacity::DEFAULT.per_provider() as u32,
+    )
+    .await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -1248,15 +1256,20 @@ async fn a_manifest_can_limit_its_plugin_to_one_running_job() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn local_processing_publishes_while_all_download_slots_are_occupied() {
-    use weft_plugin_sdk::{HOST_SLOTS, PLUGIN_SLOTS};
-    let h = Harness::open("normal", Duration::from_secs(60), SIZE * 12).await;
+    let capacity = weft_ingest::ProviderCapacity::default();
+    let h = Harness::open(
+        "normal",
+        Duration::from_secs(60),
+        SIZE * (capacity.global() as u64 + 1),
+    )
+    .await;
     let mut downloads = Vec::new();
     let mut markers = Vec::new();
-    for index in 0..HOST_SLOTS / PLUGIN_SLOTS {
+    for index in 0..capacity.global() / capacity.per_provider() {
         let id = format!("stall-provider-{index}");
         let marker = h.root.path().join(&id);
         let provider = register(&h.host, &id, &marker).await;
-        for _ in 0..PLUGIN_SLOTS {
+        for _ in 0..capacity.per_provider() {
             let mut request = h.request("a").await;
             request.plugin_id.clone_from(&id);
             h.runtime.submit(request.clone()).await.unwrap();
@@ -1275,7 +1288,7 @@ async fn local_processing_publishes_while_all_download_slots_are_occupied() {
                 .lines()
                 .filter(|event| *event == "stalled")
                 .count()
-                == PLUGIN_SLOTS
+                == capacity.per_provider()
         }) {
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
@@ -1368,7 +1381,7 @@ async fn blocked_provider_limit(mode: &str, expected: u32) {
         })
     };
     let mut keys = Vec::new();
-    for _ in 0..weft_plugin_sdk::HOST_SLOTS {
+    for _ in 0..weft_ingest::ProviderCapacity::DEFAULT.global() {
         let request = h.request("a").await;
         h.runtime.submit(request.clone()).await.unwrap();
         h.runtime
@@ -1437,7 +1450,7 @@ async fn blocked_provider_limit(mode: &str, expected: u32) {
 async fn runtime_bounds_active_and_waiting_jobs_and_close_drains_abandoned_handles() {
     let h = Harness::open("stall", WAIT, SIZE * 10).await;
     let mut running = Vec::new();
-    for _ in 0..weft_plugin_sdk::PLUGIN_SLOTS {
+    for _ in 0..weft_ingest::ProviderCapacity::DEFAULT.per_provider() {
         let request = h.request("a").await;
         h.runtime
             .submit(request.clone())
@@ -1561,6 +1574,7 @@ fn ingest_worker_child() {
                 Config {
                     lease_ms: 1_000,
                     call_timeout: WAIT,
+                    provider_capacity: Default::default(),
                     max_staging_bytes: single_file.unwrap_or(SIZE * 2) * 2,
                 },
             )
@@ -1712,6 +1726,7 @@ async fn killed_ingest_process_reopens_durable_frontier_and_resumes_explicitly()
         Config {
             lease_ms: 3_000,
             call_timeout: WAIT,
+            provider_capacity: Default::default(),
             max_staging_bytes: SIZE * 4,
         },
     )

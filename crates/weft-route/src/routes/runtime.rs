@@ -1,6 +1,6 @@
 use super::{
-    CancellationToken, RouteCatalog, RouteCatalogState, RouteClient, RouteEndpoint,
-    RouteEngineConfig, RouteError, RouteLease,
+    CancellationToken, ProviderCapacity, RouteCatalog, RouteCatalogState, RouteClient,
+    RouteEndpoint, RouteEngineConfig, RouteError, RouteLease,
     engine::{Engine, EngineSource},
 };
 use crate::storage::RouteStore;
@@ -13,9 +13,6 @@ use std::{
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc, oneshot, watch};
 use weft_core::service::{Owner, OwnerCloseHook, StorageFuture};
 
-pub const MAX_ACTIVE_LEASES: usize = 8;
-pub const MAX_PLUGIN_LEASES: usize = 2;
-pub const MAX_NODE_LEASES: usize = 2;
 pub const MAX_QUEUED_LEASES: usize = 128;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -122,6 +119,7 @@ impl RouteRuntime {
     fn prepare(
         owner: &Arc<Owner>,
         options: Option<EngineSource>,
+        capacity: ProviderCapacity,
     ) -> (
         Arc<Self>,
         oneshot::Receiver<Result<(), RouteError>>,
@@ -154,6 +152,7 @@ impl RouteRuntime {
             let mut actor = Actor {
                 owner,
                 options,
+                capacity,
                 tx: tx.downgrade(),
                 rx,
                 stop,
@@ -338,6 +337,7 @@ impl Drop for RouteRuntime {
 }
 
 struct Actor {
+    capacity: ProviderCapacity,
     owner: Weak<Owner>,
     options: Option<EngineSource>,
     tx: mpsc::WeakSender<Command>,
@@ -798,18 +798,18 @@ impl Actor {
             .values()
             .filter(|active| !replaces(active))
             .collect();
-        remaining.len() < MAX_ACTIVE_LEASES
+        remaining.len() < self.capacity.global()
             && remaining
                 .iter()
                 .filter(|active| active.lease.plugin_id == pending.request.plugin_id)
                 .count()
-                < MAX_PLUGIN_LEASES
+                < self.capacity.per_provider()
             && (node == "direct"
                 || remaining
                     .iter()
                     .filter(|active| active.lease.node_id == node)
                     .count()
-                    < MAX_NODE_LEASES)
+                    < self.capacity.per_provider())
     }
 
     async fn schedule(&mut self) -> Result<(), RouteError> {
@@ -996,16 +996,18 @@ impl OwnerCloseHook for RouteRuntime {
 pub async fn attach_routes(
     owner: &Arc<Owner>,
     options: Option<RouteEngineConfig>,
+    capacity: ProviderCapacity,
 ) -> Result<Arc<RouteRuntime>, weft_core::ConnectError> {
-    attach_route_source(owner, options.map(EngineSource::Mihomo)).await
+    attach_route_source(owner, options.map(EngineSource::Mihomo), capacity).await
 }
 
 pub(super) async fn attach_route_source(
     owner: &Arc<Owner>,
     options: Option<EngineSource>,
+    capacity: ProviderCapacity,
 ) -> Result<Arc<RouteRuntime>, weft_core::ConnectError> {
     owner.ensure_open()?;
-    let (runtime, ready, worker) = RouteRuntime::prepare(owner, options);
+    let (runtime, ready, worker) = RouteRuntime::prepare(owner, options, capacity);
     owner.register_close_hook(runtime.clone())?;
     weft_core::spawn(worker);
     let cancelled_on_drop = runtime.stop.clone().drop_guard();

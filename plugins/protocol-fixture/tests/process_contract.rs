@@ -939,7 +939,8 @@ async fn deadlines_and_dropped_call_futures_release_real_remote_work() {
 #[tokio::test]
 async fn host_enforces_global_plugin_and_queue_bounds_and_drains_held_streams() {
     let dir = tempfile::tempdir().unwrap();
-    let host = Host::new();
+    let capacity = ProviderCapacity::new(8, 2).unwrap();
+    let host = Host::with_capacity(capacity);
     let mut plugins = Vec::new();
     let mut markers = Vec::new();
     for index in 0..5 {
@@ -980,7 +981,7 @@ async fn host_enforces_global_plugin_and_queue_bounds_and_drains_held_streams() 
         })
         .await;
     }
-    for index in 0..HOST_SLOTS {
+    for index in 0..capacity.global() {
         streams.push(
             plugins[4]
                 .read(
@@ -999,7 +1000,14 @@ async fn host_enforces_global_plugin_and_queue_bounds_and_drains_held_streams() 
         ),
         Err(Error::Capacity)
     ));
-    tokio::time::sleep(Duration::from_millis(50)).await;
+    list(
+        &plugins[0],
+        &Attempt::new("listing-while-reads-full", 1).unwrap(),
+        discover(Vec::new()),
+        CALL_TIMEOUT,
+    )
+    .await
+    .unwrap();
     assert_eq!(
         markers
             .iter()
@@ -1008,7 +1016,7 @@ async fn host_enforces_global_plugin_and_queue_bounds_and_drains_held_streams() 
                 .filter(|line| line.as_str() == "read")
                 .count())
             .sum::<usize>(),
-        HOST_SLOTS
+        capacity.global()
     );
     assert!(!events(&markers[4]).iter().any(|line| line == "read"));
     host.close().await.unwrap();
@@ -1309,7 +1317,7 @@ async fn clean_connect_eof_without_a_complete_frame_is_not_success() {
 #[tokio::test]
 async fn a_queued_deadline_expires_without_invoking_the_provider() {
     let dir = tempfile::tempdir().unwrap();
-    let host = Host::new();
+    let host = Host::with_capacity(ProviderCapacity::new(3, 2).unwrap());
     let (plugin, marker) = start(&host, dir.path(), "stream-stall", "fixture").await;
     let mut first = plugin
         .read(

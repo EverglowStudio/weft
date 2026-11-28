@@ -166,7 +166,9 @@ fn unsupported_node_fields_protocols_and_oversized_subscriptions_fail_closed() {
 #[tokio::test]
 async fn direct_leases_fence_attempts_drain_candidate_and_revoke_on_owner_close() {
     let owner = fixture_store::owner("sqlite::memory:").await.unwrap();
-    let runtime = crate::routes::attach_routes(&owner, None).await.unwrap();
+    let runtime = crate::routes::attach_routes(&owner, None, Default::default())
+        .await
+        .unwrap();
     let old = runtime
         .acquire(
             request("provider", "request", 1, RouteSelection::Direct),
@@ -232,7 +234,9 @@ async fn direct_leases_fence_attempts_drain_candidate_and_revoke_on_owner_close(
 #[tokio::test]
 async fn per_plugin_slots_and_cancelled_queue_do_not_consume_an_attempt() {
     let owner = fixture_store::owner("sqlite::memory:").await.unwrap();
-    let runtime = crate::routes::attach_routes(&owner, None).await.unwrap();
+    let runtime = crate::routes::attach_routes(&owner, None, ProviderCapacity::new(8, 2).unwrap())
+        .await
+        .unwrap();
     let first = runtime
         .acquire(
             request("provider", "one", 1, RouteSelection::Direct),
@@ -290,7 +294,9 @@ async fn per_plugin_slots_and_cancelled_queue_do_not_consume_an_attempt() {
 #[tokio::test]
 async fn direct_stop_rejects_new_leases_and_revokes_existing() {
     let owner = fixture_store::owner("sqlite::memory:").await.unwrap();
-    let runtime = crate::routes::attach_routes(&owner, None).await.unwrap();
+    let runtime = crate::routes::attach_routes(&owner, None, Default::default())
+        .await
+        .unwrap();
     let lease = runtime
         .acquire(
             request("provider", "request", 1, RouteSelection::Direct),
@@ -333,7 +339,9 @@ async fn direct_disable_waits_for_other_sqlite_pool_writer_and_persists() {
     // Owner opens a second pool against the same existing file, as the product
     // Harness does for Route and `weft-ingest`. This is not a separate in-memory database.
     let owner = Owner::open_existing(&url).await.unwrap();
-    let runtime = crate::routes::attach_routes(&owner, None).await.unwrap();
+    let runtime = crate::routes::attach_routes(&owner, None, Default::default())
+        .await
+        .unwrap();
     let permit = runtime
         .acquire(
             request("provider", "held-writer", 1, RouteSelection::Direct),
@@ -489,6 +497,7 @@ async fn fixture_nodes(
             controller: address,
             mode: mode.to_owned(),
         }),
+        Default::default(),
     )
     .await
     .unwrap();

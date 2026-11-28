@@ -91,9 +91,9 @@ pub struct ToolPlugin(pub Arc<Resources>);
 
 impl ToolPlugin {
     pub fn new(root: &Path, finish: Finish) -> (Self, Observers) {
-        let (started, started_rx) = mpsc::channel(PLUGIN_SLOTS);
-        let (finishing, finishing_rx) = mpsc::channel(PLUGIN_SLOTS);
-        let (reaped, reaped_rx) = mpsc::channel(PLUGIN_SLOTS);
+        let (started, started_rx) = mpsc::channel(ProviderCapacity::DEFAULT.per_provider());
+        let (finishing, finishing_rx) = mpsc::channel(ProviderCapacity::DEFAULT.per_provider());
+        let (reaped, reaped_rx) = mpsc::channel(ProviderCapacity::DEFAULT.per_provider());
         (
             Self(Arc::new(Resources {
                 root: root.to_owned(),

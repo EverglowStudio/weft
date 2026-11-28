@@ -159,8 +159,9 @@ impl Checkpoints {
         claim: JobClaim,
         lease_ms: u32,
         renewed: watch::Sender<Instant>,
+        target_concurrency: usize,
     ) -> (Self, JoinHandle<Result<()>>) {
-        let (tx, rx) = mpsc::channel(super::TARGET_CONCURRENCY);
+        let (tx, rx) = mpsc::channel(target_concurrency);
         let budget = Arc::new(Semaphore::new(MAX_LAG));
         let worker_budget = budget.clone();
         let writes = writes.clone();
@@ -409,8 +410,13 @@ mod tests {
             if withdraw {
                 jobs.cancel(&request.key).await.unwrap();
             }
-            let (checkpoints, worker) =
-                Checkpoints::start(&writes, claim, 60_000, watch::channel(Instant::now()).0);
+            let (checkpoints, worker) = Checkpoints::start(
+                &writes,
+                claim,
+                60_000,
+                watch::channel(Instant::now()).0,
+                weft_plugin_sdk::ProviderCapacity::DEFAULT.per_provider(),
+            );
             let credit = checkpoints.reserve(1).await.unwrap();
             checkpoints
                 .received(&Arc::from("missing"), &Arc::from("part"), 1, credit)
@@ -487,6 +493,7 @@ mod tests {
                         claim.clone(),
                         60_000,
                         watch::channel(Instant::now()).0,
+                        weft_plugin_sdk::ProviderCapacity::DEFAULT.per_provider(),
                     );
                     let stage = Arc::from("fixture.part");
                     for n in 1..=FRAMES {

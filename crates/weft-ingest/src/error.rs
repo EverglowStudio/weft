@@ -11,6 +11,8 @@ pub enum Error {
     Cancelled,
     #[error("ingest scheduling or staging budget exhausted")]
     Capacity,
+    #[error("download admission declined before claim")]
+    DownloadAdmission(#[source] Arc<weft_core::ConnectError>),
     #[error("invalid ingest configuration: {0}")]
     Invalid(&'static str),
     #[error("ingest source or verified content changed")]
@@ -68,7 +70,8 @@ impl Error {
                 | Self::Provider(
                     weft_plugin_host::Error::Cancelled | weft_plugin_host::Error::StaleAttempt
                 )
-        ) || matches!(self, Self::ContextPreparation(error) if error.code == weft_core::ErrorCode::Canceled)
+        ) || matches!(self, Self::DownloadAdmission(error) if error.code == weft_core::ErrorCode::ResourceExhausted)
+            || matches!(self, Self::ContextPreparation(error) if error.code == weft_core::ErrorCode::Canceled)
             || matches!(self, Self::Cas(error) if matches!(error.as_ref(), ManagedFileError::File(FileError::Cancelled)))
     }
 

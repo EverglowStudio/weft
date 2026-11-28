@@ -121,7 +121,7 @@ async fn queued_owned_run_is_visible_without_a_claim_and_survives_observer_drop(
             })
         })
     };
-    for _ in 0..weft_plugin_sdk::PLUGIN_SLOTS {
+    for _ in 0..weft_ingest::ProviderCapacity::DEFAULT.per_provider() {
         let request = h.request("a").await;
         h.runtime.submit(request.clone()).await.unwrap();
         drop(
@@ -295,6 +295,7 @@ async fn prepared_raw_scratch_after_reopen_is_reverified_without_a_live_owned_ca
         Config {
             lease_ms: 3_000,
             call_timeout: WAIT,
+            provider_capacity: Default::default(),
             max_staging_bytes: SIZE * 4,
         },
     )

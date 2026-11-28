@@ -15,6 +15,7 @@ fn config(root: &Path) -> Config {
         ingest: weft_ingest::Config {
             lease_ms: 3_000,
             call_timeout: WAIT,
+            provider_capacity: Default::default(),
             max_staging_bytes: 32 * 1024 * 1024,
         },
     }

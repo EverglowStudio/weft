@@ -14,12 +14,13 @@ pub use engine::{
 };
 pub use rpc::register;
 pub use runtime::{
-    AcquireRoute, MAX_ACTIVE_LEASES, MAX_NODE_LEASES, MAX_PLUGIN_LEASES, MAX_QUEUED_LEASES,
-    RoutePermit, RouteRuntime, RouteSelection, RouteStatus, attach_routes, route_catalog,
-    route_worker_failure, routes,
+    AcquireRoute, MAX_QUEUED_LEASES, RoutePermit, RouteRuntime, RouteSelection, RouteStatus,
+    attach_routes, route_catalog, route_worker_failure, routes,
 };
 pub use subscription::{MAX_SUBSCRIPTION_BYTES, parse_subscription, refresh_subscription};
-pub use weft_route_client::{CancellationToken, RouteClient, RouteEndpoint, RouteLease};
+pub use weft_route_client::{
+    CancellationToken, ProviderCapacity, RouteClient, RouteEndpoint, RouteLease,
+};
 
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
 pub enum RouteError {

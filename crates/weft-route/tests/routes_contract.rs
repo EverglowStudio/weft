@@ -13,7 +13,9 @@ async fn unix_lease_stream_disconnect_releases_and_stop_notifies_client() {
     let socket = directory.path().join("routes.sock");
     let listener = tokio::net::UnixListener::bind(&socket).unwrap();
     let owner = fixture_store::owner("sqlite::memory:").await.unwrap();
-    let runtime = weft_route::attach_routes(&owner, None).await.unwrap();
+    let runtime = weft_route::attach_routes(&owner, None, Default::default())
+        .await
+        .unwrap();
     let stop = CancellationToken::new();
     let server = tokio::spawn(weft_core::server::serve_unix_service(
         listener,
@@ -96,7 +98,9 @@ async fn network_endpoint_cannot_issue_or_inspect_local_routes() {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("http://{}", listener.local_addr().unwrap());
     let owner = fixture_store::owner("sqlite::memory:").await.unwrap();
-    weft_route::attach_routes(&owner, None).await.unwrap();
+    weft_route::attach_routes(&owner, None, Default::default())
+        .await
+        .unwrap();
     let stop = CancellationToken::new();
     let server = tokio::spawn(weft_core::server::serve_tcp_service(
         listener,

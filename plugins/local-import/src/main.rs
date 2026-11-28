@@ -12,7 +12,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
     let socket = std::env::var_os("WEFT_PLUGIN_SOCKET").ok_or("WEFT_PLUGIN_SOCKET missing")?;
     let listener = tokio::net::UnixListener::bind(std::path::PathBuf::from(socket))?;
-    let provider = LocalImport::new();
+    let provider = LocalImport::new()?;
     let result = Server::new(provider.clone())?
         .serve(listener, CancellationToken::new())
         .await;

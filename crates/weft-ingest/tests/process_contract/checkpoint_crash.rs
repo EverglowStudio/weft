@@ -110,6 +110,7 @@ async fn verify_sigkill(database_url: Option<String>) {
         Config {
             lease_ms: 3_000,
             call_timeout: WAIT,
+            provider_capacity: Default::default(),
             max_staging_bytes: SIZE * 2,
         },
     )
