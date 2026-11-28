@@ -694,6 +694,47 @@ async fn postgres_expired_and_withdrawn_claims_cannot_write_frontier_or_results(
 #[cfg(feature = "postgres")]
 #[tokio::test]
 #[ignore = "requires an isolated WEFT_TEST_DATABASE_URL PostgreSQL fixture"]
+async fn postgres_inspected_claim_rejects_a_job_failed_by_its_worker_after_inspection() {
+    let url = postgres_url().await;
+    let first = fixture_store::open(&url).await.unwrap();
+    let second = Store::open_existing(&url).await.unwrap();
+    let worker = JobStore::new(&first);
+    let pull = JobStore::new(&second);
+    let request = request(&first).await;
+    let key = &request.key;
+    let node = &request.target_node;
+    worker.submit(request.clone()).await.unwrap();
+    let claim = worker.claim(key, node, "original", 60_000).await.unwrap();
+    let (record, _, inspection) = pull.query_for_claim(key).await.unwrap();
+    let observed = record.into_full().unwrap();
+    assert_eq!(observed.state, JobState::Running);
+    assert!(!observed.paused_by_user);
+
+    let failure = JobFailure {
+        kind: FailureKind::Provider,
+        operation: "read".into(),
+        detail: "provider stopped".into(),
+    };
+    let failed = worker.fail(&claim, failure.clone()).await.unwrap();
+    assert_eq!(failed.state, JobState::Failed);
+    assert_eq!(failed.failure, Some(failure));
+    assert!(failed.revision > observed.revision);
+    assert!(matches!(
+        pull.claim_inspected(inspection, node, "automatic", 60_000)
+            .await,
+        Err(JobError::LeaseLost)
+    ));
+    assert_eq!(pull.query(key).await.unwrap().into_full().unwrap(), failed);
+    let explicit = pull.claim(key, node, "explicit", 60_000).await.unwrap();
+    assert_eq!(explicit.snapshot().state, JobState::Running);
+    assert_eq!(explicit.snapshot().attempt, failed.attempt + 1);
+    first.close().await.unwrap();
+    second.close().await.unwrap();
+}
+
+#[cfg(feature = "postgres")]
+#[tokio::test]
+#[ignore = "requires an isolated WEFT_TEST_DATABASE_URL PostgreSQL fixture"]
 async fn postgres_claim_lock_serializes_withdrawal_through_outer_rollback() {
     guard_holds_until_transaction_finishes(&postgres_url().await).await;
 }

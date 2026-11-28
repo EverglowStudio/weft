@@ -26,10 +26,10 @@ pub struct JobStore {
 }
 
 /// The database transaction stays reference-fenced from inspection until a ready worker
-/// claims this exact job. Dropping an unused inspection releases it without taking a claim.
+/// claims the observed revision. Dropping an unused inspection releases the transaction.
 pub struct ClaimInspection {
     tx: DatabaseTransaction,
-    key: JobKey,
+    job_filter: Condition,
 }
 
 impl JobStore {
@@ -82,7 +82,8 @@ impl JobStore {
     /// including after target details have been compacted.
     pub async fn query_with_transfer(&self, key: &JobKey) -> JobResult<(JobRecord, JobTransfer)> {
         key.validate()?;
-        read_with_transfer(&self.connection, key).await
+        let (record, transfer, _) = read_with_transfer(&self.connection, key).await?;
+        Ok((record, transfer))
     }
 
     pub async fn query_for_claim(
@@ -92,12 +93,12 @@ impl JobStore {
         key.validate()?;
         let tx = self.begin_reference_write().await?;
         match read_with_transfer(&tx, key).await {
-            Ok((record, transfer)) => Ok((
+            Ok((record, transfer, revision)) => Ok((
                 record,
                 transfer,
                 ClaimInspection {
                     tx,
-                    key: key.clone(),
+                    job_filter: job_key(key).add(C::Revision.eq(revision)),
                 },
             )),
             Err(error) => finish(tx, Err(error)).await,
@@ -324,7 +325,7 @@ impl JobStore {
         self.claim_inspected(
             ClaimInspection {
                 tx,
-                key: key.clone(),
+                job_filter: job_key(key),
             },
             node,
             worker,
@@ -340,8 +341,7 @@ impl JobStore {
         worker: &str,
         lease_ms: u32,
     ) -> JobResult<JobClaim> {
-        let ClaimInspection { tx, key } = inspected;
-        let key = &key;
+        let ClaimInspection { tx, job_filter } = inspected;
         validate_text(node, 256)?;
         validate_text(worker, 256)?;
         validate_lease(lease_ms)?;
@@ -365,7 +365,7 @@ impl JobStore {
                     now_ms(tx.get_database_backend()).add(i64::from(lease_ms)),
                 )
                 .col_expr(C::Revision, Expr::col(C::Revision).add(1))
-                .filter(job_key(key))
+                .filter(job_filter)
                 .filter(C::TargetNode.eq(node))
                 .filter(C::PausedByUser.eq(false))
                 .filter(C::Attempt.lt(i64::MAX))
@@ -785,10 +785,11 @@ pub(super) async fn read(
 async fn read_with_transfer(
     connection: &impl ConnectionTrait,
     key: &JobKey,
-) -> JobResult<(JobRecord, JobTransfer)> {
+) -> JobResult<(JobRecord, JobTransfer, i64)> {
     let row = read_row(connection, key).await?.ok_or(JobError::NotFound)?;
+    let revision = row.revision;
     let transfer = super::records::transfer(&row)?;
-    Ok((super::records::record(row)?, transfer))
+    Ok((super::records::record(row)?, transfer, revision))
 }
 
 async fn read_row(
