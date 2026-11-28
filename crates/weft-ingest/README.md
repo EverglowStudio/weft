@@ -105,7 +105,7 @@ identity is independent: each scope/parent/object tuple has one Entry. User move
 unlinks, renames or other projection edits conflict; missing/deleted/type-changed
 Items never trigger an automatic Restore or replacement Create.
 
-Before describing or reading a file, `JobStore::pin_publication` stores the current object
+Before reading a file, the ingest worker pins the current object
 revision and last published full Item projection (or Absent). No space version
 is held across IO. Preparing verified bytes binds source, pin, placement and full
 ItemFile into `PublishIntent { file, digest }`. Final authority lives in
@@ -150,15 +150,17 @@ The terminal page can also persist a candidate checkpoint. Product code promotes
 that candidate after completion and durable projection.
 
 For a published file with the same stable identity and immutable version, ingest
-checks the local Ready fact and opens the CAS manifest before issuing a provider
-Read. A match reuses the bytes and runs normal publication, including any new
+checks the local Ready fact and opens the CAS manifest. A version supplied by
+discovery allows ingest to skip the file's Describe and Read calls. A match
+reuses the bytes and runs normal publication, including any new
 parent edge and the original Item identity. Transfer counters track actual reads.
 
 Page completed files with `JobStore::pending_projections`. Apply each target's
 public metadata and historical publication receipt idempotently, then call
 `mark_projected`. Incremental jobs retain details until every file is acknowledged.
 The completion receipt retains the candidate checkpoint and confirmed skips
-after compaction.
+after compaction. A compaction request with pending projections returns to its
+caller. The completion observer runs when compaction proceeds.
 
 ### Verified remote file delivery
 
