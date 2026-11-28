@@ -27,7 +27,7 @@ struct TargetPublication {
     kind: ItemContentKind,
     effect: PublicationEffect,
     revision: u64,
-    prior_item: Option<String>,
+    prior_baseline: Option<Item>,
     prior_edge: Option<String>,
     item_temp: String,
     edge_temp: String,
@@ -212,14 +212,14 @@ async fn commit_publication(
         kind,
         effect,
         revision,
-        prior_item,
+        prior_baseline,
         prior_edge,
         item_temp,
         edge_temp,
         mutations,
     } = planned;
     let intent = value.intent.as_ref().ok_or(JobError::Schema)?;
-    let existed = prior_item.is_some();
+    let existed = prior_baseline.is_some();
     let mutation = mutation.filter(|_| !mutations.is_empty());
     let plan = command
         .filter(|_| !mutations.is_empty())
@@ -228,8 +228,8 @@ async fn commit_publication(
             expected_version: c.expected_version.clone(),
             mutations,
         });
-    let item_id = match prior_item {
-        Some(id) => id,
+    let item_id = match &prior_baseline {
+        Some(baseline) => baseline.summary.id.clone(),
         None => mutation
             .as_ref()
             .and_then(|m| m.created_items.get(&item_temp))
@@ -242,7 +242,7 @@ async fn commit_publication(
             .and_then(|m| m.created_edges.get(&edge_temp))
             .cloned()
     });
-    let baseline = publication_item(tx, &request.space, &item_id)
+    let baseline = item_baseline(tx, &request.space, &item_id, prior_baseline.as_ref())
         .await?
         .ok_or(JobError::Schema)?;
     let object = PublicationObject {
@@ -361,7 +361,7 @@ pub async fn publish_job_placement(
             return Err(JobError::Conflict);
         }
         let state = publication_state(&tx, &request.space).await?;
-        if publication_item(&tx, &request.space, &object.item_id)
+        if item_baseline(&tx, &request.space, &object.item_id, Some(&baseline))
             .await?
             .as_ref()
             != Some(&baseline)
@@ -476,6 +476,25 @@ async fn publication_mutate(
     }
     Ok((Some(plan), Some(result), committed))
 }
+
+/// Read under the Item-space lock. Use the file's published property keys
+/// for both comparison and the next revision.
+async fn item_baseline(
+    tx: &DatabaseTransaction,
+    space: &ItemSpaceKey,
+    id: &str,
+    previous: Option<&Item>,
+) -> JobResult<Option<Item>> {
+    let mut live = publication_item(tx, space, id).await?;
+    if let (Some(item), Some(base)) = (&mut live, previous)
+        && base.summary.kind == ItemContentKind::File
+    {
+        item.properties
+            .retain(|key, _| base.properties.contains_key(key));
+    }
+    Ok(live)
+}
+
 async fn plan_target(
     tx: &DatabaseTransaction,
     request: &SubmitJob,
@@ -572,7 +591,7 @@ async fn plan_target(
         _ => return Err(JobError::Conflict),
     };
     if let Some((object, baseline)) = &current
-        && publication_item(tx, &request.space, &object.item_id)
+        && item_baseline(tx, &request.space, &object.item_id, Some(baseline))
             .await?
             .as_ref()
             != Some(baseline)
@@ -631,7 +650,7 @@ async fn plan_target(
         item_temp,
         edge_temp,
         mutations,
-        prior_item: current.map(|(o, _)| o.item_id),
+        prior_baseline: current.map(|(_, baseline)| baseline),
         prior_edge: old_edge.map(|e| e.id),
     })))
 }

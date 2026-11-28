@@ -102,11 +102,11 @@ canonical source key. Scope permanently binds the provider, target node and Item
 space. It contains no product, account or site rules. New jobs and provider
 attempts reuse the same Item; changing source version updates its file. Placement
 identity is independent: each scope/parent/object tuple has one Entry. User moves,
-unlinks, renames or other projection edits conflict; missing/deleted/type-changed
-Items never trigger an automatic Restore or replacement Create.
+unlinks, renames and edits to an existing Entry conflict. Missing, deleted or
+type-changed Items produce a conflict.
 
 Before reading a file, the ingest worker pins the current object
-revision and last published full Item projection (or Absent). No space version
+revision and its published Item baseline (or Absent). No space version
 is held across IO. Preparing verified bytes binds source, pin, placement and full
 ItemFile into `PublishIntent { file, digest }`. Final authority lives in
 `weft_ingest::jobs::publish_job_target` and `publish_job_placement`, on the same Store.
@@ -119,11 +119,18 @@ ItemFile into `PublishIntent { file, digest }`. Final authority lives in
 4. Commit Item, exact Ready fact, baseline, stable mapping, historical target
    receipt and final command plan together. Preserve primary and rollback errors.
 
-Unrelated changes in the same Item space are allowed. A user edit that leaves a
-changed projection conflicts. There is no per-Item history or fully reverted ABA
-promise. Two jobs that pinned Absent can reuse only the first revision's exact
-identity/version/ItemFile and unchanged live baseline; files require a nonempty
-version. Pure reuse creates no empty mutation or fabricated Item receipt and does
+For a File, the baseline protects the full Item summary (including title and
+ItemFile), body reference and values of all property keys already in the
+baseline. Changing or removing a protected value conflicts. Applications can
+add other File properties and edit them between source revisions. Publication
+updates the file in place and preserves those values exactly. Each new revision
+keeps the original set of protected keys. Additional placements use the same
+File check. Metadata Items and existing Entries retain full projection checks.
+
+Unrelated changes in the same Item space are allowed. There is no per-Item
+history or fully reverted ABA promise. Two jobs that pinned Absent can reuse
+the first revision when its identity, version, ItemFile and protected projection
+match. Files require a nonempty version. Pure reuse creates no empty mutation or fabricated Item receipt and does
 not increment object revision. A different parent can add its own Entry. A later
 ledger revision cannot satisfy an older download, even if bytes change back.
 

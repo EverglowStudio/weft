@@ -1,5 +1,7 @@
 #![cfg(not(target_arch = "wasm32"))]
 //! Real SQL contracts for cross-command publication and offline maintenance.
+#[path = "publication/file_revision.rs"]
+mod file_revision;
 #[path = "support/store.rs"]
 mod fixture_store;
 use weft_ingest::jobs::*;
@@ -246,22 +248,20 @@ async fn prepare(
         )
         .await
         .unwrap();
-    jobs.pin_publication(&claim, &target.key).await.unwrap();
+    stage_file(&jobs, &claim, &target.key, bytes).await;
+    (claim, jobs.target(&request.key, &target.key).await.unwrap())
+}
+
+async fn stage_file(jobs: &JobStore, claim: &JobClaim, key: &str, bytes: &[u8]) {
+    jobs.pin_publication(claim, key).await.unwrap();
     let stage = format!("{}.part", uuid::Uuid::now_v7());
-    jobs.start_staging(&claim, &target.key, &stage)
-        .await
-        .unwrap();
-    jobs.progress(&claim, &target.key, &stage, bytes.len() as u64)
+    jobs.start_staging(claim, key, &stage).await.unwrap();
+    jobs.progress(claim, key, &stage, bytes.len() as u64)
         .await
         .unwrap();
     let f = file(bytes);
-    jobs.prepare(&claim, &target.key, Some(f.clone()))
-        .await
-        .unwrap();
-    jobs.sealed(&claim, &target.key, &f.hash, f.size)
-        .await
-        .unwrap();
-    (claim, jobs.target(&request.key, &target.key).await.unwrap())
+    jobs.prepare(claim, key, Some(f.clone())).await.unwrap();
+    jobs.sealed(claim, key, &f.hash, f.size).await.unwrap();
 }
 async fn mutate(store: &Store, space: &ItemSpaceKey, mutation: ItemMutation) -> ItemMutationResult {
     store
