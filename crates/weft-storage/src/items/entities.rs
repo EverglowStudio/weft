@@ -116,6 +116,8 @@ pub(super) mod operation {
         pub counter: Option<i32>,
         pub command_id: Option<String>,
         pub command_digest: Option<Vec<u8>>,
+        /// Outcome of a local no-op. Replicated commands carry theirs in the manifest.
+        pub noop_outcome: Option<Vec<u8>>,
         pub manifest_bytes: i32,
         pub doc_ids: Vec<u8>,
         pub durable: bool,

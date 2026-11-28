@@ -854,6 +854,7 @@ mod tests {
             parts: vec![part.clone()],
             command_id: "one".into(),
             command_digest: vec![0; 32],
+            command_outcome: vec![],
             created_items: Default::default(),
             created_edges: Default::default(),
         };

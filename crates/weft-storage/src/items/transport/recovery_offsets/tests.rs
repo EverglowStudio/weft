@@ -29,6 +29,7 @@ fn manifest(key: &ItemSpaceKey, index: usize, count: usize) -> ItemManifest {
             .collect(),
         command_id: format!("pending-{index}"),
         command_digest: vec![1; 32],
+        command_outcome: vec![],
         created_items: Default::default(),
         created_edges: Default::default(),
     }
@@ -47,6 +48,7 @@ fn operation(m: &ItemManifest) -> operation::Model {
         counter: Some(m.writer.counter as i32),
         command_id: Some(m.command_id.clone()),
         command_digest: Some(m.command_digest.clone()),
+        noop_outcome: None,
         manifest_bytes: payload.len() as i32,
         doc_ids: vec![],
         durable: false,

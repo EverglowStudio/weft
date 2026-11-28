@@ -10,7 +10,7 @@ use sea_orm::{
     },
 };
 
-pub(super) const SCHEMA_VERSION: i32 = 20;
+pub(super) const SCHEMA_VERSION: i32 = 21;
 
 pub(super) const CHILDREN_KEYS: &[&str] = &[
     "space_id",

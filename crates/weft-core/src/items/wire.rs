@@ -194,6 +194,19 @@ impl TryFrom<pb::ListRequest> for ListItems {
     }
 }
 pub fn apply(value: ApplyItems) -> Result<pb::ApplyRequest, ConnectError> {
+    encode_apply(value, None, Vec::new())
+}
+pub fn apply_intent(value: ApplyItemIntent) -> Result<pb::ApplyRequest, ConnectError> {
+    encode_apply(value.command, Some(value.intent), value.outcome)
+}
+fn encode_apply(
+    value: ApplyItems,
+    intent: Option<ItemCommandIntent>,
+    outcome: Vec<u8>,
+) -> Result<pb::ApplyRequest, ConnectError> {
+    if outcome.len() > MAX_ITEM_INTENT_OUTCOME_BYTES {
+        return Err(error(ItemError::Capacity));
+    }
     let mutations_json =
         serde_json::to_string(&value.mutations).map_err(|_| error(ItemError::InvalidMutation))?;
     if mutations_json.len() > MAX_ITEM_COMMAND_BYTES {
@@ -205,12 +218,17 @@ pub fn apply(value: ApplyItems) -> Result<pb::ApplyRequest, ConnectError> {
         has_expected_version: value.expected_version.is_some(),
         expected_version: versions(value.expected_version.unwrap_or_default()),
         mutations_json,
+        intent: intent.map(Into::into).into(),
+        outcome,
         ..Default::default()
     })
 }
 impl TryFrom<pb::ApplyRequest> for ApplyItems {
     type Error = ConnectError;
     fn try_from(value: pb::ApplyRequest) -> Result<Self, Self::Error> {
+        if value.intent.is_set() || !value.outcome.is_empty() {
+            return Err(error(ItemError::InvalidMutation));
+        }
         if !value.has_expected_version && !value.expected_version.is_empty() {
             return Err(error(ItemError::InvalidVersion));
         }
@@ -225,6 +243,58 @@ impl TryFrom<pb::ApplyRequest> for ApplyItems {
                 .then(|| from_versions(value.expected_version)),
             mutations: serde_json::from_str(&value.mutations_json)
                 .map_err(|_| error(ItemError::InvalidMutation))?,
+        })
+    }
+}
+impl From<ItemCommandIntent> for pb::CommandIntent {
+    fn from(value: ItemCommandIntent) -> Self {
+        Self {
+            operation: value.operation,
+            content_digest: value.content_digest.to_vec(),
+            ..Default::default()
+        }
+    }
+}
+impl TryFrom<pb::CommandIntent> for ItemCommandIntent {
+    type Error = ConnectError;
+    fn try_from(value: pb::CommandIntent) -> Result<Self, Self::Error> {
+        Ok(Self {
+            operation: value.operation,
+            content_digest: value
+                .content_digest
+                .try_into()
+                .map_err(|_| error(ItemError::InvalidMutation))?,
+        })
+    }
+}
+impl TryFrom<pb::ApplyRequest> for ApplyItemIntent {
+    type Error = ConnectError;
+    fn try_from(mut value: pb::ApplyRequest) -> Result<Self, Self::Error> {
+        if value.outcome.len() > MAX_ITEM_INTENT_OUTCOME_BYTES {
+            return Err(error(ItemError::Capacity));
+        }
+        Ok(Self {
+            intent: value.intent.take().ok_or_else(missing)?.try_into()?,
+            outcome: std::mem::take(&mut value.outcome),
+            command: value.try_into()?,
+        })
+    }
+}
+pub fn replay_intent(value: QueryItemIntent) -> Result<pb::ReplayIntentRequest, ConnectError> {
+    organization::checked(pb::ReplayIntentRequest {
+        space: Some(space(value.space)?).into(),
+        command_id: value.command_id,
+        intent: Some(value.intent.into()).into(),
+        ..Default::default()
+    })
+}
+impl TryFrom<pb::ReplayIntentRequest> for QueryItemIntent {
+    type Error = ConnectError;
+    fn try_from(value: pb::ReplayIntentRequest) -> Result<Self, Self::Error> {
+        Ok(Self {
+            space: value.space.into_option().ok_or_else(missing)?.try_into()?,
+            command_id: value.command_id,
+            intent: value.intent.into_option().ok_or_else(missing)?.try_into()?,
         })
     }
 }
@@ -476,6 +546,9 @@ impl TryFrom<ItemMutationResult> for pb::MutationResult {
 impl TryFrom<pb::MutationResult> for ItemMutationResult {
     type Error = ConnectError;
     fn try_from(value: pb::MutationResult) -> Result<Self, Self::Error> {
+        if value.intent_outcome.is_some() {
+            return Err(malformed());
+        }
         Ok(Self {
             state: value
                 .state
@@ -486,6 +559,46 @@ impl TryFrom<pb::MutationResult> for ItemMutationResult {
             created_items: from_created(value.created_items)?,
             created_edges: from_created(value.created_edges)?,
         })
+    }
+}
+impl TryFrom<ItemIntentResult> for pb::MutationResult {
+    type Error = ConnectError;
+    fn try_from(value: ItemIntentResult) -> Result<Self, Self::Error> {
+        let mut result = Self::try_from(value.mutation)?;
+        result.intent_outcome = Some(value.outcome);
+        organization::checked(result)
+    }
+}
+impl TryFrom<pb::MutationResult> for ItemIntentResult {
+    type Error = ConnectError;
+    fn try_from(mut value: pb::MutationResult) -> Result<Self, Self::Error> {
+        let outcome = value.intent_outcome.take().ok_or_else(malformed)?;
+        if outcome.len() > MAX_ITEM_INTENT_OUTCOME_BYTES {
+            return Err(malformed());
+        }
+        Ok(Self {
+            mutation: value.try_into()?,
+            outcome,
+        })
+    }
+}
+impl TryFrom<Option<ItemIntentResult>> for pb::ReplayIntentResult {
+    type Error = ConnectError;
+    fn try_from(value: Option<ItemIntentResult>) -> Result<Self, Self::Error> {
+        organization::checked(Self {
+            result: value.map(TryInto::try_into).transpose()?.into(),
+            ..Default::default()
+        })
+    }
+}
+impl TryFrom<pb::ReplayIntentResult> for Option<ItemIntentResult> {
+    type Error = ConnectError;
+    fn try_from(value: pb::ReplayIntentResult) -> Result<Self, Self::Error> {
+        value
+            .result
+            .into_option()
+            .map(TryInto::try_into)
+            .transpose()
     }
 }
 impl TryFrom<ItemImportResult> for pb::ImportResult {

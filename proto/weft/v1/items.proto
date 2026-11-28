@@ -4,6 +4,7 @@ package weft.items.v1;
 // Metadata and Loro updates use the same generated Connect service on every host.
 service ItemService {
   rpc Apply(ApplyRequest) returns (MutationResult);
+  rpc ReplayIntent(ReplayIntentRequest) returns (ReplayIntentResult);
   rpc Get(ItemKey) returns (Item);
   rpc Snapshot(ItemKey) returns (ItemSnapshot);
   rpc Children(ListRequest) returns (ItemList);
@@ -152,7 +153,13 @@ message ApplyRequest {
   bool has_expected_version = 3;
   repeated PeerVersion expected_version = 4;
   string mutations_json = 5;
+  CommandIntent intent = 6;
+  bytes outcome = 7;
 }
+message CommandIntent { string operation = 1; bytes content_digest = 2; }
+message ReplayIntentRequest { ItemSpaceKey space = 1; string command_id = 2; CommandIntent intent = 3; }
+// An absent result means the command ID has no receipt in this space.
+message ReplayIntentResult { MutationResult result = 1; }
 message BatchReceipt {
   bool durable = 1;
   bool applied = 2;
@@ -163,7 +170,7 @@ message BatchReceipt {
   uint64 sequence = 5;
 }
 message CreatedId { string temp_id = 1; string id = 2; }
-message MutationResult { SpaceState state = 1; BatchReceipt receipt = 2; repeated CreatedId created_items = 3; repeated CreatedId created_edges = 4; }
+message MutationResult { SpaceState state = 1; BatchReceipt receipt = 2; repeated CreatedId created_items = 3; repeated CreatedId created_edges = 4; optional bytes intent_outcome = 5; }
 message ImportResult { SpaceState state = 1; repeated BatchReceipt receipts = 2; }
 // Sharded organization schema 1 uses logical writer prefixes, never a union of Doc VVs.
 // A manifest is at most 1 MiB; each part is at most 8 MiB, transferred in 256 KiB blocks.
@@ -186,6 +193,7 @@ message OrganizationManifest {
   repeated CreatedId created_items = 9;
   repeated CreatedId created_edges = 10;
   uint32 schema_version = 11;
+  bytes command_outcome = 12;
 }
 message FragmentChunk {
   string batch_id = 1;

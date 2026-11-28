@@ -5,6 +5,11 @@ mod bulk_insert;
 mod cache;
 mod change_summary;
 pub use change_summary::*;
+mod command;
+pub use command::{
+    ApplyItemIntent, ApplyItems, ItemCommandIntent, ItemIntentResult,
+    MAX_ITEM_INTENT_OUTCOME_BYTES, QueryItemIntent,
+};
 mod crdt;
 mod date_queries;
 mod date_types;

@@ -387,6 +387,7 @@ fn forged_batch(
         parts: vec![meta.clone()],
         command_id: command_id.into(),
         command_digest: vec![7; 32],
+        command_outcome: vec![],
         created_items: Default::default(),
         created_edges: Default::default(),
     };

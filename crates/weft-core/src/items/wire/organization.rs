@@ -69,6 +69,7 @@ fn validate_manifest(value: &ItemManifest) -> Result<(), ConnectError> {
         || value.writer.counter != previous.saturating_add(1)
         || value.writer.counter > i32::MAX as u32
         || value.command_digest.len() != 32
+        || value.command_outcome.len() > MAX_ITEM_INTENT_OUTCOME_BYTES
         || value.parts.is_empty()
         || value.parts.len() > MAX_ITEM_MANIFEST_PARTS
         || value.dependencies.len() > MAX_ITEM_DEPENDENCIES
@@ -170,6 +171,7 @@ impl TryFrom<ItemManifest> for pb::OrganizationManifest {
                 .collect(),
             command_id: value.command_id,
             command_digest: value.command_digest,
+            command_outcome: value.command_outcome,
             created_items: created(value.created_items),
             created_edges: created(value.created_edges),
             ..Default::default()
@@ -210,6 +212,7 @@ impl TryFrom<pb::OrganizationManifest> for ItemManifest {
                 .collect::<Result<_, ConnectError>>()?,
             command_id: value.command_id,
             command_digest: value.command_digest.to_vec(),
+            command_outcome: value.command_outcome,
             created_items: from_created(value.created_items)?,
             created_edges: from_created(value.created_edges)?,
         };

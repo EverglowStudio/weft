@@ -163,7 +163,84 @@ fn is_item_edit(mutation: &ItemMutation) -> bool {
     )
 }
 
+struct MutationPlan<'a> {
+    key: &'a ItemSpaceKey,
+    command_id: &'a str,
+    expected_version: Option<&'a [ItemPeerVersion]>,
+    mutations: &'a [ItemMutation],
+}
+
+struct AdmittedPlan<'a> {
+    atomic_keys: Option<&'a BTreeSet<String>>,
+    records: &'a [ItemMutation],
+    expected: Option<Vec<u8>>,
+}
+
+impl<'a> MutationPlan<'a> {
+    fn admit(&self) -> ItemResult<(AdmittedPlan<'a>, Vec<u8>)> {
+        let Self {
+            key,
+            command_id,
+            expected_version,
+            mutations,
+        } = *self;
+        let (atomic_keys, records) = match mutations.split_first() {
+            Some((ItemMutation::InitialAtomicProperties { keys }, records)) => {
+                if records.is_empty()
+                    || keys.is_empty()
+                    || keys.iter().any(|key| !crdt::valid_id(key))
+                {
+                    return Err(ItemError::InvalidMutation);
+                }
+                (Some(keys), records)
+            }
+            _ => (None, mutations),
+        };
+        if records.len() > MAX_ITEM_MUTATIONS {
+            return Err(ItemError::Capacity);
+        }
+        let expected = expected_version.map(crdt::encode_version).transpose()?;
+        // All submitted plans retain the ordinary serialized command budget.
+        let plan_digest = transport::bounded_json_blake3(
+            &(key, command_id, expected_version, mutations),
+            MAX_ITEM_COMMAND_BYTES,
+            "weft.items.command.v2",
+        )?;
+        Ok((
+            AdmittedPlan {
+                atomic_keys,
+                records,
+                expected,
+            },
+            plan_digest,
+        ))
+    }
+}
+
 impl Store {
+    pub async fn item_apply_intent(
+        &self,
+        request: &ApplyItemIntent,
+    ) -> ItemResult<ItemIntentResult> {
+        let _timer = Timer::start(Phase::Apply);
+        let command = &request.command;
+        let plan = MutationPlan {
+            key: &command.space,
+            command_id: &command.command_id,
+            expected_version: command.expected_version.as_deref(),
+            mutations: &command.mutations,
+        };
+        let tx = timed!(TransactionBegin, persistence::begin(self).await)?;
+        let result = Box::pin(self.apply_mutation_plan(
+            &tx,
+            plan,
+            Some((&request.intent, &request.outcome)),
+            true,
+        ))
+        .await;
+        self.finish_items(&command.space, tx, result, false).await
+    }
+
     pub async fn item_mutate(
         &self,
         key: &ItemSpaceKey,
@@ -207,66 +284,59 @@ impl Store {
         mutations: &[ItemMutation],
         keep_committed: bool,
     ) -> ItemResult<(ItemMutationResult, Vec<Committed>)> {
+        let plan = MutationPlan {
+            key,
+            command_id,
+            expected_version,
+            mutations,
+        };
+        let (result, committed) = self
+            .apply_mutation_plan(tx, plan, None, keep_committed)
+            .await?;
+        Ok((result.mutation, committed))
+    }
+
+    async fn apply_mutation_plan(
+        &self,
+        tx: &DatabaseTransaction,
+        plan: MutationPlan<'_>,
+        intent: Option<(&ItemCommandIntent, &[u8])>,
+        keep_committed: bool,
+    ) -> ItemResult<(ItemIntentResult, Vec<Committed>)> {
+        let key = plan.key;
+        let command_id = plan.command_id;
         crdt::validate_key(key)?;
-        if !crdt::valid_id(command_id) || mutations.is_empty() {
+        if !crdt::valid_id(command_id) || (intent.is_none() && plan.mutations.is_empty()) {
             return Err(ItemError::InvalidMutation);
         }
-        let (atomic_keys, records) = match mutations.split_first() {
-            Some((ItemMutation::InitialAtomicProperties { keys }, records)) => {
-                if records.is_empty()
-                    || keys.is_empty()
-                    || keys.iter().any(|key| !crdt::valid_id(key))
-                {
-                    return Err(ItemError::InvalidMutation);
+        // Ordinary Apply binds the complete admitted plan. An intent replay only
+        // needs its stable identity, even if the caller has since replanned.
+        let (admitted, digest, outcome) = match intent {
+            Some((identity, outcome)) => {
+                if outcome.len() > MAX_ITEM_INTENT_OUTCOME_BYTES {
+                    return Err(ItemError::Capacity);
                 }
-                (Some(keys), records)
+                (None, identity.digest(key, command_id)?, outcome)
             }
-            _ => (None, mutations),
+            None => {
+                let (admitted, digest) = plan.admit()?;
+                (Some(admitted), digest, &[][..])
+            }
         };
-        if records.len() > MAX_ITEM_MUTATIONS {
-            return Err(ItemError::Capacity);
-        }
-        let expected = expected_version.map(crdt::encode_version).transpose()?;
-        let digest = super::transport::bounded_json_blake3(
-            &(key, command_id, expected_version, mutations),
-            MAX_ITEM_COMMAND_BYTES,
-            "weft.items.command.v2",
-        )?;
-        let mutations = records;
         let mut row = persistence::lock_space(tx, key).await?;
-        if let Some(old) = db!(persistence::operations(key)
-            .filter(operation::Column::CommandId.eq(command_id))
-            .one(tx))?
-        {
-            if old.command_digest.as_ref() != Some(&digest) {
-                return Err(ItemError::Conflict);
-            }
-            let (created_items, created_edges) = if old.manifest.is_some() {
-                let manifest = persistence::manifest(&old)?;
-                (manifest.created_items, manifest.created_edges)
-            } else if old.durable
-                && old.applied
-                && old.sequence.is_none()
-                && old.change_sequence.is_none()
-                && old.writer.is_none()
-                && old.counter.is_none()
-                && old.manifest_bytes == 0
-                && old.doc_ids.as_slice() == b"[]"
-            {
-                (BTreeMap::new(), BTreeMap::new())
-            } else {
-                return Err(ItemError::Schema);
-            };
-            return Ok((
-                ItemMutationResult {
-                    state: persistence::state(&row)?,
-                    receipt: persistence::receipt(&old, true),
-                    created_items,
-                    created_edges,
-                },
-                vec![],
-            ));
+        if let Some(old) = command::find(tx, key, command_id).await? {
+            let result =
+                command::replay(persistence::state(&row)?, &old, &digest, intent.is_some())?;
+            return Ok((result, vec![]));
         }
+        let AdmittedPlan {
+            atomic_keys,
+            records: mutations,
+            expected,
+        } = match admitted {
+            Some(admitted) => admitted,
+            None => plan.admit()?.0,
+        };
         if expected.as_ref().is_some_and(|v| v != &row.applied_version) {
             return Err(ItemError::StaleVersion);
         }
@@ -953,6 +1023,7 @@ impl Store {
                 counter: None,
                 command_id: Some(command_id.into()),
                 command_digest: Some(digest),
+                noop_outcome: (!outcome.is_empty()).then(|| outcome.to_vec()),
                 manifest_bytes: 0,
                 doc_ids: b"[]".to_vec(),
                 durable: true,
@@ -964,11 +1035,14 @@ impl Store {
                     .exec_without_returning(tx)
             )?;
             return Ok((
-                ItemMutationResult {
-                    state: persistence::state(&row)?,
-                    receipt: persistence::receipt(&operation, false),
-                    created_items,
-                    created_edges,
+                ItemIntentResult {
+                    mutation: ItemMutationResult {
+                        state: persistence::state(&row)?,
+                        receipt: persistence::receipt(&operation, false),
+                        created_items,
+                        created_edges,
+                    },
+                    outcome: outcome.to_vec(),
                 },
                 vec![],
             ));
@@ -990,6 +1064,7 @@ impl Store {
             parts: vec![],
             command_id: command_id.into(),
             command_digest: digest,
+            command_outcome: outcome.to_vec(),
             created_items,
             created_edges,
         };
@@ -1055,11 +1130,14 @@ impl Store {
         // Body publication clock is acquired last, after all Loro work and Item writes.
         super::body::discovery::publish(tx, key, &bodies).await?;
         Ok((
-            ItemMutationResult {
-                state: persistence::state(&row)?,
-                receipt: persistence::receipt(&operation, false),
-                created_items: manifest.created_items,
-                created_edges: manifest.created_edges,
+            ItemIntentResult {
+                mutation: ItemMutationResult {
+                    state: persistence::state(&row)?,
+                    receipt: persistence::receipt(&operation, false),
+                    created_items: manifest.created_items,
+                    created_edges: manifest.created_edges,
+                },
+                outcome: manifest.command_outcome,
             },
             committed,
         ))

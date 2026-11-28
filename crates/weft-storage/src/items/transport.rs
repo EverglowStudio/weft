@@ -125,6 +125,7 @@ fn validate_manifest(key: &ItemSpaceKey, m: &ItemManifest) -> ItemResult<Vec<u8>
     }
     if m.parts.is_empty()
         || m.parts.len() > MAX_ITEM_MANIFEST_PARTS
+        || m.command_outcome.len() > MAX_ITEM_INTENT_OUTCOME_BYTES
         || m.dependencies.len() > MAX_ITEM_DEPENDENCIES
         || m.created_items.len() + m.created_edges.len() > MAX_ITEM_MUTATIONS
     {
@@ -212,6 +213,7 @@ async fn ensure_operation(
         counter: None,
         command_id: None,
         command_digest: None,
+        noop_outcome: None,
         manifest_bytes: 0,
         doc_ids: b"[]".to_vec(),
         durable: false,
@@ -328,6 +330,7 @@ pub(super) async fn stage_local_operation_and_chunks(
         counter: Some(manifest.writer.counter as i32),
         command_id: Some(manifest.command_id.clone()),
         command_digest: Some(manifest.command_digest.clone()),
+        noop_outcome: None,
         manifest_bytes: bytes.len() as i32,
         doc_ids: serde_json::to_vec(&manifest.parts.iter().map(|p| &p.doc_id).collect::<Vec<_>>())
             .map_err(|_| ItemError::Crdt)?,

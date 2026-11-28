@@ -556,6 +556,7 @@ async fn placement_fixture(
         parts: vec![meta.clone()],
         command_id: "fixture-positions".into(),
         command_digest: vec![9; 32],
+        command_outcome: vec![],
         created_items: Default::default(),
         created_edges: Default::default(),
     };

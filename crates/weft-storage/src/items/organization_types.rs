@@ -3,7 +3,7 @@ use super::{ItemBatchReceipt, ItemPeerVersion, ItemSpaceKey, ItemSpaceState, Ite
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
-pub const ITEM_ORGANIZATION_SCHEMA_VERSION: u32 = 5;
+pub const ITEM_ORGANIZATION_SCHEMA_VERSION: u32 = 6;
 pub const MAX_ITEM_SHARD_RECORDS: usize = 4096;
 /// Wire bound on fragment descriptors. Write admission uses encoded Updates and memory.
 pub const MAX_ITEM_MANIFEST_PARTS: usize = 128;
@@ -78,6 +78,8 @@ pub struct ItemManifest {
     pub parts: Vec<ItemFragmentMeta>,
     pub command_id: String,
     pub command_digest: Vec<u8>,
+    /// Public result bound to the command that produced this operation.
+    pub command_outcome: Vec<u8>,
     pub created_items: BTreeMap<String, String>,
     pub created_edges: BTreeMap<String, String>,
 }

@@ -145,6 +145,180 @@ async fn deliver(from: &Client, to: &Client, key: &ItemSpaceKey, batch: &str) {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn item_intent_receipts_survive_connect_retries_and_manifest_replication() {
+    let source = Node::open("sqlite::memory:").await;
+    let target = Node::open("sqlite::memory:").await;
+    let left = source.client();
+    let right = target.client();
+    let key = space();
+    let make = QueryItemIntent {
+        space: key.clone(),
+        command_id: "create".into(),
+        intent: ItemCommandIntent {
+            operation: "create".into(),
+            content_digest: [1; 32],
+        },
+    };
+    assert!(
+        left.item_replay_intent(make.clone())
+            .await
+            .unwrap()
+            .is_none()
+    );
+    let new = ApplyItemIntent {
+        command: command(
+            &key,
+            "create",
+            vec![create("result", ItemContentKind::Metadata)],
+        ),
+        intent: make.intent.clone(),
+        outcome: vec![],
+    };
+    let first = left.item_apply_intent(new.clone()).await.unwrap();
+    let id = &first.mutation.created_items["result"];
+    let mut replan = new;
+    replan.command.expected_version = Some(vec![]);
+    replan.command.mutations.clear();
+    replan.outcome = id.as_bytes().to_vec();
+    let replay = left.item_apply_intent(replan).await.unwrap();
+    assert!(replay.mutation.receipt.duplicate);
+    assert_eq!(replay.mutation.created_items, first.mutation.created_items);
+    assert!(replay.outcome.is_empty());
+    deliver(&left, &right, &key, &first.mutation.receipt.batch_id).await;
+    let received = right
+        .item_replay_intent(make.clone())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        received.mutation.created_items,
+        first.mutation.created_items
+    );
+
+    let rename = QueryItemIntent {
+        command_id: "rename".into(),
+        intent: ItemCommandIntent {
+            operation: "rename".into(),
+            content_digest: *blake3::hash(id.as_bytes()).as_bytes(),
+        },
+        ..make.clone()
+    };
+    let mut bytes = vec![0xa5; MAX_ITEM_INTENT_OUTCOME_BYTES];
+    bytes[..id.len()].copy_from_slice(id.as_bytes());
+    let update = left
+        .item_apply_intent(ApplyItemIntent {
+            command: command(
+                &key,
+                &rename.command_id,
+                vec![ItemMutation::SetTitle {
+                    item: ItemRef::Id(id.clone()),
+                    title: "renamed".into(),
+                }],
+            ),
+            intent: rename.intent.clone(),
+            outcome: bytes.clone(),
+        })
+        .await
+        .unwrap();
+    let m = manifest(&left, &key, &update.mutation.receipt.batch_id).await;
+    assert_eq!(m.command_outcome, bytes);
+    let parts = chunks(&left, &m).await;
+    right
+        .item_receive_manifest(ReceiveItemManifest {
+            space: key.clone(),
+            manifest: m,
+        })
+        .await
+        .unwrap();
+    assert_eq!(
+        right
+            .item_replay_intent(rename.clone())
+            .await
+            .unwrap_err()
+            .code,
+        ErrorCode::Aborted
+    );
+    for part in parts {
+        receive(&right, &key, part).await;
+    }
+    let received = right
+        .item_replay_intent(rename.clone())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(received.outcome, bytes);
+    assert_eq!(
+        received.mutation.receipt.batch_id,
+        update.mutation.receipt.batch_id
+    );
+    let json = pb::ItemServiceClient::new(
+        HttpClient::plaintext(),
+        ClientConfig::new(target.url.parse().unwrap())
+            .json()
+            .with_default_header("authorization", format!("Bearer {TOKEN}")),
+    );
+    let query = pb::ReplayIntentRequest {
+        space: Some(wire_space(&key)).into(),
+        command_id: rename.command_id.clone(),
+        intent: Some(rename.intent.clone().into()).into(),
+        ..Default::default()
+    };
+    let response = json
+        .replay_intent(query.clone())
+        .await
+        .unwrap()
+        .into_owned();
+    assert_eq!(
+        Option::<ItemIntentResult>::try_from(response).unwrap(),
+        Some(received)
+    );
+    let mut wrong = query;
+    wrong.intent.as_option_mut().unwrap().content_digest.pop();
+    assert_eq!(
+        json.replay_intent(wrong).await.unwrap_err().code,
+        ErrorCode::InvalidArgument
+    );
+    let json_noop = pb::ApplyRequest {
+        space: Some(wire_space(&key)).into(),
+        command_id: "unchanged".into(),
+        intent: Some(make.intent.clone().into()).into(),
+        mutations_json: "[]".into(),
+        outcome: id.as_bytes().to_vec(),
+        ..Default::default()
+    };
+    let ack = json.apply(json_noop.clone()).await.unwrap().into_owned();
+    let noop = ItemIntentResult::try_from(ack).unwrap();
+    assert_eq!(noop.outcome, id.as_bytes());
+    assert_eq!(noop.mutation.receipt.sequence, 0);
+    let query_noop = QueryItemIntent {
+        command_id: "unchanged".into(),
+        ..make
+    };
+    assert!(
+        left.item_replay_intent(query_noop.clone())
+            .await
+            .unwrap()
+            .is_none()
+    );
+    let found = right.item_replay_intent(query_noop).await.unwrap().unwrap();
+    assert_eq!(
+        found.mutation.receipt.batch_id,
+        noop.mutation.receipt.batch_id
+    );
+    assert_eq!(found.outcome, noop.outcome);
+    let mut unbound = json_noop;
+    unbound.intent.take();
+    assert_eq!(
+        json.apply(unbound).await.unwrap_err().code,
+        ErrorCode::InvalidArgument
+    );
+    left.close().await;
+    right.close().await;
+    source.close().await;
+    target.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn offline_types_and_properties_converge_over_connect_and_rebuild() {
     let source = Node::open("sqlite::memory:").await;
     let target = Node::open("sqlite::memory:").await;

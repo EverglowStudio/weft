@@ -304,7 +304,7 @@ async fn change_summary_layout_contract(url: &str) {
         .unwrap();
     store.close().await.unwrap();
     let conn = Database::connect(url).await.unwrap();
-    for version in [19, 20] {
+    for version in [20, SCHEMA_VERSION] {
         conn.execute(
             &Query::update()
                 .table(space::Entity)
@@ -313,7 +313,7 @@ async fn change_summary_layout_contract(url: &str) {
         )
         .await
         .unwrap();
-        if version == 19 {
+        if version == 20 {
             assert!(matches!(
                 Store::open_existing(url).await,
                 Err(StoreError::Schema)

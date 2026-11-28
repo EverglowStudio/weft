@@ -52,6 +52,7 @@ fn blocked(key: &ItemSpaceKey, i: usize) -> ItemManifest {
         }],
         command_id: format!("pending-{i}"),
         command_digest: vec![1; 32],
+        command_outcome: vec![],
         created_items: Default::default(),
         created_edges: Default::default(),
     }

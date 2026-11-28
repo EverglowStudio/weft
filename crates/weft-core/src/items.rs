@@ -49,13 +49,6 @@ pub fn item_body_message_limit(codec: connectrpc::CodecFormat) -> usize {
 }
 
 #[derive(Clone, Debug)]
-pub struct ApplyItems {
-    pub space: ItemSpaceKey,
-    pub command_id: String,
-    pub expected_version: Option<ItemVersion>,
-    pub mutations: Vec<ItemMutation>,
-}
-#[derive(Clone, Debug)]
 pub struct GetItem {
     pub space: ItemSpaceKey,
     pub item_id: String,
@@ -206,6 +199,29 @@ impl ItemAccess {
                     .await
                     .map_err(error)
             })
+        })
+        .await
+    }
+    async fn item_apply_intent(
+        &self,
+        request: ApplyItemIntent,
+    ) -> Result<ItemIntentResult, ConnectError> {
+        self.submit_changed(move |store| {
+            Box::pin(async move {
+                let result = store.item_apply_intent(&request).await.map_err(error)?;
+                let receipt = &result.mutation.receipt;
+                let changed = !receipt.duplicate && receipt.sequence != 0;
+                Ok((result, changed))
+            })
+        })
+        .await
+    }
+    async fn item_replay_intent(
+        &self,
+        request: QueryItemIntent,
+    ) -> Result<Option<ItemIntentResult>, ConnectError> {
+        self.submit(false, move |store| {
+            Box::pin(async move { store.item_replay_intent(&request).await.map_err(error) })
         })
         .await
     }
@@ -384,6 +400,12 @@ macro_rules! owner_method {
 }
 impl Owner {
     owner_method!(item_apply, ApplyItems, ItemMutationResult);
+    owner_method!(item_apply_intent, ApplyItemIntent, ItemIntentResult);
+    owner_method!(
+        item_replay_intent,
+        QueryItemIntent,
+        Option<ItemIntentResult>
+    );
     owner_method!(item_first_related, FirstRelated, ItemFirstRelatedPage);
     owner_method!(item_source_children, SourceChildren, ItemSourceChildrenPage);
     owner_method!(
@@ -561,6 +583,20 @@ impl Client {
         apply
     );
     client_method!(item_get, GetItem, Item, get_with_options, get);
+    client_method!(
+        item_apply_intent,
+        ApplyItemIntent,
+        ItemIntentResult,
+        apply_with_options,
+        apply_intent
+    );
+    client_method!(
+        item_replay_intent,
+        QueryItemIntent,
+        Option<ItemIntentResult>,
+        replay_intent_with_options,
+        replay_intent
+    );
     client_method!(
         item_snapshot,
         GetItem,
@@ -939,7 +975,29 @@ impl pb::ItemService for Handler {
             while let Some(value) = states.next().await { yield pb::BodySnapshot::try_from(value?)?; }
         }) as ServiceStream<pb::BodySnapshot>))
     }
-    handler_method!(apply, pb::ApplyRequest, pb::MutationResult, item_apply);
+    async fn apply(
+        &self,
+        ctx: RequestContext,
+        request: ServiceRequest<'_, pb::ApplyRequest>,
+    ) -> ServiceResult<pb::MutationResult> {
+        let request = request.to_owned_message();
+        let client = self.client(&ctx).await?;
+        let result = if request.intent.is_set() {
+            client
+                .item_apply_intent(request.try_into()?)
+                .await?
+                .try_into()?
+        } else {
+            client.item_apply(request.try_into()?).await?.try_into()?
+        };
+        Ok(Response::new(result))
+    }
+    handler_method!(
+        replay_intent,
+        pb::ReplayIntentRequest,
+        pb::ReplayIntentResult,
+        item_replay_intent
+    );
     handler_method!(get, pb::ItemKey, pb::Item, item_get);
     handler_method!(snapshot, pb::ItemKey, pb::ItemSnapshot, item_snapshot);
     handler_method!(children, pb::ListRequest, pb::ItemList, item_children);

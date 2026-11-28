@@ -1026,7 +1026,7 @@ async fn sqlite_old_empty_layout_and_old_raw_are_rejected_without_repair() {
         .await
         .unwrap()
         .unwrap();
-    assert_eq!(manifest.schema_version, 5);
+    assert_eq!(manifest.schema_version, ITEM_ORGANIZATION_SCHEMA_VERSION);
     manifest.schema_version = 4;
     assert_eq!(
         target.item_receive_manifest(&key, &manifest).await,
