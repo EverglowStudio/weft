@@ -20,6 +20,8 @@ pub const WINDOW_BYTES: u64 = 64 * 1024 * 1024;
 pub const WINDOW_TAIL: u64 = 17;
 pub const WAIT: Duration = Duration::from_secs(15);
 pub const FIXTURE_ACCOUNT: &str = "ba680d2a-4141-4aec-baac-000000000001";
+pub const OTHER_ACCOUNT: &str = "ba680d2a-4141-4aec-baac-000000000002";
+pub const FANOUT_BYTES: u64 = 32;
 static EVENTS: Mutex<()> = Mutex::new(());
 
 fn mark(path: &Path, value: &str) {
@@ -170,6 +172,7 @@ fn target(id: &str) -> Target {
         version: "v1".into(),
         directory,
         size: (!directory && id != "unannounced").then_some(match id {
+            small if small.starts_with("tiny-") => FANOUT_BYTES,
             "window-empty" => 0,
             "window-exact" => WINDOW_BYTES,
             "window-tail" => WINDOW_BYTES + WINDOW_TAIL,
@@ -238,6 +241,9 @@ impl Plugin for Fixture {
             loop {
                 let (targets, cursor) = if request.describe_only || !entry.directory {
                     (Vec::new(), Vec::new())
+                } else if mode == "target-fanout" {
+                    wait_for_checkpoint(&marker.with_extension("listing")).await;
+                    ((0..16).map(|i| target(&format!("tiny-{i}"))).collect(), Vec::new())
                 } else if mode.starts_with("capacity-provider-") {
                     if request.cursor.is_empty() {
                         let targets = if mode == "capacity-provider-targets" {
@@ -320,6 +326,14 @@ impl Plugin for Fixture {
         if request.target.id.starts_with("window-") {
             return self.read_window(call, request).await;
         }
+        if self.mode == "account-quota" {
+            if call.account_ref() == Some(FIXTURE_ACCOUNT) && request.target.id == "limited" {
+                return Err(ConnectError::resource_exhausted("account request limit"));
+            }
+            if request.target.id == "healthy" && call.account_ref() == Some(OTHER_ACCOUNT) {
+                wait_for_checkpoint(&self.marker.with_extension("healthy")).await;
+            }
+        }
         if self.mode == "partial-failure" && request.target.id == "b" {
             use tokio::io::AsyncReadExt;
             let mut socket = tokio::net::UnixStream::connect(self.marker.with_extension("failure"))
@@ -345,8 +359,15 @@ impl Plugin for Fixture {
             let _reading = Reading(marker.clone());
             let mut offset = request.offset;
             let mut sequence = 1;
-            while offset < SIZE {
-                let length = (SIZE - offset).min(MAX_CHUNK_BYTES as u64) as usize;
+            if mode == "account-quota" && call.account_ref() == Some(FIXTURE_ACCOUNT) && request.target.id == "stream-limit" {
+                Err(ConnectError::resource_exhausted("account stream limit"))?;
+            }
+            if mode == "target-fanout" && !marker.with_extension("released").exists() {
+                wait_for_checkpoint(&marker.with_extension("read")).await;
+            }
+            let size = if mode == "target-fanout" { FANOUT_BYTES } else { SIZE };
+            while offset < size {
+                let length = (size - offset).min(MAX_CHUNK_BYTES as u64) as usize;
                 if mode == "progress-transfer" {
                     call.progress.report(Progress { completed: offset + length as u64, ..call.progress.latest().unwrap() })?;
                 }

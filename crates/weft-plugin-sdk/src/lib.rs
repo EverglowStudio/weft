@@ -23,6 +23,9 @@ pub const MAX_CHUNK_BYTES: usize = 256 * 1024;
 pub const MAX_IN_FLIGHT: usize = 8;
 pub const MAX_QUEUED: usize = 128;
 
+/// Connect error detail identifying a request-scoped capacity refusal.
+pub const REQUEST_CAPACITY_DETAIL: &str = <RequestCapacity as buffa::MessageName>::FULL_NAME;
+
 /// The host sets this on every owned plugin executable. Independently started
 /// development servers use the same setting for their process-wide admission.
 pub const PLUGIN_SLOTS_ENV: &str = "WEFT_PLUGIN_SLOTS";

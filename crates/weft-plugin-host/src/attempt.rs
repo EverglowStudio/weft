@@ -1,14 +1,10 @@
 use crate::{Error, ProgressSink, progress::ObserveValidator};
-use std::{
-    cell::OnceCell,
-    sync::{Arc, Mutex},
-};
+use std::sync::{Arc, Mutex, OnceLock};
 use weft_plugin_sdk::{CancellationToken, Invocation, ProgressFrame, check_invocation};
 
 struct Current {
     number: u64,
     cancelled: CancellationToken,
-    account_ref: OnceCell<Option<String>>,
 }
 
 /// A live request authority. Reuse its lineage for retries; do not recreate an
@@ -17,6 +13,7 @@ struct Current {
 #[derive(Clone)]
 pub struct Attempt {
     request_id: Arc<str>,
+    account_ref: Arc<OnceLock<Option<String>>>,
     operation: Option<Arc<str>>,
     number: u64,
     current: Arc<Mutex<Current>>,
@@ -34,12 +31,12 @@ impl Attempt {
         let cancelled = CancellationToken::new();
         Ok(Self {
             request_id: request_id.into(),
+            account_ref: Arc::new(OnceLock::new()),
             operation: None,
             number,
             current: Arc::new(Mutex::new(Current {
                 number,
                 cancelled: cancelled.clone(),
-                account_ref: OnceCell::new(),
             })),
             cancelled,
             progress: ProgressSink::channel().0,
@@ -57,7 +54,7 @@ impl Attempt {
         if self.cancelled.is_cancelled() {
             return Err(Error::Cancelled);
         }
-        let bound = current.account_ref.get_or_init(|| invocation.account_ref);
+        let bound = self.account_ref.get_or_init(|| invocation.account_ref);
         if bound.as_deref() != account_ref {
             return Err(Error::Invalid("attempt account reference is already bound"));
         }
@@ -73,12 +70,16 @@ impl Attempt {
         if number <= current.number {
             return Err(Error::Invalid("attempt must increase"));
         }
+        // Snapshot before waking retired work. Its first invocation read can
+        // still bind its own generation to anonymous during cancellation.
+        let account_ref = Arc::new((*self.account_ref).clone());
         current.cancelled.cancel();
         let cancelled = CancellationToken::new();
         current.number = number;
         current.cancelled = cancelled.clone();
         Ok(Self {
             request_id: self.request_id.clone(),
+            account_ref,
             operation: self.operation.clone(),
             number,
             current: self.current.clone(),
@@ -177,8 +178,7 @@ impl Attempt {
         }
     }
     pub fn invocation(&self) -> Invocation {
-        let current = self.current.lock().expect("plugin attempt lock");
-        self.make_invocation(current.account_ref.get_or_init(|| None).clone())
+        self.make_invocation(self.account_ref.get_or_init(|| None).clone())
     }
     fn make_invocation(&self, account_ref: Option<String>) -> Invocation {
         Invocation {

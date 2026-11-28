@@ -181,11 +181,14 @@ impl Pipeline<'_> {
             };
             file_io::phase(Phase::Discover, WaitReason::Provider)
                 .observe(progress.observe(receiver, async {
-                    let mut stream = self.plugin.discover_stream(
-                        &attempt,
-                        request,
-                        self.inner.config.call_timeout,
-                    )?;
+                    let mut stream = self
+                        .plugin
+                        .discover_stream_when_ready(
+                            &attempt,
+                            request,
+                            self.inner.config.call_timeout,
+                        )
+                        .await?;
                     let mut cursor = directory.cursor.clone();
                     let result: Result<()> = async {
                         loop {
@@ -438,7 +441,7 @@ async fn resolve(
             receiver,
             file_io::phase(Phase::Resolve, WaitReason::Provider).observe(async {
                 Ok(plugin
-                    .describe(
+                    .describe_when_ready(
                         &provider_attempt,
                         DiscoverRequest {
                             target: id.to_owned(),
@@ -583,18 +586,22 @@ async fn prepare_file(
                 let end = length.map(|length| bytes + length).or(size);
                 let final_window = end == size;
                 let (provider_attempt, receiver) = progress.provider_attempt(attempt);
-                let mut stream = match pipeline.plugin.read(
-                    &provider_attempt,
-                    ReadRequest {
-                        // The resolved identity and full size remain pinned across calls.
-                        target: Some(resolved.clone()).into(),
-                        offset: bytes,
-                        length,
-                        context: pipeline.context.to_vec(),
-                        ..Default::default()
-                    },
-                    inner.config.call_timeout,
-                ) {
+                let mut stream = match pipeline
+                    .plugin
+                    .read_when_ready(
+                        &provider_attempt,
+                        ReadRequest {
+                            // The resolved identity and full size remain pinned across calls.
+                            target: Some(resolved.clone()).into(),
+                            offset: bytes,
+                            length,
+                            context: pipeline.context.to_vec(),
+                            ..Default::default()
+                        },
+                        inner.config.call_timeout,
+                    )
+                    .await
+                {
                     Ok(stream) => stream,
                     Err(error) => break (Err(error.into()), Ok(())),
                 };

@@ -52,6 +52,9 @@ message Invocation {
   // Public, canonical nonnil UUID selected by the host. Absent for anonymous calls.
   optional string account_ref = 6;
 }
+// ResourceExhausted detail for a provider operation or SDK Open slot refusal.
+// Wire size, credit and protocol violations never carry this detail.
+message RequestCapacity {}
 message Target {
   // Provider-local stable identity. Neither a path nor an Item ID is implied.
   string id = 1;

@@ -6,6 +6,8 @@ use std::{
 use tokio::{io::AsyncWriteExt, net::UnixListener};
 use weft_core::service::Owner;
 use weft_ingest::{ContextPreparation, ProviderCapacity};
+use weft_plugin_host::{Attempt, Error as HostError};
+use weft_plugin_sdk::{DiscoverRequest, ErrorCode, ReadRequest, Target};
 use weft_route::{AcquireRoute, RoutePermit, RouteRuntime, RouteSelection};
 
 #[test]
@@ -16,6 +18,219 @@ fn provider_capacity_rejects_empty_inverted_and_oversized_limits() {
     assert_eq!(ProviderCapacity::new(1, 1).unwrap().global(), 1);
     let max = ProviderCapacity::MAX;
     assert_eq!(ProviderCapacity::new(max, max).unwrap().per_provider(), max);
+}
+
+fn account_context(account: &'static str) -> ContextPreparation {
+    Arc::new(move |attempt, _| {
+        Box::pin(async move {
+            attempt.bind_account_ref(Some(account)).unwrap();
+            Ok(Vec::new())
+        })
+    })
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn request_capacity_preserves_the_other_accounts_in_flight_read() {
+    let h = Harness::open("account-quota", WAIT, SIZE * 4).await;
+    let reading = UnixListener::bind(h.marker.with_extension("healthy")).unwrap();
+    let healthy = h.request("healthy").await;
+    h.runtime.submit(healthy.clone()).await.unwrap();
+    let running = h
+        .runtime
+        .start_with_context(
+            &healthy.key,
+            h.plugin.clone(),
+            account_context(OTHER_ACCOUNT),
+        )
+        .await
+        .unwrap();
+    let mut gate = tokio::time::timeout(WAIT, reading.accept())
+        .await
+        .unwrap()
+        .unwrap()
+        .0;
+    for source in ["limited", "stream-limit"] {
+        let request = h.request(source).await;
+        h.runtime.submit(request.clone()).await.unwrap();
+        let error = h
+            .runtime
+            .start_with_context(
+                &request.key,
+                h.plugin.clone(),
+                account_context(FIXTURE_ACCOUNT),
+            )
+            .await
+            .unwrap()
+            .wait()
+            .await
+            .unwrap_err();
+        let mut cause = &error;
+        while let weft_ingest::Error::Cleanup { cause: primary, .. } = cause {
+            cause = primary;
+        }
+        assert!(
+            matches!(cause, weft_ingest::Error::Provider(HostError::Rpc(rpc))
+            if rpc.code == ErrorCode::ResourceExhausted),
+            "{error:?}"
+        );
+        let failed = h
+            .runtime
+            .jobs()
+            .query(&request.key)
+            .await
+            .unwrap()
+            .into_full()
+            .unwrap();
+        assert_eq!(
+            (failed.state, failed.published_files),
+            (JobState::Failed, 0)
+        );
+        assert_eq!(failed.failure.unwrap().kind, FailureKind::Provider);
+    }
+    gate.write_u8(1).await.unwrap();
+    let done = running.wait().await.unwrap();
+    assert_eq!(
+        (done.state, done.published_files, done.published_bytes),
+        (JobState::Completed, 1, SIZE)
+    );
+    println!(
+        "PROVIDER_ACCOUNT refused_jobs=2 surviving_jobs=1 published_bytes={}",
+        done.published_bytes
+    );
+    h.host.close().await.unwrap();
+    h.close(true).await;
+}
+
+fn describe_file() -> DiscoverRequest {
+    DiscoverRequest {
+        target: "a".into(),
+        describe_only: true,
+        page_size: 1,
+        ..Default::default()
+    }
+}
+
+#[tokio::test]
+async fn reading_a_retired_attempt_leaves_the_successors_account_unbound() {
+    let h = Harness::open("normal", WAIT, SIZE * 2).await;
+    let old = Attempt::new("account-generation", 1).unwrap();
+    let successor = old.supersede(2).unwrap();
+    assert!(old.invocation().account_ref.is_none());
+    let read = ReadRequest {
+        target: Some(Target {
+            id: "a".into(),
+            version: "v1".into(),
+            size: Some(SIZE),
+            ..Default::default()
+        })
+        .into(),
+        ..Default::default()
+    };
+    assert!(matches!(
+        h.plugin.read(&old, read, WAIT),
+        Err(HostError::StaleAttempt)
+    ));
+    successor.bind_account_ref(Some(FIXTURE_ACCOUNT)).unwrap();
+    let mut response = h
+        .plugin
+        .discover_stream(&successor, describe_file(), WAIT)
+        .unwrap();
+    let lease = response
+        .message()
+        .await
+        .unwrap()
+        .unwrap()
+        .invocation
+        .into_option()
+        .unwrap();
+    assert_eq!(
+        (lease.attempt, lease.account_ref.as_deref()),
+        (2, Some(FIXTURE_ACCOUNT))
+    );
+    assert!(response.message().await.unwrap().is_none());
+    assert!(old.invocation().account_ref.is_none());
+    h.close(false).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn admitted_directory_jobs_backpressure_the_full_host_queue() {
+    const WIDTH: usize = 16;
+    let timeout = Duration::from_secs(120);
+    let capacity = ProviderCapacity::new(WIDTH, WIDTH).unwrap();
+    let h = Harness::database_config(
+        "target-fanout",
+        Config {
+            provider_capacity: capacity,
+            lease_ms: 60_000,
+            call_timeout: timeout,
+            max_staging_bytes: SIZE * 4,
+        },
+        None,
+    )
+    .await;
+    let listing = UnixListener::bind(h.marker.with_extension("listing")).unwrap();
+    let reading = UnixListener::bind(h.marker.with_extension("read")).unwrap();
+    tokio::time::timeout(timeout, async {
+        let mut runs = Vec::new();
+        for _ in 0..WIDTH {
+            let job = h.request("root").await;
+            h.runtime.submit(job.clone()).await.unwrap();
+            let run = h.runtime.start(&job.key, h.plugin.clone(), Vec::new()).await.unwrap();
+            runs.push(run);
+        }
+        let mut listings = Vec::new();
+        for _ in 0..WIDTH {
+            listings.push(listing.accept().await.unwrap().0);
+        }
+        for mut gate in listings {
+            gate.write_u8(1).await.unwrap();
+        }
+        let mut reads = Vec::new();
+        for _ in 0..WIDTH {
+            reads.push(reading.accept().await.unwrap().0);
+        }
+        let probe = Attempt::new("external-probe", 1).unwrap();
+        loop {
+            match h.plugin.discover_stream(&probe, describe_file(), WAIT) {
+                Err(HostError::Capacity) => break,
+                Ok(mut call) => call.cancel_and_wait().await.unwrap(),
+                Err(error) => panic!("unexpected external admission: {error:?}"),
+            }
+            tokio::task::yield_now().await;
+        }
+        let waiting = Attempt::new("cancelled-wait", 1).unwrap();
+        let mut queued = Box::pin(h.plugin.describe_when_ready(&waiting, describe_file(), WAIT));
+        assert!(futures::poll!(queued.as_mut()).is_pending());
+        waiting.cancel();
+        assert!(matches!(queued.await, Err(HostError::Cancelled)));
+        assert!(matches!(
+            h.plugin.describe_when_ready(&probe, describe_file(), Duration::from_millis(10)).await,
+            Err(HostError::Timeout)
+        ));
+
+        std::fs::write(h.marker.with_extension("released"), []).unwrap();
+        for mut gate in reads {
+            gate.write_u8(1).await.unwrap();
+        }
+        for run in runs {
+            let done = run.wait().await.unwrap();
+            assert_eq!(
+                (done.state, done.published_files, done.published_bytes),
+                (JobState::Completed, WIDTH as u64, WIDTH as u64 * FANOUT_BYTES),
+            );
+        }
+        let events = std::fs::read_to_string(&h.marker).unwrap();
+        let calls = events.lines().filter(|line| *line == "read").count();
+        assert_eq!(calls, WIDTH * WIDTH);
+        println!(
+            "PROVIDER_FANOUT jobs={WIDTH} active_reads={WIDTH} full_host_queue={} reads={calls} published_files={} published_bytes={}",
+            weft_plugin_sdk::MAX_QUEUED, WIDTH * WIDTH, (WIDTH * WIDTH) as u64 * FANOUT_BYTES,
+        );
+    })
+    .await
+    .expect("all admitted jobs must complete after the reads resume");
+    h.host.close().await.unwrap();
+    h.close(false).await;
 }
 
 fn route_context(

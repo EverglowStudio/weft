@@ -66,6 +66,18 @@ impl Call {
     }
 }
 
+// Preserve the provider's error code, message and details. A transport decoder
+// or SDK frame validator cannot produce this marker for an oversized response.
+fn request_error(mut error: ConnectError) -> ConnectError {
+    if error.code == ErrorCode::ResourceExhausted {
+        error.details.push(ErrorDetail::from_message(
+            REQUEST_CAPACITY_DETAIL,
+            &RequestCapacity::default(),
+        ));
+    }
+    error
+}
+
 /// Providers own their external I/O. Return lazy streams and stop any owned
 /// background work when `Call::cancelled` fires or the returned future is dropped.
 /// Join that work and release per-call resources in `Plugin::finish_call`.
@@ -468,9 +480,9 @@ impl<P: Plugin> PluginService for Server<P> {
                         .count()
                         >= self.slots
                     {
-                        return Err(ConnectError::resource_exhausted(
+                        return Err(request_error(ConnectError::resource_exhausted(
                             "plugin execution slots exhausted",
-                        ));
+                        )));
                     }
                     invocation.lease_id = self
                         .state
@@ -595,7 +607,7 @@ impl<P: Plugin> PluginService for Server<P> {
             let cancel_before_drop = call.cancelled.clone().drop_guard();
             let stream = tokio::select! { biased;
                 _ = call.cancelled.cancelled() => return Err(ConnectError::canceled("discovery cancelled")),
-                result = &mut work => result?,
+                result = &mut work => result.map_err(request_error)?,
             };
             drop(cancel_before_drop.disarm());
             stream
@@ -614,7 +626,7 @@ impl<P: Plugin> PluginService for Server<P> {
                     frame = lease.provider.next() => Ok(frame),
                 }?;
                 let Some(frame) = frame else { validator.finish()?; break };
-                let frame = frame?;
+                let frame = frame.map_err(request_error)?;
                 validator.accept(&frame)?;
                 final_batch = frame.r#final;
                 lease.call.active.credit.lock().expect("plugin credit lock").sent = frame.sequence;
@@ -636,7 +648,7 @@ impl<P: Plugin> PluginService for Server<P> {
         let response = tokio::select! {
             biased;
             _ = call.cancelled.cancelled() => return Err(ConnectError::canceled("plugin call cancelled")),
-            result = self.plugin.action(call.clone(), request) => result?
+            result = self.plugin.action(call.clone(), request) => result.map_err(request_error)?
         };
         check_action_response(&response)?;
         check_echo(response.invocation.as_option(), &expected)?;
@@ -660,7 +672,7 @@ impl<P: Plugin> PluginService for Server<P> {
             let stream = tokio::select! {
                 biased;
                 _ = call.cancelled.cancelled() => return Err(ConnectError::canceled("plugin call cancelled")),
-                result = &mut provider => result?
+                result = &mut provider => result.map_err(request_error)?
             };
             // A live stream transfers to the original ReadLease without
             // cancellation or another suspension point in between.
@@ -685,7 +697,7 @@ impl<P: Plugin> PluginService for Server<P> {
                     frame = lease.provider.next() => Ok(frame)
                 }?;
                 let Some(frame) = frame else { validator.finish()?; break; };
-                let frame = frame?;
+                let frame = frame.map_err(request_error)?;
                 validator.accept(&frame)?;
                 if let Some(value) = frame.progress.as_option() {
                     if progress_at.is_some_and(|at| at.elapsed() < PROGRESS_INTERVAL) {

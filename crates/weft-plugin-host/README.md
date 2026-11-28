@@ -11,11 +11,18 @@ environment entries. For development sockets, set that value when starting
 the server. `Host::new()` defaults to 12 global and four per provider in each
 pool. At most 64 plugin processes can be registered at once.
 
+External calls return `Error::Capacity` immediately when their queue is full.
+Ingest uses `describe_when_ready`, `discover_stream_when_ready` and
+`read_when_ready` for work already bounded by its job and target limits.
+These calls wait for the same queue permit on the caller's future, within
+the call deadline. Cancellation or host shutdown interrupts the wait.
+
 To scope a provider call to a public account UUID, call
 `attempt.bind_account_ref(selector.as_deref())?` before reading its invocation
 or using it with a plugin. Ingest hosts can bind the same `Attempt` inside
 `ContextPreparation`. Its clones, child targets and superseding attempts
 inherit the binding. An unbound attempt uses anonymous scope on first use.
+A superseding attempt snapshots the binding before waking retired work.
 
 ```rust,ignore
 let host = Host::new();
@@ -110,9 +117,11 @@ Buffered discovery frames and action responses recheck the current attempt and p
 instance at delivery, so resuming an old call after replacement rejects its
 previously buffered success. No retries or restarts are automatic. A
 protocol/output violation detected at the host wire boundary terminates only
-the offending plugin. `data_loss` and `resource_exhausted` replies also
-terminate that plugin, including Connect's local decoding limit failures;
-other provider errors affect only their call. SDK-reported `aborted` errors,
+the offending plugin. The SDK attaches the Connect error detail
+`weft.plugin.v1.RequestCapacity` to a provider's `resource_exhausted` result
+or an exhausted SDK Open pool. These refusals affect only the requesting
+call. A `data_loss` or unmarked `resource_exhausted` error, including a
+Connect decoding limit failure, terminates the plugin. SDK-reported `aborted` errors,
 including a rejected provider invocation echo, currently remain call errors;
 they do not establish process isolation for that branch.
 Cancellation uses a bounded control RPC and escalates to terminating an
