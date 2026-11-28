@@ -399,6 +399,11 @@ impl Plugin for Fixture {
                     socket.read_u8().await.unwrap();
                     Err(ConnectError::unavailable("controlled read interruption"))?;
                 }
+                if mode == "mixed-sizes" && request.target.id == "b" && call.invocation.attempt == 1 && offset == size {
+                    // Hold the known-size file after its short tail, before EOF.
+                    call.cancelled.cancelled().await;
+                    Err(ConnectError::canceled("sibling Read interrupted"))?;
+                }
                 if mode == "truncated" { return; }
             }
             yield ReadFrame { invocation: Some(call.invocation.clone()).into(), sequence, offset,

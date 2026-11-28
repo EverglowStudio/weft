@@ -145,6 +145,10 @@ async fn both_read_progress_paths_keep_writer_receipts_separate_and_drop_does_no
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn five_files_with_an_unannounced_length_keep_byte_and_retry_totals() {
     use tokio::io::AsyncWriteExt;
+    use weft_core::{
+        diagnostics::file_io::{self, Counter},
+        files::CHUNK_SIZE,
+    };
     let h = Harness::open("mixed-sizes", WAIT, SIZE * 6).await;
     let request = h.request("root").await;
     let gate = tokio::net::UnixListener::bind(h.marker.with_extension("first-attempt")).unwrap();
@@ -158,24 +162,20 @@ async fn five_files_with_an_unannounced_length_keep_byte_and_retry_totals() {
         .await
         .unwrap()
         .unwrap();
-    let unknown = weft_ingest::jobs::SourceTarget {
-        id: "unannounced".into(),
-        name: "unannounced".into(),
-        version: "v1".into(),
-        size: None,
-        public_metadata: Vec::new(),
-        directory: false,
-    }
-    .key();
     tokio::time::timeout(WAIT, async {
         loop {
-            if h.runtime
+            let files = h
+                .runtime
                 .jobs()
-                .target(&request.key, &unknown)
+                .targets(&request.key, "", 128)
                 .await
-                .unwrap()
-                .staged_bytes
-                > 0
+                .unwrap();
+            if files
+                .iter()
+                .any(|t| t.source.id == "unannounced" && t.staged_bytes == CHUNK_SIZE as u64)
+                && files
+                    .iter()
+                    .any(|t| t.source.id == "b" && t.staged_bytes == SIZE)
             {
                 break;
             }
@@ -198,6 +198,19 @@ async fn five_files_with_an_unannounced_length_keep_byte_and_retry_totals() {
         .query_with_transfer(&request.key)
         .await
         .unwrap();
+    // The unknown file stopped on a full block. File b and any other known
+    // file interrupted after its short tail must retry that tail.
+    let expected_retried: u64 = h
+        .runtime
+        .jobs()
+        .targets(&request.key, "", 128)
+        .await
+        .unwrap()
+        .iter()
+        .filter(|target| !target.source.directory && target.intent.is_none())
+        .map(|target| target.high_water_bytes % CHUNK_SIZE as u64)
+        .sum();
+    assert!(expected_retried >= SIZE % CHUNK_SIZE as u64);
     let retry = h
         .runtime
         .start(&request.key, h.plugin.clone(), Vec::new())
@@ -227,7 +240,17 @@ async fn five_files_with_an_unannounced_length_keep_byte_and_retry_totals() {
         (done.targets_done, done.targets_known, done.targets_final),
         (5, 5, true)
     );
-    assert_eq!(done.bytes_retried, 0);
+    assert_eq!(done.bytes_retried, expected_retried);
+    let observed = file_io::snapshot()
+        .completed
+        .into_iter()
+        .find(|r| r.run_id == retry.observation_run_id())
+        .unwrap();
+    let wire = observed.count(Counter::ReceivedBytes);
+    assert_eq!(
+        wire,
+        5 * SIZE - persisted.bytes_done_total + expected_retried
+    );
     let (_, saved) = h
         .runtime
         .jobs()
@@ -237,7 +260,7 @@ async fn five_files_with_an_unannounced_length_keep_byte_and_retry_totals() {
     assert_eq!(saved.bytes_retried, done.bytes_retried);
     assert_eq!(record.published_bytes, done.bytes_done_total);
     println!(
-        "MIXED files={} bytes={} retried={} projections={samples}",
+        "MIXED files={} bytes={} retried={} wire={wire} projections={samples}",
         done.targets_done, done.bytes_done_total, done.bytes_retried
     );
     h.close(true).await;
