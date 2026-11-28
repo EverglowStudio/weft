@@ -413,7 +413,7 @@ async fn check_references(connection: &impl ConnectionTrait) -> Result<(), Store
         connection,
         JOB,
         col("r", "details")
-            .eq("full")
+            .is_in(["full", super::compact::RETAINED])
             .and(col("r", "root_target").is_not_null())
             .and(missing(TARGET, JOB_KEY, &[("root_target", "target_key")])),
     )

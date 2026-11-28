@@ -5,16 +5,64 @@ use super::{
     *,
 };
 use sea_orm::{
-    ColumnTrait, DatabaseConnection, EntityTrait, QueryFilter, QueryOrder, QuerySelect,
+    ColumnTrait, DatabaseConnection, DatabaseTransaction, EntityTrait, QueryFilter, QueryOrder,
+    QuerySelect,
     sea_query::{Expr, ExprTrait},
 };
 
+pub(super) const RETAINED: &str = "full_retained";
+
 impl JobStore {
+    /// The single projection owner retains all job targets before completion.
+    /// Enroll its durable intent in this same file-lifecycle-fenced transaction.
+    pub async fn retain_details_in_transaction(
+        tx: &DatabaseTransaction,
+        key: &JobKey,
+    ) -> JobResult<()> {
+        set_retention(tx, key, true).await
+    }
+
+    /// Release only after saving the original projection or settling the job
+    /// without a file in this transaction. Replays after compaction are harmless.
+    pub async fn release_details_in_transaction(
+        tx: &DatabaseTransaction,
+        key: &JobKey,
+    ) -> JobResult<()> {
+        set_retention(tx, key, false).await
+    }
+
     /// SQL-only compaction. A runtime owner must first join its worker and remove
     /// scratch files; a persisted Compacting command can resume without a provider.
     pub async fn compact_completed(&self, key: &JobKey) -> JobResult<CompletedJobReceipt> {
         compact(&self.connection, key, None).await
     }
+}
+
+async fn set_retention(tx: &DatabaseTransaction, key: &JobKey, retain: bool) -> JobResult<()> {
+    key.validate()?;
+    lock_job(tx, key).await?;
+    let (details, state) = job::Entity::find()
+        .select_only()
+        .columns([job::Column::Details, job::Column::State])
+        .filter(job_key(key))
+        .into_tuple::<(String, String)>()
+        .one(tx)
+        .await?
+        .ok_or(JobError::NotFound)?;
+    let next = match (details.as_str(), retain) {
+        ("full", true) if state == "completed" => return Err(JobError::Conflict),
+        ("full", true) => RETAINED,
+        (RETAINED, false) => "full",
+        (RETAINED, true) | ("full" | "compacting" | "compacted", false) => return Ok(()),
+        ("compacting" | "compacted", true) => return Err(JobError::Conflict),
+        _ => return Err(JobError::Schema),
+    };
+    job::Entity::update_many()
+        .col_expr(job::Column::Details, Expr::val(next))
+        .filter(job_key(key))
+        .exec(tx)
+        .await?;
+    Ok(())
 }
 
 pub(super) async fn compact(

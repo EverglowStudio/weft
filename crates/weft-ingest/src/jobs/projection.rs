@@ -1,7 +1,10 @@
 use super::{
-    entities::target::{Column as C, Entity as E},
+    entities::{
+        job,
+        target::{Column as C, Entity as E},
+    },
     records,
-    store::{begin_metadata, changed, finish, lock_job, target_key},
+    store::{begin_metadata, changed, finish, job_key, lock_job, target_key},
     *,
 };
 use sea_orm::{
@@ -22,6 +25,19 @@ impl JobStore {
         connection: &impl ConnectionTrait,
         job: &JobSnapshot,
     ) -> JobResult<bool> {
+        // Both runtime admission and the locked raw compactor use this check.
+        if job::Entity::find()
+            .select_only()
+            .column(job::Column::CommandId)
+            .filter(job_key(&job.request.key))
+            .filter(job::Column::Details.eq(super::compact::RETAINED))
+            .into_tuple::<String>()
+            .one(connection)
+            .await?
+            .is_some()
+        {
+            return Ok(true);
+        }
         Ok(job.request.incremental.is_some()
             && pending(&job.request.key)
                 .select_only()

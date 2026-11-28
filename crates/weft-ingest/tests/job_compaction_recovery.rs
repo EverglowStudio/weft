@@ -133,6 +133,112 @@ async fn publish_folder(store: &Store, jobs: &JobStore, claim: &JobClaim, key: &
         .unwrap();
 }
 
+#[tokio::test]
+async fn retained_projection_survives_rollback_reopen_and_every_compactor() {
+    use std::{sync::Arc, time::Duration};
+    use weft_core::{files::FileStore, managed_files::ManagedFiles};
+    use weft_ingest::{Config, IngestRuntime};
+    use weft_storage::sea_orm::DatabaseTransaction;
+
+    async fn projection_tx(store: &Store) -> DatabaseTransaction {
+        let tx = store.connection().begin().await.unwrap();
+        weft_storage::lock_file_lifecycle(&tx).await.unwrap();
+        tx
+    }
+    let root = tempfile::tempdir().unwrap();
+    let url = format!("sqlite:{}", root.path().join("library.sqlite").display());
+    let store = fixture_store::open(&url).await.unwrap();
+    let jobs = JobStore::new(&store);
+    let rolled_back = request(&store, "rolled-back").await;
+    jobs.submit(rolled_back.clone()).await.unwrap();
+    let tx = projection_tx(&store).await;
+    JobStore::retain_details_in_transaction(&tx, &rolled_back.key)
+        .await
+        .unwrap();
+    tx.rollback().await.unwrap();
+    let ordinary = complete(&store, &rolled_back).await;
+    assert_eq!(
+        jobs.compact_completed(&rolled_back.key).await.unwrap(),
+        ordinary
+    );
+
+    let held = request(&store, "held").await;
+    let key = &held.key;
+    jobs.submit(held.clone()).await.unwrap();
+    let tx = projection_tx(&store).await;
+    JobStore::retain_details_in_transaction(&tx, key)
+        .await
+        .unwrap();
+    JobStore::retain_details_in_transaction(&tx, key)
+        .await
+        .unwrap();
+    tx.commit().await.unwrap();
+    let original = complete(&store, &held).await;
+    let targets = jobs.targets(key, "", 128).await.unwrap();
+    let tx = projection_tx(&store).await;
+    JobStore::release_details_in_transaction(&tx, key)
+        .await
+        .unwrap();
+    tx.rollback().await.unwrap();
+    assert!(matches!(
+        jobs.compact_completed(key).await,
+        Err(JobError::Invalid("file projections are pending"))
+    ));
+    drop(jobs);
+    store.close().await.unwrap();
+
+    let store = Arc::new(Store::open_existing(&url).await.unwrap());
+    let page = resume_offline_job_compactions(store.connection(), None, 128)
+        .await
+        .unwrap();
+    assert!(page.jobs.is_empty() && page.exhausted);
+    let files = Arc::new(ManagedFiles::new(
+        FileStore::open(root.path().join("cas")).unwrap(),
+    ));
+    let runtime = IngestRuntime::open(
+        store.clone(),
+        files.clone(),
+        root.path().join("stage"),
+        Config {
+            provider_capacity: Default::default(),
+            lease_ms: 60_000,
+            call_timeout: Duration::from_secs(5),
+            max_staging_bytes: 1 << 20,
+        },
+    )
+    .await
+    .unwrap();
+    assert!(matches!(
+        runtime.compact_completed(key).await,
+        Err(weft_ingest::Error::Job(JobError::Invalid(
+            "file projections are pending"
+        )))
+    ));
+    assert_eq!(runtime.jobs().targets(key, "", 128).await.unwrap(), targets);
+    let tx = projection_tx(&store).await;
+    JobStore::release_details_in_transaction(&tx, key)
+        .await
+        .unwrap();
+    JobStore::release_details_in_transaction(&tx, key)
+        .await
+        .unwrap();
+    tx.commit().await.unwrap();
+    assert_eq!(runtime.compact_completed(key).await.unwrap(), original);
+    let tx = projection_tx(&store).await;
+    JobStore::release_details_in_transaction(&tx, key)
+        .await
+        .unwrap();
+    assert!(matches!(
+        JobStore::retain_details_in_transaction(&tx, key).await,
+        Err(JobError::Conflict)
+    ));
+    tx.commit().await.unwrap();
+    runtime.close().await.unwrap();
+    drop(runtime);
+    files.close().await.unwrap();
+    Arc::try_unwrap(store).ok().unwrap().close().await.unwrap();
+}
+
 async fn count(connection: &impl ConnectionTrait, table: &str, key: Option<&JobKey>) -> i64 {
     let mut query = Query::select();
     query
