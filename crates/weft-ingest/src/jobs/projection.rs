@@ -5,10 +5,11 @@ use super::{
     *,
 };
 use sea_orm::{
-    ColumnTrait, EntityTrait, QueryFilter, QueryOrder, QuerySelect, Select, sea_query::Expr,
+    ColumnTrait, ConnectionTrait, EntityTrait, QueryFilter, QueryOrder, QuerySelect, Select,
+    sea_query::Expr,
 };
 
-pub(super) fn pending(key: &JobKey) -> Select<E> {
+fn pending(key: &JobKey) -> Select<E> {
     E::find()
         .filter(target_key(key))
         .filter(C::Directory.eq(false))
@@ -17,6 +18,20 @@ pub(super) fn pending(key: &JobKey) -> Select<E> {
 }
 
 impl JobStore {
+    pub(crate) async fn projections_pending(
+        connection: &impl ConnectionTrait,
+        job: &JobSnapshot,
+    ) -> JobResult<bool> {
+        Ok(job.request.incremental.is_some()
+            && pending(&job.request.key)
+                .select_only()
+                .column(C::TargetKey)
+                .into_tuple::<String>()
+                .one(connection)
+                .await?
+                .is_some())
+    }
+
     /// Page completed files with their original public data and publication receipt.
     pub async fn pending_projections(
         &self,

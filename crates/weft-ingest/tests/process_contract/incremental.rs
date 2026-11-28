@@ -1,5 +1,11 @@
 use super::support::{WAIT, bytes, fixture_store};
-use std::{sync::Arc, time::Duration};
+use std::{
+    sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    },
+    time::Duration,
+};
 use weft_core::{files::FileStore, managed_files::ManagedFiles};
 use weft_ingest::{
     Config, IncrementalDiscovery, IngestRuntime, JobKey, JobRecord, JobSnapshot, JobState,
@@ -220,7 +226,9 @@ async fn verify_recovery(url: Option<String>) {
     let files = Arc::new(ManagedFiles::new(
         FileStore::open(root.path().join("cas")).unwrap(),
     ));
-    let runtime = IngestRuntime::open(
+    let notifications = Arc::new(AtomicUsize::new(0));
+    let observed = notifications.clone();
+    let runtime = IngestRuntime::open_with_completion(
         store.clone(),
         files.clone(),
         root.path().join("staging"),
@@ -229,6 +237,10 @@ async fn verify_recovery(url: Option<String>) {
             call_timeout: WAIT,
             max_staging_bytes: FILE_BYTES * 10,
         },
+        Arc::new(move || {
+            observed.fetch_add(1, Ordering::SeqCst);
+            Box::pin(async { Ok(()) })
+        }),
     )
     .await
     .unwrap();
@@ -278,12 +290,17 @@ async fn verify_recovery(url: Option<String>) {
     }
     let unprojected = jobs.pending_projections(&key, "", 8).await.unwrap();
     assert_eq!(unprojected.len(), 4);
+    let completed_notifications = notifications.load(Ordering::SeqCst);
     assert!(matches!(
         runtime.compact_completed(&key).await,
         Err(weft_ingest::Error::Job(JobError::Invalid(
             "file projections are pending"
         )))
     ));
+    assert_eq!(
+        notifications.load(Ordering::SeqCst),
+        completed_notifications
+    );
     for file in &unprojected {
         let index: u64 = file
             .source
@@ -322,6 +339,10 @@ async fn verify_recovery(url: Option<String>) {
             .is_empty()
     );
     let compact = runtime.compact_completed(&key).await.unwrap();
+    assert_eq!(
+        notifications.load(Ordering::SeqCst),
+        completed_notifications + 1
+    );
     assert_eq!(compact.candidate_checkpoint, done.candidate_checkpoint);
     assert_eq!(
         jobs.submit(prior.request.clone()).await.unwrap(),
@@ -416,13 +437,7 @@ async fn verify_recovery(url: Option<String>) {
     assert_eq!(reads(), 5);
     assert_eq!(std::fs::read(blob).unwrap(), bytes(0, FILE_BYTES as usize));
     fixture_store::check(store.connection()).await.unwrap();
-    // Close retains the earlier rejected control request, even after a successful retry.
-    assert!(matches!(
-        runtime.close().await,
-        Err(weft_ingest::Error::Job(JobError::Invalid(
-            "file projections are pending"
-        )))
-    ));
+    runtime.close().await.unwrap();
     host.close().await.unwrap();
     files.close().await.unwrap();
     drop(runtime);

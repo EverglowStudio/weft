@@ -38,10 +38,7 @@ pub(super) async fn compact(
                 JobRecord::Full(v) if v.state != JobState::Completed => {
                     return Err(JobError::Invalid("only completed jobs can be compacted"));
                 }
-                JobRecord::Full(v)
-                    if v.request.incremental.is_some()
-                        && super::projection::pending(key).one(&tx).await?.is_some() =>
-                {
+                JobRecord::Full(v) if JobStore::projections_pending(&tx, &v).await? => {
                     return Err(JobError::Invalid("file projections are pending"));
                 }
                 _ => {}

@@ -643,7 +643,10 @@ impl IngestRuntime {
             }
             let active = &mut admission.active;
             if let Some(entry) = active.get(key).filter(|e| e.compacting)
-                && !matches!(entry.done.completed(), Some(Err(_)))
+                && matches!(
+                    entry.done.completed(),
+                    None | Some(Ok(JobRecord::Compacted(_)))
+                )
             {
                 entry.done.clone()
             } else {
@@ -654,9 +657,7 @@ impl IngestRuntime {
                 let progress = ProgressState::new(key.clone(), self.inner.node.clone(), true);
                 progress.draining();
                 let task_progress = progress.clone();
-                // A failed compaction has already joined the worker. Its caller
-                // observed the failure and close retains it. A later compaction
-                // must return the result of its own retry.
+                // Each previous compaction already joined the original worker.
                 let previous = active
                     .get(key)
                     .filter(|e| !e.compacting)
@@ -674,6 +675,11 @@ impl IngestRuntime {
                         // actual completion; never replace/drop the executing owner.
                         match inner.jobs.query(&task_key).await? {
                             JobRecord::Full(v) if v.state == JobState::Completed => {
+                                if JobStore::projections_pending(inner.store.connection(), &v)
+                                    .await?
+                                {
+                                    return Ok(JobRecord::Full(v));
+                                }
                                 inner
                                     .remove_withdrawn_stages(&task_key, &task_progress)
                                     .await?
@@ -693,7 +699,12 @@ impl IngestRuntime {
                         (Err(primary), Ok(_)) => Err(primary),
                         (Err(primary), Err(cleanup)) => Err(Error::combine(primary, cleanup)),
                     };
-                    let result = inner.completed(result).await;
+                    // Pending projection leaves the completed job intact. Only an
+                    // attempted compaction or an actual worker failure notifies the observer.
+                    let result = match result {
+                        Ok(JobRecord::Full(_)) => result,
+                        result => inner.completed(result).await,
+                    };
                     task_progress.finish(&result);
                     result
                 });
@@ -714,6 +725,7 @@ impl IngestRuntime {
         };
         match done.await? {
             JobRecord::Compacted(v) => Ok(v),
+            JobRecord::Full(_) => Err(JobError::Invalid("file projections are pending").into()),
             _ => Err(JobError::Schema.into()),
         }
     }
