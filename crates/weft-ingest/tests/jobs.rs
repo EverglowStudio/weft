@@ -20,6 +20,7 @@ async fn request(store: &Store) -> SubmitJob {
             command_id: id.clone(),
         },
         publication_scope: id.clone(),
+        incremental: None,
         expected_root: None,
         target_node: store.identity().await.unwrap(),
         plugin_id: "fixture".into(),
@@ -163,6 +164,7 @@ async fn expired_and_withdrawn_claims(url: &str) {
         name: "root".into(),
         version: "v1".into(),
         size: None,
+        public_metadata: Vec::new(),
         directory: true,
     };
     assert!(matches!(
@@ -225,6 +227,7 @@ async fn source_pinning_and_complete_gate_are_durable() {
         name: "a".into(),
         version: "v1".into(),
         size: Some(10),
+        public_metadata: Vec::new(),
         directory: false,
     };
     let target = jobs.record_root(&claim, source.clone()).await.unwrap();
@@ -283,7 +286,11 @@ async fn source_pinning_and_complete_gate_are_durable() {
 async fn discovery_pages(url: &str) {
     let store = fixture_store::open(url).await.unwrap();
     let jobs = JobStore::new(&store);
-    let request = request(&store).await;
+    let mut request = request(&store).await;
+    request.incremental = Some(IncrementalDiscovery::Backfill {
+        after: vec![1],
+        through: vec![9],
+    });
     jobs.submit(request.clone()).await.unwrap();
     let claim = jobs
         .claim(&request.key, &request.target_node, "page-worker", 60_000)
@@ -297,6 +304,7 @@ async fn discovery_pages(url: &str) {
                 name: request.name.clone(),
                 version: "v1".into(),
                 size: None,
+                public_metadata: Vec::new(),
                 directory: true,
             },
         )
@@ -312,6 +320,7 @@ async fn discovery_pages(url: &str) {
         name: id.into(),
         version: "v1".into(),
         size: Some(17),
+        public_metadata: Vec::new(),
         directory: false,
     };
     let first = file("one");
@@ -319,7 +328,17 @@ async fn discovery_pages(url: &str) {
     let third = file("three");
     let initial = [second.clone(), first.clone(), second.clone()];
     let added = jobs
-        .record_page(&claim, &root.key, &[], vec![1], &initial)
+        .record_page(
+            &claim,
+            &root.key,
+            &[],
+            DiscoveryPage {
+                next_cursor: &[1],
+                targets: &initial,
+                confirmed_skips: 2,
+                ..Default::default()
+            },
+        )
         .await
         .unwrap();
     assert_eq!(
@@ -328,6 +347,41 @@ async fn discovery_pages(url: &str) {
     );
     let before = jobs.query_with_transfer(&request.key).await.unwrap();
     assert_eq!((before.1.files_known, before.1.known_bytes), (2, 34));
+    let saved = before.0.clone().into_full().unwrap();
+    assert_eq!(
+        (saved.confirmed_skips, saved.candidate_checkpoint),
+        (2, None)
+    );
+    assert!(
+        jobs.record_page(
+            &claim,
+            &root.key,
+            &[],
+            DiscoveryPage {
+                next_cursor: &[1],
+                targets: &initial,
+                confirmed_skips: 2,
+                ..Default::default()
+            }
+        )
+        .await
+        .is_err()
+    );
+    assert!(
+        jobs.record_page(
+            &claim,
+            &root.key,
+            &[1],
+            DiscoveryPage {
+                next_cursor: &[2],
+                candidate_checkpoint: &[9],
+                ..Default::default()
+            }
+        )
+        .await
+        .is_err()
+    );
+    assert!(jobs.pending_projections(&request.key, "", 1).await.is_err());
     for conflict in [
         SourceTarget {
             version: "v2".into(),
@@ -343,8 +397,18 @@ async fn discovery_pages(url: &str) {
         },
     ] {
         assert!(matches!(
-            jobs.record_page(&claim, &root.key, &[1], vec![], &[third.clone(), conflict])
-                .await,
+            jobs.record_page(
+                &claim,
+                &root.key,
+                &[1],
+                DiscoveryPage {
+                    targets: &[third.clone(), conflict],
+                    candidate_checkpoint: &[9],
+                    confirmed_skips: 5,
+                    ..Default::default()
+                }
+            )
+            .await,
             Err(JobError::SourceChanged)
         ));
         assert_eq!(
@@ -361,7 +425,17 @@ async fn discovery_pages(url: &str) {
         ));
     }
     let added = jobs
-        .record_page(&claim, &root.key, &[1], vec![], &[first, third.clone()])
+        .record_page(
+            &claim,
+            &root.key,
+            &[1],
+            DiscoveryPage {
+                targets: &[first, third.clone()],
+                candidate_checkpoint: &[9],
+                confirmed_skips: 5,
+                ..Default::default()
+            },
+        )
         .await
         .unwrap();
     assert_eq!(
@@ -369,7 +443,25 @@ async fn discovery_pages(url: &str) {
         [third]
     );
     let (job, transfer) = jobs.query_with_transfer(&request.key).await.unwrap();
-    assert_eq!(job.into_full().unwrap().targets, 4);
+    let job = job.into_full().unwrap();
+    assert_eq!(
+        (job.targets, job.confirmed_skips, job.candidate_checkpoint),
+        (4, 7, Some(vec![9]))
+    );
+    assert!(
+        jobs.record_page(
+            &claim,
+            &root.key,
+            &[1],
+            DiscoveryPage {
+                candidate_checkpoint: &[9],
+                confirmed_skips: 5,
+                ..Default::default()
+            }
+        )
+        .await
+        .is_err()
+    );
     assert_eq!(
         (
             transfer.files_known,
@@ -524,6 +616,7 @@ async fn postgres_heartbeat_and_progress_commit_during_file_lifecycle_fence() {
                 name: "file".into(),
                 version: "1".into(),
                 size: Some(10),
+                public_metadata: Vec::new(),
                 directory: false,
             },
         )
@@ -581,6 +674,7 @@ async fn postgres_checkpoint_batch_isolates_conflicted_expired_and_locked_jobs()
                     name: "file".into(),
                     version: "1".into(),
                     size: Some(10),
+                    public_metadata: Vec::new(),
                     directory: false,
                 },
             )
@@ -663,7 +757,7 @@ async fn postgres_checkpoint_batch_isolates_conflicted_expired_and_locked_jobs()
 }
 
 #[tokio::test]
-async fn job_schema_requires_current_version_6() {
+async fn job_schema_requires_current_version() {
     use weft_storage::{StoreError, sea_orm::Database};
     let dir = tempfile::tempdir().unwrap();
     let url = format!("sqlite:{}", dir.path().join("jobs-schema.db").display());
@@ -683,9 +777,9 @@ async fn job_schema_requires_current_version_6() {
         .unwrap()
         .try_get("", "schema_version")
         .unwrap();
-    assert_eq!(version, 6);
+    assert_eq!(version, 7);
 
-    for old_version in [3, 4, 5, 7] {
+    for old_version in [3, 4, 5, 6, 8] {
         conn.execute(
             Query::update()
                 .table(Alias::new("weft_ingest_quota"))

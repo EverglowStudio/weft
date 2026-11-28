@@ -20,7 +20,7 @@ dirty data. Its persistent lock file is retained; the lock is released after
 
 `submit(SubmitJob)` durably records an immutable command. Its fields are `key`
 (namespace + command ID), a stable opaque `publication_scope`, target node, plugin/artifact identity, Item space,
-optional parent Item UUID, provider source ID, optional `expected_root`, entry name and per-file byte limit.
+optional parent Item UUID, provider source ID, optional `expected_root` and `incremental`, entry name and per-file byte limit.
 A prior inspection uses `Some(SourceTarget)` to bind canonical identity, kind,
 version and size into the command digest. The root description must match before accepting
 a target. Display name is not a version invariant. File roots require a nonempty
@@ -38,8 +38,9 @@ simulated steps or duration fields.
 `start(&JobKey, PluginHandle, Vec<u8> context)` explicitly starts or resumes one
 job and returns a `RunHandle`. Registration/artifact and node must match the
 stored request. Pass fresh credentials and the explicitly chosen route in
-context on each attempt. The coordinator neither interprets nor persists context
-or provider metadata and never logs them. Provider error text is not persisted:
+context on each attempt. Context and `Target.metadata` stay private to the execution.
+The durable `SourceTarget` contains the provider's opaque `public_metadata`.
+Provider error text is not persisted:
 the queryable diagnostic retains a bounded category and Connect code. Local
 filesystem failures retain their error kind/OS code; typed return errors also
 retain their source chain. No automatic route switch, credential refresh or
@@ -138,6 +139,37 @@ The download queue holds 256 targets. A full queue makes the producer wait
 before requesting another page. Up to four targets can be active within one job.
 Each file operation acquires its own lease. Directory listings use a separate
 bounded slot so a full download queue can drain.
+
+### Incremental directory imports
+
+`SubmitJob.incremental` selects full enumeration (`None`), the first incremental
+run (`Some(Initial)`), a saved checkpoint, or a backfill in `(after, through]`.
+Bounds are opaque to Weft and apply only to the root directory listing. Each
+page commits its targets, placements, cursor and confirmed skip count together.
+The terminal page can also persist a candidate checkpoint. Product code promotes
+that candidate after completion and durable projection.
+
+For a published file with the same stable identity and immutable version, ingest
+checks the local Ready fact and opens the CAS manifest before issuing a provider
+Read. A match reuses the bytes and runs normal publication, including any new
+parent edge and the original Item identity. Transfer counters track actual reads.
+
+Page completed files with `JobStore::pending_projections`. Apply each target's
+public metadata and historical publication receipt idempotently, then call
+`mark_projected`. Incremental jobs retain details until every file is acknowledged.
+The completion receipt retains the candidate checkpoint and confirmed skips
+after compaction.
+
+### Verified remote file delivery
+
+An authenticated transport carries `JobClaim::lease_proof()` and a stable
+`FileDelivery.command_id` per job file. `JobStore::bind_lease` reconstructs a
+current claim from durable state for renewal and discovery. Once the receiver
+holds shared CAS use and has verified the complete file, call `publish_delivered_file`
+directly with the proof and delivery. First publication validates the lease,
+source, placement and file, and stores the Item and delivery receipts together.
+Matching command replays return that receipt after lease expiry or compaction.
+A changed delivery conflicts. Complete the job after all files and placements settle.
 
 ## Byte path, recovery and bounds
 
@@ -255,7 +287,7 @@ provider/Owner. Await Store.close, then run the ordinary complete offline Check.
 The precheck does not prove exclusion or validate unreferenced CAS. Ordinary
 `weft_ingest::offline::check(connection, None)` rejects every active claim and performs no recovery.
 
-Jobs layout 4 stores each target's greatest committed byte offset and aggregates
+Jobs layout 7 stores each target's greatest committed byte offset and aggregates
 the discovery and transfer counters on the job row. Startup validates this
 layout. Compaction retains the counters alongside the completion receipt.
 

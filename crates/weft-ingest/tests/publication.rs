@@ -29,6 +29,7 @@ async fn request(store: &Store) -> SubmitJob {
         },
         parent_item_id: None,
         source: "object".into(),
+        incremental: None,
         expected_root: None,
         name: "Original title".into(),
         max_file_bytes: 4096,
@@ -38,6 +39,179 @@ fn next(request: &SubmitJob) -> SubmitJob {
     let mut r = request.clone();
     r.key.command_id = uuid::Uuid::now_v7().to_string();
     r
+}
+
+async fn remote_delivery(url: &str) {
+    use weft_core::{files::FileStore, managed_files::ManagedFiles};
+    let temp = tempfile::tempdir().unwrap();
+    let bytes = b"a verified delivery";
+    let source = temp.path().join("source");
+    std::fs::write(&source, bytes).unwrap();
+    let cas = ManagedFiles::new(FileStore::open(temp.path().join("cas")).unwrap());
+    let file_use = cas.acquire_use().await.unwrap();
+    let manifest = cas.import_file(&source).await.unwrap();
+    assert_eq!(
+        std::fs::read(cas.ready_path(&manifest.hash).await.unwrap()).unwrap(),
+        bytes
+    );
+    let store = fixture_store::open(url).await.unwrap();
+    let jobs = JobStore::new(&store);
+    let request = request(&store).await;
+    jobs.submit(request.clone()).await.unwrap();
+    let old = jobs
+        .claim(&request.key, &request.target_node, "first", 60_000)
+        .await
+        .unwrap();
+    let target = jobs
+        .record_root(
+            &old,
+            SourceTarget {
+                id: request.source.clone(),
+                name: request.name.clone(),
+                directory: false,
+                version: "v1".into(),
+                size: None,
+                public_metadata: vec![1, 2],
+            },
+        )
+        .await
+        .unwrap();
+    jobs.pin_publication(&old, &target.key).await.unwrap();
+    jobs.start_staging(&old, &target.key, "interrupted.part")
+        .await
+        .unwrap();
+    jobs.progress(&old, &target.key, "interrupted.part", 3)
+        .await
+        .unwrap();
+    let stale = old.lease_proof();
+    let delivery = FileDelivery {
+        command_id: uuid::Uuid::now_v7().to_string(),
+        publication_scope: request.publication_scope.clone(),
+        target_key: target.key.clone(),
+        source_version: target.source.version,
+        parent_item_id: None,
+        name: target.name,
+        file: file(bytes),
+    };
+    let expire = Query::update()
+        .table(Alias::new("weft_ingest_job"))
+        .value(Alias::new("lease_until_ms"), 0_i64)
+        .and_where(Expr::col(Alias::new("namespace")).eq(&request.key.namespace))
+        .and_where(Expr::col(Alias::new("command_id")).eq(&request.key.command_id))
+        .to_owned();
+    store.connection().execute(&expire).await.unwrap();
+    assert!(matches!(
+        publish_delivered_file(&store, &stale, &delivery).await,
+        Err(JobError::LeaseLost)
+    ));
+    let current = jobs
+        .claim(&request.key, &request.target_node, "next", 60_000)
+        .await
+        .unwrap();
+    let proof = current.lease_proof();
+    let wrong = JobLeaseProof {
+        token: "0".repeat(64),
+        ..proof.clone()
+    };
+    for invalid in [&stale, &wrong] {
+        assert!(matches!(
+            jobs.bind_lease(invalid).await,
+            Err(JobError::LeaseLost)
+        ));
+        assert!(matches!(
+            publish_delivered_file(&store, invalid, &delivery).await,
+            Err(JobError::LeaseLost)
+        ));
+    }
+    let rebound = jobs.bind_lease(&proof).await.unwrap();
+    assert_eq!(rebound.snapshot().attempt, 2);
+    assert_eq!(rebound.transfer().bytes_done_total, 3);
+    let (first, same) = tokio::join!(
+        publish_delivered_file(&store, &proof, &delivery),
+        publish_delivered_file(&store, &proof, &delivery)
+    );
+    let receipt = first.unwrap();
+    assert_eq!(same.unwrap(), receipt);
+    let published = jobs
+        .target(&request.key, &delivery.target_key)
+        .await
+        .unwrap();
+    assert_eq!(published.publication.as_ref(), Some(&receipt));
+    assert_eq!((published.staged_bytes, published.high_water_bytes), (3, 3));
+    assert!(published.sealed);
+    assert_eq!(
+        jobs.query(&request.key).await.unwrap().state(),
+        JobState::Running
+    );
+    let other = FileDelivery {
+        command_id: uuid::Uuid::now_v7().to_string(),
+        ..delivery.clone()
+    };
+    assert!(matches!(
+        publish_delivered_file(&store, &proof, &other).await,
+        Err(JobError::Conflict)
+    ));
+    let completed = jobs.complete(&rebound).await.unwrap();
+    assert_eq!(
+        (completed.published_bytes, completed.published_files),
+        (bytes.len() as u64, 1)
+    );
+    jobs.compact_completed(&request.key).await.unwrap();
+    drop(jobs);
+    store.close().await.unwrap();
+    let reopened = Store::open_existing(url).await.unwrap();
+    assert_eq!(
+        publish_delivered_file(&reopened, &stale, &delivery)
+            .await
+            .unwrap(),
+        receipt
+    );
+    for conflict in [
+        FileDelivery {
+            name: "renamed".into(),
+            ..delivery.clone()
+        },
+        FileDelivery {
+            source_version: "v2".into(),
+            ..delivery.clone()
+        },
+        FileDelivery {
+            publication_scope: "changed".into(),
+            ..delivery.clone()
+        },
+        FileDelivery {
+            file: file(b"different"),
+            ..delivery.clone()
+        },
+    ] {
+        assert!(matches!(
+            publish_delivered_file(&reopened, &stale, &conflict).await,
+            Err(JobError::Conflict)
+        ));
+    }
+    fixture_store::check(reopened.connection()).await.unwrap();
+    reopened.close().await.unwrap();
+    drop(file_use);
+    cas.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn verified_delivery_is_fenced_and_replays_after_compaction() {
+    let temp = tempfile::tempdir().unwrap();
+    remote_delivery(&format!(
+        "sqlite:{}",
+        temp.path().join("delivery.db").display()
+    ))
+    .await;
+}
+
+#[cfg(feature = "postgres")]
+#[tokio::test]
+#[ignore = "requires a disposable PostgreSQL database"]
+async fn postgres_verified_delivery_is_fenced_and_replays_after_compaction() {
+    let url = std::env::var("WEFT_TEST_DATABASE_URL").unwrap();
+    fixture_store::migrate(&url).await.unwrap();
+    remote_delivery(&url).await;
 }
 fn file(bytes: &[u8]) -> ItemFile {
     ItemFile {
@@ -66,6 +240,7 @@ async fn prepare(
                 name: request.name.clone(),
                 version: version.into(),
                 size: Some(bytes.len() as u64),
+                public_metadata: Vec::new(),
                 directory: false,
             },
         )
@@ -377,6 +552,7 @@ async fn expected_root_is_in_digest_and_rejects_changed_resolve_before_any_targe
         name: "provider name".into(),
         version: "opaque-v1".into(),
         size: Some(5),
+        public_metadata: Vec::new(),
         directory: false,
     };
     r.expected_root = Some(expected.clone());
@@ -574,6 +750,7 @@ async fn compact_more_than_one_page_and_resume_compacting_preserves_objects() {
                 name: "root".into(),
                 version: String::new(),
                 size: None,
+                public_metadata: Vec::new(),
                 directory: true,
             },
         )
@@ -586,15 +763,24 @@ async fn compact_more_than_one_page_and_resume_compacting_preserves_objects() {
             name: format!("child-{i:03}"),
             version: String::new(),
             size: None,
+            public_metadata: Vec::new(),
             directory: true,
         })
         .collect();
-    jobs.record_page(&claim, &root.key, &[], Vec::new(), &children)
-        .await
-        .unwrap();
+    jobs.record_page(
+        &claim,
+        &root.key,
+        &[],
+        DiscoveryPage {
+            targets: &children,
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
     for child in &children {
         folder(&store, &jobs, &claim, &child.key()).await;
-        jobs.record_page(&claim, &child.key(), &[], Vec::new(), &[])
+        jobs.record_page(&claim, &child.key(), &[], Default::default())
             .await
             .unwrap();
     }
@@ -681,6 +867,7 @@ async fn scope_binding_kind_change_and_different_absent_content_do_not_create_re
                 name: "folder".into(),
                 version: "v3".into(),
                 size: None,
+                public_metadata: Vec::new(),
                 directory: true,
             },
         )

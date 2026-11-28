@@ -157,11 +157,13 @@ async fn external_cas_real_ingest_then_writeback_remain_owner_ready_after_reopen
         artifact: weft_local_import::ARTIFACT.into(),
         space,
         parent_item_id: Some(f.options.catalog.root_item_id.clone()),
+        incremental: None,
         expected_root: Some(SourceTarget {
             id: target.id.clone(),
             name: target.display_name.clone(),
             version: target.version.clone(),
             size: target.size,
+            public_metadata: target.public_metadata.clone(),
             directory: target.directory,
         }),
         source: target.id,

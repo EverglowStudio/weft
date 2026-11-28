@@ -1,6 +1,6 @@
 use super::{
     MAX_JOBS,
-    entities::{job, object, placement, publication_placement, quota, scope, target},
+    entities::{delivery, job, object, placement, publication_placement, quota, scope, target},
 };
 use sea_orm::{
     ConnectionTrait, DbBackend, EntityTrait, QuerySelect, Schema, Set,
@@ -8,7 +8,7 @@ use sea_orm::{
 };
 use weft_storage::{StoreError, db};
 
-const SCHEMA_VERSION: i32 = 6;
+const SCHEMA_VERSION: i32 = 7;
 
 /// Bootstrap the ingestion domain in the host transaction. An existing domain is validated.
 pub async fn create_schema(connection: &impl ConnectionTrait) -> Result<(), StoreError> {
@@ -35,6 +35,7 @@ pub async fn create_schema(connection: &impl ConnectionTrait) -> Result<(), Stor
         schema.create_table_from_entity(job::Entity),
         schema.create_table_from_entity(target::Entity),
         schema.create_table_from_entity(placement::Entity),
+        schema.create_table_from_entity(delivery::Entity),
         schema.create_table_from_entity(quota::Entity),
         schema.create_table_from_entity(scope::Entity),
         schema.create_table_from_entity(object::Entity),
@@ -42,6 +43,16 @@ pub async fn create_schema(connection: &impl ConnectionTrait) -> Result<(), Stor
     ] {
         db!(connection.execute(statement.if_not_exists()))?;
     }
+    db!(connection.execute(
+        Index::create()
+            .if_not_exists()
+            .unique()
+            .name("weft_ingest_delivery_target")
+            .table(delivery::Entity)
+            .col(delivery::Column::Namespace)
+            .col(delivery::Column::JobCommandId)
+            .col(delivery::Column::TargetKey)
+    ))?;
     db!(connection.execute(
         Index::create()
             .if_not_exists()
@@ -81,6 +92,17 @@ pub async fn create_schema(connection: &impl ConnectionTrait) -> Result<(), Stor
             .col(placement::Column::TargetKey)
     ))?;
     for (name, table, columns) in [
+        (
+            "weft_ingest_file_projection",
+            "weft_ingest_target",
+            vec![
+                "namespace",
+                "command_id",
+                "directory",
+                "projected",
+                "target_key",
+            ],
+        ),
         (
             "weft_ingest_target_hash",
             "weft_ingest_target",
@@ -146,6 +168,7 @@ pub async fn validate_schema(connection: &impl ConnectionTrait) -> Result<(), St
     db!(job::Entity::find().limit(1).all(connection)).map_err(|_| StoreError::Schema)?;
     db!(target::Entity::find().limit(1).all(connection)).map_err(|_| StoreError::Schema)?;
     db!(placement::Entity::find().limit(1).all(connection)).map_err(|_| StoreError::Schema)?;
+    db!(delivery::Entity::find().limit(1).all(connection)).map_err(|_| StoreError::Schema)?;
     db!(scope::Entity::find().limit(1).all(connection)).map_err(|_| StoreError::Schema)?;
     db!(object::Entity::find().limit(1).all(connection)).map_err(|_| StoreError::Schema)?;
     db!(publication_placement::Entity::find()

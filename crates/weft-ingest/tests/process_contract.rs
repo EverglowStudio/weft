@@ -9,6 +9,8 @@ mod context_preparation;
 mod events;
 #[path = "process_contract/file_io.rs"]
 mod file_io;
+#[path = "process_contract/incremental.rs"]
+mod incremental;
 #[path = "process_contract/progress.rs"]
 mod progress;
 #[path = "process_contract/reclamation.rs"]
@@ -1570,6 +1572,12 @@ fn ingest_worker_child() {
                     command_id: identity.clone().unwrap_or_else(|| "one".into()),
                 },
                 publication_scope: identity.unwrap_or_else(|| "test-scope".into()),
+                incremental: std::env::var_os("INGEST_WORKER_BACKFILL").map(|_| {
+                    weft_ingest::IncrementalDiscovery::Backfill {
+                        after: 1_u64.to_le_bytes().to_vec(),
+                        through: 5_u64.to_le_bytes().to_vec(),
+                    }
+                }),
                 expected_root: None,
                 target_node: store.identity().await.unwrap(),
                 plugin_id: plugin.manifest().plugin_id.clone(),
@@ -1875,6 +1883,7 @@ async fn expected_inspection_version_rejects_new_resolve_before_read_or_publicat
         name: "inspection label".into(),
         version: "v1".into(),
         size: Some(SIZE),
+        public_metadata: Vec::new(),
         directory: false,
     });
     h.runtime.submit(r.clone()).await.unwrap();

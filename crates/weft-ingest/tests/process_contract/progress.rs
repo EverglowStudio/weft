@@ -162,6 +162,7 @@ async fn five_files_with_an_unannounced_length_keep_byte_and_retry_totals() {
         name: "unannounced".into(),
         version: "v1".into(),
         size: None,
+        public_metadata: Vec::new(),
         directory: false,
     }
     .key();

@@ -430,6 +430,7 @@ impl Harness {
                 command_id: identity.clone(),
             },
             publication_scope: identity.clone(),
+            incremental: None,
             expected_root: None,
             target_node: self.store.identity().await.unwrap(),
             plugin_id: "ingest-fixture".into(),

@@ -37,6 +37,7 @@ impl Prepared {
                 command_id: id.clone(),
             },
             publication_scope: id.clone(),
+            incremental: None,
             expected_root: None,
             target_node: store.identity().await.unwrap(),
             plugin_id: "fixture".into(),
@@ -65,6 +66,7 @@ impl Prepared {
             name: "file".into(),
             version: "version-1".into(),
             size: Some(bytes.len() as u64),
+            public_metadata: Vec::new(),
             directory: false,
         };
         let target = jobs.record_root(&claim, source).await.unwrap();

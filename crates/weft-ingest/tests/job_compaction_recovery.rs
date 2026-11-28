@@ -30,6 +30,7 @@ async fn request(store: &Store, command: &str) -> SubmitJob {
         },
         parent_item_id: None,
         source: "root".into(),
+        incremental: None,
         expected_root: None,
         name: "Root".into(),
         max_file_bytes: 4096,
@@ -62,6 +63,7 @@ async fn complete(store: &Store, request: &SubmitJob) -> CompletedJobReceipt {
     let root = SourceTarget {
         id: request.source.clone(),
         name: request.name.clone(),
+        public_metadata: Vec::new(),
         directory: true,
         version: "v1".into(),
         size: None,
@@ -82,13 +84,15 @@ async fn complete(store: &Store, request: &SubmitJob) -> CompletedJobReceipt {
         &claim,
         &root.key(),
         &[],
-        Vec::new(),
-        &[child.clone(), other.clone()],
+        DiscoveryPage {
+            targets: &[child.clone(), other.clone()],
+            ..Default::default()
+        },
     )
     .await
     .unwrap();
     publish_folder(store, &jobs, &claim, &child.key()).await;
-    jobs.record_page(&claim, &child.key(), &[], Vec::new(), &[])
+    jobs.record_page(&claim, &child.key(), &[], Default::default())
         .await
         .unwrap();
     publish_folder(store, &jobs, &claim, &other.key()).await;
@@ -98,8 +102,10 @@ async fn complete(store: &Store, request: &SubmitJob) -> CompletedJobReceipt {
         &claim,
         &other.key(),
         &[],
-        Vec::new(),
-        std::slice::from_ref(&child),
+        DiscoveryPage {
+            targets: std::slice::from_ref(&child),
+            ..Default::default()
+        },
     )
     .await
     .unwrap();

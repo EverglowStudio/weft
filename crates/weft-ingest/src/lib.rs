@@ -19,8 +19,8 @@ mod runtime;
 
 pub use error::{Error, Result};
 pub use jobs::{
-    CompletedJobReceipt, FailureKind, JobFailure, JobKey, JobRecord, JobSnapshot, JobState,
-    JobStore, SubmitJob,
+    CompletedJobReceipt, FailureKind, IncrementalDiscovery, JobFailure, JobKey, JobRecord,
+    JobSnapshot, JobState, JobStore, SubmitJob,
 };
 pub use progress::{ProgressOutcome, ProgressSnapshot, ProgressStream};
 pub use runtime::{CompletionObserver, Config, ContextPreparation, IngestRuntime, RunHandle};

@@ -163,6 +163,7 @@ fn source(target: &Target) -> SourceTarget {
         name: target.display_name.clone(),
         version: target.version.clone(),
         size: target.size,
+        public_metadata: target.public_metadata.clone(),
         directory: target.directory,
     }
 }
@@ -229,7 +230,16 @@ async fn persist_catalog(
     while let Some(page) = stream.message().await.unwrap() {
         let entries = page.targets.iter().map(source).collect::<Vec<_>>();
         let inserted = jobs
-            .record_page(&claim, &root.key, &cursor, page.cursor.clone(), &entries)
+            .record_page(
+                &claim,
+                &root.key,
+                &cursor,
+                weft_ingest::jobs::DiscoveryPage {
+                    next_cursor: &page.cursor,
+                    targets: &entries,
+                    ..Default::default()
+                },
+            )
             .await
             .unwrap();
         count += inserted.len();
@@ -792,6 +802,7 @@ async fn four_postgres_transfers() {
                 plugin_id,
                 artifact: "fixture-v1".into(),
                 max_file_bytes: size,
+                incremental: None,
                 expected_root: None,
                 parent_item_id: None,
                 space: ItemSpaceKey {

@@ -42,6 +42,52 @@ pub struct JobKey {
     pub command_id: String,
 }
 
+/// Provider-defined public bounds for the root listing. Page cursors are separate.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case", deny_unknown_fields)]
+pub enum IncrementalDiscovery {
+    Initial,
+    Checkpoint(Vec<u8>),
+    /// Exclusive lower bound and inclusive upper bound.
+    Backfill {
+        after: Vec<u8>,
+        through: Vec<u8>,
+    },
+}
+
+impl IncrementalDiscovery {
+    fn validate(&self) -> JobResult<()> {
+        let valid = |value: &[u8]| !value.is_empty() && value.len() <= MAX_CONTROL_BYTES;
+        match self {
+            Self::Initial => Ok(()),
+            Self::Checkpoint(value) if valid(value) => Ok(()),
+            Self::Backfill { after, through } if valid(after) && valid(through) => Ok(()),
+            _ => Err(JobError::Invalid("invalid incremental discovery bounds")),
+        }
+    }
+}
+
+impl From<&IncrementalDiscovery> for weft_plugin_sdk::IncrementalDiscovery {
+    fn from(value: &IncrementalDiscovery) -> Self {
+        use weft_plugin_sdk::{DiscoveryRange, incremental_discovery::Start};
+        let start = match value {
+            IncrementalDiscovery::Initial => None,
+            IncrementalDiscovery::Checkpoint(bytes) => Some(Start::Checkpoint(bytes.clone())),
+            IncrementalDiscovery::Backfill { after, through } => {
+                Some(Start::Backfill(Box::new(DiscoveryRange {
+                    after: after.clone(),
+                    through: through.clone(),
+                    ..Default::default()
+                })))
+            }
+        };
+        Self {
+            start,
+            ..Default::default()
+        }
+    }
+}
+
 /// Immutable import intent. Credentials and route context are supplied only to
 /// an explicit execution attempt and are never part of a stored request.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -55,6 +101,7 @@ pub struct SubmitJob {
     pub space: ItemSpaceKey,
     pub parent_item_id: Option<String>,
     pub source: String,
+    pub incremental: Option<IncrementalDiscovery>,
     /// Optional exact provider root pinned by a prior explicit inspection.
     pub expected_root: Option<SourceTarget>,
     pub name: String,
@@ -76,6 +123,18 @@ impl SubmitJob {
         }
         validate_text(&self.source, 4096)?;
         validate_name(&self.name)?;
+        if let Some(bounds) = &self.incremental {
+            bounds.validate()?;
+            if self
+                .expected_root
+                .as_ref()
+                .is_some_and(|root| !root.directory)
+            {
+                return Err(JobError::Invalid(
+                    "incremental discovery requires a directory",
+                ));
+            }
+        }
         if let Some(root) = &self.expected_root {
             root.validate()?;
             if !root.directory && root.version.is_empty() {
@@ -161,6 +220,9 @@ pub struct JobSnapshot {
     pub lease_until_ms: Option<i64>,
     pub revision: u64,
     pub root_target: Option<String>,
+    /// Proposed by the root's terminal page. Product checkpoint promotion follows projection.
+    pub candidate_checkpoint: Option<Vec<u8>>,
+    pub confirmed_skips: u64,
     pub targets: u64,
     pub placements: u64,
     pub published_files: u64,
@@ -202,8 +264,25 @@ pub struct JobClaim {
     pub(super) token: String,
 }
 
+/// Bearer proof for an authenticated transport. Never log or persist this value.
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct JobLeaseProof {
+    pub key: JobKey,
+    pub attempt: u64,
+    pub token: String,
+}
+
 #[cfg(not(target_arch = "wasm32"))]
 impl JobClaim {
+    pub fn lease_proof(&self) -> JobLeaseProof {
+        JobLeaseProof {
+            key: self.snapshot.request.key.clone(),
+            attempt: self.snapshot.attempt,
+            token: self.token.clone(),
+        }
+    }
+
     pub fn snapshot(&self) -> &JobSnapshot {
         &self.snapshot
     }
@@ -221,6 +300,17 @@ pub struct SourceTarget {
     pub version: String,
     pub size: Option<u64>,
     pub directory: bool,
+    /// Public provider data for projection, opaque to Weft.
+    pub public_metadata: Vec<u8>,
+}
+
+/// Durable contents of one directory frame. An empty next cursor closes the listing.
+#[derive(Default)]
+pub struct DiscoveryPage<'a> {
+    pub next_cursor: &'a [u8],
+    pub targets: &'a [SourceTarget],
+    pub candidate_checkpoint: &'a [u8],
+    pub confirmed_skips: u64,
 }
 
 impl SourceTarget {
@@ -231,6 +321,9 @@ impl SourceTarget {
     pub fn validate(&self) -> JobResult<()> {
         validate_text(&self.id, 4096)?;
         validate_name(&self.name)?;
+        if self.public_metadata.len() > MAX_CONTROL_BYTES {
+            return Err(JobError::Invalid("public metadata exceeds its budget"));
+        }
         if self.version.len() > 4096 || self.size.is_some_and(|size| size > i64::MAX as u64) {
             return Err(JobError::Invalid(
                 "source version or size exceeds its budget",
@@ -264,6 +357,7 @@ pub struct TargetSnapshot {
     pub intent: Option<PublishIntent>,
     pub sealed: bool,
     pub publication: Option<PublicationReceipt>,
+    pub projected: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -413,6 +507,19 @@ pub struct PublicationReceipt {
     pub item_receipt: Option<ItemBatchReceipt>,
 }
 
+/// A single verified file delivered to its registered target and primary placement.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct FileDelivery {
+    pub command_id: String,
+    pub publication_scope: String,
+    pub target_key: String,
+    pub source_version: String,
+    pub parent_item_id: Option<String>,
+    pub name: String,
+    pub file: ItemFile,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct PublicationPlacementReceipt {
@@ -432,6 +539,8 @@ pub struct CompletedJobReceipt {
     pub root: PublicationRef,
     pub root_item_id: String,
     pub root_object_revision: u64,
+    pub candidate_checkpoint: Option<Vec<u8>>,
+    pub confirmed_skips: u64,
     pub targets: u64,
     pub placements: u64,
     pub published_files: u64,

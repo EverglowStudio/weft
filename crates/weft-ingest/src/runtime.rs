@@ -654,7 +654,13 @@ impl IngestRuntime {
                 let progress = ProgressState::new(key.clone(), self.inner.node.clone(), true);
                 progress.draining();
                 let task_progress = progress.clone();
-                let previous = active.get(key).map(|e| e.done.clone());
+                // A failed compaction has already joined the worker. Its caller
+                // observed the failure and close retains it. A later compaction
+                // must return the result of its own retry.
+                let previous = active
+                    .get(key)
+                    .filter(|e| !e.compacting)
+                    .map(|e| e.done.clone());
                 let observation_task_id = active.get(key).map_or(0, |e| e.observation_task_id);
                 let inner = self.inner.clone();
                 let task_key = key.clone();

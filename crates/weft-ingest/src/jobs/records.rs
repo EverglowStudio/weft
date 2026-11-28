@@ -19,6 +19,19 @@ pub(super) enum PublicationBase {
         baseline: Box<Item>,
     },
 }
+
+impl PublicationBase {
+    pub(super) fn file_at_version(&self, source: &SourceTarget) -> Option<&ItemFile> {
+        match self {
+            Self::Existing { object, .. }
+                if !source.version.is_empty() && object.source_version == source.version =>
+            {
+                object.file.as_ref()
+            }
+            _ => None,
+        }
+    }
+}
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct FinalPlan {
@@ -50,6 +63,11 @@ pub(super) fn record(row: job::Model) -> JobResult<JobRecord> {
         || row.published_files < 0
         || row.published_files > row.targets
         || row.published_bytes < 0
+        || row.confirmed_skips < 0
+        || row
+            .candidate_checkpoint
+            .as_ref()
+            .is_some_and(|v| v.is_empty() || v.len() > MAX_CONTROL_BYTES)
         || row.bytes_done_total < 0
         || row.bytes_retried < 0
         || row.known_bytes < 0
@@ -77,6 +95,8 @@ pub(super) fn record(row: job::Model) -> JobResult<JobRecord> {
             || i64::try_from(v.placements).ok() != Some(row.placements)
             || i64::try_from(v.published_files).ok() != Some(row.published_files)
             || i64::try_from(v.published_bytes).ok() != Some(row.published_bytes)
+            || v.candidate_checkpoint != row.candidate_checkpoint
+            || i64::try_from(v.confirmed_skips).ok() != Some(row.confirmed_skips)
         {
             return Err(JobError::Schema);
         }
@@ -109,6 +129,8 @@ pub(super) fn full(row: job::Model) -> JobResult<JobSnapshot> {
         || request.space.app_id != row.app_id
         || request.space.workspace_id != row.workspace_id
         || request.digest()? != row.request_digest
+        || (request.incremental.is_none()
+            && (row.candidate_checkpoint.is_some() || row.confirmed_skips != 0))
         || row.attempt < 0
         || row.revision < 1
         || row.targets < 0
@@ -172,6 +194,8 @@ pub(super) fn full(row: job::Model) -> JobResult<JobSnapshot> {
         lease_until_ms: row.lease_until_ms,
         revision: row.revision as u64,
         root_target: row.root_target,
+        candidate_checkpoint: row.candidate_checkpoint,
+        confirmed_skips: u64::try_from(row.confirmed_skips).map_err(|_| JobError::Schema)?,
         targets: row.targets as u64,
         placements: row.placements as u64,
         published_files: row.published_files as u64,
@@ -268,6 +292,12 @@ fn target_checked(row: target::Model) -> JobResult<TargetSnapshot> {
     }
     let base: Option<PublicationBase> = row.publication_base.as_deref().map(decode).transpose()?;
     let intent: Option<PublishIntent> = row.intent.as_deref().map(decode).transpose()?;
+    if let Some(id) = &row.delivery_command {
+        validate_uuid(id)?;
+        if intent.as_ref().and_then(|i| i.file.as_ref()).is_none() {
+            return Err(JobError::Schema);
+        }
+    }
     if row.file_hash.as_deref()
         != intent
             .as_ref()
@@ -318,8 +348,13 @@ fn target_checked(row: target::Model) -> JobResult<TargetSnapshot> {
             weft_storage::items::publication::validate_publication_file(f)?;
             if source.version.is_empty()
                 || source.size != Some(f.size)
-                || row.staged_bytes as u64 != f.size
-                || row.stage_name.is_none()
+                || if row.delivery_command.is_some() {
+                    row.staged_bytes as u64 > f.size
+                } else if row.stage_name.is_some() {
+                    row.staged_bytes as u64 != f.size
+                } else {
+                    row.staged_bytes != 0 || base.file_at_version(&source) != Some(f)
+                }
             {
                 return Err(JobError::Schema);
             }
@@ -328,6 +363,7 @@ fn target_checked(row: target::Model) -> JobResult<TargetSnapshot> {
     let publication: Option<PublicationReceipt> =
         row.publication.as_deref().map(decode).transpose()?;
     if publication.is_some() != row.item_id.is_some()
+        || (row.projected && (source.directory || publication.is_none()))
         || (publication.is_some() && intent.is_none())
         || (row.edge_id.is_some() && row.parent_item_id.is_none())
         || (publication.is_some() && row.parent_item_id.is_some() != row.edge_id.is_some())
@@ -414,6 +450,7 @@ fn target_checked(row: target::Model) -> JobResult<TargetSnapshot> {
         high_water_bytes: row.high_water_bytes as u64,
         intent,
         sealed: row.sealed,
+        projected: row.projected,
         publication,
     })
 }

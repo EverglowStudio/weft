@@ -25,6 +25,8 @@ pub(super) mod job {
         pub lease_until_ms: Option<i64>,
         pub revision: i64,
         pub root_target: Option<String>,
+        pub candidate_checkpoint: Option<Vec<u8>>,
+        pub confirmed_skips: i64,
         pub targets: i64,
         pub placements: i64,
         pub published_files: i64,
@@ -71,6 +73,8 @@ pub(super) mod target {
         pub intent: Option<Vec<u8>>,
         pub file_hash: Option<String>,
         pub sealed: bool,
+        pub projected: bool,
+        pub delivery_command: Option<String>,
         pub publication_base: Option<Vec<u8>>,
     }
 
@@ -97,6 +101,26 @@ pub(super) mod placement {
         pub publication: Option<Vec<u8>>,
         pub final_plan: Option<Vec<u8>>,
         pub edge_id: Option<String>,
+    }
+
+    #[derive(Copy, Clone, Debug, EnumIter, DeriveRelation)]
+    pub enum Relation {}
+    impl ActiveModelBehavior for ActiveModel {}
+}
+
+pub(super) mod delivery {
+    use sea_orm::entity::prelude::*;
+
+    #[derive(Clone, Debug, PartialEq, Eq, DeriveEntityModel)]
+    #[sea_orm(table_name = "weft_ingest_delivery")]
+    pub struct Model {
+        #[sea_orm(primary_key, auto_increment = false)]
+        pub command_id: String,
+        pub namespace: String,
+        pub job_command_id: String,
+        pub target_key: String,
+        pub digest: String,
+        pub receipt: Vec<u8>,
     }
 
     #[derive(Copy, Clone, Debug, EnumIter, DeriveRelation)]

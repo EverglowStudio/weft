@@ -1,6 +1,6 @@
 use super::{
     entities::{job, quota, target},
-    types::{encode, validate_text},
+    types::{encode, valid_digest, validate_text},
     *,
 };
 use sea_orm::{
@@ -249,6 +249,8 @@ impl JobStore {
             lease_until_ms: Set(None),
             revision: Set(1),
             root_target: Set(None),
+            candidate_checkpoint: Set(None),
+            confirmed_skips: Set(0),
             targets: Set(0),
             placements: Set(0),
             published_files: Set(0),
@@ -405,6 +407,40 @@ impl JobStore {
         }
         .await;
         finish_quiet(tx, result).await
+    }
+
+    /// Rehydrate and validate a remote bearer proof against database-owned job details.
+    pub async fn bind_lease(&self, proof: &JobLeaseProof) -> JobResult<JobClaim> {
+        let tx = begin_metadata(&self.connection).await?;
+        let result = self.bind_lease_in(&tx, proof).await;
+        finish_quiet(tx, result).await
+    }
+
+    pub(super) async fn bind_lease_in(
+        &self,
+        tx: &DatabaseTransaction,
+        proof: &JobLeaseProof,
+    ) -> JobResult<JobClaim> {
+        proof.key.validate()?;
+        if !valid_digest(&proof.token) || !(1..=i64::MAX as u64).contains(&proof.attempt) {
+            return Err(JobError::LeaseLost);
+        }
+        let row = E::find()
+            .filter(job_key(&proof.key))
+            .filter(C::State.eq("running"))
+            .filter(C::Attempt.eq(proof.attempt as i64))
+            .filter(C::ClaimToken.eq(&proof.token))
+            .one(tx)
+            .await?
+            .ok_or(JobError::LeaseLost)?;
+        let transfer = super::records::transfer(&row)?;
+        let claim = JobClaim {
+            snapshot: super::records::record(row)?.into_full()?,
+            transfer,
+            token: proof.token.clone(),
+        };
+        self.guard_in_transaction(tx, &claim).await?;
+        Ok(claim)
     }
 
     /// Validate and lock the claim until this transaction commits.
@@ -610,6 +646,8 @@ impl JobStore {
                 root: root.reference,
                 root_item_id: root.item_id,
                 root_object_revision: root.revision,
+                candidate_checkpoint: current.candidate_checkpoint,
+                confirmed_skips: current.confirmed_skips,
                 targets: current.targets,
                 placements: current.placements,
                 published_files: current.published_files,
@@ -692,6 +730,18 @@ pub(super) async fn changed(tx: &DatabaseTransaction, key: &JobKey) -> JobResult
         .filter(job_key(key))
         .exec(tx)
         .await?;
+    Ok(())
+}
+
+pub(super) async fn lock_job(tx: &DatabaseTransaction, key: &JobKey) -> JobResult<()> {
+    let rows = E::update_many()
+        .col_expr(C::Revision, Expr::col(C::Revision))
+        .filter(job_key(key))
+        .exec(tx)
+        .await?;
+    if rows.rows_affected != 1 {
+        return Err(JobError::NotFound);
+    }
     Ok(())
 }
 

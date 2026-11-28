@@ -56,6 +56,7 @@ async fn new_request(store: &Store) -> SubmitJob {
         },
         parent_item_id: None,
         source: "source".into(),
+        incremental: None,
         expected_root: None,
         name: "original".into(),
         max_file_bytes: 4096,
@@ -93,6 +94,7 @@ async fn prepare(
                 name: request.name.clone(),
                 version: version.into(),
                 size: Some(file.size),
+                public_metadata: Vec::new(),
                 directory: false,
             },
         )
@@ -240,6 +242,7 @@ async fn sqlite_unknown_and_cancelled_work_are_not_negative_hash_evidence() {
                 name: "directory".into(),
                 version: String::new(),
                 size: None,
+                public_metadata: Vec::new(),
                 directory: true,
             },
         )

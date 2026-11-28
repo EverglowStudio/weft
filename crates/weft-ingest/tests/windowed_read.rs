@@ -193,6 +193,9 @@ async fn assert_complete_bytes(h: &Harness, request: &SubmitJob, size: u64) {
     assert_eq!(target.staged_bytes, size);
     assert_eq!(target.source.size, Some(size));
     assert_eq!(target.source.version, "v1");
+    // These Read calls require private Target.metadata from Describe. The
+    // durable projection contains only the provider's empty public field.
+    assert!(target.source.public_metadata.is_empty());
     let file = target.intent.unwrap().file.unwrap();
     assert_eq!(file.size, size);
     let fact = h

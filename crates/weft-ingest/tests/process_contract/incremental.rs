@@ -1,0 +1,328 @@
+use super::support::{WAIT, bytes, fixture_store};
+use std::{sync::Arc, time::Duration};
+use weft_core::{files::FileStore, managed_files::ManagedFiles};
+use weft_ingest::{
+    Config, IncrementalDiscovery, IngestRuntime, JobKey, JobRecord, JobSnapshot, JobState,
+    JobStore, SubmitJob,
+    jobs::{JobError, PublicationEffect},
+};
+use weft_plugin_host::{Endpoint, Executable, Host, PluginHandle, Registration};
+
+const FILE_BYTES: u64 = 1024;
+
+async fn run(runtime: &IngestRuntime, plugin: &PluginHandle, request: &SubmitJob) -> JobSnapshot {
+    runtime.submit(request.clone()).await.unwrap();
+    tokio::time::timeout(
+        WAIT,
+        runtime
+            .start(&request.key, plugin.clone(), vec![])
+            .await
+            .unwrap()
+            .wait(),
+    )
+    .await
+    .unwrap()
+    .unwrap()
+}
+
+fn next(request: &SubmitJob, bounds: IncrementalDiscovery) -> SubmitJob {
+    let mut next = request.clone();
+    next.key.command_id = uuid::Uuid::now_v7().to_string();
+    next.incremental = Some(bounds);
+    next
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "runs the separately built incremental protocol fixture and SIGKILLs its worker"]
+async fn published_files_survive_sigkill_and_repeated_incremental_discovery() {
+    verify_recovery(None).await;
+}
+
+#[cfg(feature = "postgres")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires a disposable PostgreSQL database and the incremental protocol fixture"]
+async fn postgres_published_files_survive_sigkill_and_repeated_incremental_discovery() {
+    let url = std::env::var("WEFT_TEST_DATABASE_URL").unwrap();
+    fixture_store::migrate(&url).await.unwrap();
+    verify_recovery(Some(url)).await;
+}
+
+async fn verify_recovery(url: Option<String>) {
+    let root = tempfile::tempdir_in("/tmp").unwrap();
+    let url = url.unwrap_or_else(|| format!("sqlite:{}", root.path().join("state.db").display()));
+    let socket = root.path().join("provider.sock");
+    let gate = root.path().join("page.sock");
+    let signal = tokio::net::UnixDatagram::bind(&gate).unwrap();
+    let marker = root.path().join("reads");
+    let binary = std::env::var_os("WEFT_PROTOCOL_FIXTURE_BIN").unwrap();
+    let settings = [
+        ("WEFT_FIXTURE_MODE", "incremental"),
+        ("WEFT_FIXTURE_RECORDS", "6"),
+        ("WEFT_FIXTURE_PAGE_SIZE", "2"),
+        ("WEFT_FIXTURE_FILE_BYTES", "1024"),
+    ];
+    let mut provider = tokio::process::Command::new(&binary)
+        .envs(settings)
+        .env(
+            "WEFT_PLUGIN_PROTOCOL_VERSION",
+            weft_plugin_sdk::PROTOCOL_VERSION.to_string(),
+        )
+        .env("WEFT_PLUGIN_SOCKET", &socket)
+        .env("WEFT_FIXTURE_PAUSE_SOCKET", &gate)
+        .env("WEFT_FIXTURE_PAUSE_CURSOR", "3")
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+    let mut worker = tokio::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", "ingest_worker_child", "--ignored", "--nocapture"])
+        .env("INGEST_WORKER_ROOT", root.path())
+        .env("INGEST_WORKER_DATABASE_URL", &url)
+        .env("INGEST_CATALOG_SOCKET", &socket)
+        .env("INGEST_WORKER_BACKFILL", "1")
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+    let key = JobKey {
+        namespace: "abrupt-stop".into(),
+        command_id: "one".into(),
+    };
+    let mut cursor = [0; 8];
+    assert_eq!(
+        tokio::time::timeout(WAIT, signal.recv(&mut cursor))
+            .await
+            .unwrap()
+            .unwrap(),
+        8
+    );
+    assert_eq!(u64::from_le_bytes(cursor), 3);
+    let store = Arc::new(weft_storage::Store::open_existing(&url).await.unwrap());
+    let jobs = JobStore::new(&store);
+    // The second page is gated. Wait for both real Item/file receipts before killing.
+    let prior = tokio::time::timeout(WAIT, async {
+        loop {
+            let current = jobs.query(&key).await.unwrap().into_full().unwrap();
+            if current.published_files == 2 {
+                break current;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(prior.candidate_checkpoint, None);
+    let original = jobs.targets(&key, "", 8).await.unwrap();
+    worker.kill().await.unwrap();
+    provider.kill().await.unwrap();
+    let start = std::time::Instant::now();
+    let files = Arc::new(ManagedFiles::new(
+        FileStore::open(root.path().join("cas")).unwrap(),
+    ));
+    let runtime = IngestRuntime::open(
+        store.clone(),
+        files.clone(),
+        root.path().join("staging"),
+        Config {
+            lease_ms: 3_000,
+            call_timeout: WAIT,
+            max_staging_bytes: FILE_BYTES * 10,
+        },
+    )
+    .await
+    .unwrap();
+    let interrupted = jobs.query(&key).await.unwrap().into_full().unwrap();
+    assert_eq!(interrupted.state, JobState::Paused);
+    assert_eq!(interrupted.request.incremental, prior.request.incremental);
+    let host = Host::new();
+    let mut exe = Executable::new(binary);
+    exe.env
+        .extend(settings.map(|(key, value)| (key.into(), value.into())));
+    exe.env
+        .insert("WEFT_FIXTURE_MARKER".into(), marker.as_os_str().into());
+    let plugin = host
+        .register(Registration {
+            plugin_id: "fixture".into(),
+            artifact: "fixture-v1".into(),
+            endpoint: Endpoint::Executable(exe),
+            startup_timeout: WAIT,
+            shutdown_timeout: WAIT,
+        })
+        .await
+        .unwrap();
+    let done = run(&runtime, &plugin, &prior.request).await;
+    assert!(start.elapsed() <= Duration::from_secs(10));
+    let reads = || {
+        std::fs::read_to_string(&marker)
+            .unwrap()
+            .lines()
+            .filter(|line| *line == "read")
+            .count()
+    };
+    assert_eq!(
+        (
+            done.attempt,
+            done.published_files,
+            done.confirmed_skips,
+            reads()
+        ),
+        (2, 4, 0, 2)
+    );
+    assert_eq!(
+        done.candidate_checkpoint.as_deref(),
+        Some(5_u64.to_le_bytes().as_slice())
+    );
+    for file in original.iter().filter(|target| !target.source.directory) {
+        assert_eq!(jobs.target(&key, &file.key).await.unwrap(), *file);
+    }
+    let unprojected = jobs.pending_projections(&key, "", 8).await.unwrap();
+    assert_eq!(unprojected.len(), 4);
+    assert!(matches!(
+        runtime.compact_completed(&key).await,
+        Err(weft_ingest::Error::Job(JobError::Invalid(
+            "file projections are pending"
+        )))
+    ));
+    for file in &unprojected {
+        let index: u64 = file
+            .source
+            .id
+            .strip_prefix("file-")
+            .unwrap()
+            .parse()
+            .unwrap();
+        assert!((1..5).contains(&index));
+        assert_eq!(file.source.public_metadata, index.to_le_bytes());
+        let object = &file.publication.as_ref().unwrap().object;
+        assert!(file.edge_id.is_some());
+        assert_eq!(
+            store
+                .item_local_file(&done.request.space, &object.item_id)
+                .await
+                .unwrap()
+                .unwrap()
+                .verified_bytes,
+            FILE_BYTES
+        );
+        let path = files
+            .ready_path(&object.file.as_ref().unwrap().hash)
+            .await
+            .unwrap();
+        assert_eq!(std::fs::read(path).unwrap(), bytes(0, FILE_BYTES as usize));
+        jobs.mark_projected(&key, &file.key).await.unwrap();
+        let acknowledged = jobs.query(&key).await.unwrap();
+        jobs.mark_projected(&key, &file.key).await.unwrap();
+        assert_eq!(jobs.query(&key).await.unwrap(), acknowledged);
+    }
+    assert!(
+        jobs.pending_projections(&key, "", 1)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    let compact = runtime.compact_completed(&key).await.unwrap();
+    assert_eq!(compact.candidate_checkpoint, done.candidate_checkpoint);
+    assert_eq!(
+        jobs.submit(prior.request.clone()).await.unwrap(),
+        JobRecord::Compacted(compact)
+    );
+    let mut conflicting = prior.request.clone();
+    conflicting.incremental = Some(IncrementalDiscovery::Initial);
+    assert!(matches!(
+        jobs.submit(conflicting).await,
+        Err(JobError::Conflict)
+    ));
+
+    let repeat = next(&prior.request, prior.request.incremental.clone().unwrap());
+    let repeated = run(&runtime, &plugin, &repeat).await;
+    assert_eq!((repeated.published_files, reads()), (4, 2));
+    assert_eq!(
+        jobs.query_with_transfer(&repeat.key)
+            .await
+            .unwrap()
+            .1
+            .bytes_done_total,
+        0
+    );
+    for file in jobs.pending_projections(&repeat.key, "", 8).await.unwrap() {
+        let original = unprojected
+            .iter()
+            .find(|item| item.key == file.key)
+            .unwrap();
+        assert_eq!(
+            file.publication.as_ref().unwrap().effect,
+            PublicationEffect::Unchanged
+        );
+        assert_eq!(file.item_id, original.item_id);
+        assert_eq!(file.edge_id, original.edge_id);
+        assert_eq!((file.stage_name, file.staged_bytes), (None, 0));
+    }
+    let initial = next(&prior.request, IncrementalDiscovery::Initial);
+    let listed = run(&runtime, &plugin, &initial).await;
+    assert_eq!((listed.published_files, reads()), (6, 4));
+    let tail = next(
+        &initial,
+        IncrementalDiscovery::Checkpoint(6_u64.to_le_bytes().to_vec()),
+    );
+    let empty = run(&runtime, &plugin, &tail).await;
+    assert_eq!((empty.published_files, reads()), (0, 4));
+    assert_eq!(empty.candidate_checkpoint, listed.candidate_checkpoint);
+    runtime.compact_completed(&tail.key).await.unwrap();
+
+    // A same-version file under another parent still needs a new edge.
+    let parent = store
+        .item_mutate(
+            &initial.space,
+            &uuid::Uuid::now_v7().to_string(),
+            None,
+            &[weft_storage::items::ItemMutation::Create {
+                temp_id: "parent".into(),
+                kind: weft_storage::items::ItemContentKind::Metadata,
+                types: vec![weft_storage::items::DIRECTORY_TYPE.into()],
+                title: "Second import".into(),
+                properties: Default::default(),
+                file: None,
+            }],
+        )
+        .await
+        .unwrap()
+        .created_items["parent"]
+        .clone();
+    let original = &unprojected[0];
+    let mut placed = initial.clone();
+    placed.key.command_id = uuid::Uuid::now_v7().to_string();
+    placed.source.clone_from(&original.source.id);
+    placed.incremental = None;
+    placed.parent_item_id = Some(parent);
+    let linked = run(&runtime, &plugin, &placed).await;
+    let linked = jobs
+        .target(&placed.key, linked.root_target.as_ref().unwrap())
+        .await
+        .unwrap();
+    assert_eq!(reads(), 4);
+    assert_eq!(linked.item_id, original.item_id);
+    assert!(linked.edge_id.is_some() && linked.edge_id != original.edge_id);
+    let receipt = linked.publication.unwrap();
+    assert_eq!(receipt.effect, PublicationEffect::Unchanged);
+    assert!(receipt.item_receipt.is_some());
+
+    // A stale Ready SQL fact without its local CAS blob must take the byte path.
+    let file = receipt.object.file.unwrap();
+    let blob = files.ready_path(&file.hash).await.unwrap();
+    std::fs::remove_file(&blob).unwrap();
+    placed.key.command_id = uuid::Uuid::now_v7().to_string();
+    assert_eq!(run(&runtime, &plugin, &placed).await.published_files, 1);
+    assert_eq!(reads(), 5);
+    assert_eq!(std::fs::read(blob).unwrap(), bytes(0, FILE_BYTES as usize));
+    fixture_store::check(store.connection()).await.unwrap();
+    // Close retains the earlier rejected control request, even after a successful retry.
+    assert!(matches!(
+        runtime.close().await,
+        Err(weft_ingest::Error::Job(JobError::Invalid(
+            "file projections are pending"
+        )))
+    ));
+    host.close().await.unwrap();
+    files.close().await.unwrap();
+    drop(runtime);
+    drop(jobs);
+    Arc::try_unwrap(store).ok().unwrap().close().await.unwrap();
+}

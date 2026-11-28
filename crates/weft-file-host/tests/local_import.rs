@@ -61,11 +61,13 @@ fn submit(host: &FileHost, target: &weft_plugin_sdk::Target) -> SubmitJob {
         space,
         parent_item_id: None,
         source: target.id.clone(),
+        incremental: None,
         expected_root: Some(SourceTarget {
             id: target.id.clone(),
             name: target.display_name.clone(),
             version: target.version.clone(),
             size: target.size,
+            public_metadata: target.public_metadata.clone(),
             directory: target.directory,
         }),
         name: target.display_name.clone(),

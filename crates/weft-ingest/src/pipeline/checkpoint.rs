@@ -400,6 +400,7 @@ mod tests {
                 },
                 parent_item_id: None,
                 source: "file".into(),
+                incremental: None,
                 expected_root: None,
                 name: "file".into(),
                 max_file_bytes: (FRAMES * BYTES) as u64,
@@ -417,6 +418,7 @@ mod tests {
                         name: "file".into(),
                         version: "v1".into(),
                         size: Some(request.max_file_bytes),
+                        public_metadata: Vec::new(),
                         directory: false,
                     },
                 )

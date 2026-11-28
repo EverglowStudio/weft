@@ -97,104 +97,105 @@ async fn publish_targets(
     }
     let jobs = JobStore::new(store);
     let tx = jobs.begin_reference_write().await?;
-    let result = async {
-        jobs.guard_in_transaction(&tx, claim).await?;
-        let request = &claim.snapshot.request;
-        ledger::lock_scope(&tx, request).await?;
-        let state = publication_state(&tx, &request.space).await?;
-        let mut plans = Vec::with_capacity(targets.len());
-        let mut creates = Vec::new();
-        let mut updates = Vec::new();
-        let mut links = Vec::new();
-        for (index, &(key, seal)) in targets.iter().enumerate() {
-            let plan = plan_target(&tx, request, key, index, seal).await?;
-            if let Planned::Write(target) = &plan {
-                for mutation in &target.mutations {
-                    match mutation {
-                        ItemMutation::Create { .. } => creates.push(mutation.clone()),
-                        ItemMutation::Link { .. } => links.push(mutation.clone()),
-                        _ => updates.push(mutation.clone()),
-                    }
-                }
-            }
-            plans.push(plan);
-        }
-        let mut mutations = Vec::with_capacity(creates.len() + updates.len() + links.len());
-        mutations.extend(creates);
-        mutations.extend(updates);
-        mutations.extend(links);
-        if plans.iter().all(|p| matches!(p, Planned::Existing(_))) {
-            return Ok((
-                plans
-                    .into_iter()
-                    .filter_map(|p| match p {
-                        Planned::Existing(r) => Some(*r),
-                        _ => None,
-                    })
-                    .collect(),
-                CommittedItems::default(),
-            ));
-        }
-        let (command, result, committed) = publication_mutate(
-            store,
-            &tx,
-            &request.space,
-            &state.applied_version,
-            mutations,
-        )
-        .await?;
-        let mut receipts = Vec::with_capacity(targets.len());
-        let mut files = 0i64;
-        let mut bytes = 0i64;
-        for plan in plans {
-            let receipt = match plan {
-                Planned::Existing(receipt) => *receipt,
-                Planned::Write(target) => {
-                    if let Some(file) = target.value.intent.as_ref().and_then(|i| i.file.as_ref()) {
-                        files += 1;
-                        bytes = bytes
-                            .checked_add(i64::try_from(file.size).map_err(|_| JobError::Capacity)?)
-                            .ok_or(JobError::Capacity)?;
-                    }
-                    commit_publication(
-                        store,
-                        &tx,
-                        request,
-                        *target,
-                        command.as_ref(),
-                        result.as_ref(),
-                    )
-                    .await?
-                }
-            };
-            receipts.push(receipt);
-        }
-        if files > 0 {
-            let counted = job::Entity::update_many()
-                .col_expr(
-                    job::Column::PublishedFiles,
-                    Expr::col(job::Column::PublishedFiles).add(files),
-                )
-                .col_expr(
-                    job::Column::PublishedBytes,
-                    Expr::col(job::Column::PublishedBytes).add(bytes),
-                )
-                .filter(job_key(&request.key))
-                .filter(job::Column::PublishedBytes.lte(i64::MAX - bytes))
-                .exec(&tx)
-                .await?;
-            if counted.rows_affected != 1 {
-                return Err(JobError::Capacity);
-            }
-        }
-        jobs.guard_in_transaction(&tx, claim).await?;
-        changed(&tx, &request.key).await?;
-        Ok((receipts, committed))
-    }
-    .await;
+    let result = publish_in_transaction(store, &jobs, &tx, claim, targets).await;
     let (receipts, committed) = finish(tx, result).await?;
     store.publish_committed_items(&claim.snapshot.request.space, committed);
     Ok(receipts)
+}
+
+pub(super) async fn publish_in_transaction(
+    store: &Store,
+    jobs: &JobStore,
+    tx: &DatabaseTransaction,
+    claim: &JobClaim,
+    targets: &[(&str, Option<&ItemFile>)],
+) -> JobResult<(Vec<PublicationReceipt>, CommittedItems)> {
+    jobs.guard_in_transaction(tx, claim).await?;
+    let request = &claim.snapshot.request;
+    ledger::lock_scope(tx, request).await?;
+    let state = publication_state(tx, &request.space).await?;
+    let mut plans = Vec::with_capacity(targets.len());
+    let mut creates = Vec::new();
+    let mut updates = Vec::new();
+    let mut links = Vec::new();
+    for (index, &(key, seal)) in targets.iter().enumerate() {
+        let plan = plan_target(tx, request, key, index, seal).await?;
+        if let Planned::Write(target) = &plan {
+            for mutation in &target.mutations {
+                match mutation {
+                    ItemMutation::Create { .. } => creates.push(mutation.clone()),
+                    ItemMutation::Link { .. } => links.push(mutation.clone()),
+                    _ => updates.push(mutation.clone()),
+                }
+            }
+        }
+        plans.push(plan);
+    }
+    let mut mutations = Vec::with_capacity(creates.len() + updates.len() + links.len());
+    mutations.extend(creates);
+    mutations.extend(updates);
+    mutations.extend(links);
+    if plans.iter().all(|p| matches!(p, Planned::Existing(_))) {
+        return Ok((
+            plans
+                .into_iter()
+                .filter_map(|p| match p {
+                    Planned::Existing(r) => Some(*r),
+                    _ => None,
+                })
+                .collect(),
+            CommittedItems::default(),
+        ));
+    }
+    let (command, result, committed) =
+        publication_mutate(store, tx, &request.space, &state.applied_version, mutations).await?;
+    let mut receipts = Vec::with_capacity(targets.len());
+    let mut files = 0i64;
+    let mut bytes = 0i64;
+    for plan in plans {
+        let receipt = match plan {
+            Planned::Existing(receipt) => *receipt,
+            Planned::Write(target) => {
+                if let Some(file) = target.value.intent.as_ref().and_then(|i| i.file.as_ref()) {
+                    files += 1;
+                    bytes = bytes
+                        .checked_add(i64::try_from(file.size).map_err(|_| JobError::Capacity)?)
+                        .ok_or(JobError::Capacity)?;
+                }
+                commit_publication(
+                    store,
+                    tx,
+                    request,
+                    *target,
+                    command.as_ref(),
+                    result.as_ref(),
+                )
+                .await?
+            }
+        };
+        receipts.push(receipt);
+    }
+    if files > 0 {
+        let counted = job::Entity::update_many()
+            .col_expr(
+                job::Column::PublishedFiles,
+                Expr::col(job::Column::PublishedFiles).add(files),
+            )
+            .col_expr(
+                job::Column::PublishedBytes,
+                Expr::col(job::Column::PublishedBytes).add(bytes),
+            )
+            .filter(job_key(&request.key))
+            .filter(job::Column::PublishedBytes.lte(i64::MAX - bytes))
+            .exec(tx)
+            .await?;
+        if counted.rows_affected != 1 {
+            return Err(JobError::Capacity);
+        }
+    }
+    jobs.guard_in_transaction(tx, claim).await?;
+    changed(tx, &request.key).await?;
+    Ok((receipts, committed))
 }
 
 async fn commit_publication(

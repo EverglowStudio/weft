@@ -13,6 +13,14 @@ use std::collections::{BTreeMap, btree_map::Entry};
 use target::{Column as C, Entity as E};
 use weft_storage::items::ItemFile;
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum FileProof<'a> {
+    Staged,
+    VerifiedEof,
+    ReadyPublication,
+    Delivery(&'a str),
+}
+
 impl JobStore {
     /// Used only while holding the node's exclusive staging-directory lock.
     /// Published or withdrawn import scratch files are not pending dirty data.
@@ -122,6 +130,11 @@ impl JobStore {
         let result = async {
             self.guard_in_transaction(&tx, claim).await?;
             let request = &claim.snapshot().request;
+            if request.incremental.is_some() && !source.directory {
+                return Err(JobError::Invalid(
+                    "incremental discovery requires a directory",
+                ));
+            }
             if request.expected_root.as_ref().is_some_and(|root| {
                 root.id != source.id
                     || root.version != source.version
@@ -179,12 +192,22 @@ impl JobStore {
         claim: &JobClaim,
         directory: &str,
         cursor: &[u8],
-        next: Vec<u8>,
-        sources: &[SourceTarget],
+        page: DiscoveryPage<'_>,
     ) -> JobResult<Vec<TargetSnapshot>> {
+        let DiscoveryPage {
+            next_cursor: next,
+            targets: sources,
+            candidate_checkpoint,
+            confirmed_skips,
+        } = page;
+        let incremental_result = !candidate_checkpoint.is_empty() || confirmed_skips != 0;
+        let skips = i64::try_from(confirmed_skips).map_err(|_| JobError::Capacity)?;
         if sources.len() > MAX_PAGE as usize
             || next.len() > MAX_CONTROL_BYTES
             || (!next.is_empty() && next == cursor)
+            || candidate_checkpoint.len() > MAX_CONTROL_BYTES
+            || (!candidate_checkpoint.is_empty() && !next.is_empty())
+            || (incremental_result && claim.snapshot.request.incremental.is_none())
         {
             return Err(JobError::Invalid("invalid discovery page"));
         }
@@ -276,12 +299,29 @@ impl JobStore {
             let finished = next.is_empty();
             E::update_many()
                 .col_expr(C::Enumerated, Expr::val(finished))
-                .col_expr(C::Cursor, Expr::val(next))
+                .col_expr(C::Cursor, Expr::val(next.to_vec()))
                 .filter(target_key(key))
                 .filter(C::TargetKey.eq(directory))
                 .exec(&tx)
                 .await?;
             count_discoveries(&tx, key, &discovered, new_placements, finished).await?;
+            if incremental_result {
+                use job::Column as J;
+                let mut update = job::Entity::update_many()
+                    .col_expr(J::ConfirmedSkips, Expr::col(J::ConfirmedSkips).add(skips))
+                    .filter(job_key(key))
+                    .filter(J::RootTarget.eq(directory))
+                    .filter(J::ConfirmedSkips.lte(i64::MAX - skips));
+                if !candidate_checkpoint.is_empty() {
+                    update = update.col_expr(
+                        J::CandidateCheckpoint,
+                        Expr::val(candidate_checkpoint.to_vec()),
+                    );
+                }
+                if update.exec(&tx).await?.rows_affected != 1 {
+                    return Err(JobError::Invalid("invalid root discovery progress"));
+                }
+            }
             Ok(discovered)
         }
         .await;
@@ -289,24 +329,27 @@ impl JobStore {
     }
 
     /// Refreshing a download URL cannot change the content pinned by discovery
-    /// or the first resolution. Provider metadata/credentials are not retained.
+    /// or the first resolution. Only public projection metadata is retained.
     pub async fn resolved(
         &self,
         claim: &JobClaim,
         key: &str,
         source: SourceTarget,
     ) -> JobResult<TargetSnapshot> {
-        self.record_resolution(claim, key, source, None).await
+        self.record_resolution(claim, key, source, None)
+            .await
+            .map(|(target, _)| target)
     }
 
-    /// Pin the resolved metadata and its private staging identity in one commit.
-    pub async fn resolve_for_staging(
+    /// Pin the publication and reserve scratch before any Read. A matching Ready
+    /// file can serve this target once the caller checks its local CAS manifest.
+    pub(crate) async fn resolve_for_transfer(
         &self,
         claim: &JobClaim,
         key: &str,
         source: SourceTarget,
         stage: &str,
-    ) -> JobResult<TargetSnapshot> {
+    ) -> JobResult<(TargetSnapshot, Option<ItemFile>)> {
         validate_stage(stage)?;
         if source.directory {
             return Err(JobError::Invalid("only files can be staged"));
@@ -319,9 +362,9 @@ impl JobStore {
         &self,
         claim: &JobClaim,
         key: &str,
-        source: SourceTarget,
+        mut source: SourceTarget,
         stage: Option<&str>,
-    ) -> JobResult<TargetSnapshot> {
+    ) -> JobResult<(TargetSnapshot, Option<ItemFile>)> {
         source.validate()?;
         if !source.directory && source.version.is_empty() {
             return Err(JobError::Invalid("resolved file requires a version"));
@@ -342,12 +385,29 @@ impl JobStore {
         let result = async {
             self.guard_in_transaction(&tx, claim).await?;
             let job = &claim.snapshot.request.key;
-            let previous = if stage.is_some() {
-                Self::pin_in_transaction(&tx, claim, key).await?
+            let (previous, ready_file) = if stage.is_some() {
+                let (previous, base) = Self::pin_in_transaction(&tx, claim, key).await?;
+                let mut ready_file = None;
+                if let Some(file) = base.file_at_version(&source) {
+                    if source.size.is_some_and(|size| size != file.size) {
+                        return Err(JobError::SourceChanged);
+                    }
+                    if weft_storage::file_lifecycle::has_ready_file_in(&tx, &file.hash, file.size)
+                        .await?
+                    {
+                        ready_file = Some(file.clone());
+                    }
+                }
+                (previous, ready_file)
             } else {
-                read(&tx, job, key).await?
+                (read(&tx, job, key).await?, None)
             };
             same_source(&previous.source, &source)?;
+            if !previous.source.public_metadata.is_empty() {
+                source
+                    .public_metadata
+                    .clone_from(&previous.source.public_metadata);
+            }
             let mut update = E::update_many()
                 .col_expr(C::Source, Expr::val(encode(&source)?))
                 .filter(target_key(job))
@@ -368,7 +428,7 @@ impl JobStore {
                 .ok_or(JobError::Conflict)?;
             Self::count_resolved_size(&tx, job, &previous.source, &source).await?;
             changed(&tx, job).await?;
-            super::records::target(row)
+            Ok((super::records::target(row)?, ready_file))
         }
         .await;
         finish(tx, result).await
@@ -613,18 +673,18 @@ impl JobStore {
         let tx = self.begin_reference_write().await?;
         let result = async {
             self.guard_in_transaction(&tx, claim).await?;
-            Self::prepare_locked(&tx, claim, key, file, false).await
+            Self::prepare_locked(&tx, claim, key, file, FileProof::Staged).await
         }
         .await;
         finish(tx, result).await
     }
 
-    async fn prepare_locked(
+    pub(super) async fn prepare_locked(
         tx: &DatabaseTransaction,
         claim: &JobClaim,
         key: &str,
         file: Option<ItemFile>,
-        verified: bool,
+        proof: FileProof<'_>,
     ) -> JobResult<TargetSnapshot> {
         let job = &claim.snapshot.request.key;
         let raw = E::find_by_id((
@@ -640,7 +700,7 @@ impl JobStore {
                 "publication must be pinned before download",
             ))?)?;
         let mut previous = super::records::target(raw)?;
-        if verified
+        if proof != FileProof::Staged
             && previous.source.size.is_none()
             && let Some(file) = &file
         {
@@ -675,30 +735,42 @@ impl JobStore {
                 Err(JobError::Conflict)
             };
         }
-        match &intent.file {
-            Some(file)
-                if !previous.source.directory
-                    && previous.source.size == Some(file.size)
-                    && previous.staged_bytes == file.size
-                    && previous.stage_name.is_some() => {}
-            None if previous.source.directory => {}
-            _ => {
-                return Err(JobError::Invalid(
-                    "publication requires complete pinned bytes",
-                ));
+        let valid = match &intent.file {
+            Some(file) if !previous.source.directory && previous.source.size == Some(file.size) => {
+                match proof {
+                    FileProof::ReadyPublication => {
+                        previous.stage_name = None;
+                        previous.staged_bytes == 0
+                            && base.file_at_version(&previous.source) == Some(file)
+                    }
+                    FileProof::Delivery(_) => previous.staged_bytes <= file.size,
+                    FileProof::Staged | FileProof::VerifiedEof => {
+                        previous.staged_bytes == file.size && previous.stage_name.is_some()
+                    }
+                }
             }
+            None => previous.source.directory,
+            _ => false,
+        };
+        if !valid {
+            return Err(JobError::Invalid(
+                "publication requires complete pinned bytes",
+            ));
         }
-        E::update_many()
+        let mut update = E::update_many()
             .col_expr(C::Source, Expr::val(encode(&previous.source)?))
+            .col_expr(C::StageName, Expr::val(previous.stage_name))
             .col_expr(C::Intent, Expr::val(encode(&intent)?))
             .col_expr(
                 C::FileHash,
                 Expr::val(intent.file.as_ref().map(|file| file.hash.clone())),
             )
             .filter(target_key(job))
-            .filter(C::TargetKey.eq(key))
-            .exec(tx)
-            .await?;
+            .filter(C::TargetKey.eq(key));
+        if let FileProof::Delivery(command) = proof {
+            update = update.col_expr(C::DeliveryCommand, Expr::val(command));
+        }
+        update.exec(tx).await?;
         changed(tx, job).await?;
         read(tx, job, key).await
     }
@@ -722,8 +794,28 @@ impl JobStore {
             }
             let ready =
                 weft_storage::file_lifecycle::has_ready_file_in(&tx, &file.hash, file.size).await?;
-            let target = Self::prepare_locked(&tx, claim, key, Some(file), true).await?;
+            let target =
+                Self::prepare_locked(&tx, claim, key, Some(file), FileProof::VerifiedEof).await?;
             Ok((target, ready))
+        }
+        .await;
+        finish(tx, result).await
+    }
+
+    /// The caller holds local CAS use and has opened the fixed manifest.
+    pub(crate) async fn prepare_ready_publication(
+        &self,
+        claim: &JobClaim,
+        key: &str,
+        file: ItemFile,
+    ) -> JobResult<TargetSnapshot> {
+        let tx = self.begin_reference_write().await?;
+        let result = async {
+            self.guard_in_transaction(&tx, claim).await?;
+            if !weft_storage::file_lifecycle::has_ready_file_in(&tx, &file.hash, file.size).await? {
+                return Err(JobError::Conflict);
+            }
+            Self::prepare_locked(&tx, claim, key, Some(file), FileProof::ReadyPublication).await
         }
         .await;
         finish(tx, result).await
@@ -847,6 +939,8 @@ fn new_target(
         final_plan: Set(None),
         publication_base: Set(None),
         sealed: Set(false),
+        projected: Set(false),
+        delivery_command: Set(None),
     })
 }
 

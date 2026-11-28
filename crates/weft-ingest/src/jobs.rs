@@ -1,13 +1,16 @@
 //! Durable native ingest claims, discovery frontiers and publication intents.
 //! No provider transport, credentials, worker loop or simulated work lives here.
 mod compact;
+mod delivery;
 mod entities;
 mod file_obligations;
 mod ledger;
 pub mod offline;
 mod placements;
+mod projection;
 mod publication;
 mod records;
+pub use delivery::publish_delivered_file;
 pub use file_obligations::*;
 mod recovery;
 mod schema;

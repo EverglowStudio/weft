@@ -64,6 +64,7 @@ async fn request(store: &Store) -> SubmitJob {
         },
         parent_item_id: None,
         source: "canonical-directory".into(),
+        incremental: None,
         expected_root: None,
         name: "Directory".into(),
         max_file_bytes: 4096,
@@ -89,6 +90,7 @@ async fn complete(
                 name: request.name.clone(),
                 version: version.into(),
                 size: None,
+                public_metadata: Vec::new(),
                 directory: true,
             },
         )
@@ -99,7 +101,7 @@ async fn complete(
     weft_ingest::jobs::publish_job_target(store, &claim, &target.key)
         .await
         .unwrap();
-    jobs.record_page(&claim, &target.key, &[], Vec::new(), &[])
+    jobs.record_page(&claim, &target.key, &[], Default::default())
         .await
         .unwrap();
     let completed = jobs.complete(&claim).await.unwrap();

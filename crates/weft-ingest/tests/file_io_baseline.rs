@@ -114,11 +114,13 @@ async fn local_import_new_object_baseline() {
         parent_item_id: None,
         source: resolved.id.clone(),
         name: resolved.display_name.clone(),
+        incremental: None,
         expected_root: Some(SourceTarget {
             id: resolved.id,
             name: resolved.display_name,
             version: resolved.version,
             size: resolved.size,
+            public_metadata: resolved.public_metadata,
             directory: resolved.directory,
         }),
         max_file_bytes: size,

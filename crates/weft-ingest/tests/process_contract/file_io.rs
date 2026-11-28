@@ -252,6 +252,7 @@ async fn prepared_raw_scratch_after_reopen_is_reverified_without_a_live_owned_ca
                     name: "a".into(),
                     version: "v1".into(),
                     size: Some(SIZE),
+                    public_metadata: Vec::new(),
                     directory: false,
                 },
             )

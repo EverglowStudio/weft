@@ -91,6 +91,15 @@ async fn inspect(connection: &impl ConnectionTrait, recovery_node: Option<&str>)
                 item_reference(connection, &scope, "weft_item_edge", "edge_id", id).await?;
             }
             let value = records::target(raw)?;
+            if value.projected && row.state != "completed" {
+                return Err(JobError::Schema);
+            }
+            if row.candidate_checkpoint.is_some()
+                && row.root_target.as_ref() == Some(&value.key)
+                && (!value.source.directory || !value.enumerated)
+            {
+                return Err(JobError::Schema);
+            }
             if let Some(p) = &value.publication
                 && (p.object.reference.namespace != row.namespace
                     || p.object.reference.publication_scope != row.publication_scope)
@@ -363,7 +372,34 @@ const PLACEMENT: &str = "weft_ingest_placement";
 const JOB_KEY: &[(&str, &str)] = &[("namespace", "namespace"), ("command_id", "command_id")];
 
 async fn check_references(connection: &impl ConnectionTrait) -> Result<(), StoreError> {
+    const DELIVERY: &str = "weft_ingest_delivery";
     reject(connection, "weft_ingest_quota", col("r", "id").ne(1)).await?;
+    reject(
+        connection,
+        DELIVERY,
+        missing(
+            JOB,
+            &[("namespace", "namespace"), ("job_command_id", "command_id")],
+            &[],
+        ),
+    )
+    .await?;
+    reject(
+        connection,
+        TARGET,
+        col("r", "delivery_command").is_not_null().and(missing(
+            DELIVERY,
+            &[
+                ("namespace", "namespace"),
+                ("command_id", "job_command_id"),
+                ("target_key", "target_key"),
+                ("delivery_command", "command_id"),
+                ("publication", "receipt"),
+            ],
+            &[],
+        )),
+    )
+    .await?;
     for table in [TARGET, PLACEMENT] {
         reject(connection, table, missing(JOB, JOB_KEY, &[])).await?;
     }

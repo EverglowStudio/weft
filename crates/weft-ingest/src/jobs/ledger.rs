@@ -118,7 +118,7 @@ impl JobStore {
         tx: &DatabaseTransaction,
         claim: &JobClaim,
         target_key: &str,
-    ) -> JobResult<TargetSnapshot> {
+    ) -> JobResult<(TargetSnapshot, PublicationBase)> {
         let request = &claim.snapshot.request;
         lock_scope(tx, request).await?;
         let id = (
@@ -132,8 +132,7 @@ impl JobStore {
             .ok_or(JobError::NotFound)?;
         let value = records::target(raw.clone())?;
         if let Some(bytes) = &raw.publication_base {
-            let _: PublicationBase = decode(bytes)?;
-            return Ok(value);
+            return Ok((value, decode(bytes)?));
         }
         if value.intent.is_some() || value.item_id.is_some() {
             return Err(JobError::Schema);
@@ -161,6 +160,6 @@ impl JobStore {
             .exec(tx)
             .await?;
         changed(tx, &request.key).await?;
-        Ok(value)
+        Ok((value, base))
     }
 }

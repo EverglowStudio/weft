@@ -1,7 +1,7 @@
 use super::{
     entities::{job, placement, quota, target},
     records,
-    store::{begin, finish, job_key, placement_key, target_key},
+    store::{begin, finish, job_key, lock_job, placement_key, target_key},
     types::decode,
     *,
 };
@@ -37,6 +37,11 @@ pub(super) async fn compact(
                 JobRecord::Compacted(v) => return Ok(Some(v)),
                 JobRecord::Full(v) if v.state != JobState::Completed => {
                     return Err(JobError::Invalid("only completed jobs can be compacted"));
+                }
+                JobRecord::Full(v) if v.request.incremental.is_some() => {
+                    if super::projection::pending(key).one(&tx).await?.is_some() {
+                        return Err(JobError::Invalid("file projections are pending"));
+                    }
                 }
                 _ => {}
             }
@@ -152,18 +157,6 @@ fn recovery_row(row: &job::Model, node: Option<&str>) -> JobResult<()> {
         && (row.target_node != node || !matches!(row.details.as_str(), "compacting" | "compacted"))
     {
         return Err(JobError::Conflict);
-    }
-    Ok(())
-}
-
-async fn lock_job(tx: &sea_orm::DatabaseTransaction, key: &JobKey) -> JobResult<()> {
-    let rows = job::Entity::update_many()
-        .col_expr(job::Column::Revision, Expr::col(job::Column::Revision))
-        .filter(job_key(key))
-        .exec(tx)
-        .await?;
-    if rows.rows_affected != 1 {
-        return Err(JobError::NotFound);
     }
     Ok(())
 }

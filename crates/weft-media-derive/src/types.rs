@@ -349,6 +349,7 @@ impl DerivationRequest {
             parent_item_id: parent,
             source: self.canonical()?,
             // The output has not been generated yet; Resolve pins its real version/size.
+            incremental: None,
             expected_root: None,
             name: format!("{key}.{}", self.operation.extension()),
             max_file_bytes: self.operation.output_limit(),
