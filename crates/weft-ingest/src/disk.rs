@@ -32,6 +32,7 @@ pub(crate) struct Staging {
 
 pub(crate) struct Writer {
     send: mpsc::Sender<Vec<u8>>,
+    stop: CancellationToken,
     done: JoinHandle<Result<Verified>>,
 }
 
@@ -231,7 +232,12 @@ impl Staging {
         .await?
     }
 
-    pub fn writer(
+    pub async fn discard_read_window(&self, name: &str, start: u64) -> Result<()> {
+        let path = self.path(name)?.with_extension("chunks");
+        tokio::task::spawn_blocking(move || ChunkLog::discard_after(&path, start)).await?
+    }
+
+    pub async fn writer(
         self: &Arc<Self>,
         name: &str,
         source: &crate::jobs::SourceTarget,
@@ -242,22 +248,28 @@ impl Staging {
         let size = source.size;
         let log = ChunkLog::new(&path, &source.key(), &source.version);
         let mut written = recovered.as_ref().map_or(0, |prefix| prefix.bytes);
-        if recovered.is_none() {
+        let recovered = if let Some(prefix) = recovered {
+            let stream = tokio::task::spawn_blocking(move || prefix.into_writer()).await??;
+            // The raw tail is now gone. Keep the real prefix charged even if
+            // another file leaves too little quota for the announced length.
+            if let Err(error) = self.reserve(name, size.unwrap_or(written), false) {
+                self.reserve(name, written, false)?;
+                return Err(error);
+            }
+            Some(stream)
+        } else {
             self.reserve(name, size.unwrap_or(0), true)?;
-        }
+            None
+        };
         let staging = self.clone();
         let name = name.to_owned();
         let (send, mut receive) = mpsc::channel::<Vec<u8>>(1);
+        let finish_stop = stop.clone();
         let observation = file_io::phase(Phase::StageWrite, WaitReason::BlockingIo);
         let done = tokio::task::spawn_blocking(move || {
             observation.observe_sync(|| {
                 let (mut file, mut log) = match (recovered, size) {
-                    (Some(prefix), _) => {
-                        let (file, log) = prefix.into_writer()?;
-                        // Release space for a damaged tail only after truncation.
-                        staging.reserve(&name, size.unwrap_or(written), false)?;
-                        (Output::Streaming(file), log)
-                    }
+                    (Some((file, log)), _) => (Output::Streaming(file), log),
                     (None, Some(size)) => (
                         Output::Known(
                             staging
@@ -282,9 +294,6 @@ impl Staging {
                 file_io::current().waiting(WaitReason::WriterInput);
                 while let Some(bytes) = receive.blocking_recv() {
                     file_io::current().waiting(WaitReason::BlockingIo);
-                    if stop.is_cancelled() {
-                        return Err(Error::Cancelled);
-                    }
                     let end = written
                         .checked_add(bytes.len() as u64)
                         .ok_or(Error::SourceChanged)?;
@@ -312,7 +321,7 @@ impl Staging {
                     written = end;
                     file_io::current().waiting(WaitReason::WriterInput);
                 }
-                if stop.is_cancelled() {
+                if finish_stop.is_cancelled() {
                     return Err(Error::Cancelled);
                 }
                 if size.is_some_and(|size| written != size) {
@@ -339,7 +348,7 @@ impl Staging {
                 })
             })
         });
-        Ok(Writer { send, done })
+        Ok(Writer { send, stop, done })
     }
 }
 
@@ -360,6 +369,11 @@ fn staging_error(error: ManagedFileError) -> Error {
 
 impl Writer {
     pub async fn write(&self, bytes: Vec<u8>) -> Result<()> {
+        // Stop accepting frames, but let the worker drain everything already
+        // admitted, including the last block of a preceding successful Read.
+        if self.stop.is_cancelled() {
+            return Err(Error::Cancelled);
+        }
         let observed = file_io::current();
         observed.waiting(WaitReason::WriterCapacity);
         let result = self
@@ -435,6 +449,7 @@ mod tests {
                 None,
                 CancellationToken::new(),
             )
+            .await
             .unwrap();
         assert!(matches!(writer.finish().await, Err(Error::Io(_))));
         std::fs::remove_dir(staging.path(&name).unwrap()).unwrap();

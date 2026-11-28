@@ -14,6 +14,10 @@ use weft_plugin_sdk::CancellationToken;
 
 const HASH_BYTES: u64 = blake3::OUT_LEN as u64;
 
+fn log_end(bytes: u64) -> u64 {
+    (1 + bytes / CHUNK_SIZE as u64) * HASH_BYTES
+}
+
 // The first digest binds the following 32-byte BLAKE3 entries to this transfer.
 // Only complete blocks have entries, including when the provider splits a block.
 pub(super) struct ChunkLog {
@@ -62,6 +66,19 @@ impl ChunkLog {
             File::open(raw)?.sync_data()?;
             log.sync_data()?;
             File::open(raw.parent().unwrap())?.sync_all()?;
+        }
+        Ok(())
+    }
+
+    /// Called after the writer has joined. Missing or shared logs cannot be
+    /// used for recovery. Never extend a short log to the end of a Read.
+    pub fn discard_after(path: &Path, start: u64) -> Result<()> {
+        if let Some(log) = exclusive_file(path)? {
+            let end = log_end(start);
+            if log.metadata()?.len() > end {
+                log.set_len(end)?;
+                log.sync_all()?;
+            }
         }
         Ok(())
     }
@@ -127,10 +144,10 @@ pub(crate) struct Recovered {
 
 impl Recovered {
     pub(super) fn into_writer(mut self) -> Result<(Streamed, ChunkLog)> {
-        let log_end = (1 + self.bytes / CHUNK_SIZE as u64) * HASH_BYTES;
+        let end = log_end(self.bytes);
         let log = self.log.file.as_mut().unwrap();
-        log.set_len(log_end)?;
-        log.seek(SeekFrom::Start(log_end))?;
+        log.set_len(end)?;
+        log.seek(SeekFrom::Start(end))?;
         self.data.set_len(self.bytes)?;
         self.data.seek(SeekFrom::Start(self.bytes))?;
         Ok((Streamed::new(self.data, self.whole), self.log))

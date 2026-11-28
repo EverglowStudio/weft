@@ -104,6 +104,7 @@ impl Fixture {
         let checkpoint_gate = marker.with_extension("checkpoint");
         let split_window = request.offset == 0
             && matches!(mode.as_str(), "window-split-gated" | "window-frame-gated");
+        let corrupt_window = mode == "window-corrupt-complete" && request.offset == WINDOW_BYTES;
         Ok(Box::pin(async_stream::try_stream! {
             let _reading = Reading(marker.clone());
             let end = request.offset + length;
@@ -117,7 +118,7 @@ impl Fixture {
                 }
                 let frame_offset = if mode == "window-wrong-offset" { offset + 1 } else { offset };
                 yield ReadFrame { invocation: Some(call.invocation.clone()).into(), sequence, offset: frame_offset,
-                    data: bytes(offset, count), ..Default::default() };
+                    data: if corrupt_window { vec![0xff; count] } else { bytes(offset, count) }, ..Default::default() };
                 offset += count as u64;
                 sequence += 1;
                 if split_window && end - offset == MAX_CHUNK_BYTES as u64 {
@@ -150,7 +151,7 @@ impl Fixture {
             if split_window && frame_progress {
                 wait_for_checkpoint(&checkpoint_gate).await;
             }
-            if mode == "window-late-error" {
+            if mode == "window-late-error" || corrupt_window {
                 Err(ConnectError::data_loss("controlled failure after complete"))?;
             }
         }))

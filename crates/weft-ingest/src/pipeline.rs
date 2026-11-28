@@ -564,10 +564,10 @@ async fn prepare_file(
             {
                 progress.resolved_size(size);
             }
-            let writer =
-                inner
-                    .staging
-                    .writer(&name, &target.source, recovered, writer_stop.clone())?;
+            let writer = inner
+                .staging
+                .writer(&name, &target.source, recovered, writer_stop.clone())
+                .await?;
             progress.transfer(
                 previous.high_water_bytes.min(bytes),
                 bytes,
@@ -576,6 +576,7 @@ async fn prepare_file(
             );
             let checkpoint_target: Arc<str> = Arc::from(target.key.as_str());
             let checkpoint_stage: Arc<str> = Arc::from(name.as_str());
+            let mut window_start = bytes;
             let (received, cleanup) = loop {
                 if let Err(error) = attempt.ensure_current() {
                     break (Err(error.into()), Ok(()));
@@ -666,12 +667,17 @@ async fn prepare_file(
                 if received.is_err() || cleanup.is_err() || final_window {
                     break (received, cleanup);
                 }
+                window_start = bytes;
             };
             if received.is_err() || cleanup.is_err() {
                 writer_stop.cancel();
             }
             progress.phase(ProgressPhase::Verify, ProgressStageState::Running);
             let disk = writer.finish().await;
+            // A complete frame can still be followed by DataLoss. After the
+            // writer joins, no queued frame can recreate a discarded digest.
+            let discard = received.as_ref().is_err_and(untrusted_read)
+                || cleanup.as_ref().is_err_and(untrusted_read);
             let verified = match (received, cleanup, disk) {
                 (Ok(()), Ok(()), Ok(verified)) => Ok(verified),
                 (Err(Error::Invalid("staging worker ended")), cleanup, Err(disk)) => {
@@ -685,7 +691,13 @@ async fn prepare_file(
             };
             let verified = match verified {
                 Ok(verified) => verified,
-                Err(error) => return Err(with_cleanup(error, checkpoints.flush().await.err())),
+                Err(mut error) => {
+                    if discard {
+                        let cleanup = inner.staging.discard_read_window(&name, window_start).await;
+                        error = with_cleanup(error, cleanup.err());
+                    }
+                    return Err(with_cleanup(error, checkpoints.flush().await.err()));
+                }
             };
             progress.phase(ProgressPhase::Verify, ProgressStageState::Finished);
             attempt.ensure_current()?;
@@ -820,6 +832,26 @@ async fn sql<T, E>(
     file_io::phase(Phase::Sql, WaitReason::Database)
         .observe(future)
         .await
+}
+
+fn untrusted_read(error: &Error) -> bool {
+    use weft_plugin_host::Error as HostError;
+
+    fn data_loss(error: &HostError) -> bool {
+        match error {
+            HostError::Rpc(rpc) | HostError::Protocol(rpc) => {
+                rpc.code == weft_plugin_sdk::ErrorCode::DataLoss
+            }
+            HostError::Cleanup(cleanup) => data_loss(cleanup),
+            HostError::CallCleanup { cause, cleanup } => data_loss(cause) || data_loss(cleanup),
+            HostError::CallObservation { cause, observation } => {
+                data_loss(cause) || data_loss(observation)
+            }
+            _ => false,
+        }
+    }
+
+    matches!(error, Error::SourceChanged) || matches!(error, Error::Provider(e) if data_loss(e))
 }
 
 fn with_cleanup(error: Error, cleanup: Option<Error>) -> Error {

@@ -12,7 +12,7 @@ use support::*;
 use tokio::{io::AsyncWriteExt, net::UnixListener};
 use weft_core::{
     diagnostics::file_io::{self, Counter, Phase},
-    files::FileError,
+    files::{CHUNK_SIZE, FileError},
     managed_files::ManagedFileError,
 };
 use weft_ingest::jobs::{FailureKind, TargetSnapshot};
@@ -521,6 +521,58 @@ async fn incomplete_invalid_offset_late_eos_and_cleanup_errors_never_start_the_n
         assert_drained(run.observation_run_id(), 1, false);
         h.close(true).await;
     }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn late_data_loss_retries_only_the_failed_read_window() {
+    let mut h = Harness::open("window-corrupt-complete", WAIT, 3 * WINDOW_BYTES).await;
+    let request = submit(&h, "window-three").await;
+    let context = b"windowed-context".to_vec();
+    let run = h
+        .runtime
+        .start(&request.key, h.plugin.clone(), context.clone())
+        .await
+        .unwrap();
+    let error = run.wait().await.unwrap_err();
+    assert!(
+        matches!(primary(&error), Error::Provider(provider)
+        if matches!(provider_cause(provider), HostError::Rpc(rpc) if rpc.code == ErrorCode::DataLoss)),
+        "{error:?}"
+    );
+    assert_drained(run.observation_run_id(), 2, false);
+    assert_unpublished(&h, &request).await;
+    assert_ranges(&h, &[(0, WINDOW_BYTES), (WINDOW_BYTES, WINDOW_BYTES)], 2);
+    let failed = checkpoint(&h, &request, 2 * WINDOW_BYTES).await;
+    let raw = h
+        .root
+        .path()
+        .join("staging")
+        .join(failed.stage_name.unwrap());
+    assert_eq!(raw.metadata().unwrap().len(), 2 * WINDOW_BYTES);
+    assert_eq!(
+        raw.with_extension("chunks").metadata().unwrap().len(),
+        (1 + WINDOW_BYTES / CHUNK_SIZE as u64) * blake3::OUT_LEN as u64
+    );
+    // The old provider was reaped for DataLoss. Retry the same immutable version.
+    let _ = h.host.remove("ingest-fixture").await;
+    h.marker = h.root.path().join("retry.events");
+    h.plugin = register(&h.host, "window-normal", &h.marker).await;
+    let retry = h
+        .runtime
+        .start(&request.key, h.plugin.clone(), context)
+        .await
+        .unwrap();
+    assert_eq!(retry.wait().await.unwrap().attempt, 2);
+    assert_ranges(
+        &h,
+        &[
+            (WINDOW_BYTES, WINDOW_BYTES),
+            (2 * WINDOW_BYTES, WINDOW_TAIL),
+        ],
+        1,
+    );
+    assert_complete_bytes(&h, &request, 2 * WINDOW_BYTES + WINDOW_TAIL).await;
+    h.close(true).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

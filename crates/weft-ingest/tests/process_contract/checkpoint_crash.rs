@@ -1,10 +1,19 @@
 use super::fixture_store;
-use super::support::{WAIT, WINDOW_BYTES};
-use std::{io::Read, os::unix::process::ExitStatusExt, sync::Arc};
+use super::support::{Harness, WAIT, WINDOW_BYTES, register};
+use std::{
+    io::Read,
+    os::unix::process::ExitStatusExt,
+    path::PathBuf,
+    sync::Arc,
+    time::{Duration, Instant},
+};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use weft_core::{files::FileStore, managed_files::ManagedFiles};
+use weft_core::{
+    files::{CHUNK_SIZE, FileStore},
+    managed_files::ManagedFiles,
+};
 use weft_ingest::jobs::JobStore;
-use weft_ingest::{Config, IngestRuntime, JobKey, JobState};
+use weft_ingest::{Config, Error, IngestRuntime, JobKey, JobState, SubmitJob};
 use weft_plugin_host::{Endpoint, Executable, Host, Registration};
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -23,7 +32,7 @@ async fn postgres_job_progress_survives_sigkill_within_one_window() {
 }
 
 async fn verify_sigkill(database_url: Option<String>) {
-    const BLOCK: u64 = weft_core::files::CHUNK_SIZE as u64;
+    const BLOCK: u64 = CHUNK_SIZE as u64;
     const FRAME: u64 = 192 * 1024;
     const KILL_AT: u64 = WINDOW_BYTES + 83 * FRAME;
     const RESUME: u64 = KILL_AT / BLOCK * BLOCK;
@@ -65,7 +74,7 @@ async fn verify_sigkill(database_url: Option<String>) {
         .spawn()
         .unwrap();
 
-    tokio::time::timeout(WAIT * 3, async {
+    let killed = tokio::time::timeout(WAIT * 3, async {
         let mut sent = 0;
         for boundary in [WINDOW_BYTES, KILL_AT] {
             let (mut gate, _) = listener.accept().await.unwrap();
@@ -90,15 +99,17 @@ async fn verify_sigkill(database_url: Option<String>) {
                 {
                     tokio::task::yield_now().await;
                 }
+                let killed = Instant::now();
                 worker.start_kill().unwrap();
                 assert_eq!(worker.wait().await.unwrap().signal(), Some(9));
                 assert_eq!(stage.metadata().unwrap().len(), KILL_AT);
+                return killed;
             }
         }
+        unreachable!("the second window must reach KILL_AT")
     })
     .await
     .unwrap();
-    let killed = std::time::Instant::now();
     provider.kill().await.unwrap();
 
     let store = Arc::new(fixture_store::open(&url).await.unwrap());
@@ -175,14 +186,17 @@ async fn verify_sigkill(database_url: Option<String>) {
                 let frame_end = gate.read_u64().await.unwrap();
                 assert_eq!(frame_end, (offset + FRAME).min(end));
                 if ranges.is_empty() && offset == start {
-                    first_read_after = Some(killed.elapsed());
+                    let elapsed = killed.elapsed();
+                    assert!(
+                        elapsed <= Duration::from_secs(10),
+                        "first resumed Read took {elapsed:?}"
+                    );
+                    first_read_after = Some(elapsed);
                     let stage = runtime.jobs().targets(&key, "", 1).await.unwrap().remove(0);
                     assert_eq!(stage.staged_bytes, RESUME);
                     assert_eq!(frame_end - FRAME, stage.staged_bytes);
                     let raw = root.join("staging").join(stage.stage_name.unwrap());
-                    while raw.metadata().unwrap().len() != RESUME {
-                        tokio::task::yield_now().await;
-                    }
+                    assert_eq!(raw.metadata().unwrap().len(), RESUME);
                 }
                 offset = frame_end;
                 gate.write_u8(1).await.unwrap();
@@ -240,8 +254,9 @@ async fn verify_sigkill(database_url: Option<String>) {
     );
     assert_eq!(std::fs::read_dir(root.join("staging")).unwrap().count(), 2);
     println!(
-        "SIGKILL signal=9 size={SIZE} raw_quota={SIZE} written={KILL_AT} persisted={} lag={lag} first_read={RESUME} first_read_ms={} windows={ranges:?} wire={wire} retried={} cas_full_blake3={}",
+        "SIGKILL signal=9 size={SIZE} raw_quota={SIZE} written={KILL_AT} persisted={} lag={lag} first_read={RESUME} first_read_s={:.3} first_read_ms={} windows={ranges:?} wire={wire} retried={} cas_full_blake3={}",
         before.bytes_done_total,
+        first_read_after.as_secs_f64(),
         first_read_after.as_millis(),
         last.bytes_retried,
         item_file.hash
@@ -254,17 +269,7 @@ async fn verify_sigkill(database_url: Option<String>) {
     Arc::try_unwrap(store).ok().unwrap().close().await.unwrap();
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn changed_retry_version_keeps_partial_and_missing_raw_restarts_at_zero() {
-    use super::support::{Harness, SIZE, register};
-    use weft_core::{
-        diagnostics::file_io::{self, Counter},
-        files::CHUNK_SIZE,
-    };
-    use weft_ingest::FailureKind;
-
-    let mut h = Harness::open("stall", WAIT, SIZE).await;
-    let request = h.request("a").await;
+async fn pause_after_first_block(h: &Harness, request: &SubmitJob) -> PathBuf {
     h.runtime.submit(request.clone()).await.unwrap();
     let run = h
         .runtime
@@ -303,6 +308,76 @@ async fn changed_retry_version_keeps_partial_and_missing_raw_restarts_at_zero() 
     h.runtime.close().await.unwrap();
     assert!(run.wait().await.is_err());
     h.host.remove("ingest-fixture").await.unwrap();
+    raw
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn reopened_known_file_reserves_quota_before_read() {
+    use super::support::SIZE;
+    let mut h = Harness::open("stall", WAIT, SIZE).await;
+    let request = h.request("a").await;
+    let raw = pause_after_first_block(&h, &request).await;
+    let prefix = CHUNK_SIZE as u64;
+    let budget = prefix + 17;
+    // An unverified tail occupies the remaining raw quota on reopen.
+    std::fs::OpenOptions::new()
+        .write(true)
+        .open(&raw)
+        .unwrap()
+        .set_len(budget)
+        .unwrap();
+    h.runtime = IngestRuntime::open(
+        h.store.clone(),
+        h.files.clone(),
+        h.root.path().join("staging"),
+        Config {
+            lease_ms: 3_000,
+            call_timeout: WAIT,
+            provider_capacity: Default::default(),
+            max_staging_bytes: budget,
+        },
+    )
+    .await
+    .unwrap();
+    let marker = h.root.path().join("quota.events");
+    let plugin = register(&h.host, "normal", &marker).await;
+    let run = h.runtime.start(&request.key, plugin, vec![]).await.unwrap();
+    let error = run.wait().await.unwrap_err();
+    assert_eq!(
+        std::fs::read_to_string(marker)
+            .unwrap()
+            .lines()
+            .collect::<Vec<_>>(),
+        ["resolve"],
+        "the provider must receive zero Reads when the full reservation fails"
+    );
+    assert!(matches!(error, Error::Capacity), "{error:?}");
+    assert_eq!(raw.metadata().unwrap().len(), prefix);
+    let state = h
+        .runtime
+        .jobs()
+        .query(&request.key)
+        .await
+        .unwrap()
+        .into_full()
+        .unwrap();
+    assert_eq!(
+        state.failure.unwrap().kind,
+        weft_ingest::FailureKind::Capacity
+    );
+    assert_eq!(state.published_files, 0);
+    h.close(true).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn changed_retry_version_keeps_partial_and_missing_raw_restarts_at_zero() {
+    use super::support::SIZE;
+    use weft_core::diagnostics::file_io::{self, Counter};
+    use weft_ingest::FailureKind;
+
+    let mut h = Harness::open("stall", WAIT, SIZE).await;
+    let request = h.request("a").await;
+    let raw = pause_after_first_block(&h, &request).await;
     h.runtime = IngestRuntime::open(
         h.store.clone(),
         h.files.clone(),
