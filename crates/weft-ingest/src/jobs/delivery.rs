@@ -75,7 +75,8 @@ pub async fn publish_delivered_file(
                 limit: request.max_file_bytes,
             });
         }
-        let (target, _) = JobStore::pin_in_transaction(&tx, &claim, &delivery.target_key).await?;
+        let (target, _) =
+            JobStore::pin_in_transaction(&tx, &claim, &delivery.target_key, None).await?;
         if target.source.directory
             || target.source.version != delivery.source_version
             || target

@@ -10,6 +10,109 @@ use weft_plugin_host::{Endpoint, Executable, Host, PluginHandle, Registration};
 
 const FILE_BYTES: u64 = 1024;
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn resumed_absent_pin_reuses_a_competing_publication_before_describe_or_read() {
+    use super::support::{Harness, SIZE};
+    use weft_ingest::jobs::SourceTarget;
+    use weft_storage::items::{DIRECTORY_TYPE, ItemContentKind, ItemMutation};
+    let h = Harness::open("normal", WAIT, SIZE * 4).await;
+    let jobs = h.runtime.jobs();
+    let winner = h.request("a").await;
+    let parent = h
+        .store
+        .item_mutate(
+            &winner.space,
+            "make-parent",
+            None,
+            &[ItemMutation::Create {
+                temp_id: "parent".into(),
+                kind: ItemContentKind::Metadata,
+                types: vec![DIRECTORY_TYPE.into()],
+                title: "Another parent".into(),
+                properties: Default::default(),
+                file: None,
+            }],
+        )
+        .await
+        .unwrap()
+        .created_items["parent"]
+        .clone();
+    let mut paused = winner.clone();
+    paused.key.command_id = uuid::Uuid::now_v7().to_string();
+    paused.parent_item_id = Some(parent.clone());
+    jobs.submit(paused.clone()).await.unwrap();
+    let claim = jobs
+        .claim(&paused.key, &paused.target_node, "interrupted", 60_000)
+        .await
+        .unwrap();
+    let target = jobs
+        .record_root(
+            &claim,
+            SourceTarget {
+                id: "a".into(),
+                name: "a".into(),
+                version: "v1".into(),
+                directory: false,
+                size: Some(SIZE),
+                public_metadata: b"public".to_vec(),
+            },
+        )
+        .await
+        .unwrap();
+    jobs.pin_publication(&claim, &target.key).await.unwrap();
+    let stage = format!("{}.part", uuid::Uuid::now_v7());
+    jobs.start_staging(&claim, &target.key, &stage)
+        .await
+        .unwrap();
+    let part = h.root.path().join("staging").join(&stage);
+    std::fs::write(&part, bytes(0, 7)).unwrap();
+    jobs.progress(&claim, &target.key, &stage, 7).await.unwrap();
+    jobs.pause(&claim).await.unwrap();
+    let calls = || {
+        let log = std::fs::read_to_string(&h.marker).unwrap();
+        (
+            log.lines().filter(|v| *v == "resolve").count(),
+            log.lines().filter(|v| *v == "read").count(),
+        )
+    };
+    run(&h.runtime, &h.plugin, &winner).await;
+    let original = jobs
+        .target(&winner.key, &target.key)
+        .await
+        .unwrap()
+        .publication
+        .unwrap();
+    let before = calls();
+    assert!(before.0 > 0 && before.1 > 0);
+    run(&h.runtime, &h.plugin, &paused).await;
+    assert_eq!(calls(), before);
+    assert!(!part.exists());
+    let reused = jobs.target(&paused.key, &target.key).await.unwrap();
+    assert_eq!(reused.source.public_metadata, b"public");
+    assert_eq!((reused.stage_name, reused.staged_bytes), (None, 0));
+    assert_eq!(reused.parent_item_id, Some(parent));
+    assert!(reused.edge_id.is_some());
+    let receipt = reused.publication.unwrap();
+    assert_eq!(receipt.effect, PublicationEffect::Unchanged);
+    assert_eq!(receipt.object, original.object);
+    assert!(receipt.item_receipt.is_some());
+    assert_eq!(
+        jobs.query_with_transfer(&paused.key)
+            .await
+            .unwrap()
+            .1
+            .bytes_done_total,
+        7
+    );
+    let mut isolated = winner.clone();
+    isolated.publication_scope = uuid::Uuid::now_v7().to_string();
+    isolated.key.command_id = uuid::Uuid::now_v7().to_string();
+    run(&h.runtime, &h.plugin, &isolated).await;
+    assert_eq!(calls().1, before.1 + 1);
+    fixture_store::check(h.store.connection()).await.unwrap();
+    h.close(false).await;
+}
+
 async fn run(runtime: &IngestRuntime, plugin: &PluginHandle, request: &SubmitJob) -> JobSnapshot {
     runtime.submit(request.clone()).await.unwrap();
     tokio::time::timeout(

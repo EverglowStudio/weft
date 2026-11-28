@@ -102,12 +102,13 @@ impl JobStore {
             .map(|r| records::object(&r).map(|(o, _)| o))
             .transpose()
     }
-    /// Persist exactly one pre-download ledger pin. A retry never refreshes it.
+    /// Pin the pre-download ledger. An absent pin can bind only the matching first
+    /// publication, under the same guard used to reuse its Ready bytes.
     pub async fn pin_publication(&self, claim: &JobClaim, target_key: &str) -> JobResult<()> {
         let tx = self.begin_reference_write().await?;
         let result = async {
             self.guard_in_transaction(&tx, claim).await?;
-            Self::pin_in_transaction(&tx, claim, target_key)
+            Self::pin_in_transaction(&tx, claim, target_key, None)
                 .await
                 .map(|_| ())
         }
@@ -118,6 +119,7 @@ impl JobStore {
         tx: &DatabaseTransaction,
         claim: &JobClaim,
         target_key: &str,
+        ready: Option<&weft_storage::items::ItemFile>,
     ) -> JobResult<(TargetSnapshot, PublicationBase)> {
         let request = &claim.snapshot.request;
         lock_scope(tx, request).await?;
@@ -132,7 +134,13 @@ impl JobStore {
             .ok_or(JobError::NotFound)?;
         let value = records::target(raw.clone())?;
         if let Some(bytes) = &raw.publication_base {
-            return Ok((value, decode(bytes)?));
+            let pin = decode(bytes)?;
+            if ready.is_none() || pin != PublicationBase::Absent {
+                if ready.is_some() && pin.file_at_version(&value.source) != ready {
+                    return Err(JobError::Conflict);
+                }
+                return Ok((value, pin));
+            }
         }
         if value.intent.is_some() || value.item_id.is_some() {
             return Err(JobError::Schema);
@@ -153,6 +161,19 @@ impl JobStore {
                 }
             }
         };
+        if ready.is_some()
+            && (base.file_at_version(&value.source) != ready
+                || (raw.publication_base.is_some()
+                    && !matches!(&base, PublicationBase::Existing { object, .. } if object.revision == 1)))
+        {
+            return Err(JobError::Conflict);
+        }
+        if raw.publication_base.is_some()
+            && !(matches!(&base, PublicationBase::Existing { object, .. } if object.revision == 1)
+                && base.file_at_version(&value.source) == ready)
+        {
+            return Err(JobError::Conflict);
+        }
         target::Entity::update_many()
             .col_expr(target::Column::PublicationBase, Expr::val(encode(&base)?))
             .filter(super::store::target_key(&request.key))
@@ -161,5 +182,39 @@ impl JobStore {
             .await?;
         changed(tx, &request.key).await?;
         Ok((value, base))
+    }
+
+    pub(crate) async fn ready_publication_file(
+        &self,
+        claim: &JobClaim,
+        target: &TargetSnapshot,
+    ) -> JobResult<Option<weft_storage::items::ItemFile>> {
+        let request = &claim.snapshot.request;
+        let Some(object) = self
+            .publication_object(&reference(request, &target.key))
+            .await?
+        else {
+            return Ok(None);
+        };
+        if object.source_version != target.source.version {
+            return Ok(None);
+        }
+        let file = object.file.ok_or(JobError::SourceChanged)?;
+        if target.source.size.is_some_and(|size| size != file.size) {
+            return Err(JobError::SourceChanged);
+        }
+        if file.size > request.max_file_bytes {
+            return Err(JobError::FileSizeLimit {
+                observed: file.size,
+                limit: request.max_file_bytes,
+            });
+        }
+        let ready = weft_storage::file_lifecycle::has_ready_file_in(
+            &self.connection,
+            &file.hash,
+            file.size,
+        )
+        .await?;
+        Ok(ready.then_some(file))
     }
 }

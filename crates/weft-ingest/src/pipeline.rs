@@ -480,41 +480,45 @@ async fn prepare_file(
     let writer_stop = pipeline.writer_stop;
     file_io::phase(Phase::Download, WaitReason::Provider)
         .observe(async {
-            let resolved = resolve(
-                inner,
-                pipeline.plugin,
-                pipeline.context,
-                attempt,
-                &previous.source.id,
-                progress,
-            )
-            .await?;
-            let mut pinned = source(&resolved);
-            // Resolution may omit a length already committed by discovery or an earlier EOF.
-            pinned.size = pinned.size.or(previous.source.size);
-            // Persist the new scratch identity before creating the file. Recovery
-            // also sweeps obsolete names if the process exits during cleanup.
-            let name = format!("{}.part", uuid::Uuid::now_v7());
-            let (target, published) =
-                sql(inner
-                    .jobs
-                    .resolve_for_transfer(claim, &previous.key, pinned, &name))
-                .await?;
-            if let Some(name) = &previous.stage_name {
-                progress.phase(ProgressPhase::Cleanup, ProgressStageState::Running);
-                file_io::phase(Phase::Cleanup, WaitReason::BlockingIo)
-                    .observe(inner.staging.remove(name))
-                    .await?;
-                progress.phase(ProgressPhase::Cleanup, ProgressStageState::Finished);
-            }
-            if let Some(file) = published
-                && ready_manifest_exists(inner, &file).await?
+            let describe = || {
+                resolve(
+                    inner,
+                    pipeline.plugin,
+                    pipeline.context,
+                    attempt,
+                    &previous.source.id,
+                    progress,
+                )
+            };
+            let resolved = if previous.source.version.is_empty() {
+                let wire = describe().await?;
+                let mut pinned = source(&wire);
+                pinned.size = pinned.size.or(previous.source.size);
+                let target = sql(inner.jobs.resolved(claim, &previous.key, pinned)).await?;
+                Some((wire, target))
+            } else {
+                None
+            };
+            let target = resolved.as_ref().map_or(previous, |(_, target)| target);
+            let remove_previous = async {
+                if let Some(name) = &previous.stage_name {
+                    progress.phase(ProgressPhase::Cleanup, ProgressStageState::Running);
+                    file_io::phase(Phase::Cleanup, WaitReason::BlockingIo)
+                        .observe(inner.staging.remove(name))
+                        .await?;
+                    progress.phase(ProgressPhase::Cleanup, ProgressStageState::Finished);
+                }
+                Ok::<(), Error>(())
+            };
+            if let Some(file) = sql(inner.jobs.ready_publication_file(claim, target)).await?
+                && let Some(_reader) = open_ready_reader(inner, &file).await?
             {
                 let size = file.size;
                 let reused = sql(inner
                     .jobs
                     .prepare_ready_publication(claim, &target.key, file))
                 .await?;
+                remove_previous.await?;
                 if previous.source.size.is_none() {
                     progress.resolved_size(size);
                 }
@@ -522,6 +526,18 @@ async fn prepare_file(
                 file_io::record(Counter::DedupHits, 1);
                 return Ok(reused);
             }
+            let resolved = match resolved {
+                Some((wire, _)) => wire,
+                None => describe().await?,
+            };
+            let mut pinned = source(&resolved);
+            pinned.size = pinned.size.or(previous.source.size);
+            let name = format!("{}.part", uuid::Uuid::now_v7());
+            let target = sql(inner
+                .jobs
+                .resolve_for_transfer(claim, &previous.key, pinned, &name))
+            .await?;
+            remove_previous.await?;
             let size = target.source.size;
             if previous.source.size.is_none()
                 && let Some(size) = size
@@ -673,13 +689,16 @@ async fn prepare_file(
 
 /// Ready SQL facts attest to verified bytes. Opening the manifest also checks
 /// that the local blob exists at the expected size.
-async fn ready_manifest_exists(inner: &Inner, file: &ItemFile) -> Result<bool> {
+async fn open_ready_reader(
+    inner: &Inner,
+    file: &ItemFile,
+) -> Result<Option<weft_core::files::FileReader>> {
     match inner.files.open_reader(&file.hash).await {
-        Ok(reader) if reader.manifest().size == file.size => Ok(true),
+        Ok(reader) if reader.manifest().size == file.size => Ok(Some(reader)),
         Ok(_) => Err(Error::SourceChanged),
         Err(weft_core::managed_files::ManagedFileError::File(weft_core::files::FileError::Io(
             error,
-        ))) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        ))) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
         Err(error) => Err(error.into()),
     }
 }
@@ -707,7 +726,7 @@ async fn seal(
         }
     };
     let reused = if ready {
-        ready_manifest_exists(inner, file).await?
+        open_ready_reader(inner, file).await?.is_some()
     } else if owned.is_none() {
         // A crash may leave published bytes before SQL recorded Ready. An unproven
         // object still needs full verification when no live candidate is available.

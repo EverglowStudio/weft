@@ -336,20 +336,17 @@ impl JobStore {
         key: &str,
         source: SourceTarget,
     ) -> JobResult<TargetSnapshot> {
-        self.record_resolution(claim, key, source, None)
-            .await
-            .map(|(target, _)| target)
+        self.record_resolution(claim, key, source, None).await
     }
 
-    /// Pin the publication and reserve scratch before any Read. A matching Ready
-    /// file can serve this target once the caller checks its local CAS manifest.
+    /// Pin the publication and reserve scratch for a provider Read.
     pub(crate) async fn resolve_for_transfer(
         &self,
         claim: &JobClaim,
         key: &str,
         source: SourceTarget,
         stage: &str,
-    ) -> JobResult<(TargetSnapshot, Option<ItemFile>)> {
+    ) -> JobResult<TargetSnapshot> {
         validate_stage(stage)?;
         if source.directory {
             return Err(JobError::Invalid("only files can be staged"));
@@ -364,7 +361,7 @@ impl JobStore {
         key: &str,
         mut source: SourceTarget,
         stage: Option<&str>,
-    ) -> JobResult<(TargetSnapshot, Option<ItemFile>)> {
+    ) -> JobResult<TargetSnapshot> {
         source.validate()?;
         if !source.directory && source.version.is_empty() {
             return Err(JobError::Invalid("resolved file requires a version"));
@@ -385,22 +382,10 @@ impl JobStore {
         let result = async {
             self.guard_in_transaction(&tx, claim).await?;
             let job = &claim.snapshot.request.key;
-            let (previous, ready_file) = if stage.is_some() {
-                let (previous, base) = Self::pin_in_transaction(&tx, claim, key).await?;
-                let mut ready_file = None;
-                if let Some(file) = base.file_at_version(&source) {
-                    if source.size.is_some_and(|size| size != file.size) {
-                        return Err(JobError::SourceChanged);
-                    }
-                    if weft_storage::file_lifecycle::has_ready_file_in(&tx, &file.hash, file.size)
-                        .await?
-                    {
-                        ready_file = Some(file.clone());
-                    }
-                }
-                (previous, ready_file)
+            let previous = if stage.is_some() {
+                Self::pin_in_transaction(&tx, claim, key, None).await?.0
             } else {
-                (read(&tx, job, key).await?, None)
+                read(&tx, job, key).await?
             };
             same_source(&previous.source, &source)?;
             if !previous.source.public_metadata.is_empty() {
@@ -428,7 +413,7 @@ impl JobStore {
                 .ok_or(JobError::Conflict)?;
             Self::count_resolved_size(&tx, job, &previous.source, &source).await?;
             changed(&tx, job).await?;
-            Ok((super::records::target(row)?, ready_file))
+            super::records::target(row)
         }
         .await;
         finish(tx, result).await
@@ -740,8 +725,8 @@ impl JobStore {
                 match proof {
                     FileProof::ReadyPublication => {
                         previous.stage_name = None;
-                        previous.staged_bytes == 0
-                            && base.file_at_version(&previous.source) == Some(file)
+                        previous.staged_bytes = 0;
+                        base.file_at_version(&previous.source) == Some(file)
                     }
                     FileProof::Delivery(_) => previous.staged_bytes <= file.size,
                     FileProof::Staged | FileProof::VerifiedEof => {
@@ -760,6 +745,7 @@ impl JobStore {
         let mut update = E::update_many()
             .col_expr(C::Source, Expr::val(encode(&previous.source)?))
             .col_expr(C::StageName, Expr::val(previous.stage_name))
+            .col_expr(C::StagedBytes, Expr::val(previous.staged_bytes as i64))
             .col_expr(C::Intent, Expr::val(encode(&intent)?))
             .col_expr(
                 C::FileHash,
@@ -815,6 +801,7 @@ impl JobStore {
             if !weft_storage::file_lifecycle::has_ready_file_in(&tx, &file.hash, file.size).await? {
                 return Err(JobError::Conflict);
             }
+            Self::pin_in_transaction(&tx, claim, key, Some(&file)).await?;
             Self::prepare_locked(&tx, claim, key, Some(file), FileProof::ReadyPublication).await
         }
         .await;
