@@ -60,25 +60,21 @@ impl Fixture {
     }
     async fn page(
         &self,
-        call: Call,
-        request: DiscoverRequest,
+        call: &Call,
+        request: &DiscoverRequest,
+        after: u64,
+        through: u64,
     ) -> Result<(Vec<Target>, Vec<u8>), ConnectError> {
         self.mark("discover");
         if self.mode == "stall" {
             std::future::pending::<()>().await;
         }
         let start = if request.cursor.is_empty() {
-            0
+            after
         } else {
-            u64::from_le_bytes(
-                request
-                    .cursor
-                    .as_slice()
-                    .try_into()
-                    .map_err(|_| ConnectError::invalid_argument("invalid fixture cursor"))?,
-            )
+            position(&request.cursor)?
         };
-        if start > self.records {
+        if !(after..=through).contains(&start) {
             return Err(ConnectError::invalid_argument(
                 "fixture cursor exceeds catalog",
             ));
@@ -100,13 +96,21 @@ impl Fixture {
                 _ = tokio::time::sleep(self.page_delay) => {}
             }
         }
-        let end = (start + u64::from(request.page_size).min(self.page_size)).min(self.records);
+        let end = start
+            .saturating_add(u64::from(request.page_size).min(self.page_size))
+            .min(through);
         self.mark(&format!("page:{start}:{end}"));
         Ok((
             (start..end)
-                .map(|index| target(index, self.file_size))
+                .map(|index| {
+                    let mut target = target(index, self.file_size);
+                    if request.incremental.is_set() {
+                        target.public_metadata = index.to_le_bytes().to_vec();
+                    }
+                    target
+                })
                 .collect(),
-            if end < self.records {
+            if end < through {
                 end.to_le_bytes().to_vec()
             } else {
                 Vec::new()
@@ -127,6 +131,12 @@ impl Fixture {
         }
     }
 }
+// Fixture positions count observed records. Position 1 describes file-0.
+fn position(bytes: &[u8]) -> Result<u64, ConnectError> {
+    Ok(u64::from_le_bytes(bytes.try_into().map_err(|_| {
+        ConnectError::invalid_argument("invalid fixture position")
+    })?))
+}
 fn target(index: u64, size: u64) -> Target {
     Target {
         id: format!("file-{index}"),
@@ -143,6 +153,7 @@ impl Plugin for Fixture {
             plugin_id: self.plugin_id.clone(),
             artifact: "fixture-v1".into(),
             capabilities: vec!["discover".into(), "read".into()],
+            incremental_discovery: self.mode == "incremental",
             ..Default::default()
         }
     }
@@ -175,19 +186,33 @@ impl Plugin for Fixture {
         }
         let fixture = self.clone();
         let entry = fixture.describe(&request.target)?;
+        use incremental_discovery::Start;
+        let (after, through) = match request
+            .incremental
+            .as_option()
+            .and_then(|incremental| incremental.start.as_ref())
+        {
+            Some(Start::Checkpoint(head)) => (position(head)?, self.records),
+            Some(Start::Backfill(range)) => (
+                position(&range.after)?,
+                position(&range.through)?.min(self.records),
+            ),
+            None => (0, self.records),
+        };
         Ok(Box::pin(async_stream::try_stream! {
             let mut sequence = 0;
             loop {
                 let (targets, cursor) = if request.describe_only || !entry.directory {
                     (Vec::new(), Vec::new())
                 } else {
-                    fixture.page(call.clone(), request.clone()).await?
+                    fixture.page(&call, &request, after, through).await?
                 };
                 sequence += 1;
                 let done = cursor.is_empty();
                 request.cursor.clone_from(&cursor);
                 yield DiscoveryFrame { invocation: Some(call.invocation.clone()).into(),
                     entry: Some(entry.clone()).into(), targets, cursor, r#final: done, sequence,
+                    candidate_checkpoint: if done && request.incremental.is_set() { through.to_le_bytes().to_vec() } else { Vec::new() },
                     ..Default::default()
                 };
                 if done { break; }

@@ -528,6 +528,59 @@ async fn independent_process_pages_resolves_and_streams_a_pinned_range() {
 }
 
 #[tokio::test]
+async fn incremental_listing_separates_page_cursors_ranges_and_checkpoints() {
+    use incremental_discovery::Start;
+    let dir = tempfile::tempdir().unwrap();
+    let host = Host::new();
+    let (plugin, _) = start(&host, dir.path(), "incremental", "bounded").await;
+    let attempt = Attempt::new("backfill", 1).unwrap();
+    let request = |start| DiscoverRequest {
+        incremental: Some(IncrementalDiscovery {
+            start: Some(start),
+            ..Default::default()
+        })
+        .into(),
+        page_size: 2,
+        ..discover(Vec::new())
+    };
+    let backfill = request(Start::Backfill(Box::new(DiscoveryRange {
+        after: 252u64.to_le_bytes().to_vec(),
+        through: 255u64.to_le_bytes().to_vec(),
+        ..Default::default()
+    })));
+    let (unsupported, _) = start(&host, dir.path(), "", "ordinary").await;
+    assert!(
+        matches!(unsupported.discover_stream(&attempt, backfill.clone(), CALL_TIMEOUT), Err(Error::Rpc(e)) if e.code == ErrorCode::Unimplemented)
+    );
+    let mut listing = plugin
+        .discover_stream(&attempt, backfill, CALL_TIMEOUT)
+        .unwrap();
+    let page = listing.message().await.unwrap().unwrap();
+    assert_eq!(page.targets.len(), 2);
+    assert_eq!(page.targets[0].id, "file-252");
+    assert_eq!(page.targets[0].public_metadata, 252u64.to_le_bytes());
+    assert!(!page.cursor.is_empty() && page.candidate_checkpoint.is_empty());
+    let last = listing.message().await.unwrap().unwrap();
+    assert_eq!(last.targets.len(), 1);
+    assert_eq!(last.targets[0].id, "file-254");
+    assert_eq!(last.candidate_checkpoint, 255u64.to_le_bytes());
+    assert!(listing.message().await.unwrap().is_none());
+    let mut next = plugin
+        .discover_stream(
+            &attempt,
+            request(Start::Checkpoint(last.candidate_checkpoint)),
+            CALL_TIMEOUT,
+        )
+        .unwrap();
+    let last = next.message().await.unwrap().unwrap();
+    assert_eq!(last.targets.len(), 2);
+    assert_eq!(last.targets[1].id, "file-256");
+    assert_eq!(last.candidate_checkpoint, 257u64.to_le_bytes());
+    assert!(next.message().await.unwrap().is_none());
+    host.close().await.unwrap();
+}
+
+#[tokio::test]
 async fn streaming_catalog_requires_version_three_and_resumes_the_exact_cursor() {
     let dir = tempfile::tempdir().unwrap();
     let host = Host::new();

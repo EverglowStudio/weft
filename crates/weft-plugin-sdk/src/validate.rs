@@ -80,10 +80,23 @@ pub fn check_target(value: &Target) -> Result<(), ConnectError> {
     Ok(())
 }
 
+pub fn check_discovery_support(
+    manifest: &Manifest,
+    request: &DiscoverRequest,
+) -> Result<(), ConnectError> {
+    if request.incremental.is_set() && !manifest.incremental_discovery {
+        return Err(ConnectError::unimplemented(
+            "incremental discovery unavailable",
+        ));
+    }
+    Ok(())
+}
+
 pub struct DiscoveryValidator {
     invocation: Invocation,
     limit: usize,
     describe_only: bool,
+    incremental: bool,
     sequence: u64,
     cursor: Vec<u8>,
     entry: Option<Target>,
@@ -103,10 +116,24 @@ impl DiscoveryValidator {
                 "invalid discovery page size",
             ));
         }
+        if let Some(incremental) = request.incremental.as_option() {
+            use incremental_discovery::Start;
+            let invalid_start = match &incremental.start {
+                Some(Start::Checkpoint(checkpoint)) => checkpoint.is_empty(),
+                Some(Start::Backfill(range)) => range.after.is_empty() || range.through.is_empty(),
+                None => false,
+            };
+            if request.describe_only || invalid_start {
+                return Err(ConnectError::invalid_argument(
+                    "invalid incremental listing bounds",
+                ));
+            }
+        }
         Ok(Self {
             invocation: invocation.clone(),
             limit: request.page_size as usize,
             describe_only: request.describe_only,
+            incremental: request.incremental.is_set(),
             sequence: 0,
             cursor: request.cursor.clone(),
             entry: None,
@@ -122,6 +149,15 @@ impl DiscoveryValidator {
             .as_option()
             .ok_or_else(|| ConnectError::data_loss("discovery entry missing"))?;
         check_target(entry)?;
+        if (!self.incremental
+            && (frame.confirmed_skips != 0 || !frame.candidate_checkpoint.is_empty()))
+            || (self.incremental && !entry.directory)
+            || (!frame.r#final && !frame.candidate_checkpoint.is_empty())
+        {
+            return Err(ConnectError::data_loss(
+                "invalid incremental discovery result",
+            ));
+        }
         if self.finished
             || self.sequence.checked_add(1) != Some(frame.sequence)
             || frame.targets.len() > self.limit

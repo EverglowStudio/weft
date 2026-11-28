@@ -514,6 +514,7 @@ impl PluginHandle {
     ) -> Result<DiscoveryStream, Error> {
         request.invocation = Some(attempt.invocation()).into();
         DiscoveryValidator::new(&request)?;
+        check_discovery_support(self.manifest(), &request)?;
         let cancelled = CancellationToken::new();
         let (send, receive) = mpsc::channel(1);
         let (lease_tx, lease) = tokio::sync::watch::channel(None);

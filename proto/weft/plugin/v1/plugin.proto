@@ -38,6 +38,8 @@ message Manifest {
   reserved 7, 8, 10;
   // A provider can lower the default per-plugin ingest admission limit.
   optional uint32 max_concurrent_jobs = 9;
+  // Opt-in: this provider honors incremental discovery bounds.
+  bool incremental_discovery = 11;
 }
 message Invocation {
   string request_id = 1;
@@ -55,8 +57,22 @@ message Target {
   string version = 3;
   optional uint64 size = 4;
   bool directory = 5;
-  // Bounded provider-specific metadata; the host does not interpret it.
+  // Provider-specific execution data. Never copy it to the public catalog.
   bytes metadata = 6;
+  // Provider-filtered public projection data, opaque to Weft.
+  bytes public_metadata = 7;
+}
+// Provider-defined public positions, independent of the per-listing cursor.
+message DiscoveryRange {
+  bytes after = 1;   // Exclusive.
+  bytes through = 2; // Inclusive.
+}
+message IncrementalDiscovery {
+  // Both absent starts the first incremental run.
+  oneof start {
+    bytes checkpoint = 1;
+    DiscoveryRange backfill = 2;
+  }
 }
 message DiscoverRequest {
   Invocation invocation = 1;
@@ -67,6 +83,7 @@ message DiscoverRequest {
   // Never a product read-model or database snapshot.
   bytes context = 5;
   bool describe_only = 6; // Return the canonical entry without expanding a directory.
+  IncrementalDiscovery incremental = 7; // Applies only to this directory listing.
 }
 message DiscoveryFrame {
   Invocation invocation = 1;
@@ -75,6 +92,9 @@ message DiscoveryFrame {
   bytes cursor = 4; // Durable continuation after this batch.
   bool final = 5;
   uint64 sequence = 6; // Per-stream credit, including the final batch.
+  // Terminal frame only. A candidate becomes durable after successful publication.
+  bytes candidate_checkpoint = 7;
+  uint64 confirmed_skips = 8; // Non-file source records accounted for in this batch.
 }
 message ActionRequest {
   Invocation invocation = 1;

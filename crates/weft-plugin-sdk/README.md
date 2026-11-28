@@ -63,6 +63,15 @@ children. The next request can resume from the last committed cursor.
 Providers may lower the default two simultaneous ingest jobs through
 `Manifest.max_concurrent_jobs`.
 
+Providers that implement bounded incremental listings set
+`Manifest.incremental_discovery`. An empty `IncrementalDiscovery` starts a
+first run. Subsequent runs take a public opaque checkpoint or an explicit
+`(after, through]` range. The listing cursor resumes pages within that same
+run. Each page reports confirmed skips. Only the terminal page can propose a
+checkpoint, which the consumer commits after publication and projection succeed.
+Place provider-filtered public projection fields in `Target.public_metadata`.
+Keep execution-only fields in `Target.metadata`.
+
 Start with a caller-owned Unix listener:
 
 ```rust,ignore

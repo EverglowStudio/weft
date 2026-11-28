@@ -561,6 +561,7 @@ impl<P: Plugin> PluginService for Server<P> {
     ) -> ServiceResult<DiscoveryStream> {
         let request = request.to_owned_message();
         let mut validator = DiscoveryValidator::new(&request)?;
+        check_discovery_support(&self.manifest, &request)?;
         let guard = self.begin_lane(
             request.invocation.as_option(),
             "discover",
