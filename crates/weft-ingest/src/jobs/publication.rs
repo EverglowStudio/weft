@@ -479,7 +479,7 @@ async fn publication_mutate(
 
 /// Read under the Item-space lock. Use the file's published property keys
 /// for both comparison and the next revision.
-async fn item_baseline(
+pub(super) async fn item_baseline(
     tx: &DatabaseTransaction,
     space: &ItemSpaceKey,
     id: &str,

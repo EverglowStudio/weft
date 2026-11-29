@@ -5,6 +5,7 @@ mod delivery;
 mod entities;
 mod file_obligations;
 mod ledger;
+pub mod paired_publication;
 pub mod offline;
 mod placements;
 mod projection;

@@ -4,6 +4,26 @@ use super::{
     entities::{edge, item},
     persistence, queries,
 };
+
+/// Read one already applied native batch in a publication transaction or read snapshot.
+#[cfg(not(target_arch = "wasm32"))]
+pub async fn applied_publication_manifest(
+    tx: &DatabaseTransaction,
+    key: &ItemSpaceKey,
+    batch_id: &str,
+) -> ItemResult<Option<ItemManifest>> {
+    use super::entities::operation::Column;
+    crdt::node_id(batch_id)?;
+    db!(persistence::operations(key)
+        .filter(Column::BatchId.eq(batch_id))
+        .filter(Column::Durable.eq(true))
+        .filter(Column::Applied.eq(true))
+        .filter(Column::Manifest.is_not_null())
+        .one(tx))?
+    .as_ref()
+    .map(persistence::manifest)
+    .transpose()
+}
 #[cfg(not(target_arch = "wasm32"))]
 use crate::repository::db;
 #[cfg(not(target_arch = "wasm32"))]

@@ -36,14 +36,33 @@ pub(super) async fn lock_scope(tx: &DatabaseTransaction, request: &SubmitJob) ->
 /// Admission creates the scope before any worker can claim the job. Competing
 /// admissions of the same scope serialize on its unique key.
 pub(super) async fn ensure_scope(tx: &DatabaseTransaction, request: &SubmitJob) -> JobResult<()> {
+    ensure_publication_scope(
+        tx,
+        &request.key.namespace,
+        &request.publication_scope,
+        &request.plugin_id,
+        &request.target_node,
+        &request.space,
+    )
+    .await
+}
+
+pub(super) async fn ensure_publication_scope(
+    tx: &DatabaseTransaction,
+    namespace: &str,
+    publication_scope: &str,
+    plugin_id: &str,
+    target_node: &str,
+    space: &weft_storage::items::ItemSpaceKey,
+) -> JobResult<()> {
     use scope::{Column as C, Entity as E};
     let row = E::insert(scope::ActiveModel {
-        namespace: Set(request.key.namespace.clone()),
-        publication_scope: Set(request.publication_scope.clone()),
-        plugin_id: Set(request.plugin_id.clone()),
-        target_node: Set(request.target_node.clone()),
-        app_id: Set(request.space.app_id.clone()),
-        workspace_id: Set(request.space.workspace_id.clone()),
+        namespace: Set(namespace.to_owned()),
+        publication_scope: Set(publication_scope.to_owned()),
+        plugin_id: Set(plugin_id.to_owned()),
+        target_node: Set(target_node.to_owned()),
+        app_id: Set(space.app_id.clone()),
+        workspace_id: Set(space.workspace_id.clone()),
     })
     .on_conflict(
         OnConflict::columns([C::Namespace, C::PublicationScope])
@@ -52,14 +71,28 @@ pub(super) async fn ensure_scope(tx: &DatabaseTransaction, request: &SubmitJob) 
     )
     .exec_with_returning(tx)
     .await?;
-    validate_scope(&row, request)
+    validate_scope_fields(&row, plugin_id, target_node, space)
 }
 
 fn validate_scope(row: &scope::Model, request: &SubmitJob) -> JobResult<()> {
-    if row.plugin_id != request.plugin_id
-        || row.target_node != request.target_node
-        || row.app_id != request.space.app_id
-        || row.workspace_id != request.space.workspace_id
+    validate_scope_fields(
+        row,
+        &request.plugin_id,
+        &request.target_node,
+        &request.space,
+    )
+}
+
+pub(super) fn validate_scope_fields(
+    row: &scope::Model,
+    plugin: &str,
+    node: &str,
+    space: &weft_storage::items::ItemSpaceKey,
+) -> JobResult<()> {
+    if row.plugin_id != plugin
+        || row.target_node != node
+        || row.app_id != space.app_id
+        || row.workspace_id != space.workspace_id
     {
         return Err(JobError::Conflict);
     }

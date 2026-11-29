@@ -218,6 +218,28 @@ impl<'a> MutationPlan<'a> {
 }
 
 impl Store {
+    /// Record a local command outcome without emitting graph mutations. The caller
+    /// owns the transaction and rolls it back on error, including intent conflicts.
+    pub async fn record_item_intent_in_transaction(
+        &self,
+        tx: &DatabaseTransaction,
+        key: &ItemSpaceKey,
+        command_id: &str,
+        intent: &ItemCommandIntent,
+        outcome: &[u8],
+    ) -> ItemResult<ItemIntentResult> {
+        let plan = MutationPlan {
+            key,
+            command_id,
+            expected_version: None,
+            mutations: &[],
+        };
+        let (receipt, _) = self
+            .apply_mutation_plan(tx, plan, Some((intent, outcome)), false)
+            .await?;
+        Ok(receipt)
+    }
+
     pub async fn item_apply_intent(
         &self,
         request: &ApplyItemIntent,

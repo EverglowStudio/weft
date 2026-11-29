@@ -700,6 +700,15 @@ impl Store {
         key: &ItemSpaceKey,
         item_id: &str,
     ) -> ItemResult<Option<LocalFileState>> {
+        Self::item_local_file_in(&self.connection, key, item_id).await
+    }
+
+    /// Observe the exact File selection and verified progress in the caller's snapshot.
+    pub async fn item_local_file_in(
+        connection: &impl ConnectionTrait,
+        key: &ItemSpaceKey,
+        item_id: &str,
+    ) -> ItemResult<Option<LocalFileState>> {
         crdt::validate_key(key)?;
         crdt::node_id(item_id)?;
         db!(local_file::Entity::find_by_id((
@@ -707,7 +716,7 @@ impl Store {
             key.workspace_id.clone(),
             item_id.to_owned()
         ))
-        .one(&self.connection))?
+        .one(connection))?
         .map(local_state)
         .transpose()
     }
