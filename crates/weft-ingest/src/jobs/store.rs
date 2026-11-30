@@ -5,7 +5,7 @@ use super::{
 };
 use sea_orm::{
     ColumnTrait, Condition, ConnectionTrait, DatabaseConnection, DatabaseTransaction, DbBackend,
-    EntityTrait, QueryFilter, QueryOrder, QuerySelect, Set, TransactionTrait,
+    EntityTrait, QueryFilter, QueryOrder, QuerySelect, QueryTrait, Set, TransactionTrait,
     sea_query::{Alias, Expr, ExprTrait, Func, LockBehavior, LockType, OnConflict, Query},
 };
 use std::sync::{
@@ -367,6 +367,7 @@ impl JobStore {
                 .col_expr(C::Revision, Expr::col(C::Revision).add(1))
                 .filter(job_filter)
                 .filter(C::TargetNode.eq(node))
+                .filter(C::Details.is_in(["full", super::compact::RETAINED]))
                 .filter(C::PausedByUser.eq(false))
                 .filter(C::Attempt.lt(i64::MAX))
                 .filter(C::Revision.lt(i64::MAX))
@@ -529,6 +530,7 @@ impl JobStore {
                 .col_expr(C::Revision, Expr::col(C::Revision).add(1))
                 .filter(job_key(key))
                 .filter(C::State.is_in(["pending", "running", "paused", "failed"]))
+                .filter(C::Details.is_in(["full", super::compact::RETAINED]))
                 .exec(&tx)
                 .await?;
             read(&tx, key).await?.ok_or(JobError::NotFound)
@@ -595,25 +597,27 @@ impl JobStore {
         let tx = self.begin_reference_write().await?;
         let result = async {
             self.guard_in_transaction(&tx, claim).await?;
-            E::update_many()
-                .col_expr(C::State, Expr::val(state))
-                .col_expr(C::ClaimToken, Expr::val(Option::<String>::None))
-                .col_expr(C::LeaseUntilMs, Expr::val(Option::<i64>::None))
-                .col_expr(
-                    C::Failure,
-                    Expr::val(failure.as_ref().map(encode).transpose()?),
-                )
-                .col_expr(C::Revision, Expr::col(C::Revision).add(1))
-                .filter(job_key(&claim.snapshot.request.key))
-                .exec(&tx)
-                .await?;
-            read_full(&tx, &claim.snapshot.request.key).await
+            Self::end_claim(&tx, claim, state, failure.as_ref(), None).await
         }
         .await;
         finish(tx, result).await
     }
 
     pub async fn complete(&self, claim: &JobClaim) -> JobResult<JobSnapshot> {
+        self.finish_files(claim, false).await
+    }
+
+    /// Finish the Pull claim from its durable target and placement dispositions.
+    /// Actionable work yields Conflict and leaves the lease live for another delivery.
+    pub async fn complete_pull(&self, claim: &JobClaim) -> JobResult<JobSnapshot> {
+        self.finish_files(claim, true).await
+    }
+
+    async fn finish_files(
+        &self,
+        claim: &JobClaim,
+        allow_exhausted: bool,
+    ) -> JobResult<JobSnapshot> {
         use super::entities::placement::{Column as P, Entity as PE};
         use target::Column as T;
         let tx = self.begin_reference_write().await?;
@@ -621,26 +625,47 @@ impl JobStore {
             self.guard_in_transaction(&tx, claim).await?;
             let key = &claim.snapshot.request.key;
             let current = read_full(&tx, key).await?;
+            let failure = if allow_exhausted {
+                Self::first_target_failure_in(&tx, key).await?
+            } else {
+                None
+            };
             let unfinished = Condition::any().add(T::ItemId.is_null()).add(
                 Condition::all()
                     .add(T::Directory.eq(true))
                     .add(T::Enumerated.eq(false)),
             );
-            if current.root_target.is_none()
-                || target::Entity::find()
+            let mut targets = target::Entity::find()
+                .filter(target_key(key))
+                .filter(unfinished);
+            let mut placements = PE::find()
+                .filter(placement_key(key))
+                .filter(P::EdgeId.is_null());
+            if failure.is_some() {
+                targets = targets.filter(T::Failure.is_null());
+                // Only an exhausted, unpublished file can leave a placement unfulfilled.
+                let exhausted = target::Entity::find()
+                    .select_only()
+                    .column(T::TargetKey)
                     .filter(target_key(key))
-                    .filter(unfinished)
-                    .one(&tx)
-                    .await?
-                    .is_some()
-                || PE::find()
-                    .filter(placement_key(key))
-                    .filter(P::EdgeId.is_null())
-                    .one(&tx)
-                    .await?
-                    .is_some()
+                    .filter(T::Failure.is_not_null())
+                    .filter(T::Directory.eq(false))
+                    .filter(T::ItemId.is_null());
+                placements =
+                    placements.filter(P::TargetKey.not_in_subquery(exhausted.into_query()));
+            }
+            if current.root_target.is_none()
+                || targets.one(&tx).await?.is_some()
+                || placements.one(&tx).await?.is_some()
             {
-                return Err(JobError::Invalid("job still has unpublished work"));
+                return Err(if allow_exhausted {
+                    JobError::Conflict
+                } else {
+                    JobError::Invalid("job still has unpublished work")
+                });
+            }
+            if let Some(failure) = failure {
+                return Self::end_claim(&tx, claim, "failed", Some(&failure), None).await;
             }
             let root = super::targets::read(
                 &tx,
@@ -664,20 +689,41 @@ impl JobStore {
                 published_files: current.published_files,
                 published_bytes: current.published_bytes,
             };
-            E::update_many()
-                .col_expr(C::Result, Expr::val(receipt.encode_control()?))
-                .col_expr(C::State, Expr::val("completed"))
-                .col_expr(C::ClaimToken, Expr::val(Option::<String>::None))
-                .col_expr(C::LeaseUntilMs, Expr::val(Option::<i64>::None))
-                .col_expr(C::Failure, Expr::val(Option::<Vec<u8>>::None))
-                .col_expr(C::Revision, Expr::col(C::Revision).add(1))
-                .filter(job_key(key))
-                .exec(&tx)
-                .await?;
-            read_full(&tx, key).await
+            Self::end_claim(
+                &tx,
+                claim,
+                "completed",
+                None,
+                Some(receipt.encode_control()?),
+            )
+            .await
         }
         .await;
         finish(tx, result).await
+    }
+
+    async fn end_claim(
+        tx: &DatabaseTransaction,
+        claim: &JobClaim,
+        state: &str,
+        failure: Option<&JobFailure>,
+        result: Option<Vec<u8>>,
+    ) -> JobResult<JobSnapshot> {
+        let ended = E::update_many()
+            .col_expr(C::State, Expr::val(state))
+            .col_expr(C::ClaimToken, Expr::val(Option::<String>::None))
+            .col_expr(C::LeaseUntilMs, Expr::val(Option::<i64>::None))
+            .col_expr(C::Failure, Expr::val(failure.map(encode).transpose()?))
+            .col_expr(C::Result, Expr::val(result))
+            .col_expr(C::Revision, Expr::col(C::Revision).add(1))
+            .filter(claim_row(claim))
+            .filter(Expr::col(C::LeaseUntilMs).gt(now_ms(tx.get_database_backend())))
+            .exec(tx)
+            .await?;
+        if ended.rows_affected != 1 {
+            return Err(JobError::LeaseLost);
+        }
+        read_full(tx, &claim.snapshot.request.key).await
     }
 
     pub(super) fn backend(&self) -> DbBackend {

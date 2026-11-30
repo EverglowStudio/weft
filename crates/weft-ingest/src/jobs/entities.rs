@@ -142,6 +142,7 @@ pub(super) mod quota {
         pub id: i32,
         pub schema_version: i32,
         pub accepted: i32,
+        pub archived_rows: i32,
     }
 
     #[derive(Copy, Clone, Debug, EnumIter, DeriveRelation)]

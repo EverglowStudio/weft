@@ -77,6 +77,10 @@ the provider enumerates files in reverse order.
 Place provider-filtered public projection fields in `Target.public_metadata`.
 Keep execution-only fields in `Target.metadata`.
 
+Use `target_permission_denied` when a provider has confirmed that the current
+account cannot read a particular target. An unclassified authorization failure
+uses the ordinary Connect error and remains eligible for credential recovery.
+
 Start with a caller-owned Unix listener:
 
 ```rust,ignore

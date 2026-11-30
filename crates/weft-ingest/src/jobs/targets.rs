@@ -90,11 +90,18 @@ impl JobStore {
 
     pub async fn first_target_failure(&self, key: &JobKey) -> JobResult<Option<JobFailure>> {
         key.validate()?;
+        Self::first_target_failure_in(&self.connection, key).await
+    }
+
+    pub(super) async fn first_target_failure_in(
+        connection: &impl ConnectionTrait,
+        key: &JobKey,
+    ) -> JobResult<Option<JobFailure>> {
         let row = E::find()
             .filter(target_key(key))
             .filter(C::Failure.is_not_null())
             .order_by_asc(C::TargetKey)
-            .one(&self.connection)
+            .one(connection)
             .await?;
         Ok(row
             .map(super::records::target)

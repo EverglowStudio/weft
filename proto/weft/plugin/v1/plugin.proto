@@ -58,6 +58,9 @@ message RequestCapacity {}
 // DataLoss returned by the provider for this operation's source content.
 // The SDK and transport omit this detail on malformed wire data.
 message RequestDataLoss {}
+// PermissionDenied for a known target whose current access policy denies this
+// account. The provider has independently confirmed the account is authorized.
+message TargetPermissionDenied {}
 message Target {
   // Provider-local stable identity. Neither a path nor an Item ID is implied.
   string id = 1;

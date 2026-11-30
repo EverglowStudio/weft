@@ -27,6 +27,7 @@ pub async fn check(
 async fn inspect(connection: &impl ConnectionTrait, recovery_node: Option<&str>) -> JobResult<()> {
     let mut after: Option<JobKey> = None;
     let mut retained = 0_i32;
+    let mut archived_rows = 0_i64;
     loop {
         use job::{Column as C, Entity as E};
         let mut query = E::find()
@@ -64,7 +65,12 @@ async fn inspect(connection: &impl ConnectionTrait, recovery_node: Option<&str>)
         {
             return Err(JobError::Schema);
         }
-        if row.details != "compacted" {
+        if row.details == super::compact::ARCHIVED {
+            archived_rows += 1 + row.targets + row.placements;
+            if archived_rows > i64::from(MAX_ARCHIVE_ROWS) {
+                return Err(JobError::Schema);
+            }
+        } else if row.details != "compacted" {
             retained = retained.checked_add(1).ok_or(JobError::Schema)?;
         }
         let key = record.key().clone();
@@ -91,6 +97,15 @@ async fn inspect(connection: &impl ConnectionTrait, recovery_node: Option<&str>)
                 item_reference(connection, &scope, "weft_item_edge", "edge_id", id).await?;
             }
             let value = records::target(raw)?;
+            if matches!(
+                row.details.as_str(),
+                super::compact::ARCHIVED | super::compact::SETTLED_FULL
+            ) && !value.source.directory
+                && value.publication.is_some()
+                && !value.projected
+            {
+                return Err(JobError::Schema);
+            }
             if row.candidate_checkpoint.is_some()
                 && row.root_target.as_ref() == Some(&value.key)
                 && (!value.source.directory || !value.enumerated)
@@ -195,7 +210,7 @@ async fn inspect(connection: &impl ConnectionTrait, recovery_node: Option<&str>)
         after = Some(key);
     }
     let quota = db!(quota::Entity::find_by_id(1).one(connection))?.ok_or(JobError::Schema)?;
-    if quota.accepted != retained {
+    if quota.accepted != retained || i64::from(quota.archived_rows) != archived_rows {
         return Err(JobError::Schema);
     }
     check_ledgers(connection).await
@@ -410,7 +425,12 @@ async fn check_references(connection: &impl ConnectionTrait) -> Result<(), Store
         connection,
         JOB,
         col("r", "details")
-            .is_in(["full", super::compact::RETAINED])
+            .is_in([
+                "full",
+                super::compact::RETAINED,
+                super::compact::ARCHIVED,
+                super::compact::SETTLED_FULL,
+            ])
             .and(col("r", "root_target").is_not_null())
             .and(missing(TARGET, JOB_KEY, &[("root_target", "target_key")])),
     )

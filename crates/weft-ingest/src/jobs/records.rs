@@ -107,6 +107,11 @@ pub(super) fn record(row: job::Model) -> JobResult<JobRecord> {
     }
     match row.details.as_str() {
         "full" | super::compact::RETAINED => Ok(JobRecord::Full(Box::new(full(row)?))),
+        super::compact::ARCHIVED | super::compact::SETTLED_FULL
+            if matches!(row.state.as_str(), "failed" | "cancelled") =>
+        {
+            Ok(JobRecord::Full(Box::new(full(row)?)))
+        }
         "compacting" | "compacted"
             if row.request.is_none()
                 && row.claim_token.is_none()

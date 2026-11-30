@@ -50,19 +50,40 @@ pub(crate) enum FileFailure {
     Abort,
 }
 
-/// Classify a provider response bound to a single file. Callers must first
-/// rule out transport, protocol and cleanup failures that retire the instance.
+/// Classify a failure already attributed to one file by the transferring host.
 pub fn target_failure_kind(code: weft_plugin_sdk::ErrorCode) -> Option<FailureKind> {
     use weft_plugin_sdk::ErrorCode;
     match code {
         ErrorCode::Unavailable => Some(FailureKind::Route),
-        ErrorCode::DeadlineExceeded | ErrorCode::NotFound => Some(FailureKind::Provider),
+        ErrorCode::DeadlineExceeded | ErrorCode::NotFound | ErrorCode::PermissionDenied => {
+            Some(FailureKind::Provider)
+        }
         ErrorCode::Aborted | ErrorCode::DataLoss | ErrorCode::FailedPrecondition => {
             Some(FailureKind::SourceChanged)
         }
         ErrorCode::ResourceExhausted | ErrorCode::OutOfRange => Some(FailureKind::Capacity),
         _ => None,
     }
+}
+
+/// Determine whether the provider call failed independently of the account,
+/// transport and plugin instance. Both local and paired workers use this boundary.
+pub fn provider_file_failure(
+    error: &weft_plugin_host::Error,
+) -> Option<(weft_plugin_sdk::ErrorCode, FailureKind)> {
+    use weft_plugin_host::Error as Host;
+    use weft_plugin_sdk::{ErrorCode, is_target_permission_denied};
+    let code = match error {
+        Host::RemoteTimeout(_) | Host::Timeout => ErrorCode::DeadlineExceeded,
+        Host::Rpc(rpc) if !error.requires_quarantine() => {
+            if rpc.code == ErrorCode::PermissionDenied && !is_target_permission_denied(rpc) {
+                return None;
+            }
+            rpc.code
+        }
+        _ => return None,
+    };
+    target_failure_kind(code).map(|kind| (code, kind))
 }
 
 impl From<std::io::Error> for Error {
@@ -85,20 +106,13 @@ impl Error {
     /// Called only after a single file's RPC and disk writer have drained.
     /// A failure of the job, process or storage never becomes a target retry.
     pub(crate) fn file_failure(&self) -> FileFailure {
-        use weft_plugin_host::Error as Host;
         use weft_plugin_sdk::ErrorCode;
         match self {
-            Self::Provider(error) if error.requires_quarantine() => FileFailure::Abort,
-            Self::Provider(Host::RemoteTimeout(_) | Host::Timeout) => {
-                FileFailure::Retry(FailureKind::Provider)
-            }
-            Self::Provider(Host::Rpc(e)) => match target_failure_kind(e.code) {
-                Some(kind)
-                    if matches!(e.code, ErrorCode::Unavailable | ErrorCode::DeadlineExceeded) =>
-                {
+            Self::Provider(error) => match provider_file_failure(error) {
+                Some((ErrorCode::Unavailable | ErrorCode::DeadlineExceeded, kind)) => {
                     FileFailure::Retry(kind)
                 }
-                Some(kind) => FileFailure::Record(kind),
+                Some((_, kind)) => FileFailure::Record(kind),
                 None => FileFailure::Abort,
             },
             Self::SourceChanged | Self::Job(JobError::SourceChanged) => {
@@ -158,6 +172,11 @@ impl Error {
             }
             Self::Provider(HostError::Rpc(error)) => {
                 let kind = match error.code {
+                    weft_plugin_sdk::ErrorCode::PermissionDenied
+                        if weft_plugin_sdk::is_target_permission_denied(error) =>
+                    {
+                        FailureKind::Provider
+                    }
                     weft_plugin_sdk::ErrorCode::Unauthenticated
                     | weft_plugin_sdk::ErrorCode::PermissionDenied => FailureKind::Authentication,
                     weft_plugin_sdk::ErrorCode::Unavailable => FailureKind::Route,
@@ -248,6 +267,26 @@ impl Error {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn file_denial_requires_an_explicit_provider_marker() {
+        use weft_plugin_sdk::{ConnectError, ErrorCode, target_permission_denied};
+        let account = weft_plugin_host::Error::from(ConnectError::permission_denied("denied"));
+        let target = weft_plugin_host::Error::from(target_permission_denied("denied"));
+        assert_eq!(provider_file_failure(&account), None);
+        assert_eq!(
+            provider_file_failure(&target),
+            Some((ErrorCode::PermissionDenied, FailureKind::Provider))
+        );
+        assert_eq!(
+            Error::Provider(account).failure().kind,
+            FailureKind::Authentication
+        );
+        assert_eq!(
+            Error::Provider(target).failure().kind,
+            FailureKind::Provider
+        );
+    }
 
     #[test]
     fn file_size_limit_failure_reports_exact_unsigned_sizes() {

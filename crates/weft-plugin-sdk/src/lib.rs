@@ -26,6 +26,25 @@ pub const MAX_QUEUED: usize = 128;
 /// Connect error detail identifying a request-scoped capacity refusal.
 pub const REQUEST_CAPACITY_DETAIL: &str = <RequestCapacity as buffa::MessageName>::FULL_NAME;
 pub const REQUEST_DATA_LOSS_DETAIL: &str = <RequestDataLoss as buffa::MessageName>::FULL_NAME;
+const TARGET_PERMISSION_DENIED_DETAIL: &str =
+    <TargetPermissionDenied as buffa::MessageName>::FULL_NAME;
+
+/// Report a confirmed denial for one target while the account is still authorized.
+pub fn target_permission_denied(message: impl Into<String>) -> ConnectError {
+    ConnectError::permission_denied(message).with_detail(ErrorDetail::from_message(
+        TARGET_PERMISSION_DENIED_DETAIL,
+        &TargetPermissionDenied::default(),
+    ))
+}
+
+/// Whether the provider explicitly attributed a denial to this target.
+pub fn is_target_permission_denied(error: &ConnectError) -> bool {
+    error.code == ErrorCode::PermissionDenied
+        && error
+            .details
+            .iter()
+            .any(|d| d.type_url == TARGET_PERMISSION_DENIED_DETAIL)
+}
 
 /// The host sets this on every owned plugin executable. Independently started
 /// development servers use the same setting for their process-wide admission.

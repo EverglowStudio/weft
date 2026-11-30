@@ -11,6 +11,8 @@ use sea_orm::{
 };
 
 pub(super) const RETAINED: &str = "full_retained";
+pub(super) const ARCHIVED: &str = "archived_unsuccessful";
+pub(super) const SETTLED_FULL: &str = "settled_full";
 
 impl JobStore {
     /// The single projection owner retains all job targets before completion.
@@ -29,6 +31,75 @@ impl JobStore {
         key: &JobKey,
     ) -> JobResult<()> {
         set_retention(tx, key, false).await
+    }
+
+    /// Finalize an owning product's failed or cancelled occurrence after writing its
+    /// retry, checkpoint and history in this same lifecycle-fenced transaction.
+    /// Published files must already be acknowledged. Keep all original evidence and
+    /// permanently fence further claims. A retry of the original occurrence (including
+    /// a credential refresh) must keep its retention and omit this disposition.
+    ///
+    /// True releases one admission slot into the bounded immutable archive. False
+    /// freezes the same evidence in its charged slot when the archive is full. Both
+    /// outcomes replay unchanged. The archive counts the job row, every target and
+    /// every extra placement against [MAX_ARCHIVE_ROWS]. The caller rolls back on
+    /// error and must acquire the quota lock before any job lock.
+    pub async fn settle_unsuccessful_in_transaction(
+        tx: &DatabaseTransaction,
+        key: &JobKey,
+    ) -> JobResult<bool> {
+        use job::Column as J;
+        use quota::Column as Q;
+        key.validate()?;
+        let quota = quota::Entity::update_many()
+            .col_expr(Q::Accepted, Expr::col(Q::Accepted))
+            .filter(Q::Id.eq(1))
+            .exec_with_returning(tx)
+            .await?
+            .pop()
+            .ok_or(JobError::Schema)?;
+        lock_job(tx, key).await?;
+        let row = job::Entity::find_by_id((key.namespace.clone(), key.command_id.clone()))
+            .one(tx)
+            .await?
+            .ok_or(JobError::NotFound)?;
+        if !matches!(row.state.as_str(), "failed" | "cancelled") {
+            return Err(JobError::Conflict);
+        }
+        match row.details.as_str() {
+            ARCHIVED => return Ok(true),
+            SETTLED_FULL => return Ok(false),
+            RETAINED => {}
+            _ => return Err(JobError::Conflict),
+        }
+        if Self::unprojected_files(tx, key).await? {
+            return Err(JobError::Conflict);
+        }
+        let snapshot = records::record(row)?.into_full()?;
+        let rows = i32::try_from(1 + snapshot.targets + snapshot.placements)
+            .map_err(|_| JobError::Schema)?;
+        if quota.accepted <= 0 || !(0..=MAX_ARCHIVE_ROWS as i32).contains(&quota.archived_rows) {
+            return Err(JobError::Schema);
+        }
+        let archived = rows <= MAX_ARCHIVE_ROWS as i32 - quota.archived_rows;
+        if archived {
+            quota::Entity::update_many()
+                .col_expr(Q::Accepted, Expr::col(Q::Accepted).sub(1))
+                .col_expr(Q::ArchivedRows, Expr::col(Q::ArchivedRows).add(rows))
+                .filter(Q::Id.eq(1))
+                .exec(tx)
+                .await?;
+        }
+        job::Entity::update_many()
+            .col_expr(
+                J::Details,
+                Expr::val(if archived { ARCHIVED } else { SETTLED_FULL }),
+            )
+            .col_expr(J::Revision, Expr::col(J::Revision).add(1))
+            .filter(job_key(key))
+            .exec(tx)
+            .await?;
+        Ok(archived)
     }
 
     /// SQL-only compaction. A runtime owner must first join its worker and remove
@@ -53,8 +124,11 @@ async fn set_retention(tx: &DatabaseTransaction, key: &JobKey, retain: bool) -> 
         ("full", true) if state == "completed" => return Err(JobError::Conflict),
         ("full", true) => RETAINED,
         (RETAINED, false) => "full",
-        (RETAINED, true) | ("full" | "compacting" | "compacted", false) => return Ok(()),
-        ("compacting" | "compacted", true) => return Err(JobError::Conflict),
+        (RETAINED, true)
+        | ("full" | "compacting" | "compacted" | ARCHIVED | SETTLED_FULL, false) => return Ok(()),
+        ("compacting" | "compacted" | ARCHIVED | SETTLED_FULL, true) => {
+            return Err(JobError::Conflict);
+        }
         _ => return Err(JobError::Schema),
     };
     job::Entity::update_many()

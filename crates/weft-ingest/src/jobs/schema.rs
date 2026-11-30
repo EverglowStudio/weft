@@ -1,5 +1,5 @@
 use super::{
-    MAX_JOBS,
+    MAX_ARCHIVE_ROWS, MAX_JOBS,
     entities::{delivery, job, object, placement, publication_placement, quota, scope, target},
 };
 use sea_orm::{
@@ -8,7 +8,7 @@ use sea_orm::{
 };
 use weft_storage::{StoreError, db};
 
-const SCHEMA_VERSION: i32 = 9;
+const SCHEMA_VERSION: i32 = 10;
 
 /// Bootstrap the ingestion domain in the host transaction. An existing domain is validated.
 pub async fn create_schema(connection: &impl ConnectionTrait) -> Result<(), StoreError> {
@@ -153,6 +153,7 @@ pub async fn create_schema(connection: &impl ConnectionTrait) -> Result<(), Stor
         id: Set(1),
         schema_version: Set(SCHEMA_VERSION),
         accepted: Set(0),
+        archived_rows: Set(0),
     })
     .on_conflict(
         OnConflict::column(quota::Column::Id)
@@ -167,7 +168,10 @@ pub async fn validate_schema(connection: &impl ConnectionTrait) -> Result<(), St
     let quota = db!(quota::Entity::find_by_id(1).one(connection))
         .map_err(|_| StoreError::Schema)?
         .ok_or(StoreError::Schema)?;
-    if quota.schema_version != SCHEMA_VERSION || !(0..=MAX_JOBS as i32).contains(&quota.accepted) {
+    if quota.schema_version != SCHEMA_VERSION
+        || !(0..=MAX_JOBS as i32).contains(&quota.accepted)
+        || !(0..=MAX_ARCHIVE_ROWS as i32).contains(&quota.archived_rows)
+    {
         return Err(StoreError::Schema);
     }
     db!(job::Entity::find().limit(1).all(connection)).map_err(|_| StoreError::Schema)?;

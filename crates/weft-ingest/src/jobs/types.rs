@@ -2,18 +2,22 @@ use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 use weft_storage::items::{ItemBatchReceipt, ItemContentKind, ItemError, ItemFile, ItemSpaceKey};
 
-/// Structural limit for retained full jobs, independent of a handle's budget.
+/// Structural limit for charged full/compacting jobs, independent of a handle's budget.
 pub const MAX_JOBS: u32 = 8192;
 /// Default admission budget for retained full jobs, including completed jobs.
 pub const DEFAULT_JOB_BUDGET: u32 = 4096;
+/// Global evidence budget for explicitly settled, immutable unsuccessful jobs.
+/// Each original job, target and extra placement consumes one row.
+pub const MAX_ARCHIVE_ROWS: u32 = 8192;
 pub const MAX_TARGETS: u64 = 1_000_000;
 pub const MAX_PAGE: u32 = 128;
 pub const MAX_CONTROL_BYTES: usize = 1024 * 1024;
 pub const MIN_LEASE_MS: u32 = 100;
 pub const MAX_LEASE_MS: u32 = 60_000;
 
-/// Admission budget for retained full jobs across the database, not active workers.
-/// Completing a job does not release capacity; explicit compaction does.
+/// Admission budget for full and compacting work across the database. Completed
+/// commands release capacity on compaction. A projection owner may also settle an
+/// unsuccessful command into the separate, row-bounded historical archive.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct JobBudget(u32);
 

@@ -39,13 +39,20 @@ impl JobStore {
             return Ok(true);
         }
         Ok(job.request.incremental.is_some()
-            && pending(&job.request.key)
-                .select_only()
-                .column(C::TargetKey)
-                .into_tuple::<String>()
-                .one(connection)
-                .await?
-                .is_some())
+            && Self::unprojected_files(connection, &job.request.key).await?)
+    }
+
+    pub(super) async fn unprojected_files(
+        connection: &impl ConnectionTrait,
+        key: &JobKey,
+    ) -> JobResult<bool> {
+        Ok(pending(key)
+            .select_only()
+            .column(C::TargetKey)
+            .into_tuple::<String>()
+            .one(connection)
+            .await?
+            .is_some())
     }
 
     /// Page durably published files, including while their siblings are downloading.
