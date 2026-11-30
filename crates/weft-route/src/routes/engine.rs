@@ -1,10 +1,11 @@
 use super::{CancellationToken, RouteCatalog, RouteError, config, controller::Controller};
 use sha2::{Digest, Sha256};
 use std::{
-    io::{Read, Write},
+    io::{BufRead, BufReader, Read, Write},
     net::SocketAddr,
     path::{Path, PathBuf},
     process::Stdio,
+    sync::Arc,
     time::Duration,
 };
 use tokio::process::{Child, Command};
@@ -16,18 +17,21 @@ pub const MIHOMO_ARCHIVE_SHA256: &str =
 const MAX_ARCHIVE_BYTES: u64 = 64 * 1024 * 1024;
 const MAX_EXECUTABLE_BYTES: u64 = 128 * 1024 * 1024;
 
-/// An archive is reverified when materialized. Callers cannot supply an executable or extra argv.
+/// A verified release shared by private generations. Each start reopens the configured archive.
 #[derive(Clone)]
-pub struct MihomoArtifact {
-    archive: PathBuf,
+pub struct MihomoArtifact(Arc<VerifiedArchive>);
+
+struct VerifiedArchive {
+    path: PathBuf,
+    compressed: Box<[u8]>,
+    executable: Box<[u8]>,
 }
+
 impl MihomoArtifact {
     pub async fn verify(archive: PathBuf) -> Result<Self, RouteError> {
-        let path = archive.clone();
-        tokio::task::spawn_blocking(move || read_verified_archive(&path))
+        tokio::task::spawn_blocking(move || read_verified_archive(archive))
             .await
-            .map_err(|_| RouteError::Artifact)??;
-        Ok(Self { archive })
+            .map_err(|_| RouteError::Artifact)?
     }
 }
 
@@ -162,11 +166,16 @@ impl Engine {
         let directory = options
             .directory
             .join(format!("generation-{}", uuid::Uuid::now_v7()));
-        let archive = options.artifact.archive.clone();
+        let artifact = options.artifact.clone();
+        let stopped = stop.clone();
         let target = directory.clone();
         let executable = tokio::task::spawn_blocking(move || {
-            let executable = read_verified_archive(&archive)?;
-            write_private_generation(&target, &bytes, &executable)
+            let verified = &artifact.0;
+            check_current_archive(&verified.path, &verified.compressed)?;
+            if stopped.is_cancelled() {
+                return Err(RouteError::Cancelled);
+            }
+            write_private_generation(&target, &bytes, &verified.executable)
         })
         .await
         .map_err(|_| RouteError::Artifact)??;
@@ -322,9 +331,9 @@ pub(super) async fn terminate(child: &mut Child) -> Result<(), RouteError> {
     Ok(())
 }
 
-fn read_verified_archive(path: &Path) -> Result<Vec<u8>, RouteError> {
+fn read_verified_archive(path: PathBuf) -> Result<MihomoArtifact, RouteError> {
     let mut compressed = Vec::new();
-    std::fs::File::open(path)
+    std::fs::File::open(&path)
         .map_err(|_| RouteError::Artifact)?
         .take(MAX_ARCHIVE_BYTES + 1)
         .read_to_end(&mut compressed)
@@ -342,7 +351,29 @@ fn read_verified_archive(path: &Path) -> Result<Vec<u8>, RouteError> {
     if executable.is_empty() || executable.len() as u64 > MAX_EXECUTABLE_BYTES {
         return Err(RouteError::Artifact);
     }
-    Ok(executable)
+    Ok(MihomoArtifact(Arc::new(VerifiedArchive {
+        path,
+        compressed: compressed.into_boxed_slice(),
+        executable: executable.into_boxed_slice(),
+    })))
+}
+
+fn check_current_archive(path: &Path, mut verified: &[u8]) -> Result<(), RouteError> {
+    let file = std::fs::File::open(path).map_err(|_| RouteError::Artifact)?;
+    let mut reader = BufReader::with_capacity(64 * 1024, file);
+    loop {
+        let chunk = reader.fill_buf().map_err(|_| RouteError::Artifact)?;
+        if chunk.is_empty() {
+            return if verified.is_empty() {
+                Ok(())
+            } else {
+                Err(RouteError::Artifact)
+            };
+        }
+        verified = verified.strip_prefix(chunk).ok_or(RouteError::Artifact)?;
+        let size = chunk.len();
+        reader.consume(size);
+    }
 }
 
 fn write_private_generation(
@@ -382,5 +413,42 @@ fn write_private_generation(
     {
         let _ = (directory, config, executable);
         Err(RouteError::Artifact)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn each_generation_checks_the_entire_current_archive() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("engine.gz");
+        let replacement = root.path().join("replacement.gz");
+        let expected = vec![0x5a; 2 * 64 * 1024 + 17];
+        let check = || check_current_archive(&path, &expected);
+
+        std::fs::write(&path, &expected).unwrap();
+        check().unwrap();
+        let mut changed = expected.clone();
+        *changed.last_mut().unwrap() ^= 1;
+        std::fs::write(&replacement, changed).unwrap();
+        std::fs::rename(&replacement, &path).unwrap();
+        assert!(matches!(check(), Err(RouteError::Artifact)));
+
+        std::fs::write(&path, &expected[..expected.len() - 1]).unwrap();
+        assert!(matches!(check(), Err(RouteError::Artifact)));
+        std::fs::write(&path, &expected).unwrap();
+        std::fs::OpenOptions::new()
+            .append(true)
+            .open(&path)
+            .unwrap()
+            .write_all(&[0])
+            .unwrap();
+        assert!(matches!(check(), Err(RouteError::Artifact)));
+        std::fs::remove_file(&path).unwrap();
+        assert!(matches!(check(), Err(RouteError::Artifact)));
+        std::fs::write(&path, expected.as_slice()).unwrap();
+        check().unwrap();
     }
 }
