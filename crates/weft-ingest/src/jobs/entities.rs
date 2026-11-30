@@ -74,6 +74,10 @@ pub(super) mod target {
         pub file_hash: Option<String>,
         pub sealed: bool,
         pub projected: bool,
+        pub failure: Option<Vec<u8>>,
+        // Big-endian u64 preserves the full provider position range on both SQL backends.
+        pub checkpoint_position: Option<Vec<u8>>,
+        pub checkpoint_before: Option<Vec<u8>>,
         pub delivery_command: Option<String>,
         pub publication_base: Option<Vec<u8>>,
     }

@@ -67,8 +67,13 @@ Providers that implement bounded incremental listings set
 `Manifest.incremental_discovery`. An empty `IncrementalDiscovery` starts a
 first run. Subsequent runs take a public opaque checkpoint or an explicit
 `(after, through]` range. The listing cursor resumes pages within that same
-run. Each page reports confirmed skips. Only the terminal page can propose a
-checkpoint, which the consumer commits after publication and projection succeed.
+run. Each page reports confirmed skips. The terminal page can propose a
+checkpoint for the whole listing. On a flat incremental root, each page can
+also supply `DiscoveryFrame.checkpoints` for its files. Each
+`TargetCheckpoint` binds a file ID and provider-defined position to the opaque
+checkpoint immediately before that position. Files with the same position
+share a checkpoint. This lets the consumer commit a verified prefix even when
+the provider enumerates files in reverse order.
 Place provider-filtered public projection fields in `Target.public_metadata`.
 Keep execution-only fields in `Target.metadata`.
 

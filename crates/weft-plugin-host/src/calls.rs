@@ -369,15 +369,10 @@ impl Runtime {
                 cleanup: Arc::new(cleanup),
             }),
         };
-        if let Err(error) = &result {
-            let broken = error.has_cleanup()
-                || error.is_protocol()
-                || matches!(error, Error::Rpc(rpc) if rpc.code == ErrorCode::DataLoss
-                    || (rpc.code == ErrorCode::ResourceExhausted
-                        && !rpc.details.iter().any(|detail| detail.type_url == REQUEST_CAPACITY_DETAIL)));
-            if broken {
-                self.fail(error.clone());
-            }
+        if let Err(error) = &result
+            && error.requires_quarantine()
+        {
+            self.fail(error.clone());
         }
         drop(permits);
         match result {

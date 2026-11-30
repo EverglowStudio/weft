@@ -119,9 +119,10 @@ previously buffered success. No retries or restarts are automatic. A
 protocol/output violation detected at the host wire boundary terminates only
 the offending plugin. The SDK attaches the Connect error detail
 `weft.plugin.v1.RequestCapacity` to a provider's `resource_exhausted` result
-or an exhausted SDK Open pool. These refusals affect only the requesting
-call. A `data_loss` or unmarked `resource_exhausted` error, including a
-Connect decoding limit failure, terminates the plugin. SDK-reported `aborted` errors,
+or an exhausted SDK Open pool. It also marks provider content failures with
+`weft.plugin.v1.RequestDataLoss`. Both affect only the requesting call.
+Unmarked `data_loss` and `resource_exhausted` errors, including decoding
+failures, terminate the plugin. SDK-reported `aborted` errors,
 including a rejected provider invocation echo, currently remain call errors;
 they do not establish process isolation for that branch.
 Cancellation uses a bounded control RPC and escalates to terminating an

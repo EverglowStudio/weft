@@ -44,6 +44,27 @@ pub enum Error {
 
 pub type Result<T> = std::result::Result<T, Error>;
 
+pub(crate) enum FileFailure {
+    Retry(FailureKind),
+    Record(FailureKind),
+    Abort,
+}
+
+/// Classify a provider response bound to a single file. Callers must first
+/// rule out transport, protocol and cleanup failures that retire the instance.
+pub fn target_failure_kind(code: weft_plugin_sdk::ErrorCode) -> Option<FailureKind> {
+    use weft_plugin_sdk::ErrorCode;
+    match code {
+        ErrorCode::Unavailable => Some(FailureKind::Route),
+        ErrorCode::DeadlineExceeded | ErrorCode::NotFound => Some(FailureKind::Provider),
+        ErrorCode::Aborted | ErrorCode::DataLoss | ErrorCode::FailedPrecondition => {
+            Some(FailureKind::SourceChanged)
+        }
+        ErrorCode::ResourceExhausted | ErrorCode::OutOfRange => Some(FailureKind::Capacity),
+        _ => None,
+    }
+}
+
 impl From<std::io::Error> for Error {
     fn from(value: std::io::Error) -> Self {
         Self::Io(Arc::new(value))
@@ -61,6 +82,42 @@ impl From<tokio::task::JoinError> for Error {
 }
 
 impl Error {
+    /// Called only after a single file's RPC and disk writer have drained.
+    /// A failure of the job, process or storage never becomes a target retry.
+    pub(crate) fn file_failure(&self) -> FileFailure {
+        use weft_plugin_host::Error as Host;
+        use weft_plugin_sdk::ErrorCode;
+        match self {
+            Self::Provider(error) if error.requires_quarantine() => FileFailure::Abort,
+            Self::Provider(Host::RemoteTimeout(_) | Host::Timeout) => {
+                FileFailure::Retry(FailureKind::Provider)
+            }
+            Self::Provider(Host::Rpc(e)) => match target_failure_kind(e.code) {
+                Some(kind)
+                    if matches!(e.code, ErrorCode::Unavailable | ErrorCode::DeadlineExceeded) =>
+                {
+                    FileFailure::Retry(kind)
+                }
+                Some(kind) => FileFailure::Record(kind),
+                None => FileFailure::Abort,
+            },
+            Self::SourceChanged | Self::Job(JobError::SourceChanged) => {
+                FileFailure::Record(FailureKind::SourceChanged)
+            }
+            Self::Job(JobError::FileSizeLimit { .. }) => FileFailure::Record(FailureKind::Capacity),
+            Self::Cleanup { cause, cleanup } => {
+                match (cause.file_failure(), cleanup.file_failure()) {
+                    (FileFailure::Abort, _) | (_, FileFailure::Abort) => FileFailure::Abort,
+                    (FileFailure::Retry(kind), FileFailure::Retry(_)) => FileFailure::Retry(kind),
+                    (FileFailure::Record(kind) | FileFailure::Retry(kind), _) => {
+                        FileFailure::Record(kind)
+                    }
+                }
+            }
+            _ => FileFailure::Abort,
+        }
+    }
+
     pub(crate) fn interrupted(&self) -> bool {
         matches!(
             self,

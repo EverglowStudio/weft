@@ -1232,14 +1232,12 @@ async fn abandoned_registration_is_joined_by_host_close() {
     let dir = tempfile::tempdir().unwrap();
     let host = Host::new();
     let marker = dir.path().join("abandoned.events");
-    assert!(
-        tokio::time::timeout(
-            Duration::from_millis(100),
-            host.register(registration("startup-stall", &marker, "fixture"))
-        )
-        .await
-        .is_err()
-    );
+    tokio::select! {
+        _ = host.register(registration("startup-stall", &marker, "fixture")) => {
+            panic!("stalled registration completed before the caller dropped it");
+        }
+        () = wait_for(&marker, |events| events.iter().any(|e| e.starts_with("socket:"))) => {}
+    }
     assert!(matches!(host.close().await, Err(Error::Closed)));
     assert_reaped(&marker);
 }

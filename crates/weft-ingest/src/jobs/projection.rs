@@ -48,7 +48,7 @@ impl JobStore {
                 .is_some())
     }
 
-    /// Page completed files with their original public data and publication receipt.
+    /// Page durably published files, including while their siblings are downloading.
     pub async fn pending_projections(
         &self,
         key: &JobKey,
@@ -58,12 +58,8 @@ impl JobStore {
         if !(1..=MAX_PAGE).contains(&limit) || after.len() > 64 {
             return Err(JobError::Invalid("invalid projection page"));
         }
-        match self.query(key).await? {
-            JobRecord::Full(job) if job.state != JobState::Completed => {
-                return Err(JobError::Invalid("projection requires a completed job"));
-            }
-            JobRecord::Full(_) => {}
-            _ => return Ok(Vec::new()),
+        if !matches!(self.query(key).await?, JobRecord::Full(_)) {
+            return Ok(Vec::new());
         }
         pending(key)
             .filter(C::TargetKey.gt(after))
@@ -86,9 +82,6 @@ impl JobStore {
         let result = async {
             lock_job(&tx, key).await?;
             match Self::query_connection(&tx, key).await? {
-                JobRecord::Full(job) if job.state != JobState::Completed => {
-                    return Err(JobError::Invalid("projection requires a completed job"));
-                }
                 JobRecord::Full(_) => {}
                 _ => return Ok(()),
             }

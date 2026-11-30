@@ -25,6 +25,7 @@ pub const MAX_QUEUED: usize = 128;
 
 /// Connect error detail identifying a request-scoped capacity refusal.
 pub const REQUEST_CAPACITY_DETAIL: &str = <RequestCapacity as buffa::MessageName>::FULL_NAME;
+pub const REQUEST_DATA_LOSS_DETAIL: &str = <RequestDataLoss as buffa::MessageName>::FULL_NAME;
 
 /// The host sets this on every owned plugin executable. Independently started
 /// development servers use the same setting for their process-wide admission.

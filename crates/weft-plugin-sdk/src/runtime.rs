@@ -66,15 +66,18 @@ impl Call {
     }
 }
 
-// Preserve the provider's error code, message and details. A transport decoder
-// or SDK frame validator cannot produce this marker for an oversized response.
+// Attach the marker at the provider boundary, before SDK frame validation.
 fn request_error(mut error: ConnectError) -> ConnectError {
-    if error.code == ErrorCode::ResourceExhausted {
-        error.details.push(ErrorDetail::from_message(
-            REQUEST_CAPACITY_DETAIL,
-            &RequestCapacity::default(),
-        ));
-    }
+    let detail = match error.code {
+        ErrorCode::ResourceExhausted => {
+            ErrorDetail::from_message(REQUEST_CAPACITY_DETAIL, &RequestCapacity::default())
+        }
+        ErrorCode::DataLoss => {
+            ErrorDetail::from_message(REQUEST_DATA_LOSS_DETAIL, &RequestDataLoss::default())
+        }
+        _ => return error,
+    };
+    error.details.push(detail);
     error
 }
 

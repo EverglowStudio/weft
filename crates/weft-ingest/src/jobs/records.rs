@@ -278,6 +278,26 @@ pub(super) fn target(row: target::Model) -> JobResult<TargetSnapshot> {
 
 fn target_checked(row: target::Model) -> JobResult<TargetSnapshot> {
     let source = SourceTarget::decode_control(&row.source)?;
+    let failure: Option<JobFailure> = row.failure.as_deref().map(decode).transpose()?;
+    let checkpoint_before = match (row.checkpoint_position, row.checkpoint_before) {
+        (None, None) => None,
+        (Some(position), Some(checkpoint))
+            if !source.directory
+                && !checkpoint.is_empty()
+                && checkpoint.len() <= MAX_CONTROL_BYTES =>
+        {
+            Some(TargetCheckpoint {
+                position: u64::from_be_bytes(position.try_into().map_err(|_| JobError::Schema)?),
+                checkpoint,
+            })
+        }
+        _ => return Err(JobError::Schema),
+    };
+    if failure.as_ref().is_some_and(|f| {
+        source.directory || row.item_id.is_some() || f.operation.len() > 64 || f.detail.len() > 4096
+    }) {
+        return Err(JobError::Schema);
+    }
     source.validate()?;
     validate_name(&row.name)?;
     if source.key() != row.target_key
@@ -455,6 +475,8 @@ fn target_checked(row: target::Model) -> JobResult<TargetSnapshot> {
         intent,
         sealed: row.sealed,
         projected: row.projected,
+        failure,
+        checkpoint_before,
         publication,
     })
 }

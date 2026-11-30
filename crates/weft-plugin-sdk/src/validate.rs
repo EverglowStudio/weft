@@ -157,7 +157,9 @@ impl DiscoveryValidator {
             .ok_or_else(|| ConnectError::data_loss("discovery entry missing"))?;
         check_target(entry)?;
         if (!self.incremental
-            && (frame.confirmed_skips != 0 || !frame.candidate_checkpoint.is_empty()))
+            && (frame.confirmed_skips != 0
+                || !frame.candidate_checkpoint.is_empty()
+                || !frame.checkpoints.is_empty()))
             || (self.incremental && !entry.directory)
             || (!frame.r#final && !frame.candidate_checkpoint.is_empty())
         {
@@ -184,6 +186,7 @@ impl DiscoveryValidator {
         for target in &frame.targets {
             check_target(target)?;
         }
+        check_target_checkpoints(frame)?;
         if self.entry.is_none() {
             self.entry = Some(entry.clone());
         }
@@ -202,6 +205,30 @@ impl DiscoveryValidator {
             ))
         }
     }
+}
+
+/// Each boundary attests to one file in this page. The provider owns both
+/// the position and the opaque resume token; a cursor cannot substitute for it.
+pub fn check_target_checkpoints(frame: &DiscoveryFrame) -> Result<(), ConnectError> {
+    if frame.checkpoints.len() > frame.targets.len() {
+        return Err(ConnectError::data_loss("too many target checkpoints"));
+    }
+    for (index, boundary) in frame.checkpoints.iter().enumerate() {
+        if boundary.checkpoint.is_empty()
+            || !frame
+                .targets
+                .iter()
+                .any(|file| !file.directory && file.id == boundary.target_id)
+            || frame.checkpoints[..index].iter().any(|other| {
+                other.target_id == boundary.target_id
+                    || (other.position == boundary.position
+                        && other.checkpoint != boundary.checkpoint)
+            })
+        {
+            return Err(ConnectError::data_loss("invalid target checkpoint"));
+        }
+    }
+    Ok(())
 }
 
 /// Validates a complete read, including range accounting and terminal framing.
@@ -329,4 +356,70 @@ pub fn check_echo(actual: Option<&Invocation>, expected: &Invocation) -> Result<
         return Err(ConnectError::aborted("stale or mismatched plugin attempt"));
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn checkpoints_belong_to_files_and_equal_positions_share_one_token() {
+        let request = DiscoverRequest {
+            invocation: Some(Invocation {
+                request_id: "checkpoints".into(),
+                attempt: 1,
+                ..Default::default()
+            })
+            .into(),
+            target: "root".into(),
+            page_size: 3,
+            incremental: Some(Default::default()).into(),
+            ..Default::default()
+        };
+        let target = |id: &str, directory| Target {
+            id: id.into(),
+            display_name: id.into(),
+            directory,
+            ..Default::default()
+        };
+        let boundary = |id: &str, token: &[u8]| TargetCheckpoint {
+            target_id: id.into(),
+            position: u64::MAX,
+            checkpoint: token.to_vec(),
+            ..Default::default()
+        };
+        let mut frame = DiscoveryFrame {
+            invocation: request.invocation.clone(),
+            entry: Some(target("root", true)).into(),
+            targets: vec![target("a", false), target("b", false), target("dir", true)],
+            cursor: vec![9],
+            sequence: 1,
+            ..Default::default()
+        };
+        let mut stream = DiscoveryValidator::new(&request).unwrap();
+        for invalid in [
+            vec![boundary("a", &[])],
+            vec![boundary("absent", &[1])],
+            vec![boundary("dir", &[1])],
+            vec![boundary("a", &[1]), boundary("a", &[1])],
+            vec![boundary("a", &[1]), boundary("b", &[2])],
+        ] {
+            frame.checkpoints = invalid;
+            assert_eq!(stream.accept(&frame).unwrap_err().code, ErrorCode::DataLoss);
+        }
+        frame.checkpoints = vec![boundary("b", &[1]), boundary("a", &[1])];
+        let mut plain_request = request.clone();
+        plain_request.incremental = Default::default();
+        let mut plain = DiscoveryValidator::new(&plain_request).unwrap();
+        assert_eq!(plain.accept(&frame).unwrap_err().code, ErrorCode::DataLoss);
+        stream.accept(&frame).unwrap();
+        frame.sequence = 2;
+        frame.r#final = true;
+        frame.cursor.clear();
+        frame.targets = vec![target("c", false)];
+        frame.checkpoints = vec![boundary("c", &[1])];
+        frame.candidate_checkpoint = vec![33];
+        stream.accept(&frame).unwrap();
+        stream.finish().unwrap();
+    }
 }

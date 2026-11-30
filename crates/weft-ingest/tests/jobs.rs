@@ -283,10 +283,8 @@ async fn source_pinning_and_complete_gate_are_durable() {
     store.close().await.unwrap();
 }
 
-async fn discovery_pages(url: &str) {
-    let store = fixture_store::open(url).await.unwrap();
-    let jobs = JobStore::new(&store);
-    let mut request = request(&store).await;
+async fn incremental_root(store: &Store, jobs: &JobStore) -> (SubmitJob, JobClaim, TargetSnapshot) {
+    let mut request = request(store).await;
     request.incremental = Some(IncrementalDiscovery::Backfill {
         after: vec![1],
         through: vec![9],
@@ -312,9 +310,14 @@ async fn discovery_pages(url: &str) {
         .unwrap();
     jobs.pin_publication(&claim, &root.key).await.unwrap();
     jobs.prepare(&claim, &root.key, None).await.unwrap();
-    weft_ingest::jobs::publish_job_target(&store, &claim, &root.key)
-        .await
-        .unwrap();
+    publish_job_target(store, &claim, &root.key).await.unwrap();
+    (request, claim, root)
+}
+
+async fn discovery_pages(url: &str) {
+    let store = fixture_store::open(url).await.unwrap();
+    let jobs = JobStore::new(&store);
+    let (request, claim, root) = incremental_root(&store, &jobs).await;
     let file = |id: &str| SourceTarget {
         id: id.into(),
         name: id.into(),
@@ -326,6 +329,13 @@ async fn discovery_pages(url: &str) {
     let first = file("one");
     let second = file("two");
     let third = file("three");
+    // These opaque bytes fit the wire even though representing each byte as JSON would not.
+    let before_one = weft_plugin_sdk::TargetCheckpoint {
+        target_id: first.id.clone(),
+        position: u64::MAX,
+        checkpoint: vec![0xff; 300 * 1024],
+        ..Default::default()
+    };
     let initial = [second.clone(), first.clone(), second.clone()];
     let added = jobs
         .record_page(
@@ -335,6 +345,7 @@ async fn discovery_pages(url: &str) {
             DiscoveryPage {
                 next_cursor: &[1],
                 targets: &initial,
+                checkpoints: std::slice::from_ref(&before_one),
                 confirmed_skips: 2,
                 ..Default::default()
             },
@@ -352,6 +363,67 @@ async fn discovery_pages(url: &str) {
         (saved.confirmed_skips, saved.candidate_checkpoint),
         (2, None)
     );
+    let boundary = TargetCheckpoint {
+        position: before_one.position,
+        checkpoint: before_one.checkpoint.clone(),
+    };
+    assert_eq!(
+        jobs.target(&request.key, &first.key())
+            .await
+            .unwrap()
+            .checkpoint_before
+            .as_ref(),
+        Some(&boundary)
+    );
+    let before_three = weft_plugin_sdk::TargetCheckpoint {
+        target_id: third.id.clone(),
+        ..before_one.clone()
+    };
+    for (targets, mismatched) in [
+        (
+            vec![third.clone()],
+            weft_plugin_sdk::TargetCheckpoint {
+                checkpoint: vec![2],
+                ..before_three.clone()
+            },
+        ),
+        (
+            vec![third.clone(), first.clone()],
+            weft_plugin_sdk::TargetCheckpoint {
+                position: before_one.position - 1,
+                ..before_one.clone()
+            },
+        ),
+    ] {
+        assert!(matches!(
+            jobs.record_page(
+                &claim,
+                &root.key,
+                &[1],
+                DiscoveryPage {
+                    targets: &targets,
+                    checkpoints: &[mismatched],
+                    confirmed_skips: 5,
+                    candidate_checkpoint: &[9],
+                    ..Default::default()
+                }
+            )
+            .await,
+            Err(JobError::SourceChanged)
+        ));
+        assert_eq!(
+            jobs.query_with_transfer(&request.key).await.unwrap(),
+            before
+        );
+        assert_eq!(
+            jobs.target(&request.key, &root.key).await.unwrap().cursor,
+            [1]
+        );
+        assert!(matches!(
+            jobs.target(&request.key, &third.key()).await,
+            Err(JobError::NotFound)
+        ));
+    }
     assert!(
         jobs.record_page(
             &claim,
@@ -381,7 +453,12 @@ async fn discovery_pages(url: &str) {
         .await
         .is_err()
     );
-    assert!(jobs.pending_projections(&request.key, "", 1).await.is_err());
+    assert!(
+        jobs.pending_projections(&request.key, "", 1)
+            .await
+            .unwrap()
+            .is_empty()
+    );
     for conflict in [
         SourceTarget {
             version: "v2".into(),
@@ -396,6 +473,11 @@ async fn discovery_pages(url: &str) {
             ..third.clone()
         },
     ] {
+        let checkpoints = if conflict.id == first.id {
+            std::slice::from_ref(&before_one)
+        } else {
+            &[]
+        };
         assert!(matches!(
             jobs.record_page(
                 &claim,
@@ -403,6 +485,7 @@ async fn discovery_pages(url: &str) {
                 &[1],
                 DiscoveryPage {
                     targets: &[third.clone(), conflict],
+                    checkpoints,
                     candidate_checkpoint: &[9],
                     confirmed_skips: 5,
                     ..Default::default()
@@ -431,6 +514,7 @@ async fn discovery_pages(url: &str) {
             &[1],
             DiscoveryPage {
                 targets: &[first, third.clone()],
+                checkpoints: &[before_one, before_three],
                 candidate_checkpoint: &[9],
                 confirmed_skips: 5,
                 ..Default::default()
@@ -438,6 +522,7 @@ async fn discovery_pages(url: &str) {
         )
         .await
         .unwrap();
+    assert_eq!(added[0].checkpoint_before.as_ref(), Some(&boundary));
     assert_eq!(
         added.into_iter().map(|t| t.source).collect::<Vec<_>>(),
         [third]
@@ -626,6 +711,207 @@ async fn sqlite_discovery_pages_only_enqueue_new_targets_and_rollback_changed_so
 #[ignore = "requires an isolated PostgreSQL database"]
 async fn postgres_discovery_pages_only_enqueue_new_targets_and_rollback_changed_sources() {
     discovery_pages(&postgres_url().await).await;
+}
+
+async fn partial_file_dispositions(url: &str) {
+    use weft_core::{files::FileStore, managed_files::ManagedFiles};
+    let tmp = tempfile::tempdir().unwrap();
+    let input = tmp.path().join("file");
+    std::fs::write(&input, b"abc").unwrap();
+    let cas = ManagedFiles::new(FileStore::open(tmp.path().join("cas")).unwrap());
+    let _use = cas.acquire_use().await.unwrap();
+    let manifest = cas.import_file(input).await.unwrap();
+    assert_eq!(
+        std::fs::read(cas.ready_path(&manifest.hash).await.unwrap()).unwrap(),
+        b"abc"
+    );
+
+    let store = fixture_store::open(url).await.unwrap();
+    let jobs = JobStore::new(&store);
+    let (request, claim, root) = incremental_root(&store, &jobs).await;
+    let files = ["published", "needs-retry", "in-flight"].map(|id| SourceTarget {
+        id: id.into(),
+        name: id.into(),
+        version: "v1".into(),
+        directory: false,
+        size: Some(3),
+        public_metadata: vec![],
+    });
+    let targets = jobs
+        .record_page(
+            &claim,
+            &root.key,
+            &[],
+            DiscoveryPage {
+                targets: &files,
+                checkpoints: &[weft_plugin_sdk::TargetCheckpoint {
+                    target_id: files[1].id.clone(),
+                    position: 2,
+                    checkpoint: vec![17],
+                    ..Default::default()
+                }],
+                candidate_checkpoint: &[25],
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    let [published, remaining, in_flight] = targets.as_slice() else {
+        panic!("three files")
+    };
+    let deliver = |t: &TargetSnapshot| FileDelivery {
+        command_id: uuid::Uuid::now_v7().to_string(),
+        publication_scope: request.publication_scope.clone(),
+        target_key: t.key.clone(),
+        source_version: t.source.version.clone(),
+        parent_item_id: t.parent_item_id.clone(),
+        name: t.name.clone(),
+        file: ItemFile {
+            hash: manifest.hash.clone(),
+            size: 3,
+            media_type: "application/octet-stream".into(),
+        },
+    };
+    let failed = JobFailure {
+        kind: FailureKind::Provider,
+        operation: "read".into(),
+        detail: "unavailable".into(),
+    };
+    let key = &request.key;
+    let proof = claim.lease_proof();
+    let original_delivery = deliver(published);
+    let receipt = publish_delivered_file(&store, &proof, &original_delivery)
+        .await
+        .unwrap();
+    assert!(matches!(
+        jobs.mark_target_failed(&claim, &published.key, failed.clone())
+            .await,
+        Err(JobError::Conflict)
+    ));
+    assert!(matches!(
+        jobs.mark_target_failed(&claim, &root.key, failed.clone())
+            .await,
+        Err(JobError::Conflict)
+    ));
+    jobs.mark_projected(key, &published.key).await.unwrap();
+    let after_ack = jobs.query(key).await.unwrap();
+    jobs.mark_projected(key, &published.key).await.unwrap();
+    assert_eq!(jobs.query(key).await.unwrap(), after_ack);
+    for target in [remaining, in_flight] {
+        jobs.mark_target_failed(&claim, &target.key, failed.clone())
+            .await
+            .unwrap();
+    }
+    for unacknowledgeable in [&root.key, &remaining.key] {
+        assert!(matches!(
+            jobs.mark_projected(key, unacknowledgeable).await,
+            Err(JobError::Invalid(_))
+        ));
+    }
+    assert!(
+        jobs.pending_files(key, "", MAX_PAGE)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    assert!(
+        jobs.pending_projections(key, "", MAX_PAGE)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    let marked = jobs.query(key).await.unwrap();
+    jobs.mark_target_failed(&claim, &remaining.key, failed.clone())
+        .await
+        .unwrap();
+    assert_eq!(jobs.query(key).await.unwrap(), marked);
+
+    // A delivery already holding this lease can commit after a target failure.
+    let late_delivery = deliver(in_flight);
+    let (reported, delivered) = tokio::join!(
+        jobs.mark_target_failed(&claim, &in_flight.key, failed.clone()),
+        publish_delivered_file(&store, &proof, &late_delivery),
+    );
+    assert!(matches!(reported, Ok(()) | Err(JobError::Conflict)));
+    let late_receipt = delivered.unwrap();
+    let late = jobs.target(key, &in_flight.key).await.unwrap();
+    assert_eq!(late.publication, Some(late_receipt.clone()));
+    assert!(late.failure.is_none());
+    fixture_store::check_recoverable(store.connection())
+        .await
+        .unwrap();
+    assert!(matches!(
+        jobs.complete(&claim).await,
+        Err(JobError::Invalid(_))
+    ));
+    jobs.fail(&claim, failed.clone()).await.unwrap();
+    drop(jobs);
+    store.close().await.unwrap();
+
+    let store = Store::open_existing(url).await.unwrap();
+    let jobs = JobStore::new(&store);
+    fixture_store::check(store.connection()).await.unwrap();
+    let original = jobs.target(key, &published.key).await.unwrap();
+    assert_eq!(original.publication, Some(receipt.clone()));
+    assert!(original.projected);
+    let pending = jobs.pending_projections(key, "", MAX_PAGE).await.unwrap();
+    assert_eq!(pending.len(), 1);
+    assert_eq!(pending[0].publication.as_ref(), Some(&late_receipt));
+    jobs.mark_projected(key, &in_flight.key).await.unwrap();
+    assert_eq!(
+        jobs.first_target_failure(key).await.unwrap(),
+        Some(failed.clone())
+    );
+    let next = jobs
+        .claim(key, &request.target_node, "retry", 60_000)
+        .await
+        .unwrap();
+    assert_eq!(next.snapshot().attempt, 2);
+    let retry = jobs.pending_files(key, "", MAX_PAGE).await.unwrap();
+    assert_eq!(retry.len(), 1);
+    assert_eq!(retry[0].key, remaining.key);
+    assert!(retry[0].failure.is_none());
+    assert_eq!(retry[0].checkpoint_before, remaining.checkpoint_before);
+    assert!(jobs.first_target_failure(key).await.unwrap().is_none());
+    assert!(matches!(
+        jobs.mark_target_failed(&claim, &remaining.key, failed)
+            .await,
+        Err(JobError::LeaseLost)
+    ));
+    assert_eq!(
+        publish_delivered_file(&store, &proof, &original_delivery)
+            .await
+            .unwrap(),
+        receipt
+    );
+    publish_delivered_file(&store, &next.lease_proof(), &deliver(remaining))
+        .await
+        .unwrap();
+    let completed = jobs.complete(&next).await.unwrap();
+    assert_eq!(
+        (completed.published_files, completed.published_bytes),
+        (3, 9)
+    );
+    fixture_store::check(store.connection()).await.unwrap();
+    drop(jobs);
+    store.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn sqlite_partial_file_dispositions_survive_reopen_and_retry() {
+    let directory = tempfile::tempdir().unwrap();
+    partial_file_dispositions(&format!(
+        "sqlite:{}",
+        directory.path().join("jobs.db").display()
+    ))
+    .await;
+}
+
+#[cfg(feature = "postgres")]
+#[tokio::test]
+#[ignore = "requires an isolated PostgreSQL database"]
+async fn postgres_partial_file_dispositions_survive_reopen_and_retry() {
+    partial_file_dispositions(&postgres_url().await).await;
 }
 
 async fn guard_holds_until_transaction_finishes(url: &str) {
@@ -961,9 +1247,9 @@ async fn job_schema_requires_current_version() {
         .unwrap()
         .try_get("", "schema_version")
         .unwrap();
-    assert_eq!(version, 8);
+    assert_eq!(version, 9);
 
-    for old_version in [3, 4, 5, 6, 7, 9] {
+    for old_version in [3, 4, 5, 6, 7, 8, 10] {
         conn.execute(
             Query::update()
                 .table(Alias::new("weft_ingest_quota"))

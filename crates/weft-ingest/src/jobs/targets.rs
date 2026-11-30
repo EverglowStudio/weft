@@ -5,8 +5,8 @@ use super::{
     *,
 };
 use sea_orm::{
-    ColumnTrait, ConnectionTrait, DatabaseTransaction, DbBackend, EntityTrait, QueryFilter,
-    QueryOrder, QuerySelect, Set, TransactionTrait,
+    ColumnTrait, Condition, ConnectionTrait, DatabaseTransaction, DbBackend, EntityTrait,
+    QueryFilter, QueryOrder, QuerySelect, Set, TransactionTrait,
     sea_query::{Expr, ExprTrait, OnConflict},
 };
 use std::collections::{BTreeMap, btree_map::Entry};
@@ -46,6 +46,60 @@ impl JobStore {
 
     pub async fn target(&self, key: &JobKey, source_key: &str) -> JobResult<TargetSnapshot> {
         Self::target_connection(&self.connection, key, source_key).await
+    }
+
+    /// Record an exhausted file without fencing the claim that owns its siblings.
+    pub async fn mark_target_failed(
+        &self,
+        claim: &JobClaim,
+        target: &str,
+        failure: JobFailure,
+    ) -> JobResult<()> {
+        if !types::valid_digest(target)
+            || failure.operation.len() > 64
+            || failure.detail.len() > 4096
+        {
+            return Err(JobError::Invalid("invalid target failure"));
+        }
+        let tx = begin_metadata(&self.connection).await?;
+        let result = async {
+            self.guard_in_transaction(&tx, claim).await?;
+            let key = &claim.snapshot().request.key;
+            let previous = read(&tx, key, target).await?;
+            if previous.source.directory || previous.publication.is_some() {
+                return Err(JobError::Conflict);
+            }
+            if let Some(recorded) = previous.failure {
+                return if recorded == failure {
+                    Ok(())
+                } else {
+                    Err(JobError::Conflict)
+                };
+            }
+            E::update_many()
+                .col_expr(C::Failure, Expr::val(encode(&failure)?))
+                .filter(target_key(key))
+                .filter(C::TargetKey.eq(target))
+                .exec(&tx)
+                .await?;
+            changed(&tx, key).await
+        }
+        .await;
+        finish(tx, result).await
+    }
+
+    pub async fn first_target_failure(&self, key: &JobKey) -> JobResult<Option<JobFailure>> {
+        key.validate()?;
+        let row = E::find()
+            .filter(target_key(key))
+            .filter(C::Failure.is_not_null())
+            .order_by_asc(C::TargetKey)
+            .one(&self.connection)
+            .await?;
+        Ok(row
+            .map(super::records::target)
+            .transpose()?
+            .and_then(|t| t.failure))
     }
 
     /// Read one retained historical target using its stored SourceTarget::key().
@@ -96,6 +150,7 @@ impl JobStore {
         E::find()
             .filter(target_key(key))
             .filter(C::ItemId.is_null())
+            .filter(C::Failure.is_null())
             .filter(C::Directory.eq(false))
             .filter(C::TargetKey.gt(after))
             .order_by_asc(C::TargetKey)
@@ -197,12 +252,15 @@ impl JobStore {
         let DiscoveryPage {
             next_cursor: next,
             targets: sources,
+            checkpoints,
             candidate_checkpoint,
             confirmed_skips,
         } = page;
-        let incremental_result = !candidate_checkpoint.is_empty() || confirmed_skips != 0;
+        let incremental_result =
+            !candidate_checkpoint.is_empty() || confirmed_skips != 0 || !checkpoints.is_empty();
         let skips = i64::try_from(confirmed_skips).map_err(|_| JobError::Capacity)?;
         if sources.len() > MAX_PAGE as usize
+            || checkpoints.len() > sources.len()
             || next.len() > MAX_CONTROL_BYTES
             || (!next.is_empty() && next == cursor)
             || candidate_checkpoint.len() > MAX_CONTROL_BYTES
@@ -221,13 +279,55 @@ impl JobStore {
                 return Err(JobError::Conflict);
             }
             let parent_id = parent.item_id.ok_or(JobError::Schema)?;
+            if !checkpoints.is_empty() {
+                // Positions are shared by all pages of the incremental root. The claim
+                // guard serializes this check with other page writes for the same job.
+                let mut conflicts = Condition::any();
+                for boundary in checkpoints {
+                    conflicts = conflicts.add(
+                        C::CheckpointPosition
+                            .eq(boundary.position.to_be_bytes().to_vec())
+                            .and(C::CheckpointBefore.ne(boundary.checkpoint.clone())),
+                    );
+                }
+                if E::find()
+                    .select_only()
+                    .column(C::TargetKey)
+                    .filter(target_key(key))
+                    .filter(conflicts)
+                    .into_tuple::<String>()
+                    .one(&tx)
+                    .await?
+                    .is_some()
+                {
+                    return Err(JobError::SourceChanged);
+                }
+            }
             // RETURNING identifies exactly the newly inserted targets. Replayed
             // targets retain their original source, parent and publication.
             let keyed = sources.iter().map(|s| (s.key(), s)).collect::<Vec<_>>();
+            let boundaries: BTreeMap<_, _> = checkpoints
+                .iter()
+                .map(|b| {
+                    (
+                        b.target_id.as_str(),
+                        TargetCheckpoint {
+                            position: b.position,
+                            checkpoint: b.checkpoint.clone(),
+                        },
+                    )
+                })
+                .collect();
             let mut candidates = BTreeMap::new();
             for (id, source) in &keyed {
                 if let Entry::Vacant(slot) = candidates.entry(id) {
-                    slot.insert(new_target(key, id, source, Some(&parent_id), &source.name)?);
+                    let mut row = new_target(key, id, source, Some(&parent_id), &source.name)?;
+                    if let Some(boundary) = boundaries.get(source.id.as_str()) {
+                        row.checkpoint_position =
+                            Set(Some(boundary.position.to_be_bytes().to_vec()));
+                        row.checkpoint_before = Set(Some(boundary.checkpoint.clone()));
+                    }
+                    slot.insert(row);
                 }
             }
             let added = E::insert_many(candidates.into_values())
@@ -249,6 +349,11 @@ impl JobStore {
                     read(&tx, key, &id).await?
                 };
                 child.source.check_resolution(source)?;
+                if child.parent_item_id.as_ref() == Some(&parent_id)
+                    && child.checkpoint_before.as_ref() != boundaries.get(source.id.as_str())
+                {
+                    return Err(JobError::SourceChanged);
+                }
                 if child.parent_item_id.as_ref() == Some(&parent_id) {
                     if child.name != source.name {
                         return Err(JobError::SourceChanged);
@@ -950,6 +1055,9 @@ fn new_target(
         publication_base: Set(None),
         sealed: Set(false),
         projected: Set(false),
+        failure: Set(None),
+        checkpoint_position: Set(None),
+        checkpoint_before: Set(None),
         delivery_command: Set(None),
     })
 }

@@ -377,6 +377,17 @@ impl JobStore {
                 .next()
                 .ok_or(JobError::LeaseLost)?;
             let transfer = super::records::transfer(&row)?;
+            if row.attempt > 1 {
+                target::Entity::update_many()
+                    .col_expr(target::Column::Failure, Expr::val(Option::<Vec<u8>>::None))
+                    .filter(target_key(&JobKey {
+                        namespace: row.namespace.clone(),
+                        command_id: row.command_id.clone(),
+                    }))
+                    .filter(target::Column::Failure.is_not_null())
+                    .exec(&tx)
+                    .await?;
+            }
             Ok(JobClaim {
                 snapshot: super::records::record(row)?.into_full()?,
                 transfer,

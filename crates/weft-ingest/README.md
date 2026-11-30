@@ -154,9 +154,11 @@ bounded slot so a full download queue can drain.
 `SubmitJob.incremental` selects full enumeration (`None`), the first incremental
 run (`Some(Initial)`), a saved checkpoint, or a backfill in `(after, through]`.
 Bounds are opaque to Weft and apply only to the root directory listing. Each
-page commits its targets, placements, cursor and confirmed skip count together.
-The terminal page can also persist a candidate checkpoint. Product code promotes
-that candidate after completion and durable projection.
+page commits its targets, placements, cursor, confirmed skips and any provider
+checkpoints for individual files together. The terminal page can also persist a
+candidate checkpoint. Product code promotes that candidate after completion and
+durable projection. For a partially successful flat listing it can use
+`TargetSnapshot.checkpoint_before` to find a proven prefix.
 
 For a published file with the same stable identity and immutable version, ingest
 checks the local Ready fact and opens the CAS manifest. A version supplied by
@@ -164,9 +166,13 @@ discovery allows ingest to skip the file's Describe and Read calls. A match
 reuses the bytes and runs normal publication, including any new
 parent edge and the original Item identity. Transfer counters track actual reads.
 
-Page completed files with `JobStore::pending_projections`. Apply each target's
+Page durable File receipts with `JobStore::pending_projections` while the job
+runs or after it reaches a terminal state. Apply each target's
 public metadata and historical publication receipt idempotently, then call
 `mark_projected`. Incremental jobs retain details until every file is acknowledged.
+When a file exhausts its retries, `TargetSnapshot.failure` records the error
+for the current claim. Other files can still publish. A mixed result ends the
+job in `Failed`. A new claim can retry the missing files.
 The completion receipt retains the candidate checkpoint and confirmed skips
 after compaction. A compaction request with pending projections returns to its
 caller. The completion observer runs when compaction proceeds.

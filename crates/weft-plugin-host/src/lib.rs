@@ -62,6 +62,20 @@ pub enum Error {
     WorkerStopped,
 }
 impl Error {
+    /// Whether this call's failure requires the host to retire its plugin instance.
+    pub fn requires_quarantine(&self) -> bool {
+        use weft_plugin_sdk::{ErrorCode, REQUEST_CAPACITY_DETAIL, REQUEST_DATA_LOSS_DETAIL};
+        if let Self::Rpc(error) = self {
+            let detail = match error.code {
+                ErrorCode::DataLoss => REQUEST_DATA_LOSS_DETAIL,
+                ErrorCode::ResourceExhausted => REQUEST_CAPACITY_DETAIL,
+                _ => return false,
+            };
+            return !error.details.iter().any(|value| value.type_url == detail);
+        }
+        self.has_cleanup() || self.is_protocol()
+    }
+
     pub(crate) fn has_cleanup(&self) -> bool {
         match self {
             Self::Cleanup(_) | Self::CallCleanup { .. } => true,

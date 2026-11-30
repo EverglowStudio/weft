@@ -8,7 +8,7 @@ use sea_orm::{
 };
 use weft_storage::{StoreError, db};
 
-const SCHEMA_VERSION: i32 = 8;
+const SCHEMA_VERSION: i32 = 9;
 
 /// Bootstrap the ingestion domain in the host transaction. An existing domain is validated.
 pub async fn create_schema(connection: &impl ConnectionTrait) -> Result<(), StoreError> {
@@ -102,6 +102,11 @@ pub async fn create_schema(connection: &impl ConnectionTrait) -> Result<(), Stor
                 "projected",
                 "target_key",
             ],
+        ),
+        (
+            "weft_ingest_target_checkpoint",
+            "weft_ingest_target",
+            vec!["namespace", "command_id", "checkpoint_position"],
         ),
         (
             "weft_ingest_target_hash",

@@ -198,19 +198,44 @@ async fn five_files_with_an_unannounced_length_keep_byte_and_retry_totals() {
         .query_with_transfer(&request.key)
         .await
         .unwrap();
-    // The unknown file stopped on a full block. File b and any other known
-    // file interrupted after its short tail must retry that tail.
-    let expected_retried: u64 = h
+    let files = h
         .runtime
         .jobs()
         .targets(&request.key, "", 128)
         .await
-        .unwrap()
+        .unwrap();
+    let failed: Vec<_> = files
+        .iter()
+        .filter(|t| t.failure.is_some())
+        .map(|t| t.source.id.as_str())
+        .collect();
+    assert_eq!(failed, ["b"]);
+    assert_eq!(
+        files
+            .iter()
+            .filter(|t| !t.source.directory && t.publication.is_some())
+            .count(),
+        4
+    );
+    let events = std::fs::read_to_string(&h.marker).unwrap();
+    let offsets = |id: &str| -> Vec<u64> {
+        let prefix = format!("file-read {id} 1 ");
+        events
+            .lines()
+            .filter_map(|s| s.strip_prefix(&prefix))
+            .map(|s| s.parse().unwrap())
+            .collect()
+    };
+    assert_eq!(offsets("unannounced"), [0, CHUNK_SIZE as u64]);
+    assert_eq!(offsets("b"), [0, SIZE - SIZE % CHUNK_SIZE as u64]);
+    // Only the unverified short tail needs replay on the next claim.
+    let remaining_retried: u64 = files
         .iter()
         .filter(|target| !target.source.directory && target.intent.is_none())
         .map(|target| target.high_water_bytes % CHUNK_SIZE as u64)
         .sum();
-    assert!(expected_retried >= SIZE % CHUNK_SIZE as u64);
+    assert_eq!(remaining_retried, SIZE % CHUNK_SIZE as u64);
+    let before_retry = file_io::snapshot();
     let retry = h
         .runtime
         .start(&request.key, h.plugin.clone(), Vec::new())
@@ -240,17 +265,34 @@ async fn five_files_with_an_unannounced_length_keep_byte_and_retry_totals() {
         (done.targets_done, done.targets_known, done.targets_final),
         (5, 5, true)
     );
-    assert_eq!(done.bytes_retried, expected_retried);
-    let observed = file_io::snapshot()
-        .completed
-        .into_iter()
-        .find(|r| r.run_id == retry.observation_run_id())
-        .unwrap();
-    let wire = observed.count(Counter::ReceivedBytes);
+    assert_eq!(
+        done.bytes_retried,
+        persisted.bytes_retried + remaining_retried
+    );
+    let events = std::fs::read_to_string(&h.marker).unwrap();
+    let wire: u64 = events
+        .lines()
+        .filter_map(|event| event.strip_prefix("file-data 2 "))
+        .map(|bytes| bytes.parse::<u64>().unwrap())
+        .sum();
     assert_eq!(
         wire,
-        5 * SIZE - persisted.bytes_done_total + expected_retried
+        5 * SIZE - persisted.bytes_done_total + remaining_retried
     );
+    // Public diagnostics share a bounded registry with other concurrent jobs.
+    let diagnostics = file_io::snapshot();
+    if let Some(observed) = diagnostics
+        .completed
+        .iter()
+        .find(|r| r.run_id == retry.observation_run_id())
+    {
+        assert_eq!(observed.count(Counter::ReceivedBytes), wire);
+    } else {
+        assert!(
+            diagnostics.omitted_tasks > before_retry.omitted_tasks
+                || diagnostics.evicted_completions > before_retry.evicted_completions
+        );
+    }
     let (_, saved) = h
         .runtime
         .jobs()

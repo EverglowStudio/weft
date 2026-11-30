@@ -316,6 +316,7 @@ async fn commit_publication(
             Expr::val(plan.as_ref().map(encode).transpose()?),
         )
         .col_expr(target::Column::Publication, Expr::val(encode(&receipt)?))
+        .col_expr(target::Column::Failure, Expr::val(Option::<Vec<u8>>::None))
         .filter(target_key(&request.key))
         .filter(target::Column::TargetKey.eq(&value.key))
         .exec(tx)

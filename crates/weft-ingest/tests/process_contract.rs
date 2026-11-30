@@ -219,6 +219,7 @@ async fn partial_publication_and_notification_errors_survive_repeated_close() {
     use std::sync::{Arc, atomic::Ordering};
     let mut h = Harness::open("partial-failure", WAIT, SIZE * 4).await;
     let failure_gate = tokio::net::UnixListener::bind(h.marker.with_extension("failure")).unwrap();
+    let last_gate = tokio::net::UnixListener::bind(h.marker.with_extension("last")).unwrap();
     let calls = Arc::new(AtomicUsize::new(0));
     let count = calls.clone();
     install_completion(
@@ -259,7 +260,28 @@ async fn partial_publication_and_notification_errors_survive_repeated_close() {
         {
             updates.message().await.unwrap();
         }
+        let jobs = h.runtime.jobs();
+        let published = jobs.pending_projections(&request.key, "", 8).await.unwrap();
+        assert_eq!(published.len(), 1);
+        assert_eq!(published[0].source.id, "a");
+        jobs.mark_projected(&request.key, &published[0].key)
+            .await
+            .unwrap();
         socket.write_u8(1).await.unwrap();
+        let (mut last, _) = last_gate.accept().await.unwrap();
+        while jobs
+            .first_target_failure(&request.key)
+            .await
+            .unwrap()
+            .is_none()
+        {
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(
+            jobs.query(&request.key).await.unwrap().state(),
+            JobState::Running
+        );
+        last.write_u8(1).await.unwrap();
     })
     .await
     .unwrap();
@@ -286,10 +308,7 @@ async fn partial_publication_and_notification_errors_survive_repeated_close() {
         .into_full()
         .unwrap();
     assert_eq!(snapshot.state, JobState::Failed);
-    assert!(
-        snapshot.published_files > 0,
-        "a committed file survives the later provider error"
-    );
+    assert_eq!(snapshot.published_files, 2);
     let targets = h
         .runtime
         .jobs()
@@ -300,6 +319,21 @@ async fn partial_publication_and_notification_errors_survive_repeated_close() {
         .iter()
         .find(|target| target.source.id == "a" && target.item_id.is_some())
         .unwrap();
+    assert!(a.projected);
+    let bad = targets.iter().find(|t| t.source.id == "b").unwrap();
+    assert_eq!(
+        bad.failure.as_ref().unwrap().kind,
+        FailureKind::SourceChanged
+    );
+    assert!(bad.publication.is_none());
+    let pending = h
+        .runtime
+        .jobs()
+        .pending_projections(&request.key, "", 8)
+        .await
+        .unwrap();
+    assert_eq!(pending.len(), 1);
+    assert_eq!(pending[0].source.id, "c");
     assert_eq!(
         h.store
             .item_local_file(&request.space, a.item_id.as_ref().unwrap())

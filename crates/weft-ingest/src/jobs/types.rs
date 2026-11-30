@@ -315,6 +315,7 @@ pub struct SourceTarget {
 pub struct DiscoveryPage<'a> {
     pub next_cursor: &'a [u8],
     pub targets: &'a [SourceTarget],
+    pub checkpoints: &'a [weft_plugin_sdk::TargetCheckpoint],
     pub candidate_checkpoint: &'a [u8],
     pub confirmed_skips: u64,
 }
@@ -349,7 +350,18 @@ impl DiscoveryPage<'_> {
                 ..Default::default()
             });
         }
-        weft_plugin_sdk::check_control(&frame).map_err(|_| invalid())
+        for boundary in self.checkpoints {
+            payload = payload
+                .saturating_add(boundary.target_id.len())
+                .saturating_add(boundary.checkpoint.len());
+            if payload > MAX_CONTROL_BYTES {
+                return Err(invalid());
+            }
+            frame.checkpoints.push(boundary.clone());
+        }
+        weft_plugin_sdk::check_control(&frame).map_err(|_| invalid())?;
+        weft_plugin_sdk::check_target_checkpoints(&frame)
+            .map_err(|_| JobError::Invalid("invalid target checkpoint"))
     }
 }
 
@@ -381,6 +393,12 @@ pub struct PublishIntent {
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct TargetCheckpoint {
+    pub position: u64,
+    pub checkpoint: Vec<u8>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct TargetSnapshot {
     pub key: String,
     pub source: SourceTarget,
@@ -398,6 +416,8 @@ pub struct TargetSnapshot {
     pub sealed: bool,
     pub publication: Option<PublicationReceipt>,
     pub projected: bool,
+    pub failure: Option<JobFailure>,
+    pub checkpoint_before: Option<TargetCheckpoint>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]

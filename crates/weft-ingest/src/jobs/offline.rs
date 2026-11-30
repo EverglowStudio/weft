@@ -91,9 +91,6 @@ async fn inspect(connection: &impl ConnectionTrait, recovery_node: Option<&str>)
                 item_reference(connection, &scope, "weft_item_edge", "edge_id", id).await?;
             }
             let value = records::target(raw)?;
-            if value.projected && row.state != "completed" {
-                return Err(JobError::Schema);
-            }
             if row.candidate_checkpoint.is_some()
                 && row.root_target.as_ref() == Some(&value.key)
                 && (!value.source.directory || !value.enumerated)

@@ -269,6 +269,7 @@ impl Plugin for Fixture {
                 (vec!["a", "unannounced", "b", "c", "d"], Vec::new())
             }
             ("root", []) => (vec!["a", "sub"], vec![1]),
+            ("root", [1]) if mode == "partial-failure" => (vec!["a", "b", "c"], Vec::new()),
             ("root", [1]) => (vec!["a", "b"], Vec::new()),
             ("sub", []) => (vec!["a"], Vec::new()),
             _ => Err(ConnectError::invalid_argument("fixture cursor"))?,
@@ -343,6 +344,9 @@ impl Plugin for Fixture {
             socket.read_u8().await.unwrap();
             return Err(ConnectError::data_loss("second file failed"));
         }
+        if self.mode == "partial-failure" && request.target.id == "c" {
+            wait_for_checkpoint(&self.marker.with_extension("last")).await;
+        }
         if self.mode == "crash" {
             std::process::exit(73);
         }
@@ -356,6 +360,12 @@ impl Plugin for Fixture {
         }
         let mode = self.mode.clone();
         let marker = self.marker.clone();
+        if mode == "mixed-sizes" {
+            self.mark(&format!(
+                "file-read {} {} {}",
+                request.target.id, call.invocation.attempt, request.offset
+            ));
+        }
         Ok(Box::pin(async_stream::try_stream! {
             let _reading = Reading(marker.clone());
             let mut offset = request.offset;
@@ -371,6 +381,9 @@ impl Plugin for Fixture {
                 let length = (size - offset).min(MAX_CHUNK_BYTES as u64) as usize;
                 if mode == "progress-transfer" {
                     call.progress.report(Progress { completed: offset + length as u64, ..call.progress.latest().unwrap() })?;
+                }
+                if mode == "mixed-sizes" {
+                    mark(&marker, &format!("file-data {} {length}", call.invocation.attempt));
                 }
                 yield ReadFrame { invocation: Some(call.invocation.clone()).into(), sequence, offset,
                     data: bytes(offset, length), ..Default::default() };
@@ -393,16 +406,14 @@ impl Plugin for Fixture {
                     call.cancelled.cancelled().await;
                     Err(ConnectError::canceled("fixture cancelled"))?;
                 }
-                if mode == "mixed-sizes" && request.target.id == "unannounced" && call.invocation.attempt == 1 {
-                    use tokio::io::AsyncReadExt;
-                    let mut socket = tokio::net::UnixStream::connect(marker.with_extension("first-attempt")).await.unwrap();
-                    socket.read_u8().await.unwrap();
+                if mode == "mixed-sizes" && request.target.id == "unannounced"
+                    && request.offset == 0 && call.invocation.attempt == 1
+                {
+                    wait_for_checkpoint(&marker.with_extension("first-attempt")).await;
                     Err(ConnectError::unavailable("controlled read interruption"))?;
                 }
                 if mode == "mixed-sizes" && request.target.id == "b" && call.invocation.attempt == 1 && offset == size {
-                    // Hold the known-size file after its short tail, before EOF.
-                    call.cancelled.cancelled().await;
-                    Err(ConnectError::canceled("sibling Read interrupted"))?;
+                    Err(ConnectError::unavailable("source closed before EOF"))?;
                 }
                 if mode == "truncated" { return; }
             }

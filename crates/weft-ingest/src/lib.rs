@@ -17,7 +17,7 @@ mod pipeline;
 mod progress;
 mod runtime;
 
-pub use error::{Error, Result};
+pub use error::{Error, Result, target_failure_kind};
 pub use jobs::{
     CompletedJobReceipt, FailureKind, IncrementalDiscovery, JobFailure, JobKey, JobRecord,
     JobSnapshot, JobState, JobStore, SubmitJob,

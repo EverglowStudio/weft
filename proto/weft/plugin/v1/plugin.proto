@@ -55,6 +55,9 @@ message Invocation {
 // ResourceExhausted detail for a provider operation or SDK Open slot refusal.
 // Wire size, credit and protocol violations never carry this detail.
 message RequestCapacity {}
+// DataLoss returned by the provider for this operation's source content.
+// The SDK and transport omit this detail on malformed wire data.
+message RequestDataLoss {}
 message Target {
   // Provider-local stable identity. Neither a path nor an Item ID is implied.
   string id = 1;
@@ -100,6 +103,16 @@ message DiscoveryFrame {
   // Terminal frame only. A candidate becomes durable after successful publication.
   bytes candidate_checkpoint = 7;
   uint64 confirmed_skips = 8; // Non-file source records accounted for in this batch.
+  repeated TargetCheckpoint checkpoints = 9;
+}
+// Optional evidence for a flat incremental root. In ascending position order,
+// checkpoint resumes immediately before target_id. It must cover neither that
+// file nor any later position, and must never precede the input checkpoint.
+// Listing order and page cursors need not follow this order.
+message TargetCheckpoint {
+  string target_id = 1;
+  uint64 position = 2;
+  bytes checkpoint = 3;
 }
 message ActionRequest {
   Invocation invocation = 1;

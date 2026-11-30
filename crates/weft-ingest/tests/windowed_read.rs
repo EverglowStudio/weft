@@ -553,7 +553,7 @@ async fn late_data_loss_retries_only_the_failed_read_window() {
         raw.with_extension("chunks").metadata().unwrap().len(),
         (1 + WINDOW_BYTES / CHUNK_SIZE as u64) * blake3::OUT_LEN as u64
     );
-    // The old provider was reaped for DataLoss. Retry the same immutable version.
+    // Replace the failing fixture with a healthy provider of the same immutable version.
     let _ = h.host.remove("ingest-fixture").await;
     h.marker = h.root.path().join("retry.events");
     h.plugin = register(&h.host, "window-normal", &h.marker).await;

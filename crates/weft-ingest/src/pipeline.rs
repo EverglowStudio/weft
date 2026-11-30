@@ -87,11 +87,14 @@ pub(crate) async fn run(
         (Err(discovery), download) => Err(with_cleanup(discovery, download.err())),
         (_, result) => result,
     };
-    match (work, flushed) {
+    let target_failure = match (work, flushed) {
         (Err(error), Err(flush)) if error.interrupted() => return Err(flush),
         (Err(error), flush) => return Err(with_cleanup(error, flush.err())),
-        (Ok(()), flush) => flush?,
-    }
+        (Ok(target_failure), flush) => {
+            flush?;
+            target_failure
+        }
+    };
     while may_have_placements && let Some(placement) = sql(inner.jobs.next_placement(key)).await? {
         attempt.ensure_current()?;
         progress.target(Some(&placement.target_key));
@@ -106,7 +109,7 @@ pub(crate) async fn run(
             .await?;
         progress.phase(ProgressPhase::Publish, ProgressStageState::Finished);
     }
-    Ok(())
+    target_failure.map_or(Ok(()), Err)
 }
 
 struct Pipeline<'a> {
@@ -247,6 +250,7 @@ impl Pipeline<'_> {
             DiscoveryPage {
                 next_cursor: &frame.cursor,
                 targets: &entries,
+                checkpoints: &frame.checkpoints,
                 candidate_checkpoint: &frame.candidate_checkpoint,
                 confirmed_skips: frame.confirmed_skips,
             },
@@ -262,7 +266,7 @@ impl Pipeline<'_> {
         Ok(())
     }
 
-    async fn downloads(&self, files: mpsc::Receiver<TargetSnapshot>) -> Result<()> {
+    async fn downloads(&self, files: mpsc::Receiver<TargetSnapshot>) -> Result<Option<Error>> {
         let (send, mut sealed) = mpsc::channel(MAX_PAGE as usize);
         let publish = async move {
             let mut batch = Vec::new();
@@ -292,7 +296,7 @@ impl Pipeline<'_> {
         match (prepared, committed) {
             (Err(a), Err(b)) if a.interrupted() => Err(b),
             (Err(a), b) => Err(with_cleanup(a, b.err())),
-            (Ok(()), b) => b,
+            (Ok(target_failure), b) => b.map(|()| target_failure),
         }
     }
 
@@ -300,40 +304,88 @@ impl Pipeline<'_> {
         &self,
         mut files: mpsc::Receiver<TargetSnapshot>,
         sealed: mpsc::Sender<TargetSnapshot>,
-    ) -> Result<()> {
+    ) -> Result<Option<Error>> {
         let mut active = FuturesUnordered::new();
         let mut open = true;
         let mut failure = None;
+        let mut target_failure = None;
         while open || !active.is_empty() {
             tokio::select! {
                 target = files.recv(), if open && active.len() < self.inner.config.provider_capacity.per_provider() => {
                     if let Some(target) = target {
-                        active.push(self.prepare_target(target));
+                        active.push(self.download_file(target, &sealed));
                     } else {
                         open = false;
                     }
                 }
                 Some(result) = active.next(), if !active.is_empty() => {
-                    let result = match result {
-                        Ok(Some(target)) => sealed.send(target).await.map_err(|_| Error::Cancelled),
-                        Ok(None) => Ok(()),
-                        Err(error) => Err(error),
-                    };
-                    if let Err(error) = result {
-                        if failure.is_none() {
-                            files.close();
-                            open = false;
-                            self.cancel();
+                    match result {
+                        Ok(Some(error)) => { target_failure.get_or_insert(error); }
+                        Ok(None) => {}
+                        Err(error) => {
+                            if failure.is_none() {
+                                files.close();
+                                open = false;
+                                self.cancel();
+                            }
+                            failure = Some(match failure.take() {
+                                None => error,
+                                Some(previous) => with_cleanup(previous, Some(error)),
+                            });
                         }
-                        failure = Some(match failure.take() {
-                            None => error,
-                            Some(previous) => with_cleanup(previous, Some(error)),
-                        });
                     }
                 }
             }
         }
-        failure.map_or(Ok(()), Err)
+        failure.map_or(Ok(target_failure), Err)
+    }
+
+    async fn download_file(
+        &self,
+        mut target: TargetSnapshot,
+        sealed: &mpsc::Sender<TargetSnapshot>,
+    ) -> Result<Option<Error>> {
+        use crate::error::FileFailure;
+        let key = target.key.clone();
+        let mut retried = false;
+        loop {
+            match self.prepare_target(target).await {
+                Ok(Some(prepared)) => {
+                    sealed.send(prepared).await.map_err(|_| Error::Cancelled)?;
+                    return Ok(None);
+                }
+                Ok(None) => return Ok(None),
+                Err(error) => match error.file_failure() {
+                    FileFailure::Abort => return Err(error),
+                    FileFailure::Retry(_) if !retried => {
+                        retried = true;
+                        tokio::select! {
+                            _ = self.writer_stop.cancelled() => return Err(Error::Cancelled),
+                            _ = tokio::time::sleep(std::time::Duration::from_millis(200)) => {}
+                        }
+                        self.attempt.ensure_current()?;
+                        target = sql(self
+                            .inner
+                            .jobs
+                            .target(&self.claim.snapshot().request.key, &key))
+                        .await?;
+                    }
+                    FileFailure::Record(kind) | FileFailure::Retry(kind) => {
+                        self.attempt.ensure_current()?;
+                        let failure = crate::JobFailure {
+                            kind,
+                            ..error.failure()
+                        };
+                        sql(self
+                            .inner
+                            .jobs
+                            .mark_target_failed(self.claim, &key, failure))
+                        .await?;
+                        return Ok(Some(error));
+                    }
+                },
+            }
+        }
     }
 
     async fn prepare_target(&self, mut target: TargetSnapshot) -> Result<Option<TargetSnapshot>> {
@@ -480,7 +532,8 @@ async fn prepare_file(
     let inner = pipeline.inner;
     let claim = pipeline.claim;
     let checkpoints = pipeline.checkpoints;
-    let writer_stop = pipeline.writer_stop;
+    // Aborting this file's writer must leave writers for sibling files alive.
+    let writer_stop = pipeline.writer_stop.child_token();
     file_io::phase(Phase::Download, WaitReason::Provider)
         .observe(async {
             let describe = || {
