@@ -132,10 +132,12 @@ fn request(mount: &str, step: u64) -> wire::BeginCallbackRequest {
 
 #[tokio::test(flavor = "current_thread")]
 async fn db_failure_publisher_pool_timeout_is_owner_once() {
+    use futures::FutureExt;
     use serde_json::{Value, json};
     use weft_host_logging::{ACTIVE_FILE, Counts, Logging, MAX_RECORD_BYTES};
     use weft_storage::{
         DatabaseCategory, DatabaseError,
+        items::ItemError,
         sea_orm::{ConnAcquireErr, DbErr},
     };
 
@@ -161,6 +163,11 @@ async fn db_failure_publisher_pool_timeout_is_owner_once() {
             !progress.mounted,
             "the real fixture has no attached filesystem"
         );
+        // The test closes the publisher directly. Stop the scheduler first so
+        // a later reconcile cannot add a separate Publisher::Closed failure.
+        inner.scheduler_stop.cancel();
+        inner.background.close();
+        inner.background.wait().await;
         assert_eq!(logging.close().await.unwrap(), Counts::default());
         let output = directory.path().join(ACTIVE_FILE);
         assert!(
@@ -217,12 +224,34 @@ async fn db_failure_publisher_pool_timeout_is_owner_once() {
                 Err(publisher::Error::Catalog(catalog::CatalogError::Database(retained)))
                     if Arc::ptr_eq(&cause, &retained)
             ));
-            assert!(matches!(
-                host.close().await,
-                Err(Error::Publisher(publisher::Error::Catalog(
-                    catalog::CatalogError::Database(retained)
-                ))) if Arc::ptr_eq(&cause, &retained)
-            ));
+            let closed = host.close().await.unwrap_err();
+            // The Item file worker also uses this one-connection pool. If it
+            // failed during the checkout, the host must preserve both causes.
+            let item_failure = inner.owner.item_file_worker_failure().now_or_never();
+            let primary = match (&closed, item_failure) {
+                (Error::Cleanup { cause, cleanup }, Some(item)) => {
+                    let Error::Core(core) = cleanup.as_ref() else {
+                        panic!("unexpected cleanup error: {cleanup:?}");
+                    };
+                    let source = core.source_arc().expect("Item error source");
+                    assert!(Arc::ptr_eq(&source, &item.source_arc().unwrap()));
+                    assert_eq!(core.code, weft_core::ErrorCode::Unavailable);
+                    assert!(matches!(source.downcast_ref::<ItemError>(),
+                        Some(ItemError::Database(db)) if db.category() == DatabaseCategory::PoolTimeout));
+                    cause.as_ref()
+                }
+                (Error::Publisher(_), None) => &closed,
+                other => panic!("host close and Item worker disagree: {other:?}"),
+            };
+            assert!(
+                matches!(
+                    primary,
+                    Error::Publisher(publisher::Error::Catalog(
+                        catalog::CatalogError::Database(retained)
+                    )) if Arc::ptr_eq(&cause, retained)
+                ),
+                "host close returned {closed:?}"
+            );
         }
         assert_eq!(logging.close().await.unwrap(), Counts::default());
         let bytes = std::fs::read(&output).unwrap();
