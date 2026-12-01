@@ -2,7 +2,7 @@ use super::{causal, entities::*, *};
 use sea_orm::{
     ActiveModelTrait, ColumnTrait, ConnectionTrait, DatabaseTransaction, DbBackend, EntityTrait,
     IntoActiveModel, PaginatorTrait, QueryFilter, QuerySelect, Schema, Set,
-    sea_query::{Index, OnConflict},
+    sea_query::{Alias, Expr, ExprTrait, Func, Index, OnConflict, Query},
 };
 use weft_storage::{StoreError, db};
 
@@ -526,6 +526,32 @@ pub async fn validate_schema(connection: &impl ConnectionTrait) -> Result<(), St
     db!(command::Entity::find().limit(0).all(connection)).map_err(|_| StoreError::Schema)?;
     db!(grant::Entity::find().limit(0).all(connection)).map_err(|_| StoreError::Schema)?;
     db!(pair::Entity::find().limit(0).all(connection)).map_err(|_| StoreError::Schema)?;
+    if pull_table_exists(connection).await? {
+        db!(pull_binding::Entity::find().limit(0).all(connection))
+            .map_err(|_| StoreError::Schema)?;
+    }
     db!(progress::Entity::find().limit(0).all(connection)).map_err(|_| StoreError::Schema)?;
     Ok(())
+}
+
+/// The original six tables are sufficient before local pull admission.
+pub(super) async fn pull_table_exists(
+    connection: &impl ConnectionTrait,
+) -> Result<bool, sea_orm::DbErr> {
+    let mut query = Query::select();
+    let name = "weft_private_pull_binding";
+    query.expr(Expr::value(1));
+    if connection.get_database_backend() == DbBackend::Sqlite {
+        query
+            .from(Alias::new("sqlite_schema"))
+            .and_where(Expr::col(Alias::new("name")).eq(name));
+    } else {
+        query
+            .from((Alias::new("information_schema"), Alias::new("tables")))
+            .and_where(
+                Expr::col(Alias::new("table_schema")).eq(Func::cust(Alias::new("current_schema"))),
+            )
+            .and_where(Expr::col(Alias::new("table_name")).eq(name));
+    }
+    Ok(db!(connection.query_one(&query))?.is_some())
 }

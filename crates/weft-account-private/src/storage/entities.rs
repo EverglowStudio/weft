@@ -129,6 +129,36 @@ pub(super) mod pair {
     impl ActiveModelBehavior for ActiveModel {}
 }
 
+pub(super) mod pull_binding {
+    use sea_orm::entity::prelude::*;
+    #[derive(Clone, PartialEq, Eq, DeriveEntityModel)]
+    #[sea_orm(table_name = "weft_private_pull_binding")]
+    pub struct Model {
+        #[sea_orm(primary_key, auto_increment = false)]
+        pub id: String,
+        #[sea_orm(unique)]
+        pub scope_id: String,
+        pub binding: Vec<u8>,
+        pub revision: i64,
+        pub grant_id: String,
+        pub grant_revision: i64,
+        /// Cleared by a local revoke. The binding and its revision remain durable.
+        pub token: Option<String>,
+        pub applied: Vec<u8>,
+        pub remote_epoch: Option<String>,
+        pub remote_position: i64,
+    }
+    impl std::fmt::Debug for Model {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.debug_struct("PrivatePullBindingModel")
+                .finish_non_exhaustive()
+        }
+    }
+    #[derive(Copy, Clone, Debug, EnumIter, DeriveRelation)]
+    pub enum Relation {}
+    impl ActiveModelBehavior for ActiveModel {}
+}
+
 pub(super) mod progress {
     use sea_orm::entity::prelude::*;
     #[derive(Clone, PartialEq, Eq, DeriveEntityModel)]

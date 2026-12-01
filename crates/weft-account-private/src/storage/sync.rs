@@ -221,16 +221,14 @@ async fn peer_epoch(
     Ok(true)
 }
 
-async fn receive(
+pub(super) async fn merge_page(
     tx: &DatabaseTransaction,
-    scope: scope::Model,
-    peer: &str,
+    scope: &scope::Model,
     resources: &[String],
     page: &PrivatePage,
-    allow_initialize: bool,
 ) -> PrivateResult<PrivateReceiveReceipt> {
-    validate_page(&scope, resources, page)?;
-    let mut changed = peer_epoch(tx, &scope, peer, resources, &page.head.epoch).await?;
+    validate_page(scope, resources, page)?;
+    let mut changed = false;
     let mut acknowledgements = Vec::with_capacity(page.entries.len());
     for entry in &page.entries {
         changed |= private_merge_in(tx, &entry.state).await?.changed;
@@ -243,28 +241,55 @@ async fn receive(
             digest: entry.digest.clone(),
         });
     }
+    Ok(PrivateReceiveReceipt {
+        receiver_epoch: scope.epoch.clone(),
+        through: page.through.clone(),
+        acknowledgements,
+        changed,
+    })
+}
+
+pub(super) async fn finish_bootstrap(
+    tx: &DatabaseTransaction,
+    scope: &scope::Model,
+    page: &PrivatePage,
+) -> PrivateResult<bool> {
+    if scope.initialized || page.has_more {
+        return Ok(false);
+    }
+    db!(scope::Entity::update_many()
+        .col_expr(scope::Column::Initialized, Expr::value(true))
+        .filter(scope::Column::Id.eq(&scope.id))
+        .exec(tx))?;
+    Ok(true)
+}
+
+async fn receive(
+    tx: &DatabaseTransaction,
+    scope: scope::Model,
+    peer: &str,
+    resources: &[String],
+    page: &PrivatePage,
+    allow_initialize: bool,
+) -> PrivateResult<PrivateReceiveReceipt> {
+    if !scope.initialized && super::pull::has_pull_binding(tx, &scope.id).await? {
+        return Err(PrivateError::PermissionDenied);
+    }
+    let mut receipt = merge_page(tx, &scope, resources, page).await?;
+    receipt.changed |= peer_epoch(tx, &scope, peer, resources, &page.head.epoch).await?;
     for row in member_rows(tx, &scope, peer, resources).await? {
         let next_position = row.remote_position.max(page.through.position as i64);
         let initialized = row.initialized || !page.has_more;
-        changed |= row.remote_position != next_position || row.initialized != initialized;
+        receipt.changed |= row.remote_position != next_position || row.initialized != initialized;
         let mut active = row.into_active_model();
         active.remote_position = Set(next_position);
         active.initialized = Set(initialized);
         db!(active.update(tx))?;
     }
-    if allow_initialize && !scope.initialized && !page.has_more {
-        db!(scope::Entity::update_many()
-            .col_expr(scope::Column::Initialized, Expr::value(true))
-            .filter(scope::Column::Id.eq(&scope.id))
-            .exec(tx))?;
-        changed = true;
+    if allow_initialize {
+        receipt.changed |= finish_bootstrap(tx, &scope, page).await?;
     }
-    Ok(PrivateReceiveReceipt {
-        receiver_epoch: scope.epoch,
-        through: page.through.clone(),
-        acknowledgements,
-        changed,
-    })
+    Ok(receipt)
 }
 
 pub async fn private_receive_in(
@@ -302,7 +327,7 @@ pub async fn private_pull_in(
     .await
 }
 
-fn validate_acks(
+pub(super) fn validate_acks(
     scope: &scope::Model,
     resources: &[String],
     acknowledgements: &[PrivateAck],

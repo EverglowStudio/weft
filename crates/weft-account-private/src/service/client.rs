@@ -2,13 +2,17 @@ use super::*;
 use crate::proto::weft::account_private::v1 as pb;
 use std::time::Duration;
 use weft_core::{client::Client, peer::PeerScope, transport::Transport};
+use weft_storage::items::ItemSpaceKey;
 
 /// Borrowed capability on the original Client lifetime. Constructing it verifies
 /// Identify before attaching a secret; it never creates a connection or worker.
 #[derive(Clone)]
 pub struct PrivateClient {
     client: Client,
-    binding: PrivatePairBinding,
+    scope: AccountPrivateScope,
+    binding: AccountBinding,
+    resources: Vec<String>,
+    authorization: PrivateAuthorization,
 }
 
 impl PrivateClient {
@@ -16,21 +20,29 @@ impl PrivateClient {
         client: &Client,
         binding: PrivatePairBinding,
     ) -> Result<PrivateClient, ConnectError> {
+        let actual = Self::identify(client, &binding.pair_space).await?;
+        PrivateClient::verified(client.clone(), binding, &actual)
+    }
+
+    pub(super) async fn identify(
+        client: &Client,
+        space: &ItemSpaceKey,
+    ) -> Result<String, ConnectError> {
         let identity = weft_core::timeout(
             weft_core::peer::ATTEMPT_TIMEOUT,
             client.peer_identity(PeerScope {
-                app_id: binding.pair_space.app_id.clone(),
-                workspace_id: binding.pair_space.workspace_id.clone(),
+                app_id: space.app_id.clone(),
+                workspace_id: space.workspace_id.clone(),
             }),
         )
         .await??;
-        if identity.app_id != binding.pair_space.app_id
-            || identity.workspace_id != binding.pair_space.workspace_id
+        if identity.app_id != space.app_id
+            || identity.workspace_id != space.workspace_id
             || identity.service_generation.is_empty()
         {
             return Err(denied());
         }
-        PrivateClient::verified(client.clone(), binding, &identity.node_id)
+        Ok(identity.node_id)
     }
 
     /// The routing owner supplies its actual verified lease identity, never the
@@ -43,7 +55,29 @@ impl PrivateClient {
         if !binding.enabled || binding.expected_remote_node != actual_node {
             return Err(denied());
         }
-        let private = Self { client, binding };
+        Self::scoped(
+            client,
+            binding.scope,
+            binding.binding,
+            binding.resources,
+            binding.authorization,
+        )
+    }
+
+    pub(super) fn scoped(
+        client: Client,
+        scope: AccountPrivateScope,
+        binding: AccountBinding,
+        resources: Vec<String>,
+        authorization: PrivateAuthorization,
+    ) -> Result<Self, ConnectError> {
+        let private = Self {
+            client,
+            scope,
+            binding,
+            resources,
+            authorization,
+        };
         private.service()?;
         Ok(private)
     }
@@ -57,13 +91,9 @@ impl PrivateClient {
         {
             return Err(denied());
         }
-        let authorization = &self.binding.authorization;
+        let authorization = &self.authorization;
         if uuid::Uuid::parse_str(&authorization.grant_id).is_err()
-            || !(32..=512).contains(&authorization.token.len())
-            || !authorization
-                .token
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || b"-._~+/=".contains(&b))
+            || !valid_bearer(&authorization.token)
         {
             return Err(denied());
         }
@@ -97,9 +127,9 @@ impl PrivateClient {
                 let value: PrivatePage = self
                     .service()?
                     .private_page(wire::page_request(PagePrivate {
-                        scope: self.binding.scope.clone(),
-                        binding: self.binding.binding.clone(),
-                        resources: self.binding.resources.clone(),
+                        scope: self.scope.clone(),
+                        binding: self.binding.clone(),
+                        resources: self.resources.clone(),
                         after: after.clone(),
                         limit,
                     }))
@@ -170,8 +200,7 @@ impl PrivateClient {
     ) -> Result<Vec<AckOutcome>, ConnectError> {
         if acknowledgements.len() > MAX_PAGE_ENTRIES
             || acknowledgements.iter().any(|ack| {
-                ack.key.scope != self.binding.scope
-                    || !self.binding.resources.contains(&ack.key.resource)
+                ack.key.scope != self.scope || !self.resources.contains(&ack.key.resource)
             })
         {
             return Err(denied());
@@ -182,8 +211,8 @@ impl PrivateClient {
                 let result = self
                     .service()?
                     .private_ack(wire::ack_request(AckPrivate {
-                        scope: self.binding.scope.clone(),
-                        binding: self.binding.binding.clone(),
+                        scope: self.scope.clone(),
+                        binding: self.binding.clone(),
                         acknowledgements,
                     }))
                     .await
@@ -210,12 +239,12 @@ impl PrivateClient {
     }
 
     fn check_page(&self, page: &PrivatePage) -> Result<(), ConnectError> {
-        if page.scope != self.binding.scope
-            || page.binding != self.binding.binding
+        if page.scope != self.scope
+            || page.binding != self.binding
             || page.entries.iter().any(|entry| {
                 entry.state.key.scope != page.scope
                     || entry.state.binding != page.binding
-                    || !self.binding.resources.contains(&entry.state.key.resource)
+                    || !self.resources.contains(&entry.state.key.resource)
             })
         {
             return Err(denied());

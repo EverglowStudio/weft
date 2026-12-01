@@ -100,3 +100,49 @@ isolated `WEFT_TEST_DATABASE_URL`; it does not silently skip a missing fixture.
 Central targeted entry is `cargo test -p weft-account-private --test account_private`;
 the PG contract additionally needs `--features postgres` and the named ignored
 test.
+
+## Receiver-initiated account pulls
+
+```rust,ignore
+private_pull_accept_in(tx, &PrivatePullBinding, &PrivatePullGrant, expected_revision)
+    -> PrivateResult<u64>
+private_pull_revoke_in(tx, binding_id, expected_revision) -> PrivateResult<u64>
+private_pull_binding_in(tx, binding_id, expected_revision) -> PrivateResult<PrivatePullBinding>
+private_pull_applied_in(tx, binding_id, expected_revision) -> PrivateResult<Vec<PrivateAck>>
+private_pull_once(&Owner, &Client, binding_id, expected_revision)
+    -> Result<PrivatePullResult, ConnectError>
+```
+
+The receiver administrator provisions an empty Bootstrap account and accepts its
+binding in one fenced transaction. The binding names both Owner identities, the
+source Identify space, the logical account and its exact resources. The admin
+must obtain the issuer's actual grant request and corresponding receipt together.
+The receipt carries the issuer audience. Its original request identifies the
+grantee and resource scope. The issuer authenticates each Page and ACK with its
+existing durable grant.
+
+The first admission creates `weft_private_pull_binding` inside that transaction.
+Regular startup validates the original private tables and checks the pull table
+when present. Ordinary Library Pair restore and bidirectional private binding
+enumeration read their respective original tables. Each pull is requested by ID
+and revision on the host's preconfigured authenticated Client. The source's
+Identify response must match the receiver's durable registration.
+
+A new binding uses expected revision zero. Repeating the same admission at its
+original revision returns the committed revision. Renewal uses the current
+revision and preserves the bound identities and resources. Local revocation
+erases the stored token, advances the revision and retains previously applied
+state and entry receipts.
+
+A single call fetches one page, checks the current binding and starting checkpoint,
+and commits its entries, checkpoint and bootstrap transition together. Only a
+complete initial pull releases Bootstrap. The source confirms entries after the
+receiver commits. An interrupted call can be repeated using the durable binding.
+Owner and Client close cancel remote waits. A transaction already running on the
+Owner actor settles according to its ordinary commit and rollback contract.
+
+`PrivatePullResult.applied` and `private_pull_applied_in` report the last committed
+entry per admitted resource, including on an empty poll. Match each entry's
+epoch, position and digest to that receiving peer's durable ACK on the issuer.
+The separate `through` cursor can include later positions of unrelated resources.
+A source epoch reset retires the preceding epoch's applied receipts.

@@ -7,6 +7,9 @@ use weft_account_private::proto::weft::account_private::v1 as private_pb;
 #[allow(dead_code)] // The shared fault fixture also serves organization/body contracts.
 mod transport;
 
+#[path = "replication/pull_only.rs"]
+mod pull_only;
+
 use std::{sync::Arc, time::Duration};
 use tokio::{net::TcpListener, task::JoinHandle};
 use weft_account_private::*;
@@ -38,12 +41,15 @@ where
     let value = owner
         .storage(move |store| {
             Box::pin(async move {
+                use weft_storage::sea_orm::{DbBackend, IsolationLevel, SqliteTransactionMode};
+                let backend = store.connection().get_database_backend();
                 let tx = store
                     .connection()
                     .begin_with_options(weft_storage::sea_orm::TransactionOptions {
-                        sqlite_transaction_mode: Some(
-                            weft_storage::sea_orm::SqliteTransactionMode::Immediate,
-                        ),
+                        sqlite_transaction_mode: (backend == DbBackend::Sqlite)
+                            .then_some(SqliteTransactionMode::Immediate),
+                        isolation_level: (backend == DbBackend::Postgres)
+                            .then_some(IsolationLevel::ReadCommitted),
                         ..Default::default()
                     })
                     .await
@@ -266,6 +272,10 @@ struct Node {
 }
 impl Node {
     async fn open(database: &str, private: bool) -> Self {
+        Self::open_with_gate(database, private, Arc::new(|_| Ok(()))).await
+    }
+
+    async fn open_with_gate(database: &str, private: bool, gate: Authorizer) -> Self {
         let owner = fixture_store::owner(database).await.unwrap();
         let private_requests = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let count = private_requests.clone();
@@ -284,7 +294,7 @@ impl Node {
                     if values.next().and_then(|v| v.to_str().ok()) == Some(expected.as_str())
                         && values.next().is_none()
                     {
-                        Ok(())
+                        gate(ctx)
                     } else {
                         Err(weft_core::ConnectError::permission_denied(
                             "transport denied",

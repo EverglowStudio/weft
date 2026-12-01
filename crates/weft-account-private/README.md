@@ -68,6 +68,11 @@ existing actor and is not a durable acknowledgement.
 
 ## Replication and close contracts
 
+For a receiver authorized to pull a specific account, the local admin uses
+`private_pull_accept_in` in the account's Bootstrap transaction. The host uses
+`private_pull_once` on its authenticated source Client. See the
+[receiver transaction and entry receipt contract](TRANSACTIONS.md#receiver-initiated-account-pulls).
+
 `src/service/sync.rs` adds one bounded private transfer per existing
 organization round. Fixed Pairs verify Identify; RouteSession supplies its actual
 verified lease node and selected LAN/cloud pairing ID. A NAS binding is not used

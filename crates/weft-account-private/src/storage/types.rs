@@ -216,6 +216,13 @@ pub struct PrivateAuthorization {
     pub token: String,
 }
 
+pub(crate) fn valid_bearer(token: &str) -> bool {
+    (32..=512).contains(&token.len())
+        && token
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"-._~+/=".contains(&b))
+}
+
 /// Constructed only by Store authentication against this database's grant.
 /// Every authorized operation rechecks its revision in the same transaction.
 pub struct PrivatePrincipal {
@@ -256,6 +263,38 @@ pub struct IssuedPrivateGrant {
     pub token: String,
     pub audience: String,
     pub revision: u64,
+}
+
+/// Receiver-admin admission. The Identify space is independent of the account space.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PrivatePullBinding {
+    pub binding_id: String,
+    pub destination_node: String,
+    pub source_node: String,
+    pub source_space: ItemSpaceKey,
+    pub scope: AccountPrivateScope,
+    pub binding: AccountBinding,
+    pub resources: Vec<String>,
+}
+
+/// The trusted issuer's original request and its corresponding grant receipt.
+/// The existing bearer receipt alone does not identify its intended peer.
+#[derive(Clone)]
+pub struct PrivatePullGrant {
+    pub request: PrivateGrantRequest,
+    pub issued: IssuedPrivateGrant,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PrivatePullResult {
+    pub through: PrivateCursor,
+    /// Last committed entries, one per admitted resource, including on empty polls.
+    pub applied: Vec<PrivateAck>,
+    /// Also true when the source superseded an entry before confirming it.
+    pub has_more: bool,
+    pub acknowledgements: Vec<AckOutcome>,
+    pub changed: bool,
 }
 
 #[derive(Clone, Serialize, Deserialize)]

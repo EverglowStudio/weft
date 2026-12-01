@@ -1,6 +1,8 @@
 //! Account-private replication shares the host actor and authenticated peer connection.
 //! A Library bearer authorizes the transport only, never an account resource.
 mod client;
+mod pull;
+pub use pull::private_pull_once;
 mod rpc;
 mod sync;
 pub use sync::PrivateSyncExtension;
@@ -104,12 +106,7 @@ impl PrivateService {
         }
         let value = value.to_str().map_err(|_| denied())?;
         let (grant_id, token) = value.split_once(':').ok_or_else(denied)?;
-        if uuid::Uuid::parse_str(grant_id).is_err()
-            || !(32..=512).contains(&token.len())
-            || !token
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || b"-._~+/=".contains(&b))
-        {
+        if uuid::Uuid::parse_str(grant_id).is_err() || !valid_bearer(token) {
             return Err(denied());
         }
         // The storage authorization DTO deliberately has no Debug implementation.

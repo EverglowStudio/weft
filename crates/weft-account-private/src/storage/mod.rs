@@ -9,6 +9,9 @@ mod causal;
 mod entities;
 mod grants;
 mod persistence;
+mod pull;
+#[cfg(test)]
+mod pull_tests;
 mod sync;
 mod types;
 
@@ -22,6 +25,11 @@ pub use persistence::{
     private_ensure_scope_in, private_merge_in, private_metadata_in, private_read_in,
     private_write_in,
 };
+pub use pull::{
+    private_pull_accept_in, private_pull_applied_in, private_pull_binding_in,
+    private_pull_revoke_in,
+};
+pub(crate) use pull::{pull_commit_in, pull_prepare_in};
 pub use sync::{
     private_ack_in, private_page_in, private_pair_checkpoint_in, private_progress_in,
     private_pull_in, private_push_ack_in, private_push_page_in, private_receive_in,
