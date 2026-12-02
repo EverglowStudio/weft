@@ -35,15 +35,17 @@
 use rsqlite_vfs::{
     check_import_db,
     ffi::{
-        sqlite3_file, sqlite3_filename, sqlite3_vfs, sqlite3_vfs_register, sqlite3_vfs_unregister,
-        SQLITE_CANTOPEN, SQLITE_ERROR, SQLITE_IOCAP_UNDELETABLE_WHEN_OPEN, SQLITE_IOERR,
-        SQLITE_IOERR_DELETE, SQLITE_OK, SQLITE_OPEN_DELETEONCLOSE, SQLITE_OPEN_MAIN_DB,
-        SQLITE_OPEN_MAIN_JOURNAL, SQLITE_OPEN_SUPER_JOURNAL, SQLITE_OPEN_WAL,
+        sqlite3_file, sqlite3_filename, sqlite3_int64, sqlite3_vfs, sqlite3_vfs_register,
+        sqlite3_vfs_unregister, SQLITE_CANTOPEN, SQLITE_ERROR, SQLITE_IOCAP_UNDELETABLE_WHEN_OPEN,
+        SQLITE_IOERR, SQLITE_IOERR_DELETE, SQLITE_IOERR_SHORT_READ, SQLITE_OK,
+        SQLITE_OPEN_DELETEONCLOSE, SQLITE_OPEN_MAIN_DB, SQLITE_OPEN_MAIN_JOURNAL,
+        SQLITE_OPEN_SUPER_JOURNAL, SQLITE_OPEN_WAL,
     },
     register_vfs, registered_vfs, ImportDbError, OsCallback, RegisterVfsError, SQLiteIoMethods,
     SQLiteVfs, SQLiteVfsFile, VfsAppData, VfsError, VfsFile, VfsResult, VfsStore,
 };
 use std::collections::{HashMap, HashSet};
+use std::ffi::{c_int, c_void};
 use std::time::Duration;
 use std::{
     cell::{Cell, RefCell},
@@ -65,6 +67,8 @@ const HEADER_FLAGS_SIZE: usize = 4;
 const HEADER_CORPUS_SIZE: usize = HEADER_MAX_FILENAME_SIZE + HEADER_FLAGS_SIZE;
 const HEADER_OFFSET_FLAGS: usize = HEADER_MAX_FILENAME_SIZE;
 const HEADER_OFFSET_DATA: usize = SECTOR_SIZE;
+// The browser bindings pass file positions through JavaScript Numbers.
+const MAX_FILE_POSITION: i64 = (1 << 53) - 1;
 
 const PERSISTENT_FILE_TYPES: i32 =
     SQLITE_OPEN_MAIN_DB | SQLITE_OPEN_MAIN_JOURNAL | SQLITE_OPEN_SUPER_JOURNAL | SQLITE_OPEN_WAL;
@@ -75,6 +79,16 @@ fn read_write_options(at: f64) -> FileSystemReadWriteOptions {
     let options = FileSystemReadWriteOptions::new();
     options.set_at(at);
     options
+}
+
+fn data_offset(offset: i64, length: usize) -> VfsResult<f64> {
+    if offset < 0 || offset > MAX_FILE_POSITION - HEADER_OFFSET_DATA as i64 - length as i64 {
+        return Err(VfsError::new(
+            SQLITE_IOERR,
+            "invalid OPFS byte range".into(),
+        ));
+    }
+    Ok((offset + HEADER_OFFSET_DATA as i64) as f64)
 }
 
 struct SyncAccessFile {
@@ -503,9 +517,15 @@ impl OpfsSAHPool {
         let sah = &file.handle;
         let actual_size = (sah.get_size().map_err(OpfsSAHError::GetSize)?
             - HEADER_OFFSET_DATA as f64)
-            .max(0.0) as usize;
+            .max(0.0) as u64;
+        let too_large =
+            || OpfsSAHError::Generic("database does not fit in an export buffer".into());
+        let actual_size = usize::try_from(actual_size).map_err(|_| too_large())?;
+        let mut data = Vec::new();
+        data.try_reserve_exact(actual_size)
+            .map_err(|_| too_large())?;
+        data.resize(actual_size, 0);
 
-        let mut data = vec![0; actual_size];
         if actual_size > 0 {
             let read = sah
                 .read_with_u8_array_and_options(
@@ -558,14 +578,12 @@ impl OpfsSAHPool {
     }
 }
 
-impl VfsFile for SyncAccessFile {
-    fn read(&self, buf: &mut [u8], offset: usize) -> VfsResult<bool> {
+impl SyncAccessFile {
+    fn read_at(&self, buf: &mut [u8], offset: i64) -> VfsResult<bool> {
+        let position = data_offset(offset, buf.len())?;
         let n_read = self
             .handle
-            .read_with_u8_array_and_options(
-                buf,
-                &read_write_options((HEADER_OFFSET_DATA + offset) as f64),
-            )
+            .read_with_u8_array_and_options(buf, &read_write_options(position))
             .map_err(OpfsSAHError::Read)
             .map_err(|err| err.vfs_err(SQLITE_IOERR))?;
 
@@ -577,13 +595,11 @@ impl VfsFile for SyncAccessFile {
         Ok(true)
     }
 
-    fn write(&mut self, buf: &[u8], offset: usize) -> VfsResult<()> {
+    fn write_at(&mut self, buf: &[u8], offset: i64) -> VfsResult<()> {
+        let position = data_offset(offset, buf.len())?;
         let n_write = self
             .handle
-            .write_with_u8_array_and_options(
-                buf,
-                &read_write_options((HEADER_OFFSET_DATA + offset) as f64),
-            )
+            .write_with_u8_array_and_options(buf, &read_write_options(position))
             .map_err(OpfsSAHError::Write)
             .map_err(|err| err.vfs_err(SQLITE_IOERR))?;
 
@@ -594,11 +610,37 @@ impl VfsFile for SyncAccessFile {
         Ok(())
     }
 
-    fn truncate(&mut self, size: usize) -> VfsResult<()> {
+    fn truncate_at(&mut self, size: i64) -> VfsResult<()> {
         self.handle
-            .truncate_with_f64((HEADER_OFFSET_DATA + size) as f64)
+            .truncate_with_f64(data_offset(size, 0)?)
             .map_err(OpfsSAHError::Truncate)
             .map_err(|err| err.vfs_err(SQLITE_IOERR))
+    }
+
+    fn data_size(&self) -> VfsResult<i64> {
+        let physical_size = self
+            .handle
+            .get_size()
+            .map_err(OpfsSAHError::GetSize)
+            .map_err(|err| err.vfs_err(SQLITE_IOERR))?;
+        if !(HEADER_OFFSET_DATA as f64..=MAX_FILE_POSITION as f64).contains(&physical_size) {
+            return Err(VfsError::new(SQLITE_IOERR, "invalid OPFS file size".into()));
+        }
+        Ok(physical_size as i64 - HEADER_OFFSET_DATA as i64)
+    }
+}
+
+impl VfsFile for SyncAccessFile {
+    fn read(&self, buf: &mut [u8], offset: usize) -> VfsResult<bool> {
+        self.read_at(buf, offset as i64)
+    }
+
+    fn write(&mut self, buf: &[u8], offset: usize) -> VfsResult<()> {
+        self.write_at(buf, offset as i64)
+    }
+
+    fn truncate(&mut self, size: usize) -> VfsResult<()> {
+        self.truncate_at(size as i64)
     }
 
     fn flush(&mut self) -> VfsResult<()> {
@@ -608,12 +650,8 @@ impl VfsFile for SyncAccessFile {
     }
 
     fn size(&self) -> VfsResult<usize> {
-        Ok(self
-            .handle
-            .get_size()
-            .map_err(OpfsSAHError::GetSize)
-            .map_err(|err| err.vfs_err(SQLITE_IOERR))? as usize
-            - HEADER_OFFSET_DATA)
+        usize::try_from(self.data_size()?)
+            .map_err(|_| VfsError::new(SQLITE_IOERR, "OPFS size exceeds usize".into()))
     }
 }
 
@@ -664,12 +702,102 @@ impl VfsStore<SyncAccessFile, SyncAccessHandleAppData> for SyncAccessHandleStore
 
 struct SyncAccessHandleIoMethods;
 
+impl SyncAccessHandleIoMethods {
+    /// `file` is a live handle initialized by this VFS and owned by SQLite.
+    unsafe fn dispatch(
+        file: *mut sqlite3_file,
+        operation: impl FnOnce(&SQLiteVfsFile) -> VfsResult<c_int>,
+    ) -> c_int {
+        // SAFETY: The handle and its app data remain live for this callback.
+        let file = unsafe { SQLiteVfsFile::from_file(file) };
+        operation(file).unwrap_or_else(|error| {
+            let pool = unsafe { SyncAccessHandleStore::app_data(file.vfs) };
+            pool.store_err(error)
+        })
+    }
+}
+
 impl SQLiteIoMethods for SyncAccessHandleIoMethods {
     type File = SyncAccessFile;
     type AppData = SyncAccessHandleAppData;
     type Store = SyncAccessHandleStore;
 
     const VERSION: ::std::os::raw::c_int = 1;
+
+    // The default callbacks in rsqlite-vfs 0.1 narrow byte positions to usize.
+    unsafe extern "C" fn xRead(
+        file: *mut sqlite3_file,
+        buffer: *mut c_void,
+        count: c_int,
+        offset: sqlite3_int64,
+    ) -> c_int {
+        if count <= 0 {
+            return if count == 0 { SQLITE_OK } else { SQLITE_IOERR };
+        }
+        let length = count as usize;
+        let buffer = buffer.cast::<u8>();
+        // SAFETY: SQLite exclusively lends a writable buffer of `count` bytes
+        // and a live file for the call. Initialize the buffer before borrowing it.
+        unsafe {
+            Self::dispatch(file, |open| {
+                Self::Store::with_file(open, |access| {
+                    buffer.write_bytes(0, length);
+                    let bytes = std::slice::from_raw_parts_mut(buffer, length);
+                    Ok(if access.read_at(bytes, offset)? {
+                        SQLITE_OK
+                    } else {
+                        SQLITE_IOERR_SHORT_READ
+                    })
+                })
+            })
+        }
+    }
+
+    unsafe extern "C" fn xWrite(
+        file: *mut sqlite3_file,
+        buffer: *const c_void,
+        count: c_int,
+        offset: sqlite3_int64,
+    ) -> c_int {
+        if count <= 0 {
+            return if count == 0 { SQLITE_OK } else { SQLITE_IOERR };
+        }
+        // SAFETY: SQLite lends `count` initialized bytes and an open file until
+        // the callback returns. The store does not retain the slice.
+        unsafe {
+            let bytes = std::slice::from_raw_parts(buffer.cast::<u8>(), count as usize);
+            Self::dispatch(file, |open| {
+                Self::Store::with_file_mut(open, |access| {
+                    access.write_at(bytes, offset)?;
+                    Ok(SQLITE_OK)
+                })
+            })
+        }
+    }
+
+    unsafe extern "C" fn xTruncate(file: *mut sqlite3_file, size: sqlite3_int64) -> c_int {
+        // SAFETY: SQLite keeps this VFS file open during the callback.
+        unsafe {
+            Self::dispatch(file, |open| {
+                Self::Store::with_file_mut(open, |access| {
+                    access.truncate_at(size)?;
+                    Ok(SQLITE_OK)
+                })
+            })
+        }
+    }
+
+    unsafe extern "C" fn xFileSize(file: *mut sqlite3_file, size: *mut sqlite3_int64) -> c_int {
+        // SAFETY: SQLite provides a live file and aligned, writable size output.
+        unsafe {
+            Self::dispatch(file, |open| {
+                Self::Store::with_file(open, |access| {
+                    size.write(access.data_size()?);
+                    Ok(SQLITE_OK)
+                })
+            })
+        }
+    }
 
     unsafe extern "C" fn xSectorSize(_pFile: *mut sqlite3_file) -> ::std::os::raw::c_int {
         SECTOR_SIZE as i32
@@ -1011,6 +1139,7 @@ mod tests {
         SyncAccessHandleStore,
     };
     use rsqlite_vfs::{test_suite::test_vfs_store, VfsAppData};
+    use sqlite_wasm_rs as ffi;
     use wasm_bindgen_test::wasm_bindgen_test;
 
     #[wasm_bindgen_test]
@@ -1027,5 +1156,80 @@ mod tests {
             VfsAppData::new(data),
         )
         .unwrap();
+    }
+
+    #[wasm_bindgen_test]
+    async fn sqlite_io_retains_file_offsets_above_four_gibibytes() {
+        let config = OpfsSAHPoolCfgBuilder::new()
+            .directory("test_opfs_large_file")
+            .vfs_name("test-opfs-large-file")
+            .build();
+        let pool = super::install::<ffi::WasmOsCallback>(&config, false)
+            .await
+            .unwrap();
+        let low = 4096;
+        let high = (1_i64 << 32) + low;
+        // SAFETY: SQLite populates the database and file handles. All I/O
+        // buffers cover the requested length and are used before close.
+        let (size, before, after, shortened, short_read) = unsafe {
+            let mut db = std::ptr::null_mut();
+            assert_eq!(
+                ffi::sqlite3_open_v2(
+                    c"/offset.db".as_ptr(),
+                    &mut db,
+                    ffi::SQLITE_OPEN_READWRITE | ffi::SQLITE_OPEN_CREATE,
+                    c"test-opfs-large-file".as_ptr(),
+                ),
+                ffi::SQLITE_OK,
+            );
+            let mut file: *mut ffi::sqlite3_file = std::ptr::null_mut();
+            assert_eq!(
+                ffi::sqlite3_file_control(
+                    db,
+                    c"main".as_ptr(),
+                    ffi::SQLITE_FCNTL_FILE_POINTER,
+                    (&mut file as *mut *mut ffi::sqlite3_file).cast(),
+                ),
+                ffi::SQLITE_OK,
+            );
+            let io = &*(*file).pMethods;
+            let write = io.xWrite.unwrap();
+            let read = io.xRead.unwrap();
+            let size = io.xFileSize.unwrap();
+            let truncate = io.xTruncate.unwrap();
+            assert_eq!(write(file, [7_u8].as_ptr().cast(), 1, low), ffi::SQLITE_OK);
+            assert_eq!(
+                write(file, [8_u8, 9].as_ptr().cast(), 2, high),
+                ffi::SQLITE_OK
+            );
+            let mut length = 0;
+            assert_eq!(size(file, &mut length), ffi::SQLITE_OK);
+            let mut before = [0_u8];
+            assert_eq!(
+                read(file, before.as_mut_ptr().cast(), 1, low),
+                ffi::SQLITE_OK
+            );
+            let mut after = [0_u8; 2];
+            assert_eq!(
+                read(file, after.as_mut_ptr().cast(), 2, high),
+                ffi::SQLITE_OK
+            );
+            assert_eq!(truncate(file, high + 1), ffi::SQLITE_OK);
+            let mut shortened = 0;
+            assert_eq!(size(file, &mut shortened), ffi::SQLITE_OK);
+            let mut short_read = [255_u8; 2];
+            assert_eq!(
+                read(file, short_read.as_mut_ptr().cast(), 2, high),
+                ffi::SQLITE_IOERR_SHORT_READ,
+            );
+            assert_eq!(ffi::sqlite3_close(db), ffi::SQLITE_OK);
+            (length, before, after, shortened, short_read)
+        };
+        assert!(pool.delete_db("/offset.db").unwrap());
+        pool.pause_vfs().unwrap();
+        assert_eq!((size, shortened), (high + 2, high + 1));
+        assert_eq!(before, [7]);
+        assert_eq!(after, [8, 9]);
+        assert_eq!(short_read, [8, 0]);
     }
 }

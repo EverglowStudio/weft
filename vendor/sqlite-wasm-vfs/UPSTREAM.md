@@ -41,3 +41,12 @@ For weft-demo's multi-tab hosting handoff and reopen tests, see the
 [pre-extraction validation record](https://github.com/EverglowStudio/weft-demo/blob/0cfb4a0cd7b85fbe595ec3ff30b0f1b6f12ccf1f/docs/VALIDATION.md).
 Before updating this dependency, compare upstream fixes and run the relevant
 OPFS regressions.
+
+## Large file positions
+
+The `rsqlite-vfs` 0.1 callbacks convert SQLite file positions to `usize`, which
+has only 32 bits in the browser. The SAH pool overrides the four callbacks that
+carry positions or lengths and passes their 64-bit values through the exact
+integer range of the browser API. The pool header and on-disk layout are the
+same. The dedicated-worker regression exercises SQLite's registered callbacks
+on both sides of 4 GiB and verifies short-read padding.
