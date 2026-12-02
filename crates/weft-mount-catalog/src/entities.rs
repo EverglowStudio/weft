@@ -336,6 +336,7 @@ pub(crate) mod derived {
         pub public_inode: Option<i64>,
         #[sea_orm(column_type = "Text", nullable)]
         pub public_snapshot: Option<String>,
+        pub root_access_key: Option<Vec<u8>>,
         pub app_id: String,
         pub workspace_id: String,
         pub input_epoch: String,
@@ -398,6 +399,7 @@ pub(crate) mod derived_identity {
         #[sea_orm(column_type = "Text")]
         pub key: String,
         pub file_id: i64,
+        pub access_key: Option<Vec<u8>>,
     }
     #[derive(Copy, Clone, Debug, EnumIter, DeriveRelation)]
     pub enum Relation {}

@@ -4,7 +4,7 @@ use sea_orm::{
     sea_query::{Alias, Expr, ExprTrait, Index, IndexCreateStatement, Query, SqliteQueryBuilder},
 };
 
-pub(crate) const VERSION: i32 = 10;
+pub(crate) const VERSION: i32 = 11;
 
 pub(crate) async fn validate(db: &impl ConnectionTrait) -> CatalogResult<()> {
     let row = metadata::Entity::find_by_id(1)
@@ -182,6 +182,12 @@ pub(crate) async fn initialize(tx: &DatabaseTransaction) -> CatalogResult<()> {
 
 fn indexes() -> Vec<(&'static str, IndexCreateStatement)> {
     [
+        (
+            "weft_mount_derived_file_id",
+            "weft_mount_derived_identity",
+            vec!["mount_id", "file_id"],
+            true,
+        ),
         (
             "weft_mount_derived_boundary",
             "weft_mount_derived",

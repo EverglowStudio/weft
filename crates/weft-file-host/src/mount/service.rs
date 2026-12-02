@@ -438,6 +438,7 @@ impl MountService for MountHost {
                 async move {
                     let inner = inner.as_ref();
                     let request = &request;
+                    inner.authorize_directory(&request.target).await?;
                     inner
                         .read_snapshot(None, |order, file_use| async move {
                             let observed = inner
@@ -506,6 +507,7 @@ impl MountService for MountHost {
                         .ok_or(Error::Invalid("directory page limit"))?;
                     let inner = inner.as_ref();
                     let request = &request;
+                    inner.authorize_directory(&request.target).await?;
                     inner
                         .read_snapshot(None, |order, file_use| async move {
                             let (observed, through, has_more, dots) = if let Some(page) =

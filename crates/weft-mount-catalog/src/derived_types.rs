@@ -5,6 +5,7 @@ use std::{future::Future, pin::Pin};
 use weft_storage::items::{ItemFile, ItemReadVersion, ItemSpaceKey};
 
 pub const MAX_DERIVED_PLAN_BYTES: usize = 4 * 1024 * 1024;
+pub const MAX_DERIVED_BOUNDARIES: usize = 32;
 pub const MAX_DERIVED_KEY_BYTES: usize = 16 * 1024;
 pub const MAX_DERIVED_CURSOR_BYTES: usize = 64 * 1024;
 pub const MAX_DERIVED_PAGE_BYTES: usize = 4 * 1024 * 1024;
@@ -54,6 +55,13 @@ pub enum DerivedTarget {
         canonical_item_id: String,
         file: ItemFile,
     },
+    /// An immutable private record whose authority approves each new read handle.
+    /// Its object ID is independent of any mutable file sharing the same bytes.
+    GuardedFile {
+        object_id: String,
+        access_key: Vec<u8>,
+        file: ItemFile,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -99,6 +107,28 @@ pub enum DerivedRefresh {
 /// Calls occur outside catalog transactions and never inside an Owner closure.
 /// Compilation discards a candidate when the live input version changes.
 pub trait DerivedNamespace: Send + Sync {
+    /// A flat private directory may require its bound revision before exposing names.
+    fn root_access_key(&self, _plan: &DerivedPlan) -> CatalogResult<Option<Vec<u8>>> {
+        Ok(None)
+    }
+
+    fn authorize_directory<'a>(
+        &'a self,
+        _space: &'a ItemSpaceKey,
+        _key: &'a [u8],
+    ) -> DerivedFuture<'a, ()> {
+        Box::pin(async { Err(CatalogError::PermissionDenied) })
+    }
+
+    fn authorize_open<'a>(
+        &'a self,
+        _space: &'a ItemSpaceKey,
+        _key: &'a [u8],
+        _file: &'a ItemFile,
+    ) -> DerivedFuture<'a, ()> {
+        Box::pin(async { Err(CatalogError::PermissionDenied) })
+    }
+
     /// A product may commit a logical removal on its library authority.
     /// Read-only namespaces deny the operation.
     fn remove_file<'a>(

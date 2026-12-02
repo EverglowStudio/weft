@@ -76,6 +76,24 @@ pub(super) fn stamp(value: wire::EntryStamp) -> catalog::EntryStamp {
 }
 
 impl Inner {
+    pub(super) async fn authorize_directory(&self, target: &wire::ItemRequest) -> Result<()> {
+        let mount = &self.options.catalog;
+        if let Some(key) = self
+            .catalog
+            .derived_root_access_key(&mount.mount_id, Self::native_occurrence(target)?)
+            .await?
+        {
+            self.native_attributes(target).await?;
+            self.options
+                .derived_namespace
+                .as_ref()
+                .ok_or(catalog::CatalogError::PermissionDenied)?
+                .authorize_directory(&mount.space, &key)
+                .await?;
+        }
+        Ok(())
+    }
+
     /// The lookup/page may first learn which immutable file it references inside
     /// the read gate. None asks us to drop that observation and retry under CAS
     /// use. Only a completed observation may install a handle or deliver a retain.
@@ -150,6 +168,17 @@ impl Inner {
 
     pub(super) async fn current_entry(&self, target: &wire::ItemRequest) -> Result<catalog::Entry> {
         self.native_attributes(target).await?;
+        if self
+            .catalog
+            .derived_access_key(
+                &self.options.catalog.mount_id,
+                catalog::FileId(target.item.file_id),
+            )
+            .await?
+            .is_some()
+        {
+            return Err(catalog::CatalogError::PermissionDenied.into());
+        }
         let current = self
             .catalog
             .validate_native(

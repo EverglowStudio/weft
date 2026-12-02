@@ -163,6 +163,37 @@ impl Inner {
         request: wire::OpenRequest,
     ) -> Result<wire::OpenedHandle> {
         snapshot::uuid(&request.handle_id)?;
+        if let Some(opened) =
+            admit_handle(&mut self.handles.lock().expect("mount handles"), &request)?
+        {
+            return Ok(opened);
+        }
+        if request.mode == wire::OpenMode::Read
+            && let Some(key) = self
+                .catalog
+                .derived_access_key(
+                    &self.options.catalog.mount_id,
+                    weft_mount_catalog::FileId(request.target.item.file_id),
+                )
+                .await?
+        {
+            let value = self.native_attributes(&request.target).await?;
+            let file = value
+                .entry
+                .file
+                .as_ref()
+                .ok_or(weft_mount_catalog::CatalogError::NotFile)?;
+            let namespace = self
+                .options
+                .derived_namespace
+                .as_ref()
+                .ok_or(weft_mount_catalog::CatalogError::PermissionDenied)?;
+            // The authority may be remote. The snapshot below revalidates the
+            // retained incarnation after admission, outside the network wait.
+            namespace
+                .authorize_open(&self.options.catalog.space, &key, file)
+                .await?;
+        }
         match request.mode {
             wire::OpenMode::Read => {
                 let request = &request;

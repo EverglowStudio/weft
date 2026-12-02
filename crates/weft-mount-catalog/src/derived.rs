@@ -110,6 +110,45 @@ async fn checked_previous(
 }
 
 impl CatalogStore {
+    pub async fn derived_root_access_key(
+        &self,
+        mount: &str,
+        id: OccurrenceId,
+    ) -> CatalogResult<Option<Vec<u8>>> {
+        let inode = sql::number(id.0)?;
+        Ok(derived::Entity::find()
+            .filter(derived::Column::MountId.eq(mount))
+            .filter(derived::Column::RootAccessKey.is_not_null())
+            .filter(
+                derived::Column::PublicInode
+                    .eq(inode)
+                    .or(derived::Column::RootInode.eq(inode)),
+            )
+            .select_only()
+            .column(derived::Column::RootAccessKey)
+            .into_tuple::<Vec<u8>>()
+            .one(&self.connection)
+            .await?)
+    }
+
+    /// A native file identity retains its access rule across publication and pruning.
+    pub async fn derived_access_key(
+        &self,
+        mount: &str,
+        file_id: crate::FileId,
+    ) -> CatalogResult<Option<Vec<u8>>> {
+        use crate::entities::derived_identity as identity;
+        Ok(identity::Entity::find()
+            .filter(identity::Column::MountId.eq(mount))
+            .filter(identity::Column::FileId.eq(sql::number(file_id.0)?))
+            .select_only()
+            .column(identity::Column::AccessKey)
+            .into_tuple::<Option<Vec<u8>>>()
+            .one(&self.connection)
+            .await?
+            .flatten())
+    }
+
     /// Resolve a current, exact product selection before contacting its owner.
     /// Ordinary graph entries continue to use the graph mutation path.
     pub async fn selected_derived_file(
@@ -156,7 +195,12 @@ impl CatalogStore {
             if row.product_key.is_empty() || row.product_key.len() > crate::MAX_DERIVED_KEY_BYTES {
                 return Err(CatalogError::Schema);
             }
-            let entry = read::get(&tx, mount, expected.occurrence_id).await?;
+            // The native parent of a top-level member is the published directory.
+            // Use the same snapshot as lookup and the mutation acknowledgement.
+            let entry = read::probe::native(&tx, mount, expected.occurrence_id, None)
+                .await?
+                .ok_or(CatalogError::StaleDirectory)?
+                .entry;
             Ok(Some(crate::DerivedFileSelection {
                 binding: generation.binding,
                 directory,
@@ -275,7 +319,7 @@ impl CatalogStore {
                     .map(|r| &r.boundary_id)
                     .collect::<std::collections::BTreeSet<_>>()
                     .len()
-                    >= 32
+                    >= crate::MAX_DERIVED_BOUNDARIES
             {
                 return Err(CatalogError::Capacity);
             }
@@ -306,6 +350,7 @@ impl CatalogStore {
                 root_inode: inode,
                 public_inode: None,
                 public_snapshot: None,
+                root_access_key: None,
                 dirty_epoch: input.epoch.clone(),
                 dirty_head: sql::number(input.change_head)?,
                 input_epoch: input.epoch,
@@ -418,6 +463,17 @@ impl CatalogStore {
             None
         };
         let count = realize::compile(self, &header, &prepared, prior).await?;
+        let access = self
+            .derived_namespace
+            .as_ref()
+            .ok_or(CatalogError::Unsupported)?
+            .root_access_key(plan)?;
+        if access
+            .as_ref()
+            .is_some_and(|key| key.is_empty() || key.len() > crate::MAX_DERIVED_KEY_BYTES)
+        {
+            return Err(CatalogError::Invalid);
+        }
         let tx = self.begin().await?;
         let result = async {
             let row = load(&tx, mount, &binding.generation_id).await?;
@@ -447,6 +503,7 @@ impl CatalogStore {
             let root = crate::generation::root_ref(&tx, record).await?;
             let mut row = row.into_active_model();
             row.plan = Set(encode_bounded(plan, MAX_PLAN_RECORD_BYTES)?);
+            row.root_access_key = Set(access);
             row.phase = Set("ready".into());
             derived::Entity::update(row).exec(&tx).await?;
             Ok(root)

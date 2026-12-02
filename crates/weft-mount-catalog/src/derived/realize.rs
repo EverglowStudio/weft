@@ -10,8 +10,14 @@ use sea_orm::{
 };
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
-fn identity(value: &DerivedTarget) -> CatalogResult<String> {
-    match value {
+struct Identity<'a> {
+    key: String,
+    access: Option<&'a [u8]>,
+}
+
+fn identity(value: &DerivedTarget) -> CatalogResult<Identity<'_>> {
+    let mut access = None;
+    let key = match value {
         DerivedTarget::Directory(key) => {
             key.validate()?;
             encode_bounded(&("directory", &key.key), MAX_KEY_RECORD_BYTES)
@@ -24,19 +30,33 @@ fn identity(value: &DerivedTarget) -> CatalogResult<String> {
             sql::file(file)?;
             sql::encode(&("file", canonical_item_id))
         }
-    }
+        DerivedTarget::GuardedFile {
+            object_id,
+            access_key,
+            file,
+        } => {
+            sql::uuid(object_id)?;
+            sql::file(file)?;
+            if access_key.is_empty() || access_key.len() > crate::MAX_DERIVED_KEY_BYTES {
+                return Err(CatalogError::Invalid);
+            }
+            access = Some(access_key.as_slice());
+            sql::encode(&("guarded-file", object_id))
+        }
+    }?;
+    Ok(Identity { key, access })
 }
 
 /// Reserve stable file identities as a set. An exact key check prevents hash collisions from aliasing.
 async fn identities(
     tx: &DatabaseTransaction,
     mount: &str,
-    keys: &[String],
+    keys: &[Identity<'_>],
     first: i64,
 ) -> CatalogResult<Vec<i64>> {
     let hashes: Vec<_> = keys
         .iter()
-        .map(|key| blake3::hash(key.as_bytes()).to_hex().to_string())
+        .map(|key| blake3::hash(key.key.as_bytes()).to_hex().to_string())
         .collect();
     let mut known: BTreeMap<_, _> = derived_identity::Entity::find()
         .filter(derived_identity::Column::MountId.eq(mount))
@@ -44,13 +64,13 @@ async fn identities(
         .all(tx)
         .await?
         .into_iter()
-        .map(|row| (row.key_hash, (row.key, row.file_id)))
+        .map(|row| (row.key_hash, (row.key, row.access_key, row.file_id)))
         .collect();
     let mut fresh = Vec::new();
     let mut ids = Vec::with_capacity(keys.len());
     for (offset, (hash, key)) in hashes.iter().zip(keys).enumerate() {
-        if let Some((saved, id)) = known.get(hash) {
-            if saved != key {
+        if let Some((saved, access, id)) = known.get(hash) {
+            if saved != &key.key || access.as_deref() != key.access {
                 return Err(CatalogError::Conflict);
             }
             ids.push(*id);
@@ -59,10 +79,14 @@ async fn identities(
             fresh.push(derived_identity::ActiveModel {
                 mount_id: Set(mount.into()),
                 key_hash: Set(hash.clone()),
-                key: Set(key.clone()),
+                key: Set(key.key.clone()),
                 file_id: Set(id),
+                access_key: Set(key.access.map(<[u8]>::to_vec)),
             });
-            known.insert(hash.clone(), (key.clone(), id));
+            known.insert(
+                hash.clone(),
+                (key.key.clone(), key.access.map(<[u8]>::to_vec), id),
+            );
             ids.push(id);
         }
     }
@@ -81,7 +105,8 @@ pub(super) async fn root(
     request: &DerivedMount,
 ) -> CatalogResult<Entry> {
     let inode = sql::number(catalog::allocate(tx, mount).await?.0)?;
-    let key = identity(&DerivedTarget::Directory(request.plan.root.clone()))?;
+    let directory = DerivedTarget::Directory(request.plan.root.clone());
+    let key = identity(&directory)?;
     let file_id = identities(tx, mount, &[key], inode).await?[0];
     let name = format!(".weft-publish-generation-{generation_id}");
     let row = entry::ActiveModel {
@@ -446,6 +471,11 @@ async fn append_derived_vfs_entries(
                 row.try_get::<i64>("", "local_id")?,
             );
         }
+    }
+    if entries
+        .iter()
+        .any(|entry| !matches!(entry.target, DerivedTarget::Directory(_)))
+    {
         // Fetch one representative per hard-linked file. Clones retain their content
         // incarnation even when the first occurrence in the previous generation retired.
         if let Some(sequence) = previous {
@@ -479,6 +509,11 @@ async fn append_derived_vfs_entries(
             DerivedTarget::File {
                 canonical_item_id,
                 file,
+            }
+            | DerivedTarget::GuardedFile {
+                object_id: canonical_item_id,
+                file,
+                ..
             } => {
                 let version = if let Some(existing) = current_files.get(&file_id) {
                     if &existing.bytes != file {
@@ -516,7 +551,9 @@ async fn append_derived_vfs_entries(
             generation_sequence: header.gen_seq,
             product_key: match &entry.target {
                 DerivedTarget::Directory(directory) => directory.key.clone(),
-                DerivedTarget::File { .. } => entry.identity.clone(),
+                DerivedTarget::File { .. } | DerivedTarget::GuardedFile { .. } => {
+                    entry.identity.clone()
+                }
             },
             parent_inode: work.inode,
             parent_file_id: work.file_id,
