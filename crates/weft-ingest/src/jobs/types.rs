@@ -601,6 +601,9 @@ pub struct PublicationReceipt {
     pub object: PublicationObject,
     pub effect: PublicationEffect,
     pub item_receipt: Option<ItemBatchReceipt>,
+    /// UTC milliseconds captured by the File's first publication transaction.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub first_published_at_ms: Option<i64>,
 }
 
 /// A single verified file delivered to its registered target and primary placement.

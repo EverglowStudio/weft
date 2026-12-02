@@ -11,10 +11,13 @@ use sea_orm::{
     ActiveModelTrait, ColumnTrait, DatabaseTransaction, EntityTrait, QueryFilter, Set,
     sea_query::{Expr, ExprTrait},
 };
+use std::time::{SystemTime, UNIX_EPOCH};
 use weft_storage::{
     Store,
     items::{publication::*, *},
 };
+
+const FIRST_PUBLISHED_AT_MS: &str = "weft:publication:first_published_at_ms";
 
 enum Planned {
     Existing(Box<PublicationReceipt>),
@@ -306,6 +309,10 @@ async fn commit_publication(
         object,
         effect,
         item_receipt: mutation.map(|m| m.receipt.clone()),
+        first_published_at_ms: baseline
+            .properties
+            .get(FIRST_PUBLISHED_AT_MS)
+            .and_then(serde_json::Value::as_i64),
     };
     target::Entity::update_many()
         .col_expr(target::Column::Sealed, Expr::val(value.sealed))
@@ -605,6 +612,15 @@ async fn plan_target(
         .unwrap_or_else(|| ItemRef::Temp(item_temp.clone()));
     let mut mutations = Vec::new();
     if effect == PublicationEffect::Created {
+        let mut properties = ItemProperties::new();
+        if kind == ItemContentKind::File {
+            let since_epoch = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map_err(|_| JobError::Schema)?;
+            let published_at_ms =
+                i64::try_from(since_epoch.as_millis()).map_err(|_| JobError::Capacity)?;
+            properties.insert(FIRST_PUBLISHED_AT_MS.into(), published_at_ms.into());
+        }
         mutations.push(ItemMutation::Create {
             temp_id: item_temp.clone(),
             kind,
@@ -614,7 +630,7 @@ async fn plan_target(
                 vec![]
             },
             title: value.name.clone(),
-            properties: Default::default(),
+            properties,
             file: intent.file.clone(),
         });
     } else if current.as_ref().is_some_and(|(o, _)| o.file != intent.file) {

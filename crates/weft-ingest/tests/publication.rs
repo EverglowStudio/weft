@@ -285,13 +285,24 @@ async fn count(store: &Store, table: &str, column: &str) -> i32 {
 }
 
 async fn publication_lifecycle(url: &str) {
+    let now_ms = || {
+        i64::try_from(
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_millis(),
+        )
+        .unwrap()
+    };
     let store = Store::open_existing(url).await.unwrap();
     let jobs = JobStore::new(&store);
     let r = request(&store).await;
     let (a, ta) = prepare(&store, &r, "v1", b"first").await;
+    let before_publish = now_ms();
     let first = weft_ingest::jobs::publish_job_target(&store, &a, &ta.key)
         .await
         .unwrap();
+    assert!((before_publish..=now_ms()).contains(&first.first_published_at_ms.unwrap()));
     assert_eq!(first.effect, PublicationEffect::Created);
     assert!(first.item_receipt.as_ref().unwrap().durable);
     jobs.complete(&a).await.unwrap();
@@ -301,6 +312,7 @@ async fn publication_lifecycle(url: &str) {
         .await
         .unwrap();
     assert_eq!(reused.object, first.object);
+    assert_eq!(reused.first_published_at_ms, first.first_published_at_ms);
     assert_eq!(reused.effect, PublicationEffect::Unchanged);
     assert!(reused.item_receipt.is_none());
     assert_eq!(before, store.item_state(&r.space).await.unwrap());
@@ -324,6 +336,7 @@ async fn publication_lifecycle(url: &str) {
         .await
         .unwrap();
     assert_eq!(update.object.item_id, first.object.item_id);
+    assert_eq!(update.first_published_at_ms, first.first_published_at_ms);
     assert_eq!(update.object.revision, 2);
     assert_eq!(update.effect, PublicationEffect::Updated);
     assert_eq!(
@@ -398,6 +411,8 @@ async fn absent_and_stale_pins(url: &str) {
     let one = one.unwrap();
     let two = two.unwrap();
     assert_eq!(one.object, two.object);
+    assert!(one.first_published_at_ms.is_some());
+    assert_eq!(one.first_published_at_ms, two.first_published_at_ms);
     assert_ne!(one.effect, two.effect);
     assert_eq!(
         one.item_receipt.is_some() as u32 + two.item_receipt.is_some() as u32,

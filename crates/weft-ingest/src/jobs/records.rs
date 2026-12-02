@@ -416,6 +416,8 @@ fn target_checked(row: target::Model) -> JobResult<TargetSnapshot> {
             || (v.effect == PublicationEffect::Created
                 && (v.object.revision != 1 || v.item_receipt.is_none()))
             || Some(&v.object.item_id) != row.item_id.as_ref()
+            || v.first_published_at_ms
+                .is_some_and(|at| source.directory || at <= 0)
             || v.object.reference.target_key != row.target_key
             || v.object.source_version != source.version
             || v.object.file != intent.as_ref().and_then(|i| i.file.clone())
