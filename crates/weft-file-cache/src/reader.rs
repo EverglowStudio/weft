@@ -1,6 +1,6 @@
 use crate::{
     CacheCoverage, CacheError, CacheLimits, CachePin, CacheResult, CacheSnapshot,
-    CancellationToken, MAX_READERS, MAX_REQUESTS, Manifest, Priority, ReadPeer,
+    CancellationToken, ExactEviction, MAX_READERS, MAX_REQUESTS, Manifest, Priority, ReadPeer,
     disk::Disk,
     lifetime::{Gate, Memory, Operation, ReaderCore, ReaderLife, Shared, lock},
     remote::Remote,
@@ -136,6 +136,25 @@ impl FileCache {
         let result = {
             let mut disk = lock(&self.shared.disk);
             let result = disk.evict(target_bytes);
+            self.shared.disk_stats(&disk);
+            result
+        };
+        if let Err(error) = &result {
+            self.shared.record_error(error);
+        }
+        result
+    }
+
+    /// Remove a small batch of exact matching, unpinned disk records. The cache
+    /// disk mutex serializes the check with new reader and explicit pins.
+    pub fn evict_exact(&self, manifest: &Manifest, limit: u32) -> CacheResult<ExactEviction> {
+        if !(1..=32).contains(&limit) {
+            return Err(CacheError::Invalid("invalid exact eviction batch"));
+        }
+        let _operation = self.maintenance()?;
+        let result = {
+            let mut disk = lock(&self.shared.disk);
+            let result = disk.evict_exact(manifest, limit);
             self.shared.disk_stats(&disk);
             result
         };

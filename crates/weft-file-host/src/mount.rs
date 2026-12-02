@@ -383,6 +383,12 @@ impl MountHost {
         failure(self.inner.failure.subscribe()).await
     }
 
+    /// Keeps the exact mounted read cache and its live reader pins visible to
+    /// the product's local maintenance owner.
+    pub fn read_cache(&self) -> Arc<FileCache> {
+        self.inner.cache.clone()
+    }
+
     /// Recover accepted `weft-writeback` operations with the existing runtime, then wake Owner.
     pub async fn recover_writeback(&self) -> Result<()> {
         self.inner

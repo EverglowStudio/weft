@@ -25,6 +25,14 @@ pub enum CacheError {
 
 pub type CacheResult<T> = Result<T, CacheError>;
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ExactEviction {
+    pub blocks: u32,
+    /// Exact length of the records removed, including their headers.
+    pub bytes: u64,
+    pub more: bool,
+}
+
 impl From<io::Error> for CacheError {
     fn from(error: io::Error) -> Self {
         Self::Io(Arc::new(error))

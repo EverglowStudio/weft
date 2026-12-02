@@ -753,6 +753,55 @@ async fn pins_prevent_eviction_and_dirty_and_cas_paths_are_untouched() {
 }
 
 #[tokio::test]
+async fn exact_eviction_batches_release_only_the_named_unpinned_records() {
+    let fixture = Fixture::new(CHUNK_SIZE * 2);
+    let other_source = fixture.directory.path().join("other");
+    fs::write(&other_source, b"independent cache object").unwrap();
+    let other = fixture.store.import_file(other_source).unwrap();
+    let server = Server::start(fixture.store.clone()).await;
+    let cache = cache(&fixture);
+    let reader = remote(&cache, &fixture, &server);
+    let keep = cache
+        .open_remote(other.clone(), server.client.clone(), 60)
+        .unwrap();
+    for offset in [0, CHUNK_SIZE] {
+        drop(
+            read(&reader, offset, offset + 1, Priority::Foreground)
+                .await
+                .unwrap(),
+        );
+    }
+    drop(read(&keep, 0, 1, Priority::Foreground).await.unwrap());
+    assert!(matches!(
+        cache.evict_exact(&fixture.manifest, 1),
+        Err(CacheError::Busy)
+    ));
+    reader.close().await.unwrap();
+
+    let first = cache.evict_exact(&fixture.manifest, 1).unwrap();
+    assert_eq!(
+        (first.blocks, first.bytes, first.more),
+        (1, CHUNK_SIZE as u64 + 120, true)
+    );
+    assert!(!fixture.block(0).exists() && fixture.block(1).exists());
+    let last = cache.evict_exact(&fixture.manifest, 1).unwrap();
+    assert_eq!(
+        (last.blocks, last.bytes, last.more),
+        (1, CHUNK_SIZE as u64 + 120, false)
+    );
+    assert_eq!(fixture.record_count(), 1);
+    assert_eq!(cache.coverage(&other).unwrap().cached_blocks, 1);
+    drop(
+        read(&keep, 0, other.size as usize, Priority::Foreground)
+            .await
+            .unwrap(),
+    );
+    assert_eq!(cache.evict_exact(&fixture.manifest, 1).unwrap().bytes, 0);
+    close(&cache, &keep).await;
+    server.close().await;
+}
+
+#[tokio::test]
 async fn local_reader_preserves_real_cas_pin_and_verifies_only_demanded_chunks() {
     let fixture = Fixture::new(CHUNK_SIZE * 2);
     // Corrupt an unrelated block after import. Open and another block remain metadata/bounded I/O.
