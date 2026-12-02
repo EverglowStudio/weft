@@ -25,7 +25,7 @@ use std::{
 use tokio::sync::{Notify, Semaphore, watch};
 use tokio_util::{sync::CancellationToken, task::TaskTracker};
 use weft_core::{files::FileStore, service::Owner};
-use weft_file_cache::{CacheLimits, FileCache, ReadPeer};
+use weft_file_cache::{CacheError, CacheLimits, FileCache, ReadPeer};
 use weft_mount_bridge::{ExtensionProcess, FileSystemType, MountSession};
 use weft_mount_catalog::{ActiveEntries, CatalogStore, EntryLease, MountConfig};
 use weft_mount_publisher::{MountedSession, Publisher};
@@ -83,10 +83,10 @@ fn database_failure(
     );
 }
 
-fn read_peer_failure(error: &Error) -> Option<weft_core::peer::RouteError> {
+fn cache_failure(error: &Error) -> Option<&CacheError> {
     match error {
-        Error::Cache(cache) => cache.peer_identity_failure(),
-        Error::Writeback(weft_writeback::Error::Cache(cache)) => cache.peer_identity_failure(),
+        Error::Cache(cache) => Some(cache),
+        Error::Writeback(weft_writeback::Error::Cache(cache)) => Some(cache),
         _ => None,
     }
 }
@@ -489,7 +489,9 @@ impl Inner {
     }
 
     fn retain_if_fatal(&self, error: &Error) {
-        if read_peer_failure(error).is_some() {
+        if cache_failure(error).is_some_and(|cache| {
+            cache.remote_file_missing() || cache.peer_identity_failure().is_some()
+        }) {
             return;
         }
         if !matches!(

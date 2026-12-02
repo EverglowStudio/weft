@@ -61,9 +61,23 @@ impl CacheError {
             .map(|failure| failure.0)
     }
 
+    /// The authenticated peer does not currently serve this fixed hash.
+    /// Keep the error on the read so the same reader can retry after publication.
+    pub fn remote_file_missing(&self) -> bool {
+        match self {
+            Self::Source(source) => matches!(
+                source.as_ref(),
+                FileError::Remote(error) if error.code == weft_core::ErrorCode::NotFound
+            ),
+            Self::Http(status) => *status == http::StatusCode::NOT_FOUND.as_u16(),
+            _ => false,
+        }
+    }
+
     pub(crate) fn retained(&self) -> bool {
         !matches!(self, Self::Cancelled | Self::Busy | Self::Closed)
             && self.peer_identity_failure().is_none()
+            && !self.remote_file_missing()
     }
 }
 

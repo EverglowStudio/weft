@@ -43,6 +43,13 @@ impl Fixture {
     async fn with_namespace(
         namespace: Option<Arc<dyn weft_mount_catalog::DerivedNamespace>>,
     ) -> Self {
+        Self::with_sources(namespace, None).await
+    }
+
+    async fn with_sources(
+        namespace: Option<Arc<dyn weft_mount_catalog::DerivedNamespace>>,
+        remote: Option<weft_file_cache::ReadPeer>,
+    ) -> Self {
         let temporary = tempfile::tempdir().unwrap();
         let host = FileHost::initialize(config(&temporary.path().join("library")))
             .await
@@ -86,7 +93,7 @@ impl Fixture {
             uid: 501,
             gid: 20,
             volume_name: "Weft contract".into(),
-            remote: None,
+            remote,
         };
         let mount = host.initialize_mount(options.clone()).await.unwrap();
         Self {
@@ -96,6 +103,163 @@ impl Fixture {
             options,
         }
     }
+}
+
+#[cfg(target_os = "macos")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn missing_remote_body_preserves_the_mount_and_the_open_reader() {
+    use futures::FutureExt;
+    use weft_core::{
+        client::Client,
+        files::FileStore,
+        lan::{AccessConfig, serve_ssh_loopback},
+        service::Owner,
+    };
+    use weft_storage::items::{DIRECTORY_RELATION, ItemFile, ItemOrderTarget, ItemRef};
+
+    const HELD: &[u8] = b"fixed content that has not been adopted yet";
+    const PRESENT: &[u8] = b"cold content already published on the peer";
+
+    let source = tempfile::tempdir().unwrap();
+    let files = FileStore::open(source.path().join("cas")).unwrap();
+    let held_input = source.path().join("held.bin");
+    let present_input = source.path().join("present.bin");
+    std::fs::write(&held_input, HELD).unwrap();
+    std::fs::write(&present_input, PRESENT).unwrap();
+    let present = files.import_file(&present_input).unwrap();
+    let held_hash = blake3::hash(HELD).to_hex().to_string();
+
+    let owner = Owner::open("sqlite::memory:").await.unwrap();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let origin = format!("http://{}", listener.local_addr().unwrap());
+    let peer = weft_file_cache::ReadPeer::from(
+        Client::authenticated_loopback(&origin, MOUNT_TOKEN).unwrap(),
+    );
+    let access = AccessConfig::new(MOUNT_TOKEN)
+        .unwrap()
+        .with_files(files.clone());
+    let remote_stop = weft_core::CancellationToken::new();
+    let remote = tokio::spawn(serve_ssh_loopback(
+        listener,
+        owner.clone(),
+        remote_stop.clone(),
+        access,
+    ));
+
+    let f = Fixture::with_sources(None, Some(peer.clone())).await;
+    let mut mutations = Vec::new();
+    for (name, hash, size) in [
+        ("held.bin", held_hash.clone(), HELD.len() as u64),
+        ("present.bin", present.hash, present.size),
+    ] {
+        mutations.extend([
+            ItemMutation::Create {
+                temp_id: name.into(),
+                kind: ItemContentKind::File,
+                types: Vec::new(),
+                title: name.into(),
+                properties: Default::default(),
+                file: Some(ItemFile {
+                    hash,
+                    size,
+                    media_type: "application/octet-stream".into(),
+                }),
+            },
+            ItemMutation::Link {
+                temp_id: id(),
+                relation: DIRECTORY_RELATION.into(),
+                parent: ItemRef::Id(f.options.catalog.root_item_id.clone()),
+                child: ItemRef::Temp(name.into()),
+                name: name.into(),
+                order: ItemOrderTarget::End,
+                types: Vec::new(),
+                properties: Default::default(),
+            },
+        ]);
+    }
+    f.host
+        .platform()
+        .item_mutate(&f.options.catalog.space, &id(), None, &mutations)
+        .await
+        .unwrap();
+
+    let (url, stop, server) = serve_mount(f.mount.clone()).await;
+    let client = wire::MountClient::authenticated_loopback(&url, MOUNT_TOKEN).unwrap();
+    let mount_id = f.options.catalog.mount_id.clone();
+    let info = client
+        .bootstrap(wire::BootstrapRequest {
+            mount_id: mount_id.clone(),
+            process: weft_file_host::mount::extension_process_identity(std::process::id(), id())
+                .unwrap(),
+        })
+        .await
+        .unwrap();
+    let root = client.get_root(mount_id).await.unwrap();
+    let root_target = wire::ItemRequest {
+        session: info.session.clone(),
+        item: root.entry.identity(),
+        native_incarnation: root.native_incarnation,
+    };
+
+    let mut reads = Vec::new();
+    for name in ["held.bin", "present.bin"] {
+        let file = client
+            .lookup(wire::LookupRequest {
+                target: root_target.clone(),
+                name: name.into(),
+            })
+            .await
+            .unwrap();
+        let opened = client
+            .open(wire::OpenRequest {
+                target: wire::ItemRequest {
+                    session: info.session.clone(),
+                    item: file.entry.identity(),
+                    native_incarnation: file.native_incarnation,
+                },
+                handle_id: id(),
+                mode: wire::OpenMode::Read,
+            })
+            .await
+            .unwrap();
+        reads.push(wire::ReadRequest {
+            handle: wire::HandleRequest {
+                session: info.session.clone(),
+                handle_id: opened.handle_id,
+            },
+            offset: 0,
+            length: 1024,
+        });
+    }
+    let [held, present]: [_; 2] = reads.try_into().unwrap();
+    assert!(
+        matches!(
+            client.read(held.clone()).await,
+            Err(wire::MountError::Failure {
+                code: wire::FailureCode::Unavailable,
+                message,
+            }) if message == "remote file content unavailable"
+        ),
+        "only the unavailable read should fail"
+    );
+    assert!(
+        f.mount.wait_failure().now_or_never().is_none(),
+        "an ordinary missing remote body must not fail the mount"
+    );
+    assert_eq!(client.read(present.clone()).await.unwrap().data, PRESENT);
+    assert_eq!(files.import_file(&held_input).unwrap().hash, held_hash);
+    assert_eq!(client.read(held.clone()).await.unwrap().data, HELD);
+    client.close(held.handle).await.unwrap();
+    client.close(present.handle).await.unwrap();
+    client.detach(info.session).await.unwrap();
+    f.host.close().await.unwrap();
+    client.close_transport().await;
+    stop.cancel();
+    server.await.unwrap().unwrap();
+    peer.close().await;
+    remote_stop.cancel();
+    remote.await.unwrap().unwrap();
+    owner.close().await.unwrap();
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
