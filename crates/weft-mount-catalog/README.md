@@ -25,9 +25,10 @@ own occurrence and name. Aliases share a stable file ID and one immutable
 native content incarnation per generation. The catalog maps the private root
 to the exact public directory installed by its publisher receipt.
 
-A view keeps its current generation plus one candidate or retiring generation.
-Source changes mark the published view dirty. Old directory leases, native
-items and file handles retain the retiring view, including unvisited members.
+A view has one current generation and one publication candidate at a time.
+Source changes can publish while open directories or file handles retain older
+generations, including unvisited members. All generations share the mount's
+64-generation limit and realized-entry budget.
 After release, pruning reclaims rows in transactions of up to 4,096 entries.
 Occurrence IDs are never reused. Stable product identities survive a refresh.
 

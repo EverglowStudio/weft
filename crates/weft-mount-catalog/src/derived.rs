@@ -41,8 +41,7 @@ fn decode_bounded<T: serde::de::DeserializeOwned>(value: &str, max: usize) -> Ca
     serde_json::from_str(value).map_err(|_| CatalogError::Schema)
 }
 
-/// At most 32 boundaries with two durable owners each. Retiring counts as one
-/// of those two; another preparation waits for its leases and bounded cleanup.
+/// Shared bound for current, prepared and still-retained immutable generations.
 pub const MAX_DERIVED_GENERATIONS: u64 = 64;
 
 fn decode(row: &derived::Model) -> CatalogResult<DerivedGeneration> {
@@ -313,7 +312,10 @@ impl CatalogStore {
                 .iter()
                 .filter(|r| r.boundary_id == request.boundary_id)
                 .collect();
-            if same.iter().any(|r| r.phase != "current") {
+            if same
+                .iter()
+                .any(|r| matches!(r.phase.as_str(), "preparing" | "ready"))
+            {
                 return Err(CatalogError::Conflict);
             }
             if same.is_empty()
@@ -326,7 +328,7 @@ impl CatalogStore {
             {
                 return Err(CatalogError::Capacity);
             }
-            for current in same {
+            for current in same.into_iter().filter(|r| r.phase == "current") {
                 let old = decode(current)?;
                 if old.parent != request.parent
                     || old.name != request.name

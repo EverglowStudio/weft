@@ -423,6 +423,70 @@ async fn first_publish_conflict_discards_exact_owner_and_retries_same_boundary()
 }
 
 #[tokio::test]
+async fn an_open_first_directory_allows_two_later_publications() {
+    let f = Materialized::open().await;
+    let mount = &f.config.mount_id;
+    let request = f.request(&id(), false);
+    let (first, root) = f.prepare(&request).await;
+    f.install(root).await;
+    let opened = f
+        .catalog
+        .lookup(mount, request.parent, &request.name)
+        .await
+        .unwrap();
+    let lease = f
+        .catalog
+        .directory_generation(mount, opened.occurrence_id)
+        .await
+        .unwrap();
+    let before = f
+        .catalog
+        .page_with_generation(mount, opened.occurrence_id, "", 32, Some(&lease))
+        .await
+        .unwrap();
+    let mut added = Vec::new();
+    for label in ["second", "third"] {
+        let change = f
+            .mutate(&[create(label, ItemContentKind::File, Some(f.new.clone()))])
+            .await;
+        added.push(change.created_items[label].clone());
+        let (_, next) = f.prepare(&request).await;
+        assert!(matches!(
+            f.catalog.begin_derived(mount, &request).await,
+            Err(CatalogError::Conflict)
+        ));
+        f.install(next).await;
+        let current = f
+            .catalog
+            .lookup(mount, request.parent, &request.name)
+            .await
+            .unwrap();
+        for name in &added {
+            assert_eq!(
+                f.catalog
+                    .lookup(mount, current.occurrence_id, name)
+                    .await
+                    .unwrap()
+                    .file
+                    .as_ref(),
+                Some(&f.new)
+            );
+        }
+    }
+    assert_eq!(f.headers().await, 3);
+    assert_eq!(
+        f.catalog
+            .page_with_generation(mount, opened.occurrence_id, "", 32, Some(&lease))
+            .await
+            .unwrap(),
+        before
+    );
+    f.retire(&first.binding.generation_id).await;
+    assert_eq!(f.headers().await, 2);
+    f.close().await;
+}
+
+#[tokio::test]
 async fn retained_unvisited_members_negative_lookup_and_old_reader_survive_cutover() {
     tokio::time::timeout(WAIT, async {
         let f = Materialized::open().await;

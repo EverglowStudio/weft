@@ -6,6 +6,7 @@ use std::collections::BTreeMap;
 use weft_mount_catalog::{
     CatalogCursor, CatalogError, DerivedBinding, DerivedGeneration, DerivedMount, DerivedPhase,
     DerivedRefresh, EntryStamp, GenerationPublication, GenerationRootRef, GenerationSwitch,
+    MAX_DERIVED_GENERATIONS,
 };
 
 pub(super) enum DerivedRefreshStep {
@@ -38,14 +39,20 @@ fn boundary_needs_work(
     if blocked.get(&current.boundary_id) == Some(&current.dirty) {
         return false;
     }
-    let other = rows.iter().find(|row| {
-        row.boundary_id == current.boundary_id
-            && row.binding.generation_id != current.binding.generation_id
-    });
-    match other {
+    match publication_candidate(rows, current) {
         Some(candidate) => candidate.phase == DerivedPhase::Ready,
-        None => boundary_is_dirty(current),
+        None => rows.len() < MAX_DERIVED_GENERATIONS as usize && boundary_is_dirty(current),
     }
+}
+
+fn publication_candidate<'a>(
+    rows: &'a [DerivedGeneration],
+    current: &DerivedGeneration,
+) -> Option<&'a DerivedGeneration> {
+    rows.iter().find(|row| {
+        row.boundary_id == current.boundary_id
+            && matches!(row.phase, DerivedPhase::Preparing | DerivedPhase::Ready)
+    })
 }
 
 impl MountHost {
@@ -407,11 +414,7 @@ impl Inner {
             {
                 continue;
             }
-            let other = rows.iter().find(|row| {
-                row.boundary_id == current.boundary_id
-                    && row.binding.generation_id != current.binding.generation_id
-            });
-            let next = match other {
+            let next = match publication_candidate(&rows, current) {
                 Some(candidate) if candidate.phase == DerivedPhase::Ready => {
                     self.catalog
                         .generation_root(
@@ -420,7 +423,8 @@ impl Inner {
                         )
                         .await?
                 }
-                Some(_) => continue, // current + candidate/retiring are the two owners
+                Some(_) => continue,
+                None if rows.len() >= MAX_DERIVED_GENERATIONS as usize => continue,
                 None if !boundary_is_dirty(current) => {
                     continue;
                 }

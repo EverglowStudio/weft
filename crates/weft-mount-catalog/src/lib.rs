@@ -31,6 +31,7 @@ mod types;
 
 pub use active::{ActiveEntries, EntryLease, OpenFile};
 pub use catalog::CatalogStore;
+pub use derived::MAX_DERIVED_GENERATIONS;
 pub use derived_types::*;
 pub use error::{CallbackObsoleteReason, CatalogError, CatalogResult};
 pub use generation::{
