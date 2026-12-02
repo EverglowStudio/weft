@@ -393,6 +393,7 @@ impl JobStore {
                 snapshot: super::records::record(row)?.into_full()?,
                 transfer,
                 token,
+                exclusion: None,
             })
         }
         .await;
@@ -450,6 +451,7 @@ impl JobStore {
             snapshot: super::records::record(row)?.into_full()?,
             transfer,
             token: proof.token.clone(),
+            exclusion: None,
         };
         self.guard_in_transaction(tx, &claim).await?;
         Ok(claim)
@@ -637,23 +639,24 @@ impl JobStore {
             );
             let mut targets = target::Entity::find()
                 .filter(target_key(key))
+                .filter(T::Excluded.eq(false))
                 .filter(unfinished);
-            let mut placements = PE::find()
-                .filter(placement_key(key))
-                .filter(P::EdgeId.is_null());
+            let mut terminal_file = Condition::any().add(T::Excluded.eq(true));
             if failure.is_some() {
                 targets = targets.filter(T::Failure.is_null());
-                // Only an exhausted, unpublished file can leave a placement unfulfilled.
-                let exhausted = target::Entity::find()
-                    .select_only()
-                    .column(T::TargetKey)
-                    .filter(target_key(key))
-                    .filter(T::Failure.is_not_null())
-                    .filter(T::Directory.eq(false))
-                    .filter(T::ItemId.is_null());
-                placements =
-                    placements.filter(P::TargetKey.not_in_subquery(exhausted.into_query()));
+                terminal_file = terminal_file.add(T::Failure.is_not_null());
             }
+            let unpublished = target::Entity::find()
+                .select_only()
+                .column(T::TargetKey)
+                .filter(target_key(key))
+                .filter(T::Directory.eq(false))
+                .filter(T::ItemId.is_null())
+                .filter(terminal_file);
+            let placements = PE::find()
+                .filter(placement_key(key))
+                .filter(P::EdgeId.is_null())
+                .filter(P::TargetKey.not_in_subquery(unpublished.into_query()));
             if current.root_target.is_none()
                 || targets.one(&tx).await?.is_some()
                 || placements.one(&tx).await?.is_some()

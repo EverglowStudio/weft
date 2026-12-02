@@ -122,7 +122,9 @@ pub(super) async fn publish_in_transaction(
     let mut updates = Vec::new();
     let mut links = Vec::new();
     for (index, &(key, seal)) in targets.iter().enumerate() {
-        let plan = plan_target(tx, request, key, index, seal).await?;
+        let Some(plan) = plan_target(tx, claim, key, index, seal).await? else {
+            continue;
+        };
         if let Planned::Write(target) = &plan {
             for mutation in &target.mutations {
                 match mutation {
@@ -511,11 +513,12 @@ pub(super) async fn item_baseline(
 
 async fn plan_target(
     tx: &DatabaseTransaction,
-    request: &SubmitJob,
+    claim: &JobClaim,
     key: &str,
     index: usize,
     seal: Option<&ItemFile>,
-) -> JobResult<Planned> {
+) -> JobResult<Option<Planned>> {
+    let request = &claim.snapshot.request;
     let item_temp = format!("item-{index}");
     let edge_temp = format!("entry-{index}");
     let raw = target::Entity::find_by_id((
@@ -529,7 +532,10 @@ async fn plan_target(
     let mut value = records::target(raw.clone())?;
     // Read the historical result before consulting today's ledger or space version.
     if let Some(receipt) = value.publication {
-        return Ok(Planned::Existing(Box::new(receipt)));
+        return Ok(Some(Planned::Existing(Box::new(receipt))));
+    }
+    if JobStore::exclude_in_transaction(tx, claim, &value).await? {
+        return Ok(None);
     }
     let intent = value
         .intent
@@ -659,7 +665,7 @@ async fn plan_target(
     {
         mutations.push(named_link(&edge_temp, parent, child, &value.name));
     }
-    Ok(Planned::Write(Box::new(TargetPublication {
+    Ok(Some(Planned::Write(Box::new(TargetPublication {
         value,
         reference,
         kind,
@@ -670,7 +676,7 @@ async fn plan_target(
         mutations,
         prior_baseline: current.map(|(_, baseline)| baseline),
         prior_edge: old_edge.map(|e| e.id),
-    })))
+    }))))
 }
 
 fn publication_time_ms() -> JobResult<i64> {

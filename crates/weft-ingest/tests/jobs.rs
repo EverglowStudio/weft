@@ -1249,9 +1249,9 @@ async fn job_schema_requires_current_version() {
         .unwrap()
         .try_get("", "schema_version")
         .unwrap();
-    assert_eq!(version, 10);
+    assert_eq!(version, 11);
 
-    for old_version in [3, 4, 5, 6, 7, 8, 9, 11] {
+    for old_version in [3, 4, 5, 6, 7, 8, 9, 10, 12] {
         conn.execute(
             Query::update()
                 .table(Alias::new("weft_ingest_quota"))

@@ -166,6 +166,9 @@ impl JobStore {
             .await?
             .ok_or(JobError::NotFound)?;
         let value = records::target(raw.clone())?;
+        if value.excluded {
+            return Err(JobError::Conflict);
+        }
         if let Some(bytes) = &raw.publication_base {
             let pin: PublicationBase = decode(bytes)?;
             if ready.is_none() || pin != PublicationBase::Absent {

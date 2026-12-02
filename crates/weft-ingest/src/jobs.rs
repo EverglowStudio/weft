@@ -11,7 +11,7 @@ mod placements;
 mod projection;
 mod publication;
 mod records;
-pub use delivery::publish_delivered_file;
+pub use delivery::{RecordedDelivery, deliver_with_exclusion, publish_delivered_file};
 pub use file_obligations::*;
 mod recovery;
 mod schema;

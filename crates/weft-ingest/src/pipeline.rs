@@ -407,7 +407,7 @@ impl Pipeline<'_> {
         let progress = &scoped;
         attempt.ensure_current()?;
         progress.target(Some(&target.key));
-        if target.item_id.is_some() {
+        if target.item_id.is_some() || self.excluded(&target).await? {
             return Ok(None);
         }
         if target.source.directory {
@@ -420,10 +420,26 @@ impl Pipeline<'_> {
         } else if target.intent.is_some() {
             seal(inner, &target, disk_stop, None, None, progress).await?;
         } else {
-            target = prepare_file(self, attempt, progress, &target).await?;
+            return prepare_file(self, attempt, progress, &target).await;
         }
         attempt.ensure_current()?;
         Ok(Some(target))
+    }
+
+    async fn excluded(&self, target: &TargetSnapshot) -> Result<bool> {
+        if !self
+            .inner
+            .jobs
+            .exclude_if_needed(self.claim, target)
+            .await?
+        {
+            return Ok(false);
+        }
+        if let Some(name) = &target.stage_name {
+            self.inner.staging.remove(name).await?;
+        }
+        self.progress.for_target(&target.key).target_done();
+        Ok(true)
     }
 
     async fn commit_targets(&self, targets: &[TargetSnapshot]) -> Result<()> {
@@ -528,7 +544,7 @@ async fn prepare_file(
     attempt: &Attempt,
     progress: &ProgressState,
     previous: &TargetSnapshot,
-) -> Result<TargetSnapshot> {
+) -> Result<Option<TargetSnapshot>> {
     let inner = pipeline.inner;
     let claim = pipeline.claim;
     let checkpoints = pipeline.checkpoints;
@@ -556,6 +572,11 @@ async fn prepare_file(
                 None
             };
             let target = resolved.as_ref().map_or(previous, |(_, target)| target);
+            if previous.source.public_metadata != target.source.public_metadata
+                && pipeline.excluded(target).await?
+            {
+                return Ok(None);
+            }
             let remove_previous = async {
                 if let Some(name) = &previous.stage_name {
                     progress.phase(ProgressPhase::Cleanup, ProgressStageState::Running);
@@ -580,7 +601,8 @@ async fn prepare_file(
                 }
                 progress.phase(ProgressPhase::Seal, ProgressStageState::Reused);
                 file_io::record(Counter::DedupHits, 1);
-                return Ok(reused);
+                attempt.ensure_current()?;
+                return Ok(Some(reused));
             }
             let resolved = match resolved {
                 Some((wire, _)) => wire,
@@ -608,6 +630,11 @@ async fn prepare_file(
                     .jobs
                     .resolve_for_transfer(claim, &previous.key, pinned, &name, bytes))
                 .await?;
+            if resolved.public_metadata != previous.source.public_metadata
+                && pipeline.excluded(&target).await?
+            {
+                return Ok(None);
+            }
             if recovered.is_none() {
                 remove_previous.await?;
             }
@@ -778,7 +805,8 @@ async fn prepare_file(
                 progress,
             )
             .await?;
-            Ok(prepared)
+            attempt.ensure_current()?;
+            Ok(Some(prepared))
         })
         .await
 }

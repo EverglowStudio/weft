@@ -391,7 +391,9 @@ fn target_checked(row: target::Model) -> JobResult<TargetSnapshot> {
     }
     let publication: Option<PublicationReceipt> =
         row.publication.as_deref().map(decode).transpose()?;
-    if publication.is_some() != row.item_id.is_some()
+    if (row.excluded
+        && (source.directory || publication.is_some() || intent.is_some() || failure.is_some()))
+        || publication.is_some() != row.item_id.is_some()
         || (row.projected && (source.directory || publication.is_none()))
         || (publication.is_some() && intent.is_none())
         || (row.edge_id.is_some() && row.parent_item_id.is_none())
@@ -485,6 +487,7 @@ fn target_checked(row: target::Model) -> JobResult<TargetSnapshot> {
         intent,
         sealed: row.sealed,
         projected: row.projected,
+        excluded: row.excluded,
         failure,
         checkpoint_before,
         publication,

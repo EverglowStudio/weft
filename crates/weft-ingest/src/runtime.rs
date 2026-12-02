@@ -1,6 +1,6 @@
 use crate::jobs::{
     ClaimInspection, CompletedJobReceipt, JobClaim, JobError, JobKey, JobRecord, JobResult,
-    JobSnapshot, JobState, JobStore, SubmitJob, validate_lease,
+    JobSnapshot, JobState, JobStore, SubmitJob, TargetExclusion, validate_lease,
 };
 use crate::{
     Error, ProgressSnapshot, ProgressStream, Result, disk::Staging, pipeline,
@@ -92,7 +92,7 @@ pub type ContextPreparation = Arc<
 
 enum ContextInput {
     Fixed(Vec<u8>),
-    Prepared(ContextPreparation),
+    Prepared(ContextPreparation, Option<TargetExclusion>),
 }
 
 #[derive(Clone, Debug)]
@@ -386,7 +386,24 @@ impl IngestRuntime {
         self.start_inner(
             key,
             plugin,
-            ContextInput::Prepared(prepare),
+            ContextInput::Prepared(prepare, None),
+            &self.inner.downloads,
+        )
+        .await
+    }
+
+    /// Use the host's current member exclusions on this incremental attempt.
+    pub async fn start_with_target_exclusion(
+        &self,
+        key: &JobKey,
+        plugin: PluginHandle,
+        prepare: ContextPreparation,
+        exclusion: TargetExclusion,
+    ) -> Result<RunHandle> {
+        self.start_inner(
+            key,
+            plugin,
+            ContextInput::Prepared(prepare, Some(exclusion)),
             &self.inner.downloads,
         )
         .await
@@ -1037,6 +1054,10 @@ impl Inner {
                 Ok::<_, JobError>(claim)
             })
             .await?;
+        let claim = match &context {
+            ContextInput::Prepared(_, Some(exclusion)) => claim.with_target_exclusion(*exclusion),
+            _ => claim,
+        };
         progress.claimed(claim.snapshot(), claim.transfer());
         let observation = Observation::begin(Operation::JobAttempt);
         let result = file_io::phase(Phase::Execute, WaitReason::None)
@@ -1071,7 +1092,7 @@ impl Inner {
         let work = async {
             let context = match context {
                 ContextInput::Fixed(bytes) => bytes,
-                ContextInput::Prepared(prepare) => {
+                ContextInput::Prepared(prepare, _) => {
                     file_io::phase(Phase::ContextPreparation, WaitReason::Provider)
                         .observe(prepare(attempt.clone(), context_stop.clone()))
                         .await

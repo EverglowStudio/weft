@@ -32,7 +32,7 @@ impl JobStore {
         else {
             return Ok(false);
         };
-        if row.item_id.is_some() {
+        if row.item_id.is_some() || row.excluded {
             return Ok(false);
         }
         let job = self
@@ -46,6 +46,81 @@ impl JobStore {
 
     pub async fn target(&self, key: &JobKey, source_key: &str) -> JobResult<TargetSnapshot> {
         Self::target_connection(&self.connection, key, source_key).await
+    }
+
+    /// Resolve the host's current decision before starting or resuming a file transfer.
+    pub async fn exclude_if_needed(
+        &self,
+        claim: &JobClaim,
+        target: &TargetSnapshot,
+    ) -> JobResult<bool> {
+        let Some(check) = claim.exclusion else {
+            return Ok(target.excluded);
+        };
+        if target.excluded || target.source.directory || target.publication.is_some() {
+            return Ok(target.excluded);
+        }
+        // Admitting an ordinary transfer only needs a read. The final publication
+        // checks again under its write fence. Recheck a positive result under
+        // that same fence before recording the skip, since a restore can race it.
+        let observed = self.connection.begin().await?;
+        let excluded = check
+            .check(&observed, &claim.snapshot.request, &target.source)
+            .await;
+        if !finish_quiet(observed, excluded).await? {
+            return Ok(false);
+        }
+        let tx = self.begin_reference_write().await?;
+        let result = async {
+            self.guard_in_transaction(&tx, claim).await?;
+            let current = read(&tx, &claim.snapshot.request.key, &target.key).await?;
+            Self::exclude_in_transaction(&tx, claim, &current).await
+        }
+        .await;
+        finish(tx, result).await
+    }
+
+    pub(super) async fn exclude_in_transaction(
+        tx: &DatabaseTransaction,
+        claim: &JobClaim,
+        target: &TargetSnapshot,
+    ) -> JobResult<bool> {
+        let Some(check) = claim.exclusion else {
+            return Ok(target.excluded);
+        };
+        let request = &claim.snapshot.request;
+        if target.excluded || target.source.directory || target.publication.is_some() {
+            return Ok(target.excluded);
+        }
+        if !check.check(tx, request, &target.source).await? {
+            return Ok(false);
+        }
+        E::update_many()
+            .col_expr(C::Excluded, Expr::val(true))
+            .col_expr(C::Intent, Expr::val(Option::<Vec<u8>>::None))
+            .col_expr(C::FileHash, Expr::val(Option::<String>::None))
+            .col_expr(C::PublicationBase, Expr::val(Option::<Vec<u8>>::None))
+            .col_expr(C::DeliveryCommand, Expr::val(Option::<String>::None))
+            .col_expr(C::Failure, Expr::val(Option::<Vec<u8>>::None))
+            .col_expr(C::Sealed, Expr::val(false))
+            .filter(target_key(&request.key))
+            .filter(C::TargetKey.eq(&target.key))
+            .exec(tx)
+            .await?;
+        let counted = job::Entity::update_many()
+            .col_expr(
+                job::Column::ConfirmedSkips,
+                Expr::col(job::Column::ConfirmedSkips).add(1_i64),
+            )
+            .filter(job_key(&request.key))
+            .filter(job::Column::ConfirmedSkips.lt(i64::MAX))
+            .exec(tx)
+            .await?;
+        if counted.rows_affected != 1 {
+            return Err(JobError::Capacity);
+        }
+        changed(tx, &request.key).await?;
+        Ok(true)
     }
 
     /// Record an exhausted file without fencing the claim that owns its siblings.
@@ -66,6 +141,9 @@ impl JobStore {
             self.guard_in_transaction(&tx, claim).await?;
             let key = &claim.snapshot().request.key;
             let previous = read(&tx, key, target).await?;
+            if previous.excluded {
+                return Ok(());
+            }
             if previous.source.directory || previous.publication.is_some() {
                 return Err(JobError::Conflict);
             }
@@ -158,6 +236,7 @@ impl JobStore {
             .filter(target_key(key))
             .filter(C::ItemId.is_null())
             .filter(C::Failure.is_null())
+            .filter(C::Excluded.eq(false))
             .filter(C::Directory.eq(false))
             .filter(C::TargetKey.gt(after))
             .order_by_asc(C::TargetKey)
@@ -1062,6 +1141,7 @@ fn new_target(
         publication_base: Set(None),
         sealed: Set(false),
         projected: Set(false),
+        excluded: Set(false),
         failure: Set(None),
         checkpoint_position: Set(None),
         checkpoint_before: Set(None),

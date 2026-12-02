@@ -265,6 +265,35 @@ pub struct JobTransfer {
     pub directories_pending: u64,
 }
 
+/// The host checks its durable exclusion record on the publisher's transaction.
+/// Only incremental discovery jobs use this decision; their root is a directory.
+#[cfg(not(target_arch = "wasm32"))]
+#[derive(Clone, Copy)]
+pub struct TargetExclusion {
+    /// Stable host identity. Delivery replay retains only this key after compaction.
+    pub identity: fn(&SubmitJob, &SourceTarget) -> JobResult<Option<String>>,
+    pub excluded: for<'a> fn(
+        &'a sea_orm::DatabaseTransaction,
+        &'a SubmitJob,
+        &'a str,
+    ) -> futures::future::BoxFuture<'a, JobResult<bool>>,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl TargetExclusion {
+    pub(super) async fn check(
+        self,
+        tx: &sea_orm::DatabaseTransaction,
+        request: &SubmitJob,
+        source: &SourceTarget,
+    ) -> JobResult<bool> {
+        match (self.identity)(request, source)? {
+            Some(key) => (self.excluded)(tx, request, &key).await,
+            None => Ok(false),
+        }
+    }
+}
+
 /// The private random token is not exposed through snapshots or Debug output.
 #[cfg(not(target_arch = "wasm32"))]
 #[derive(Clone)]
@@ -272,6 +301,7 @@ pub struct JobClaim {
     pub(super) snapshot: JobSnapshot,
     pub(super) transfer: JobTransfer,
     pub(super) token: String,
+    pub(crate) exclusion: Option<TargetExclusion>,
 }
 
 /// Bearer proof for an authenticated transport. Never log or persist this value.
@@ -285,6 +315,16 @@ pub struct JobLeaseProof {
 
 #[cfg(not(target_arch = "wasm32"))]
 impl JobClaim {
+    pub fn with_target_exclusion(mut self, exclusion: TargetExclusion) -> Self {
+        self.exclusion = self
+            .snapshot
+            .request
+            .incremental
+            .is_some()
+            .then_some(exclusion);
+        self
+    }
+
     pub fn lease_proof(&self) -> JobLeaseProof {
         JobLeaseProof {
             key: self.snapshot.request.key.clone(),
@@ -420,6 +460,8 @@ pub struct TargetSnapshot {
     pub sealed: bool,
     pub publication: Option<PublicationReceipt>,
     pub projected: bool,
+    /// The host deliberately skipped this file under the job's claim.
+    pub excluded: bool,
     pub failure: Option<JobFailure>,
     pub checkpoint_before: Option<TargetCheckpoint>,
 }
