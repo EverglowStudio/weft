@@ -30,6 +30,16 @@ fn identity(value: &DerivedTarget) -> CatalogResult<Identity<'_>> {
             sql::file(file)?;
             sql::encode(&("file", canonical_item_id))
         }
+        DerivedTarget::MemberFile {
+            member_id,
+            canonical_item_id,
+            file,
+        } => {
+            sql::uuid(member_id)?;
+            sql::uuid(canonical_item_id)?;
+            sql::file(file)?;
+            sql::encode(&("member-file", member_id))
+        }
         DerivedTarget::GuardedFile {
             object_id,
             access_key,
@@ -444,6 +454,9 @@ async fn append_derived_vfs_entries(
         keys.push(identity(&entry.target)?);
         if let DerivedTarget::File {
             canonical_item_id, ..
+        }
+        | DerivedTarget::MemberFile {
+            canonical_item_id, ..
         } = &entry.target
         {
             canonical.push(sql::uuid_bytes(canonical_item_id)?);
@@ -510,6 +523,11 @@ async fn append_derived_vfs_entries(
                 canonical_item_id,
                 file,
             }
+            | DerivedTarget::MemberFile {
+                canonical_item_id,
+                file,
+                ..
+            }
             | DerivedTarget::GuardedFile {
                 object_id: canonical_item_id,
                 file,
@@ -551,9 +569,9 @@ async fn append_derived_vfs_entries(
             generation_sequence: header.gen_seq,
             product_key: match &entry.target {
                 DerivedTarget::Directory(directory) => directory.key.clone(),
-                DerivedTarget::File { .. } | DerivedTarget::GuardedFile { .. } => {
-                    entry.identity.clone()
-                }
+                DerivedTarget::File { .. }
+                | DerivedTarget::MemberFile { .. }
+                | DerivedTarget::GuardedFile { .. } => entry.identity.clone(),
             },
             parent_inode: work.inode,
             parent_file_id: work.file_id,

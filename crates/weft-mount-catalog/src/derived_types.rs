@@ -55,6 +55,12 @@ pub enum DerivedTarget {
         canonical_item_id: String,
         file: ItemFile,
     },
+    /// A separately selectable member that reads the canonical item's content.
+    MemberFile {
+        member_id: String,
+        canonical_item_id: String,
+        file: ItemFile,
+    },
     /// An immutable private record whose authority approves each new read handle.
     /// Its object ID is independent of any mutable file sharing the same bytes.
     GuardedFile {
