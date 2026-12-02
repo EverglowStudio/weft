@@ -34,7 +34,7 @@ pub use offline::check_ready_read_only;
 pub use offline::{Adoption, check_manifest_read_only, write_manifest_from_object};
 pub use owned::{OwnedFile, OwnedFileWriter};
 pub use reader::FileReader;
-pub use recovery::{HeldRecoveryGuard, RecoveredFile, RecoveryState};
+pub use recovery::{HeldRecoveryGuard, RecoveredFile, RecoveryAllocation, RecoveryState};
 pub use release::{ExactFileState, ExactReleaseGuard, FileUse, ReleaseStage, RemovedFile};
 pub use transfer::{Transfer, TransferPhase, TransferState};
 

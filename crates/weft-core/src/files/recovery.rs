@@ -26,6 +26,16 @@ pub enum RecoveryState {
     BothMissing,
 }
 
+/// Allocation reported by the verified descriptor. A remaining hard link or
+/// filesystem allocation sharing can retain blocks after the CAS name is gone.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RecoveryAllocation {
+    pub device: u64,
+    pub inode: u64,
+    pub links: u64,
+    pub allocated_bytes: u64,
+}
+
 /// Both names are currently absent and their directory entries have been synced.
 /// This is not a retention receipt, SQL commit, Released result or reclaimed size.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -175,6 +185,22 @@ impl FileStore {
 impl HeldRecoveryGuard {
     pub fn manifest(&self) -> &Manifest {
         &self.expected
+    }
+
+    /// Snapshot of the exact verified blob and manifest acquired under this guard.
+    #[cfg(unix)]
+    pub fn allocation(&self) -> (Option<RecoveryAllocation>, Option<RecoveryAllocation>) {
+        use std::os::unix::fs::MetadataExt;
+        let allocation = |file: &CheckedFile| RecoveryAllocation {
+            device: file.before.dev(),
+            inode: file.before.ino(),
+            links: file.before.nlink(),
+            allocated_bytes: file.before.blocks().saturating_mul(512),
+        };
+        (
+            self.blob.as_ref().map(allocation),
+            self.table.as_ref().map(allocation),
+        )
     }
 
     /// Recheck both exact names under this still-live guard. Surviving files must

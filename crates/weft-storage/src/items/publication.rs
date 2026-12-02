@@ -28,8 +28,8 @@ pub async fn applied_publication_manifest(
 use crate::repository::db;
 #[cfg(not(target_arch = "wasm32"))]
 use sea_orm::{
-    ColumnTrait, ConnectionTrait, DatabaseTransaction, EntityTrait, QueryFilter, QueryOrder,
-    QuerySelect,
+    ColumnTrait, Condition, ConnectionTrait, DatabaseTransaction, EntityTrait, QueryFilter,
+    QueryOrder, QuerySelect,
     sea_query::{Alias, Expr, Query},
 };
 
@@ -147,6 +147,52 @@ async fn retained_edges(
         query = query.filter(edge::Column::EdgeId.gt(physical_keys::uuid_bytes(after)?));
     }
     let rows = db!(query.all(tx))?;
+    let mut result = Vec::with_capacity(rows.len());
+    for row in rows {
+        result.push(projected_edge(tx, space_id, row).await?);
+    }
+    Ok(result)
+}
+
+/// Complete incident assertions, including hidden and tombstoned ones. The
+/// caller holds the lifecycle fence. Capacity is a refusal, never a partial list.
+#[cfg(not(target_arch = "wasm32"))]
+pub async fn publication_edges_touching(
+    tx: &DatabaseTransaction,
+    key: &ItemSpaceKey,
+    id: &str,
+    limit: u32,
+) -> ItemResult<Vec<ItemEdge>> {
+    crdt::validate_key(key)?;
+    let id = physical_keys::uuid_bytes(id)?;
+    if !(1..=MAX_ITEM_PAGE).contains(&limit) {
+        return Err(ItemError::InvalidPage);
+    }
+    let Some(space_id) = physical_keys::find_space(tx, key).await? else {
+        return Ok(Vec::new());
+    };
+    let Some(local_id) = db!(item::Entity::find()
+        .select_only()
+        .column(item::Column::LocalId)
+        .filter(item::Column::SpaceId.eq(space_id))
+        .filter(item::Column::ItemId.eq(id))
+        .into_tuple::<i64>()
+        .one(tx))?
+    else {
+        return Ok(Vec::new());
+    };
+    let rows = db!(edge::Entity::find()
+        .filter(edge::Column::SpaceId.eq(space_id))
+        .filter(
+            Condition::any()
+                .add(edge::Column::ParentKey.eq(local_id))
+                .add(edge::Column::ChildKey.eq(local_id))
+        )
+        .limit(u64::from(limit) + 1)
+        .all(tx))?;
+    if rows.len() > limit as usize {
+        return Err(ItemError::Capacity);
+    }
     let mut result = Vec::with_capacity(rows.len());
     for row in rows {
         result.push(projected_edge(tx, space_id, row).await?);
