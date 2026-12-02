@@ -160,7 +160,20 @@ fn is_item_edit(mutation: &ItemMutation) -> bool {
             | ItemMutation::SetFile { .. }
             | ItemMutation::Delete { .. }
             | ItemMutation::Restore { .. }
+            | ItemMutation::SetManagedItemHidden { .. }
     )
+}
+
+fn reject_managed(mutations: &[ItemMutation]) -> ItemResult<()> {
+    if mutations.iter().any(|mutation| {
+        matches!(
+            mutation,
+            ItemMutation::SetManagedItemHidden { .. } | ItemMutation::SetManagedEdgeHidden { .. }
+        )
+    }) {
+        return Err(ItemError::InvalidMutation);
+    }
+    Ok(())
 }
 
 struct MutationPlan<'a> {
@@ -246,6 +259,7 @@ impl Store {
     ) -> ItemResult<ItemIntentResult> {
         let _timer = Timer::start(Phase::Apply);
         let command = &request.command;
+        reject_managed(&command.mutations)?;
         let plan = MutationPlan {
             key: &command.space,
             command_id: &command.command_id,
@@ -271,6 +285,7 @@ impl Store {
         mutations: &[ItemMutation],
     ) -> ItemResult<ItemMutationResult> {
         let _timer = Timer::start(Phase::Apply);
+        reject_managed(mutations)?;
         let tx = timed!(TransactionBegin, persistence::begin(self).await)?;
         let result =
             Box::pin(self.mutate_items(&tx, key, command_id, expected_version, mutations, true))
@@ -282,6 +297,7 @@ impl Store {
     /// external fencing rows, then call this method. This method does not reacquire
     /// the lifecycle fence after domain locks. Candidates, including
     /// cold SQL loads, are never published to the cache by this entry point.
+    /// The caller must enforce domain authority for managed visibility tags.
     pub async fn item_mutate_in_transaction(
         &self,
         tx: &DatabaseTransaction,
@@ -403,7 +419,8 @@ impl Store {
                     | ItemMutation::RemoveType { item: r, .. }
                     | ItemMutation::SetFile { item: r, .. }
                     | ItemMutation::Delete { item: r }
-                    | ItemMutation::Restore { item: r } => {
+                    | ItemMutation::Restore { item: r }
+                    | ItemMutation::SetManagedItemHidden { item: r, .. } => {
                         if let ItemRef::Id(id) = r
                             && let Ok(uuid) = crdt::node_id(id)
                         {
@@ -828,7 +845,8 @@ impl Store {
                 | ItemMutation::RemoveType { item: r, .. }
                 | ItemMutation::SetFile { item: r, .. }
                 | ItemMutation::Delete { item: r }
-                | ItemMutation::Restore { item: r } => {
+                | ItemMutation::Restore { item: r }
+                | ItemMutation::SetManagedItemHidden { item: r, .. } => {
                     let target_id = resolve(r, &created_items)?.to_owned();
                     let (doc_id, kind) = proj_ctx
                         .require_local_item_meta(tx, key, &target_id)
@@ -874,8 +892,15 @@ impl Store {
                         ItemMutation::Restore { .. } => {
                             crdt::restore(&meta)?;
                             if let Ok(uuid) = crdt::node_id(&target_id) {
-                                proj_ctx.note_local_item_alive(uuid, true);
+                                proj_ctx.note_local_item_alive(uuid, crdt::alive(&meta)?);
                             }
+                        }
+                        ItemMutation::SetManagedItemHidden { tag, hidden, .. } => {
+                            crdt::set_managed_hidden(&meta, tag, *hidden)?;
+                            proj_ctx.note_local_item_alive(
+                                crdt::node_id(&target_id)?,
+                                crdt::alive(&meta)?,
+                            );
                         }
                         _ => unreachable!(),
                     }
@@ -887,7 +912,8 @@ impl Store {
                 | ItemMutation::MoveEdge { edge_id, .. }
                 | ItemMutation::ReorderEdge { edge_id, .. }
                 | ItemMutation::Unlink { edge_id }
-                | ItemMutation::RestoreEdge { edge_id } => {
+                | ItemMutation::RestoreEdge { edge_id }
+                | ItemMutation::SetManagedEdgeHidden { edge_id, .. } => {
                     crdt::edge_id(edge_id)?;
                     let old = timed!(
                         OwnerRead,
@@ -943,6 +969,9 @@ impl Store {
                         }
                         ItemMutation::RestoreEdge { .. } => {
                             crdt::restore(&meta)?;
+                        }
+                        ItemMutation::SetManagedEdgeHidden { tag, hidden, .. } => {
+                            crdt::set_managed_hidden(&meta, tag, *hidden)?;
                         }
                         ItemMutation::MoveEdge { parent, order, .. } => {
                             if !old.alive {

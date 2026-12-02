@@ -37,6 +37,40 @@ fn streamed_command_hash_preserves_wire_bytes_and_admission_limit() {
 }
 
 #[test]
+fn managed_visibility_survives_a_concurrent_ordinary_restore() {
+    let host = LoroDoc::new();
+    let id = uuid::Uuid::now_v7();
+    let tag = uuid::Uuid::now_v7().to_string();
+    let item = crdt::create_entity(&host.get_map("items"), id).unwrap();
+    crdt::delete(&item).unwrap();
+    host.try_commit().unwrap();
+    let replica = host.fork();
+    let replica_item = crdt::entity(&replica.get_map("items"), id).unwrap();
+    crdt::set_managed_hidden(&item, &tag, true).unwrap();
+    crdt::restore(&replica_item).unwrap();
+    host.try_commit().unwrap();
+    replica.try_commit().unwrap();
+    for (source, target) in [(&host, &replica), (&replica, &host)] {
+        let delta = source
+            .export(loro::ExportMode::updates(&target.oplog_vv()))
+            .unwrap();
+        target.import(&delta).unwrap();
+    }
+    for item in [&item, &replica_item] {
+        crdt::restore(item).unwrap();
+        assert!(!crdt::alive(item).unwrap());
+    }
+    crdt::delete(&item).unwrap();
+    crdt::set_managed_hidden(&item, &tag, false).unwrap();
+    assert!(
+        !crdt::alive(&item).unwrap(),
+        "the independent manual delete survives"
+    );
+    crdt::restore(&item).unwrap();
+    assert!(crdt::alive(&item).unwrap());
+}
+
+#[test]
 fn entry_watch_round_trips_uuid_bytes_and_rejects_noncanonical_keys() {
     let doc = LoroDoc::new();
     let kind = ItemShardKind::Entries;

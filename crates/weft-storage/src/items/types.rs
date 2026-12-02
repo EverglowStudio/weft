@@ -209,6 +209,13 @@ pub enum ItemMutation {
     Restore {
         item: ItemRef,
     },
+    /// A trusted owner can hide an Item independently of ordinary Delete/Restore.
+    /// Only the transactional storage API admits these named tags.
+    SetManagedItemHidden {
+        item: ItemRef,
+        tag: String,
+        hidden: bool,
+    },
     Link {
         temp_id: String,
         parent: ItemRef,
@@ -237,6 +244,12 @@ pub enum ItemMutation {
     },
     RestoreEdge {
         edge_id: String,
+    },
+    /// Entry counterpart of SetManagedItemHidden.
+    SetManagedEdgeHidden {
+        edge_id: String,
+        tag: String,
+        hidden: bool,
     },
 }
 

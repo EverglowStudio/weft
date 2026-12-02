@@ -28,7 +28,8 @@ pub async fn applied_publication_manifest(
 use crate::repository::db;
 #[cfg(not(target_arch = "wasm32"))]
 use sea_orm::{
-    ColumnTrait, ConnectionTrait, DatabaseTransaction, EntityTrait, QueryFilter, QuerySelect,
+    ColumnTrait, ConnectionTrait, DatabaseTransaction, EntityTrait, QueryFilter, QueryOrder,
+    QuerySelect,
     sea_query::{Alias, Expr, Query},
 };
 
@@ -82,6 +83,53 @@ pub async fn publication_edge(
     else {
         return Ok(None);
     };
+    projected_edge(tx, space_id, row).await.map(Some)
+}
+
+/// Read retained outgoing assertions under the space lock. Hidden edges and
+/// their actual endpoint visibility are included. Continue after the last ID.
+#[cfg(not(target_arch = "wasm32"))]
+pub async fn publication_edges_from(
+    tx: &DatabaseTransaction,
+    key: &ItemSpaceKey,
+    parent: &str,
+    relation: &str,
+    after: Option<&str>,
+    limit: u32,
+) -> ItemResult<Vec<ItemEdge>> {
+    let parent = physical_keys::uuid_bytes(parent)?;
+    if !(1..=MAX_ITEM_PAGE).contains(&limit) {
+        return Err(ItemError::InvalidPage);
+    }
+    let Some(space_id) = physical_keys::find_space(tx, key).await? else {
+        return Ok(Vec::new());
+    };
+    let Some(relation) = physical_keys::find_name(tx, space_id, relation).await? else {
+        return Ok(Vec::new());
+    };
+    let mut query = edge::Entity::find()
+        .filter(edge::Column::SpaceId.eq(space_id))
+        .filter(edge::Column::ParentId.eq(parent))
+        .filter(edge::Column::RelationId.eq(relation))
+        .order_by_asc(edge::Column::EdgeId)
+        .limit(u64::from(limit));
+    if let Some(after) = after {
+        query = query.filter(edge::Column::EdgeId.gt(physical_keys::uuid_bytes(after)?));
+    }
+    let rows = db!(query.all(tx))?;
+    let mut result = Vec::with_capacity(rows.len());
+    for row in rows {
+        result.push(projected_edge(tx, space_id, row).await?);
+    }
+    Ok(result)
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+async fn projected_edge(
+    tx: &DatabaseTransaction,
+    space_id: i64,
+    row: edge::Model,
+) -> ItemResult<ItemEdge> {
     let parent_id = physical_keys::uuid_string(&row.parent_id)?;
     let child_id = physical_keys::uuid_string(&row.child_id)?;
     let live_endpoints = db!(item::Entity::find()
@@ -101,7 +149,7 @@ pub async fn publication_edge(
     let properties: ItemProperties =
         serde_json::from_str(&row.properties).map_err(|_| ItemError::Schema)?;
     crdt::properties_json(&properties, MAX_ITEM_SHARD_BYTES)?;
-    Ok(Some(ItemEdge {
+    Ok(ItemEdge {
         id: physical_keys::uuid_string(&row.edge_id)?,
         parent: parent_id,
         child: child_id,
@@ -116,7 +164,7 @@ pub async fn publication_edge(
             && live_endpoints.contains(&row.parent_key)
             && live_endpoints.contains(&row.child_key),
         properties,
-    }))
+    })
 }
 
 /// Cache updates produced by a caller-owned publication transaction.

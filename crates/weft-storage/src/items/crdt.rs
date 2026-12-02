@@ -21,6 +21,7 @@ pub(super) const SCHEMA_REGISTRATION: &str = "s";
 pub(super) const TYPE_PREFIX: &str = "t";
 pub(super) const PROPERTY_PREFIX: &str = "p";
 pub(super) const DELETES: &str = "d";
+const MANAGED_DELETE: &str = "managed:";
 
 pub(super) fn entity_key(id: uuid::Uuid) -> String {
     URL_SAFE_NO_PAD.encode(id.as_bytes())
@@ -409,7 +410,7 @@ pub(super) fn alive(meta: &LoroMap) -> ItemResult<bool> {
         return Ok(true);
     };
     for key in tags.keys() {
-        node_id(&key).map_err(|_| ItemError::Schema)?;
+        node_id(key.strip_prefix(MANAGED_DELETE).unwrap_or(&key)).map_err(|_| ItemError::Schema)?;
         if !matches!(
             tags.get(&key),
             Some(ValueOrContainer::Value(LoroValue::Bool(true)))
@@ -427,8 +428,29 @@ pub(super) fn delete(meta: &LoroMap) -> ItemResult<()> {
 }
 pub(super) fn restore(meta: &LoroMap) -> ItemResult<()> {
     if let Some(tags) = delete_tags(meta, false)? {
-        // Clear observed keys, retaining the shared map identity for unseen concurrent deletes.
-        tags.clear().map_err(loro_error)?;
+        // Clear only observed ordinary deletes, retaining authority tags and
+        // the shared map identity for unseen concurrent deletes.
+        for key in tags.keys() {
+            if !key.starts_with(MANAGED_DELETE) {
+                tags.delete(&key).map_err(loro_error)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+pub(super) fn set_managed_hidden(meta: &LoroMap, tag: &str, hidden: bool) -> ItemResult<()> {
+    node_id(tag)?;
+    let key = format!("{MANAGED_DELETE}{tag}");
+    if hidden {
+        meta.ensure_mergeable_map(DELETES)
+            .map_err(loro_error)?
+            .insert(&key, true)
+            .map_err(loro_error)?;
+    } else if let Some(tags) = delete_tags(meta, false)?
+        && tags.get(&key).is_some()
+    {
+        tags.delete(&key).map_err(loro_error)?;
     }
     Ok(())
 }
