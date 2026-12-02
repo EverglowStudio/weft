@@ -77,10 +77,23 @@ impl Owner {
     /// Native service open never initializes or repairs an existing database.
     #[cfg(not(target_arch = "wasm32"))]
     pub async fn open_existing(database_url: &str) -> Result<Arc<Self>, ConnectError> {
+        Self::open_existing_with_route(database_url, None).await
+    }
+    /// Strictly reopen, reserving explicitly routed peer IDs before automatic Pair recovery.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub async fn open_existing_with_route(
+        database_url: &str,
+        route: Option<&crate::peer::RouteConfig>,
+    ) -> Result<Arc<Self>, ConnectError> {
+        let keys = route
+            .map(|config| config.pairing_keys())
+            .transpose()
+            .map_err(|_| ConnectError::invalid_argument("invalid route configuration"))?
+            .unwrap_or_default();
         let store = Store::open_existing(database_url)
             .await
             .map_err(storage_error)?;
-        Self::start(store, Vec::new()).await
+        Self::start(store, keys).await
     }
     pub(crate) async fn open_with_route_pairings(
         database_url: &str,

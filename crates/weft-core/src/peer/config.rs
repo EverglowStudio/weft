@@ -59,7 +59,7 @@ impl Owner {
 }
 
 impl RouteConfig {
-    pub(super) fn pairing_keys(&self) -> Result<Vec<String>, RouteError> {
+    pub(crate) fn pairing_keys(&self) -> Result<Vec<String>, RouteError> {
         self.validate()?;
         std::iter::once(&self.lan_pairing_id)
             .chain(self.cloud.as_ref().map(|v| &v.pairing_id))

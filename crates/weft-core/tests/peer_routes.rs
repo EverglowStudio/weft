@@ -385,6 +385,96 @@ async fn verified_tls_route_starts_real_organization_and_body_sync_after_identit
 }
 
 #[tokio::test]
+async fn host_configured_https_sync_recovers_without_persisting_a_pair() {
+    async fn wait_title(owner: &Owner, key: &ItemBodyKey, title: &str) {
+        let mut changes = owner.changes();
+        let request = GetItem {
+            space: key.space.clone(),
+            item_id: key.item_id.clone(),
+        };
+        tokio::time::timeout(Duration::from_secs(12), async {
+            loop {
+                changes.borrow_and_update().clone().unwrap();
+                match owner.item_get(request.clone()).await {
+                    Ok(item) if item.summary.title == title => return,
+                    Ok(_) => (),
+                    Err(error) if error.code == weft_core::ErrorCode::NotFound => (),
+                    Err(error) => panic!("local Item query failed: {error}"),
+                }
+                changes.changed().await.unwrap();
+            }
+        })
+        .await
+        .expect("metadata did not reach the client");
+    }
+    let mut nas = Node::new(true, &["127.0.0.1"]).await;
+    let configuration = config(&nas, None);
+    let directory = tempfile::tempdir().unwrap();
+    let database = format!(
+        "sqlite://{}?mode=rwc",
+        directory.path().join("client.db").display()
+    );
+    Owner::migrate(&database).await.unwrap();
+    let remote = Client::direct(nas.owner.clone());
+    let key = support::create_document(&remote, &item_space(), "imported").await;
+    edit_document(&remote, &key, "initial", "existing member").await;
+
+    let open = async || {
+        Owner::open_existing_with_route(&database, Some(&configuration))
+            .await
+            .unwrap()
+    };
+    let local = open().await;
+    let mut wrong = configuration.clone();
+    wrong.target_node_id = "different-node".into();
+    let rejected = RouteSession::open_fixed_with_item_sync(&local, wrong, nas.pairing("lan"))
+        .await
+        .unwrap();
+    wait_status(&rejected, |status| {
+        status.last_error == Some(RouteError::NodeMismatch)
+    })
+    .await;
+    absent(&local, &key).await;
+    rejected.close().await.unwrap();
+
+    let route =
+        RouteSession::open_fixed_with_item_sync(&local, configuration.clone(), nas.pairing("lan"))
+            .await
+            .unwrap();
+    wait_title(&local, &key, "existing member").await;
+    assert_eq!(
+        local.item_body_get(key.clone()).await.unwrap().state.head,
+        0
+    );
+    let first = route.current().unwrap();
+    nas.restart().await;
+    wait_status(&route, |status| {
+        status.phase == RoutePhase::Connected && status.generation > first.generation
+    })
+    .await;
+    edit_document(&remote, &key, "incremental", "after reconnect").await;
+    wait_title(&local, &key, "after reconnect").await;
+    route.close().await.unwrap();
+    retired(&first.client());
+    local.close().await.unwrap();
+
+    let local = open().await;
+    assert!(matches!(
+        RouteSession::open_with_item_sync(&local, configuration.clone()).await,
+        Err(RouteError::PairingUnavailable)
+    ));
+    let route = RouteSession::open_fixed_with_item_sync(&local, configuration, nas.pairing("lan"))
+        .await
+        .unwrap();
+    edit_document(&remote, &key, "later", "after strict reopen").await;
+    wait_title(&local, &key, "after strict reopen").await;
+    route.close().await.unwrap();
+    local.close().await.unwrap();
+    remote.close().await;
+    nas.close().await;
+}
+
+#[tokio::test]
 async fn route_generation_stops_old_sync_while_old_tls_peer_remains_available() {
     let lan = Node::new(true, &["127.0.0.1"]).await;
     let cloud = Node::new(true, &["127.0.0.1"]).await;

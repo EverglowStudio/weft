@@ -90,7 +90,7 @@ async fn checked_initialize_and_reopen_run_before_owner_and_attach_the_same_cas(
                 let host = if initialize {
                     FileHost::initialize_checked(config(&root), cas.clone(), check).await
                 } else {
-                    FileHost::open_checked(config(&root), cas.clone(), check).await
+                    FileHost::open_checked(config(&root), cas.clone(), check, None).await
                 }
                 .unwrap();
                 let seen = rx.await.unwrap();
@@ -240,6 +240,7 @@ async fn strict_platform_reopen_rejects_before_invoking_the_product_check() {
                 observed.store(true, std::sync::atomic::Ordering::SeqCst);
                 Box::pin(async { Ok(()) })
             }),
+            None,
         )
         .await;
         assert!(result.is_err());

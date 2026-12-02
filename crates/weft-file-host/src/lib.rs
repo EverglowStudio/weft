@@ -22,7 +22,7 @@ use std::{
     },
 };
 use tracing::instrument::WithSubscriber;
-use weft_core::{managed_files::ManagedFiles, service::Owner};
+use weft_core::{managed_files::ManagedFiles, peer::RouteConfig, service::Owner};
 use weft_host_logging::Logging;
 use weft_ingest::IngestRuntime;
 use weft_plugin_host::{Attempt, Host, PluginHandle, Registration};
@@ -101,24 +101,24 @@ impl Default for Services {
 impl FileHost {
     /// Create a new private root. An existing path is rejected, even if it is empty.
     pub async fn initialize(config: Config) -> Result<Arc<Self>> {
-        Self::launch(config, None, true, None).await
+        Self::launch(config, None, true, None, None).await
     }
     /// Reopen current native SQLite state; never create a database or repair its schema.
     pub async fn open(config: Config) -> Result<Arc<Self>> {
-        Self::launch(config, None, false, None).await
+        Self::launch(config, None, false, None, None).await
     }
 
     /// Create a new private library with an explicitly selected external CAS.
     /// The caller validates its generation binding and owns source gates until
     /// this host has really closed. This does not prove a previous writer stopped.
     pub async fn initialize_with_cas(config: Config, cas_root: PathBuf) -> Result<Arc<Self>> {
-        Self::launch(config, Some(cas_root), true, None).await
+        Self::launch(config, Some(cas_root), true, None, None).await
     }
 
     /// Reopen the existing library using the caller's validated CAS binding.
     /// Supply it on every open; no alternate root is inferred or persisted here.
     pub async fn open_with_cas(config: Config, cas_root: PathBuf) -> Result<Arc<Self>> {
-        Self::launch(config, Some(cas_root), false, None).await
+        Self::launch(config, Some(cas_root), false, None, None).await
     }
 
     /// Initialize a fresh library, then await product admission before Owner.
@@ -129,7 +129,7 @@ impl FileHost {
         cas_root: Option<PathBuf>,
         check: StartupCheck,
     ) -> Result<Arc<Self>> {
-        Self::launch(config, cas_root, true, Some(check)).await
+        Self::launch(config, cas_root, true, Some(check), None).await
     }
 
     /// Strictly open the platform, then await product admission before Owner.
@@ -138,8 +138,9 @@ impl FileHost {
         config: Config,
         cas_root: Option<PathBuf>,
         check: StartupCheck,
+        route: Option<RouteConfig>,
     ) -> Result<Arc<Self>> {
-        Self::launch(config, cas_root, false, Some(check)).await
+        Self::launch(config, cas_root, false, Some(check), route).await
     }
 
     async fn launch(
@@ -147,12 +148,15 @@ impl FileHost {
         cas_root: Option<PathBuf>,
         initialize: bool,
         check: Option<StartupCheck>,
+        route: Option<RouteConfig>,
     ) -> Result<Arc<Self>> {
         // Dropping the opening observer leaves ownership with this task. Its
         // returned host is dropped (and drains) if nobody receives it.
         tokio::spawn(async move {
             let mut services = Services::default();
-            let result = services.open(config, cas_root, initialize, check).await;
+            let result = services
+                .open(config, cas_root, initialize, check, route)
+                .await;
             match result {
                 Ok(()) => Ok(Arc::new(Self {
                     services: Arc::new(services),
@@ -355,6 +359,7 @@ impl Services {
         cas_root: Option<PathBuf>,
         initialize: bool,
         check: Option<StartupCheck>,
+        route: Option<RouteConfig>,
     ) -> Result<()> {
         let local_cas = cas_root.is_none();
         self.layout = Some(
@@ -404,7 +409,7 @@ impl Services {
             )
             .await?;
         }
-        self.owner = Some(Owner::open_existing(&url).await?);
+        self.owner = Some(Owner::open_existing_with_route(&url, route.as_ref()).await?);
         let owner = self.owner.as_ref().expect("opened Owner");
         if owner.identity()
             != self

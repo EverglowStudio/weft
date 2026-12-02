@@ -22,6 +22,7 @@ use std::{
 use tokio::sync::{mpsc, oneshot, watch};
 use uniffi_core::async_runtime::CancellationToken;
 use web_time::Instant;
+use weft_storage::pairings::{PairingRecord, PairingRoute};
 
 pub const ATTEMPT_TIMEOUT: Duration = Duration::from_secs(3);
 pub const HEALTH_INTERVAL: Duration = Duration::from_secs(2);
@@ -81,6 +82,36 @@ impl RouteSession {
         Self::open_inner(owner, config, Some(owner.item_access())).await
     }
 
+    /// Replicate the credential's own workspace over a host-configured HTTPS peer.
+    /// Every connection goes through normal route identity verification. The host
+    /// owns the credentials and supplies them again on reopen, so an ordinary
+    /// Owner open cannot restore this mount's session from the pairing store.
+    pub async fn open_fixed_with_item_sync(
+        owner: &Arc<Owner>,
+        config: RouteConfig,
+        peer: PairingRecord,
+    ) -> Result<Self, RouteError> {
+        if config.pairing_keys()? != owner.route_pairings
+            || config.cloud.is_some()
+            || config.scope.app_id != peer.app_id
+            || config.scope.workspace_id != peer.workspace_id
+            || config.lan_pairing_id != peer.id
+        {
+            return Err(RouteError::PairingUnavailable);
+        }
+        if !peer.enabled || peer.route != PairingRoute::Https {
+            return Err(RouteError::PairingUnavailable);
+        }
+        peer.validate().map_err(|_| RouteError::InvalidInput)?;
+        let probe = crate::pairing::client(&peer).map_err(|_| RouteError::InvalidInput)?;
+        probe.close().await;
+        let credentials = Credentials {
+            lan: peer,
+            cloud: None,
+        };
+        Self::start(owner, config, credentials, Some(owner.item_access()))
+    }
+
     async fn open_inner(
         owner: &Arc<Owner>,
         config: RouteConfig,
@@ -90,6 +121,15 @@ impl RouteSession {
             return Err(RouteError::PairingUnavailable);
         }
         let credentials = config.credentials(owner).await?;
+        Self::start(owner, config, credentials, sync_access)
+    }
+
+    fn start(
+        owner: &Arc<Owner>,
+        config: RouteConfig,
+        credentials: Credentials,
+        sync_access: Option<ItemAccess>,
+    ) -> Result<Self, RouteError> {
         owner.ensure_open().map_err(|_| RouteError::Closed)?;
         if owner.route_in_use.swap(true, Ordering::AcqRel) {
             return Err(RouteError::Capacity);
