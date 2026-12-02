@@ -18,6 +18,16 @@ use weft_storage::{
 };
 
 const FIRST_PUBLISHED_AT_MS: &str = "weft:publication:first_published_at_ms";
+pub(super) const SOURCE_MEMBER_PROPERTY: &str = "weft:publication:source_member";
+
+pub(super) fn source_member_digest(key: &str) -> String {
+    blake3::Hash::from_bytes(blake3::derive_key(
+        "weft:publication:source_member:v1",
+        key.as_bytes(),
+    ))
+    .to_hex()
+    .to_string()
+}
 
 enum Planned {
     Existing(Box<PublicationReceipt>),
@@ -663,7 +673,18 @@ async fn plan_target(
     if let Some(parent) = &value.parent_item_id
         && old_edge.is_none()
     {
-        mutations.push(named_link(&edge_temp, parent, child, &value.name));
+        let mut placement = named_link(&edge_temp, parent, child, &value.name);
+        if kind == ItemContentKind::File
+            && let Some(check) = claim.exclusion
+            && let Some(key) = (check.identity)(request, &value.source)?
+            && let ItemMutation::Link { properties, .. } = &mut placement
+        {
+            properties.insert(
+                SOURCE_MEMBER_PROPERTY.into(),
+                source_member_digest(&key).into(),
+            );
+        }
+        mutations.push(placement);
     }
     Ok(Some(Planned::Write(Box::new(TargetPublication {
         value,

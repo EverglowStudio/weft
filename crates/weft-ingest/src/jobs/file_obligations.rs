@@ -1,6 +1,7 @@
 //! Bounded indexed facts, never an authorization to delete bytes.
 use super::{
-    entities::{job, object, scope, target},
+    entities::{job, object, publication_placement, scope, target},
+    publication::{SOURCE_MEMBER_PROPERTY, source_member_digest},
     records::{self, PublicationBase},
     types::{decode, valid_digest, validate_text},
     *,
@@ -8,7 +9,7 @@ use super::{
 use sea_orm::{
     ColumnTrait, DatabaseTransaction, EntityTrait, QueryFilter, QueryOrder, QuerySelect,
 };
-use weft_storage::items::ItemSpaceKey;
+use weft_storage::items::{ItemEdge, ItemFile, ItemSpaceKey, publication::publication_edge};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum JobTargetFileRole {
@@ -54,6 +55,81 @@ pub struct JobFileObligations {
 }
 
 impl JobStore {
+    /// Read exact current aliases proven by the publisher's durable placement baseline.
+    /// Callers hold the existing lifecycle fence. User edits and independent links
+    /// have no matching baseline; hidden source aliases still match their identity.
+    pub async fn managed_source_edges_in_transaction(
+        tx: &DatabaseTransaction,
+        space: &ItemSpaceKey,
+        file_id: &str,
+        file: &ItemFile,
+        source_key: &str,
+        limit: u32,
+    ) -> JobResult<Vec<ItemEdge>> {
+        if !(1..=MAX_PAGE).contains(&limit) {
+            return Err(JobError::Invalid("invalid source placement bound"));
+        }
+        let marker = source_member_digest(source_key);
+        let rows = object::Entity::find()
+            .filter(object::Column::FileHash.eq(&file.hash))
+            .filter(object::Column::ItemId.eq(file_id))
+            .limit(u64::from(limit) + 1)
+            .all(tx)
+            .await?;
+        if rows.len() > limit as usize {
+            return Err(JobError::Capacity);
+        }
+        let mut result = Vec::new();
+        let mut examined = 0;
+        for row in rows {
+            let scope = checked_scope(tx, &row.namespace, &row.publication_scope).await?;
+            if scope.app_id != space.app_id || scope.workspace_id != space.workspace_id {
+                continue;
+            }
+            let (object, _) = records::object(&row)?;
+            if object.file.as_ref() != Some(file) {
+                continue;
+            }
+            let placements = publication_placement::Entity::find()
+                .filter(publication_placement::Column::Namespace.eq(&row.namespace))
+                .filter(publication_placement::Column::PublicationScope.eq(&row.publication_scope))
+                .filter(publication_placement::Column::TargetKey.eq(&row.target_key))
+                .limit(u64::from(limit - examined) + 1)
+                .all(tx)
+                .await?;
+            examined += placements.len() as u32;
+            if examined > limit {
+                return Err(JobError::Capacity);
+            }
+            for placement in placements {
+                let baseline = records::edge_baseline(&placement.baseline)?;
+                if baseline.id != placement.edge_id
+                    || baseline.parent != placement.parent_item_id
+                    || baseline.child != file_id
+                {
+                    return Err(JobError::Schema);
+                }
+                if baseline
+                    .properties
+                    .get(SOURCE_MEMBER_PROPERTY)
+                    .and_then(|v| v.as_str())
+                    != Some(marker.as_str())
+                {
+                    continue;
+                }
+                if let Some(current) = publication_edge(tx, space, &baseline.id).await? {
+                    let mut identity = current.clone();
+                    identity.alive = baseline.alive;
+                    identity.visible = baseline.visible;
+                    if identity == baseline {
+                        result.push(current);
+                    }
+                }
+            }
+        }
+        Ok(result)
+    }
+
     /// Borrow the caller's lifecycle-fenced transaction. Never takes a later lock,
     /// starts a transaction, commits, or performs file I/O. All namespaces participate.
     /// The caller must have applied the strict root/jobs format wiring for these columns.
@@ -99,6 +175,7 @@ impl JobStore {
             ])
             .filter(target::Column::FileHash.is_null())
             .filter(target::Column::Directory.eq(false))
+            .filter(target::Column::Excluded.eq(false))
             .order_by_asc(target::Column::Enumerated)
             .order_by_asc(target::Column::Namespace)
             .order_by_asc(target::Column::CommandId)
