@@ -195,12 +195,15 @@ impl CatalogStore {
             if row.product_key.is_empty() || row.product_key.len() > crate::MAX_DERIVED_KEY_BYTES {
                 return Err(CatalogError::Schema);
             }
-            // The native parent of a top-level member is the published directory.
-            // Use the same snapshot as lookup and the mutation acknowledgement.
-            let entry = read::probe::native(&tx, mount, expected.occurrence_id, None)
-                .await?
-                .ok_or(CatalogError::StaleDirectory)?
-                .entry;
+            // A top-level member was selected under its public directory. Its
+            // sealed row stores the private compilation root, even on a catalog
+            // with no attached native owner.
+            let mut entry = read::get(&tx, mount, expected.occurrence_id).await?;
+            if row.parent_inode == header.root_inode {
+                let public = header.public_inode.ok_or(CatalogError::StaleDirectory)?;
+                entry.parent =
+                    OccurrenceId(u64::try_from(public).map_err(|_| CatalogError::Schema)?);
+            }
             Ok(Some(crate::DerivedFileSelection {
                 binding: generation.binding,
                 directory,
