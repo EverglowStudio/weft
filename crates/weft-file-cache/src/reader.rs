@@ -1,7 +1,7 @@
 use crate::{
     CacheCoverage, CacheError, CacheLimits, CachePin, CacheResult, CacheSnapshot,
     CancellationToken, ExactEviction, MAX_READERS, MAX_REQUESTS, Manifest, Priority, ReadPeer,
-    disk::Disk,
+    disk::{Disk, eviction::MAX_BATCH},
     lifetime::{Gate, Memory, Operation, ReaderCore, ReaderLife, Shared, lock},
     remote::Remote,
     scheduler::{self, Request},
@@ -145,16 +145,23 @@ impl FileCache {
         result
     }
 
-    /// Remove a small batch of exact matching, unpinned disk records. The cache
-    /// disk mutex serializes the check with new reader and explicit pins.
-    pub fn evict_exact(&self, manifest: &Manifest, limit: u32) -> CacheResult<ExactEviction> {
-        if !(1..=32).contains(&limit) {
+    /// Remove a bounded batch, or replay its durable record if the caller did not
+    /// yet commit it. Use a stable operation ID and the previously committed block
+    /// count. A new reader or explicit pin can defer eviction.
+    pub fn evict_exact(
+        &self,
+        manifest: &Manifest,
+        operation: [u8; 32],
+        committed_blocks: u64,
+        limit: u32,
+    ) -> CacheResult<ExactEviction> {
+        if !(1..=MAX_BATCH).contains(&limit) {
             return Err(CacheError::Invalid("invalid exact eviction batch"));
         }
         let _operation = self.maintenance()?;
         let result = {
             let mut disk = lock(&self.shared.disk);
-            let result = disk.evict_exact(manifest, limit);
+            let result = disk.evict_exact(manifest, operation, committed_blocks, limit);
             self.shared.disk_stats(&disk);
             result
         };
@@ -162,6 +169,12 @@ impl FileCache {
             self.shared.record_error(error);
         }
         result
+    }
+
+    /// Drop the cache records of finished evictions after durable caller accounting.
+    pub fn acknowledge_exact(&self, operation: [u8; 32], committed_blocks: u64) -> CacheResult<()> {
+        let _operation = self.maintenance()?;
+        lock(&self.shared.disk).acknowledge_exact(operation, committed_blocks)
     }
 
     fn maintenance(&self) -> CacheResult<Maintenance> {

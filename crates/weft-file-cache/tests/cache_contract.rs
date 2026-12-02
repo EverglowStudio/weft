@@ -752,19 +752,22 @@ async fn pins_prevent_eviction_and_dirty_and_cas_paths_are_untouched() {
     server.close().await;
 }
 
+#[cfg(unix)]
 #[tokio::test]
-async fn exact_eviction_batches_release_only_the_named_unpinned_records() {
-    let fixture = Fixture::new(CHUNK_SIZE * 2);
+async fn exact_eviction_replays_only_the_original_batch() {
+    use std::os::unix::fs::MetadataExt;
+
+    let fixture = Fixture::new(CHUNK_SIZE * 3);
     let other_source = fixture.directory.path().join("other");
     fs::write(&other_source, b"independent cache object").unwrap();
     let other = fixture.store.import_file(other_source).unwrap();
     let server = Server::start(fixture.store.clone()).await;
-    let cache = cache(&fixture);
-    let reader = remote(&cache, &fixture, &server);
-    let keep = cache
+    let cached = cache(&fixture);
+    let reader = remote(&cached, &fixture, &server);
+    let keep = cached
         .open_remote(other.clone(), server.client.clone(), 60)
         .unwrap();
-    for offset in [0, CHUNK_SIZE] {
+    for offset in [0, CHUNK_SIZE, 2 * CHUNK_SIZE] {
         drop(
             read(&reader, offset, offset + 1, Priority::Foreground)
                 .await
@@ -772,32 +775,78 @@ async fn exact_eviction_batches_release_only_the_named_unpinned_records() {
         );
     }
     drop(read(&keep, 0, 1, Priority::Foreground).await.unwrap());
+    let operation = [13; 32];
     assert!(matches!(
-        cache.evict_exact(&fixture.manifest, 1),
+        cached.evict_exact(&fixture.manifest, operation, 0, 1),
         Err(CacheError::Busy)
     ));
     reader.close().await.unwrap();
+    let linked = fixture.directory.path().join("linked");
+    fs::hard_link(fixture.block(0), &linked).unwrap();
+    let linked_contents = fs::read(&linked).unwrap();
+    let linked_allocation = fs::metadata(&linked).unwrap().blocks() * 512;
 
-    let first = cache.evict_exact(&fixture.manifest, 1).unwrap();
+    let first = cached
+        .evict_exact(&fixture.manifest, operation, 0, 1)
+        .unwrap();
+    let record_bytes = CHUNK_SIZE as u64 + 120;
     assert_eq!(
         (first.blocks, first.bytes, first.more),
-        (1, CHUNK_SIZE as u64 + 120, true)
+        (1, record_bytes, true)
     );
+    assert_eq!(first.allocated_bytes, 0);
+    assert_eq!(first.externally_linked_blocks, 1);
+    assert_eq!(first.externally_linked_bytes, linked_allocation);
     assert!(!fixture.block(0).exists() && fixture.block(1).exists());
-    let last = cache.evict_exact(&fixture.manifest, 1).unwrap();
+    assert_eq!(fs::read(&linked).unwrap(), linked_contents);
+    assert_eq!(fs::metadata(&linked).unwrap().nlink(), 1);
+    assert_eq!(cached.evict_unpinned(record_bytes).unwrap(), record_bytes);
+    assert!(!fixture.block(1).exists());
+    close(&cached, &keep).await;
+    let reopened = cache(&fixture);
+    let reader = remote(&reopened, &fixture, &server);
+    drop(read(&reader, 0, 1, Priority::Foreground).await.unwrap());
+    assert_eq!(
+        reopened
+            .evict_exact(&fixture.manifest, operation, 0, 1)
+            .unwrap(),
+        first,
+        "a pin delays new evictions but permits replay of the detached records"
+    );
+    reader.close().await.unwrap();
+    let replay = reopened
+        .evict_exact(&fixture.manifest, operation, 0, 1)
+        .unwrap();
+    assert_eq!(replay, first);
+    assert!(
+        fixture.block(0).exists(),
+        "replay leaves the newly cached record"
+    );
+
+    reopened.acknowledge_exact(operation, 1).unwrap();
+    let last = reopened
+        .evict_exact(&fixture.manifest, operation, 1, 2)
+        .unwrap();
     assert_eq!(
         (last.blocks, last.bytes, last.more),
-        (1, CHUNK_SIZE as u64 + 120, false)
+        (2, 2 * record_bytes, false)
     );
+    assert_eq!(last.externally_linked_blocks, 0);
+    // The LRU removal never joins either exact batch.
+    assert_eq!(first.blocks + last.blocks, 3);
     assert_eq!(fixture.record_count(), 1);
-    assert_eq!(cache.coverage(&other).unwrap().cached_blocks, 1);
-    drop(
-        read(&keep, 0, other.size as usize, Priority::Foreground)
-            .await
-            .unwrap(),
+    assert_eq!(reopened.coverage(&other).unwrap().cached_blocks, 1);
+    reopened.acknowledge_exact(operation, 3).unwrap();
+    reopened.acknowledge_exact(operation, 3).unwrap();
+    assert!(!fixture.cache_root().join("evictions").exists());
+    assert_eq!(
+        reopened
+            .evict_exact(&fixture.manifest, operation, 3, 1)
+            .unwrap()
+            .bytes,
+        0
     );
-    assert_eq!(cache.evict_exact(&fixture.manifest, 1).unwrap().bytes, 0);
-    close(&cache, &keep).await;
+    reopened.close().await.unwrap();
     server.close().await;
 }
 

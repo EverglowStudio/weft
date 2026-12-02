@@ -1,6 +1,6 @@
-use crate::{
-    CacheCoverage, CacheError, CacheLimits, CacheResult, CancellationToken, ExactEviction, Manifest,
-};
+pub(crate) mod eviction;
+
+use crate::{CacheCoverage, CacheError, CacheLimits, CacheResult, CancellationToken, Manifest};
 use std::{
     collections::{BTreeMap, HashMap},
     fs::{self, File, OpenOptions},
@@ -39,6 +39,7 @@ pub(crate) struct Disk {
     pins: HashMap<String, Weak<PinEntry>>,
     limits: CacheLimits,
     pub bytes: u64,
+    retiring: usize,
     clock: u64,
 }
 
@@ -50,7 +51,7 @@ impl Disk {
         let root = fs::canonicalize(root)?;
         for entry in fs::read_dir(&root)? {
             let entry = entry?;
-            if !["format", "cache.lock", "blocks"]
+            if !["format", "cache.lock", "blocks", eviction::DIR]
                 .iter()
                 .any(|v| entry.file_name() == *v)
             {
@@ -81,7 +82,7 @@ impl Disk {
                 return Err(CacheError::Invalid("cache format"));
             }
         } else {
-            if root.join("blocks").try_exists()? {
+            if root.join("blocks").try_exists()? || root.join(eviction::DIR).try_exists()? {
                 return Err(CacheError::Invalid("unversioned cache directory"));
             }
             let mut file = OpenOptions::new()
@@ -100,6 +101,7 @@ impl Disk {
         if let Some(parent) = root.parent() {
             File::open(parent)?.sync_all()?;
         }
+        eviction::recover(&root, &blocks)?;
         let mut disk = Self {
             root,
             lock: Some(lock),
@@ -107,6 +109,7 @@ impl Disk {
             pins: HashMap::new(),
             limits,
             bytes: 0,
+            retiring: 0,
             clock: 0,
         };
         let mut pending = 0;
@@ -249,7 +252,7 @@ impl Disk {
         }
         let cost = HEADER + bytes.len() as u64;
         while self.bytes.saturating_add(cost) > self.limits.disk_bytes
-            || self.records.len() >= self.limits.blocks
+            || self.records.len() + self.retiring >= self.limits.blocks
         {
             if self.evict_one()? == 0 {
                 return Err(CacheError::Busy);
@@ -330,59 +333,6 @@ impl Disk {
             removed += cost;
         }
         Ok(removed)
-    }
-
-    pub fn evict_exact(&mut self, manifest: &Manifest, limit: u32) -> CacheResult<ExactEviction> {
-        self.check_identity(manifest)?;
-        if self
-            .pins
-            .get(&manifest.hash)
-            .and_then(Weak::upgrade)
-            .is_some_and(|pin| pin.count.load(Ordering::Acquire) != 0)
-        {
-            return Err(CacheError::Busy);
-        }
-        let mut keys: Vec<_> = self
-            .records
-            .range((manifest.hash.clone(), 0)..=(manifest.hash.clone(), u64::MAX))
-            .take(limit as usize + 1)
-            .map(|(key, _)| key.clone())
-            .collect();
-        let more = keys.len() > limit as usize;
-        keys.truncate(limit as usize);
-        let mut result = ExactEviction {
-            more,
-            ..Default::default()
-        };
-        let verified = keys
-            .iter()
-            .map(|key| {
-                let path = self.path(key, "block");
-                let stat = fs::symlink_metadata(&path)?;
-                let record = self.records.get(key).ok_or(CacheError::Worker)?;
-                let bytes = HEADER + record.len as u64;
-                if !stat.is_file() || stat.len() != bytes {
-                    return Err(CacheError::Integrity("cache record identity changed"));
-                }
-                let header = read_header(&mut File::open(&path)?, key)?;
-                if header.manifest != record.manifest
-                    || header.digest != record.digest
-                    || header.len != record.len
-                {
-                    return Err(CacheError::Integrity("cache record header changed"));
-                }
-                Ok((path, bytes))
-            })
-            .collect::<CacheResult<Vec<_>>>()?;
-        for (key, (path, bytes)) in keys.iter().zip(verified) {
-            fs::remove_file(path)?;
-            self.records.remove(key);
-            self.bytes -= bytes;
-            result.bytes += bytes;
-            result.blocks += 1;
-        }
-        File::open(self.root.join("blocks"))?.sync_all()?;
-        Ok(result)
     }
 
     fn evict_one(&mut self) -> CacheResult<u64> {

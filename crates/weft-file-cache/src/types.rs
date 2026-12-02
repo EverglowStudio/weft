@@ -30,6 +30,11 @@ pub struct ExactEviction {
     pub blocks: u32,
     /// Exact length of the records removed, including their headers.
     pub bytes: u64,
+    /// Observed filesystem allocation for records without another hard link.
+    pub allocated_bytes: u64,
+    pub externally_linked_blocks: u32,
+    /// Observed filesystem allocation retained through other hard links.
+    pub externally_linked_bytes: u64,
     pub more: bool,
 }
 
