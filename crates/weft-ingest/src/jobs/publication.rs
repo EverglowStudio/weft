@@ -305,6 +305,11 @@ async fn commit_publication(
             return Err(JobError::Conflict);
         }
     }
+    let replaced_bytes = prior_baseline
+        .as_ref()
+        .and_then(|prior| prior.summary.file.as_ref())
+        .zip(intent.file.as_ref())
+        .is_some_and(|(prior, file)| prior.hash != file.hash || prior.size != file.size);
     let receipt = PublicationReceipt {
         object,
         effect,
@@ -313,6 +318,7 @@ async fn commit_publication(
             .properties
             .get(FIRST_PUBLISHED_AT_MS)
             .and_then(serde_json::Value::as_i64),
+        replaced_at_ms: replaced_bytes.then(publication_time_ms).transpose()?,
     };
     target::Entity::update_many()
         .col_expr(target::Column::Sealed, Expr::val(value.sealed))
@@ -614,12 +620,7 @@ async fn plan_target(
     if effect == PublicationEffect::Created {
         let mut properties = ItemProperties::new();
         if kind == ItemContentKind::File {
-            let since_epoch = SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .map_err(|_| JobError::Schema)?;
-            let published_at_ms =
-                i64::try_from(since_epoch.as_millis()).map_err(|_| JobError::Capacity)?;
-            properties.insert(FIRST_PUBLISHED_AT_MS.into(), published_at_ms.into());
+            properties.insert(FIRST_PUBLISHED_AT_MS.into(), publication_time_ms()?.into());
         }
         mutations.push(ItemMutation::Create {
             temp_id: item_temp.clone(),
@@ -670,6 +671,13 @@ async fn plan_target(
         prior_baseline: current.map(|(_, baseline)| baseline),
         prior_edge: old_edge.map(|e| e.id),
     })))
+}
+
+fn publication_time_ms() -> JobResult<i64> {
+    let since_epoch = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_err(|_| JobError::Schema)?;
+    i64::try_from(since_epoch.as_millis()).map_err(|_| JobError::Capacity)
 }
 
 fn link(parent: &str, child: ItemRef, name: &str) -> ItemMutation {

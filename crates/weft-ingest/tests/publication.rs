@@ -303,6 +303,7 @@ async fn publication_lifecycle(url: &str) {
         .await
         .unwrap();
     assert!((before_publish..=now_ms()).contains(&first.first_published_at_ms.unwrap()));
+    assert!(first.replaced_at_ms.is_none());
     assert_eq!(first.effect, PublicationEffect::Created);
     assert!(first.item_receipt.as_ref().unwrap().durable);
     jobs.complete(&a).await.unwrap();
@@ -313,6 +314,7 @@ async fn publication_lifecycle(url: &str) {
         .unwrap();
     assert_eq!(reused.object, first.object);
     assert_eq!(reused.first_published_at_ms, first.first_published_at_ms);
+    assert!(reused.replaced_at_ms.is_none());
     assert_eq!(reused.effect, PublicationEffect::Unchanged);
     assert!(reused.item_receipt.is_none());
     assert_eq!(before, store.item_state(&r.space).await.unwrap());
@@ -332,11 +334,19 @@ async fn publication_lifecycle(url: &str) {
         },
     )
     .await;
+    let before_replace = now_ms();
     let update = weft_ingest::jobs::publish_job_target(&store, &c, &tc.key)
         .await
         .unwrap();
     assert_eq!(update.object.item_id, first.object.item_id);
     assert_eq!(update.first_published_at_ms, first.first_published_at_ms);
+    assert!((before_replace..=now_ms()).contains(&update.replaced_at_ms.unwrap()));
+    assert_eq!(
+        weft_ingest::jobs::publish_job_target(&store, &c, &tc.key)
+            .await
+            .unwrap(),
+        update
+    );
     assert_eq!(update.object.revision, 2);
     assert_eq!(update.effect, PublicationEffect::Updated);
     assert_eq!(

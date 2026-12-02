@@ -604,6 +604,9 @@ pub struct PublicationReceipt {
     /// UTC milliseconds captured by the File's first publication transaction.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub first_published_at_ms: Option<i64>,
+    /// UTC milliseconds for an update that replaced the previously published bytes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub replaced_at_ms: Option<i64>,
 }
 
 /// A single verified file delivered to its registered target and primary placement.

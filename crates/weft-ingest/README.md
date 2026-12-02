@@ -170,6 +170,9 @@ Page durable File receipts with `JobStore::pending_projections` while the job
 runs or after it reaches a terminal state. Apply each target's
 public metadata and historical publication receipt idempotently, then call
 `mark_projected`. Incremental jobs retain details until every file is acknowledged.
+New File receipts preserve `first_published_at_ms` across reuse and revision
+updates. `replaced_at_ms` records a committed byte replacement. Both timestamps
+are UTC milliseconds owned by the publishing transaction.
 When a file exhausts its retries, `TargetSnapshot.failure` records the error
 for the current claim. Other files can still publish. A mixed result ends the
 job in `Failed`. A new claim can retry the missing files.
