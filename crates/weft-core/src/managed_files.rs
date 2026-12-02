@@ -57,6 +57,17 @@ pub struct ManagedFiles {
 }
 
 impl ManagedFiles {
+    /// Clone the attached store, including its foreground activity.
+    pub fn store(&self) -> FileStore {
+        self.writer_store.clone()
+    }
+
+    /// Requests waiting to acquire a native read or writer worker.
+    pub fn queued_work(&self) -> usize {
+        let write = self.tx.lock().expect("managed files queue");
+        write.max_capacity() - write.capacity() + self.reads.max_capacity() - self.reads.capacity()
+    }
+
     /// Attach an already-open store. Opening FileStore itself belongs on a native blocking worker.
     pub fn new(store: FileStore) -> Self {
         let (tx, rx) = mpsc::channel(MANAGED_FILE_QUEUE_CAPACITY);

@@ -21,6 +21,7 @@ use uniffi_core::async_runtime::CancellationToken;
 #[must_use = "the guard must outlive the protected work"]
 pub struct FileUse {
     _file: File,
+    _activity: Option<super::activity::ActiveUse>,
 }
 
 #[cfg(unix)]
@@ -117,9 +118,23 @@ impl FileStore {
     /// Managed queue admission and external metadata/path/child users must retain their
     /// own guard; this method does not discover consumers of an older lock protocol.
     pub fn acquire_use(&self) -> FileResult<FileUse> {
+        self.acquire_file_use(Some(self.activity.enter()))
+    }
+
+    pub(super) fn acquire_maintenance_use(&self) -> FileResult<FileUse> {
+        self.acquire_file_use(None)
+    }
+
+    fn acquire_file_use(
+        &self,
+        activity: Option<super::activity::ActiveUse>,
+    ) -> FileResult<FileUse> {
         let file = self.open_use_lock()?;
         lock_result(file.try_lock_shared())?;
-        Ok(FileUse { _file: file })
+        Ok(FileUse {
+            _file: file,
+            _activity: activity,
+        })
     }
 
     /// Try exclusive use, then writer exclusion, without waiting or upgrading a shared fd.

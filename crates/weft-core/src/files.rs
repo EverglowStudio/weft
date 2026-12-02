@@ -8,6 +8,7 @@
 
 #![cfg(not(target_arch = "wasm32"))]
 
+mod activity;
 mod disk;
 mod layout;
 mod manifest;
@@ -22,6 +23,7 @@ mod transfer;
 #[cfg(test)]
 mod release_tests;
 
+pub use activity::FileActivity;
 pub use disk::FileStore;
 pub use manifest::{Manifest, ManifestPage};
 pub use network::{

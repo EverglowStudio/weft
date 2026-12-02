@@ -10,6 +10,7 @@ use crate::diagnostics::file_io::{self, Counter, Io, IoKind, Phase, WaitReason};
 use std::{
     fs::{self, File},
     io::{self, Read, Seek, SeekFrom, Write},
+    os::unix::fs::MetadataExt,
     path::{Path, PathBuf},
     sync::{Arc, Mutex},
 };
@@ -18,14 +19,31 @@ use uniffi_core::async_runtime::CancellationToken;
 #[derive(Clone)]
 pub struct FileStore {
     pub(super) root: Arc<PathBuf>,
+    root_identity: (u64, u64),
     pins: Pins,
+    pub(super) activity: super::activity::Activity,
 }
 
 impl FileStore {
+    pub fn root(&self) -> &Path {
+        &self.root
+    }
+
+    /// Confirm that the attached directory still denotes the original CAS root.
+    pub fn verify_root(&self) -> FileResult<()> {
+        let metadata = fs::symlink_metadata(self.root())?;
+        if !metadata.is_dir() || self.root_identity != (metadata.dev(), metadata.ino()) {
+            return Err(FileError::Integrity("attached CAS root changed"));
+        }
+        Ok(())
+    }
+
     pub fn open(path: impl AsRef<Path>) -> FileResult<Self> {
         fs::create_dir_all(path.as_ref())?;
         let root = fs::canonicalize(path)?;
-        File::open(&root)?.sync_all()?;
+        let directory = File::open(&root)?;
+        let metadata = directory.metadata()?;
+        directory.sync_all()?;
         if let Some(parent) = root.parent() {
             File::open(parent)?.sync_all()?;
         }
@@ -34,7 +52,9 @@ impl FileStore {
         }
         Ok(Self {
             root: Arc::new(root),
+            root_identity: (metadata.dev(), metadata.ino()),
             pins: Arc::new(Mutex::new(Default::default())),
+            activity: Default::default(),
         })
     }
 
@@ -158,7 +178,10 @@ impl FileStore {
     /// Acquire shared CAS use before opening either object, then check only fixed metadata.
     /// HTTP HEAD/ticket/conditional responses do not attest to the current health of all content.
     pub fn open_reader(&self, hash: &str) -> FileResult<FileReader> {
-        let file_use = self.acquire_use()?;
+        self.open_reader_in(hash, self.acquire_use()?)
+    }
+
+    fn open_reader_in(&self, hash: &str, file_use: super::FileUse) -> FileResult<FileReader> {
         let table = self.load_manifest(hash)?;
         let file = File::open(self.object_path(hash)?)?;
         let metadata = file.metadata()?;
@@ -172,6 +195,22 @@ impl FileStore {
             _pin: ReadPin::acquire(&self.pins, hash)?,
             _file_use: file_use,
         })
+    }
+
+    /// Verify immutable bytes without writes, using the same reader and exclusion gate.
+    pub fn inspect_object(
+        &self,
+        hash: &str,
+        expected_size: Option<u64>,
+        stop: &CancellationToken,
+    ) -> FileResult<Manifest> {
+        check_cancelled(stop)?;
+        let mut reader = self.open_reader_in(hash, self.acquire_maintenance_use()?)?;
+        if expected_size.is_some_and(|size| size != reader.manifest.size) {
+            return Err(FileError::Integrity("inspection reference size"));
+        }
+        verify_file(&mut reader.file, &mut reader.table, stop)?;
+        Ok(reader.manifest.clone())
     }
 
     /// Number of live readers opened by this store and its clones, excluding other independently

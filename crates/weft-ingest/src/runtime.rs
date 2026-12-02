@@ -299,6 +299,18 @@ impl IngestRuntime {
         &self.inner.jobs
     }
 
+    /// Queued and running attempts count until their owned work is drained.
+    pub fn active_attempts(&self) -> usize {
+        self.inner
+            .admission
+            .lock()
+            .expect("ingest admission")
+            .active
+            .values()
+            .filter(|attempt| attempt.done.completed().is_none())
+            .count()
+    }
+
     pub async fn submit(&self, request: SubmitJob) -> Result<JobRecord> {
         let done = {
             let mut admission = self.inner.admission.lock().expect("ingest admission");

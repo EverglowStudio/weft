@@ -29,9 +29,33 @@ impl FileStore {
         expected: &Manifest,
         stop: &CancellationToken,
     ) -> FileResult<Adoption> {
+        self.adopt_immutable(source, expected, stop, true)
+    }
+
+    /// Same publication as offline adoption, under the node's background admission.
+    pub fn adopt_in_maintenance(
+        &self,
+        source: &Path,
+        expected: &Manifest,
+        stop: &CancellationToken,
+    ) -> FileResult<Adoption> {
+        self.adopt_immutable(source, expected, stop, false)
+    }
+
+    fn adopt_immutable(
+        &self,
+        source: &Path,
+        expected: &Manifest,
+        stop: &CancellationToken,
+        foreground: bool,
+    ) -> FileResult<Adoption> {
         expected.validate()?;
         check_cancelled(stop)?;
-        let _use = self.acquire_use()?;
+        let _use = if foreground {
+            self.acquire_use()?
+        } else {
+            self.acquire_maintenance_use()?
+        };
         let _writer = self.object_writer(&expected.hash, Some(stop))?;
         let mut input = OpenOptions::new()
             .read(true)
