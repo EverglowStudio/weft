@@ -34,6 +34,8 @@ pub enum CatalogError {
     NameTooLong,
     #[error("mount ownership cannot be changed")]
     PermissionDenied,
+    #[error("the authority for this namespace operation is unavailable")]
+    AuthorityUnavailable,
     #[error("native operation or attribute is unsupported")]
     Unsupported,
     #[error("catalog or graph precondition changed")]

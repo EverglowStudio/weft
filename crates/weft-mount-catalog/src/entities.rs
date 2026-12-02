@@ -362,6 +362,8 @@ pub(crate) mod vfs_entry {
         pub child_inode: i64,
         #[sea_orm(column_name = "gen")]
         pub generation_sequence: i64,
+        /// Product directory key or exact file member identity at publication.
+        pub product_key: Vec<u8>,
         pub parent_inode: i64,
         pub parent_file_id: i64,
         pub sort_order: i64,

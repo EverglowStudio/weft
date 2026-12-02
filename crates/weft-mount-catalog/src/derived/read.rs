@@ -13,7 +13,7 @@ use weft_storage::items::ItemFile;
 pub(crate) struct Header {
     #[sea_orm(nested)]
     state: GenerationState,
-    generation_id: String,
+    pub(super) generation_id: String,
     boundary_id: String,
 }
 

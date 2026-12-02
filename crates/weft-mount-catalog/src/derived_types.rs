@@ -72,6 +72,16 @@ pub struct DerivedPage {
     pub has_more: bool,
 }
 
+/// The exact occurrence selected in one installed generation, including the
+/// product's member identity when several files share a native content identity.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DerivedFileSelection {
+    pub binding: DerivedBinding,
+    pub directory: DerivedDirectory,
+    pub member_key: Vec<u8>,
+    pub entry: crate::Entry,
+}
+
 /// Rebind a saved plan or materialize only the proven dirty directories. Partial
 /// plans include all ancestors of dirty directories, starting at the boundary.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -89,6 +99,16 @@ pub enum DerivedRefresh {
 /// Calls occur outside catalog transactions and never inside an Owner closure.
 /// Compilation discards a candidate when the live input version changes.
 pub trait DerivedNamespace: Send + Sync {
+    /// A product may commit a logical removal on its library authority.
+    /// Read-only namespaces deny the operation.
+    fn remove_file<'a>(
+        &'a self,
+        _operation: &'a str,
+        _selection: &'a DerivedFileSelection,
+    ) -> DerivedFuture<'a, ()> {
+        Box::pin(async { Err(CatalogError::PermissionDenied) })
+    }
+
     /// Rebind the same saved definition to input; bounded layout/count work is
     /// allowed. Return a reopenable plan, never all members or live defaults.
     fn prepare<'a>(

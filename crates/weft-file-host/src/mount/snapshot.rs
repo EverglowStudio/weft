@@ -426,6 +426,7 @@ pub(super) fn error(error: Error) -> wire::MountError {
         Error::Catalog(C::NotFile) => F::IsDirectory,
         Error::Catalog(C::NotEmpty) => F::NotEmpty,
         Error::Catalog(C::PermissionDenied) => F::PermissionDenied,
+        Error::Catalog(C::AuthorityUnavailable) => F::Unavailable,
         Error::Catalog(C::Unsupported) => F::Unsupported,
         Error::Catalog(C::NoAttribute) => F::NoAttribute,
         Error::Catalog(C::AlreadyExists) => F::AlreadyExists,

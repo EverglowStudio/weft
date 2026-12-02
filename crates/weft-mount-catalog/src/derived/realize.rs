@@ -514,6 +514,10 @@ async fn append_derived_vfs_entries(
             mount_id: mount.clone(),
             child_inode: inode,
             generation_sequence: header.gen_seq,
+            product_key: match &entry.target {
+                DerivedTarget::Directory(directory) => directory.key.clone(),
+                DerivedTarget::File { .. } => entry.identity.clone(),
+            },
             parent_inode: work.inode,
             parent_file_id: work.file_id,
             sort_order: work.position + offset as i64,
@@ -537,7 +541,7 @@ async fn append_derived_vfs_entries(
 }
 
 async fn insert_entries(tx: &DatabaseTransaction, rows: &[vfs_entry::Model]) -> CatalogResult<()> {
-    // Nineteen bound columns fit forty rows within the portable 999-variable SQLite ceiling.
+    // Forty rows of twenty bound columns fit the portable 999-variable SQLite ceiling.
     for chunk in rows.chunks(40) {
         vfs_entry::Entity::insert_many(
             chunk

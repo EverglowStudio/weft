@@ -515,6 +515,7 @@ impl Inner {
                         | weft_mount_catalog::CatalogError::AttributeTooLarge
                         | weft_mount_catalog::CatalogError::NameTooLong
                         | weft_mount_catalog::CatalogError::PermissionDenied
+                        | weft_mount_catalog::CatalogError::AuthorityUnavailable
                         | weft_mount_catalog::CatalogError::Unsupported
                         | weft_mount_catalog::CatalogError::Item(
                             weft_storage::items::ItemError::Capacity

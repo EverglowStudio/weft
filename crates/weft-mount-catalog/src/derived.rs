@@ -110,6 +110,64 @@ async fn checked_previous(
 }
 
 impl CatalogStore {
+    /// Resolve a current, exact product selection before contacting its owner.
+    /// Ordinary graph entries continue to use the graph mutation path.
+    pub async fn selected_derived_file(
+        &self,
+        mount: &str,
+        expected: crate::EntryStamp,
+    ) -> CatalogResult<Option<crate::DerivedFileSelection>> {
+        let tx = self.attribute_read_snapshot().await?;
+        let result = async {
+            let Some(row) = vfs_entry::Entity::find_by_id((
+                mount.to_owned(),
+                sql::number(expected.occurrence_id.0)?,
+            ))
+            .one(&tx)
+            .await?
+            else {
+                return Ok(None);
+            };
+            if row.kind != 2 {
+                return Err(CatalogError::PermissionDenied);
+            }
+            if u64::try_from(row.revision).ok() != Some(expected.revision) {
+                return Err(CatalogError::Conflict);
+            }
+            let head = read::header(&tx, mount, row.generation_sequence).await?;
+            head.activation(&tx, mount, None).await?;
+            let header = load(&tx, mount, &head.generation_id).await?;
+            let generation = decode(&header)?;
+            let directory = if row.parent_inode == header.root_inode {
+                generation.binding.plan.root.clone()
+            } else {
+                let parent = vfs_entry::Entity::find_by_id((mount.to_owned(), row.parent_inode))
+                    .one(&tx)
+                    .await?
+                    .ok_or(CatalogError::Schema)?;
+                if parent.kind != 1 || parent.generation_sequence != row.generation_sequence {
+                    return Err(CatalogError::Schema);
+                }
+                crate::DerivedDirectory {
+                    key: parent.product_key,
+                }
+            };
+            directory.validate()?;
+            if row.product_key.is_empty() || row.product_key.len() > crate::MAX_DERIVED_KEY_BYTES {
+                return Err(CatalogError::Schema);
+            }
+            let entry = read::get(&tx, mount, expected.occurrence_id).await?;
+            Ok(Some(crate::DerivedFileSelection {
+                binding: generation.binding,
+                directory,
+                member_key: row.product_key,
+                entry,
+            }))
+        }
+        .await;
+        sql::finish(tx, result).await
+    }
+
     /// Check immutable mount references in the caller's file-lifecycle transaction.
     /// PostgreSQL stores have no node-local mount catalog. On SQLite an absent
     /// catalog is valid, while an incomplete or incompatible one fails closed.

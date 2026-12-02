@@ -952,20 +952,61 @@ impl MountService for MountHost {
     fn remove(&self, request: wire::RemoveRequest) -> MountFuture<'_, wire::MutationResult> {
         call(
             self.inner.clone(),
-            Some(request.session),
+            Some(request.session.clone()),
             "remove",
-            |inner| {
+            move |inner| {
                 async move {
                     let file_use = inner.acquire_writeback_use().await?;
                     let order = inner.snapshots.write().await;
+                    let mount = &inner.options.catalog.mount_id;
+                    let expected = snapshot::stamp(request.expected);
+                    if let Some(selection) =
+                        inner.catalog.selected_derived_file(mount, expected).await?
+                    {
+                        let namespace = inner
+                            .options
+                            .derived_namespace
+                            .as_ref()
+                            .ok_or(catalog::CatalogError::PermissionDenied)?;
+                        // Pin the selected incarnation before publication can replace it. A NAS
+                        // command must never hold up unrelated local snapshots or CAS writers.
+                        let reply = inner
+                            .mutation(
+                                selection.entry.clone(),
+                                selection.entry.parent.0,
+                                None,
+                                None,
+                                &order,
+                                &file_use,
+                            )
+                            .await?;
+                        drop(order);
+                        drop(file_use);
+                        if let Err(error) = namespace
+                            .remove_file(&request.operation_id, &selection)
+                            .await
+                        {
+                            let target = wire::ItemRequest {
+                                session: request.session,
+                                item: reply.item.entry.identity(),
+                                native_incarnation: reply.item.native_incarnation,
+                            };
+                            let retain_id = reply.item.retain_id.ok_or(Error::Conflict)?;
+                            return Error::combine(
+                                Err(error.into()),
+                                inner.reclaim(wire::ReclaimRequest { target, retain_id }),
+                            );
+                        }
+                        return Ok(reply);
+                    }
                     let result = inner
                         .catalog
                         .unlink(
                             &inner.store,
                             &catalog::UnlinkEntry {
                                 operation_id: request.operation_id,
-                                mount_id: inner.options.catalog.mount_id.clone(),
-                                expected: snapshot::stamp(request.expected),
+                                mount_id: mount.clone(),
+                                expected,
                             },
                         )
                         .await
