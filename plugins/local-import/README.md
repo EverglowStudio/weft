@@ -147,6 +147,14 @@ parsing that file alone. No cover, subtitle, archive, third-party site export,
 or legacy normalized `downie.v1` format is interpreted. Unknown fields do not
 become product properties, and URLs are not fetched.
 
+Within a directory selection, an independently readable subtitle with a matching
+audio or video sibling publishes `{"companion":"subtitle"}` in
+`Target.public_metadata`. A final language suffix on the subtitle is allowed.
+An `.info.json` file or a recognized plain JSON sidecar with a matching media
+sibling publishes `{"companion":"metadata"}`. The sibling must be a regular
+file reachable within the selected root. The public field carries only the
+role. All files remain independently discoverable and readable.
+
 `Target.metadata` is UTF-8 JSON with the exported `LocalMetadata` schema:
 
 ```json

@@ -5,12 +5,16 @@ use crate::{
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::{io::Read, os::unix::ffi::OsStrExt};
-use weft_plugin_sdk::{ConnectError, Target};
+use std::{io::Read, os::unix::ffi::OsStrExt, path::Path};
+use weft_plugin_sdk::{ConnectError, ErrorCode, Target};
 
 pub const MAX_SIDECAR_BYTES: usize = 64 * 1024;
 pub const MAX_METADATA_BYTES: usize = 12 * 1024;
 const MAX_FIELDS_BYTES: usize = 8 * 1024;
+const MEDIA_EXTENSIONS: &[&str] = &[
+    "mp4", "m4v", "mkv", "webm", "mov", "avi", "mpeg", "mpg", "ts", "wmv", "flv", "mp3", "m4a",
+    "wav", "flac", "ogg", "opus", "aac",
+];
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
@@ -59,6 +63,18 @@ pub struct Fields {
     pub published_at: Option<String>,
 }
 
+#[derive(Clone, Copy, Serialize)]
+#[serde(rename_all = "snake_case")]
+enum CompanionRole {
+    Subtitle,
+    Metadata,
+}
+
+#[derive(Serialize)]
+struct PublicCompanion {
+    companion: CompanionRole,
+}
+
 pub(crate) fn target(root: &Root, relative: &[u8], stop: &Stop) -> Result<Target> {
     stop.check()?;
     let mut metadata = LocalMetadata {
@@ -84,6 +100,14 @@ pub(crate) fn target(root: &Root, relative: &[u8], stop: &Stop) -> Result<Target
                     result.version = fingerprint(&before);
                     if before.is_file() {
                         metadata.sidecar = sidecar(root, relative, stop)?;
+                        if let Some(companion) =
+                            companion_role(root, relative, metadata.sidecar.as_ref(), stop)?
+                        {
+                            result.public_metadata =
+                                serde_json::to_vec(&PublicCompanion { companion }).map_err(
+                                    |_| ConnectError::internal("local companion encoding failed"),
+                                )?;
+                        }
                     }
                     let current = root.open_relative(relative, stop)?;
                     if fingerprint(&file.metadata().map_err(io_error)?) != result.version
@@ -95,7 +119,7 @@ pub(crate) fn target(root: &Root, relative: &[u8], stop: &Stop) -> Result<Target
                     metadata.issue = Some(SourceIssue::UnsupportedEntry);
                 }
             }
-            Err(error) if error.code == weft_plugin_sdk::ErrorCode::Canceled => return Err(error),
+            Err(error) if error.code == ErrorCode::Canceled => return Err(error),
             Err(_) => metadata.issue = Some(SourceIssue::Unreadable),
         }
     }
@@ -108,6 +132,75 @@ pub(crate) fn target(root: &Root, relative: &[u8], stop: &Stop) -> Result<Target
         ));
     }
     Ok(result)
+}
+
+fn companion_role(
+    root: &Root,
+    relative: &[u8],
+    observation: Option<&Sidecar>,
+    stop: &Stop,
+) -> Result<Option<CompanionRole>> {
+    // A single-file selection grants no access to its siblings.
+    if relative.is_empty() {
+        return Ok(None);
+    }
+    let path = relative_path(relative);
+    let (Some(stem), Some(extension)) = (
+        path.file_stem().and_then(|stem| stem.to_str()),
+        path.extension().and_then(|extension| extension.to_str()),
+    ) else {
+        return Ok(None);
+    };
+    let extension = extension.to_ascii_lowercase();
+    let role = match extension.as_str() {
+        "srt" | "ass" | "ssa" | "vtt" | "sub" => CompanionRole::Subtitle,
+        "json" => CompanionRole::Metadata,
+        _ => return Ok(None),
+    };
+    let exact_stem = match role {
+        CompanionRole::Subtitle => Some(stem),
+        CompanionRole::Metadata => observation
+            .filter(|sidecar| sidecar.status == SidecarStatus::Parsed)
+            .map(|_| stem),
+    };
+    let qualified_stem = stem
+        .rsplit_once('.')
+        .filter(|(base, _)| !base.is_empty())
+        .filter(|(_, qualifier)| match role {
+            CompanionRole::Subtitle => is_language_suffix(qualifier),
+            CompanionRole::Metadata => qualifier.eq_ignore_ascii_case("info"),
+        })
+        .map(|(base, _)| base);
+    for candidate in exact_stem.into_iter().chain(qualified_stem) {
+        if !has_media_sibling(root, &path, candidate, stop)? {
+            continue;
+        }
+        return Ok(Some(role));
+    }
+    Ok(None)
+}
+
+fn has_media_sibling(root: &Root, path: &Path, stem: &str, stop: &Stop) -> Result<bool> {
+    for extension in MEDIA_EXTENSIONS {
+        for extension in [(*extension).into(), extension.to_ascii_uppercase()] {
+            let sibling = path.with_file_name(format!("{stem}.{extension}"));
+            match root.open_relative(sibling.as_os_str().as_bytes(), stop) {
+                Ok(file) if file.metadata().is_ok_and(|stat| stat.is_file()) => return Ok(true),
+                Err(error) if error.code == ErrorCode::Canceled => return Err(error),
+                _ => {}
+            }
+        }
+    }
+    Ok(false)
+}
+
+fn is_language_suffix(suffix: &str) -> bool {
+    let mut parts = suffix.split('-');
+    parts.next().is_some_and(|part| {
+        matches!(part.len(), 2 | 3) && part.bytes().all(|byte| byte.is_ascii_alphabetic())
+    }) && parts.all(|part| {
+        (2..=8).contains(&part.len()) && part.bytes().all(|byte| byte.is_ascii_alphanumeric())
+    })
 }
 
 fn observation(source: Option<String>, status: SidecarStatus) -> Sidecar {
@@ -147,8 +240,8 @@ fn sidecar(root: &Root, relative: &[u8], stop: &Stop) -> Result<Option<Sidecar>>
         stop.check()?;
         let file = match root.open_relative(&candidate, stop) {
             Ok(file) => file,
-            Err(error) if error.code == weft_plugin_sdk::ErrorCode::NotFound => continue,
-            Err(error) if error.code == weft_plugin_sdk::ErrorCode::Canceled => return Err(error),
+            Err(error) if error.code == ErrorCode::NotFound => continue,
+            Err(error) if error.code == ErrorCode::Canceled => return Err(error),
             Err(_) => {
                 return Ok(Some(observation(
                     std::str::from_utf8(&candidate).ok().map(str::to_owned),
@@ -198,7 +291,7 @@ fn sidecar(root: &Root, relative: &[u8], stop: &Stop) -> Result<Option<Sidecar>>
     stop.check()?;
     let current = match root.open_relative(&candidate, stop) {
         Ok(current) => current,
-        Err(error) if error.code == weft_plugin_sdk::ErrorCode::Canceled => return Err(error),
+        Err(error) if error.code == ErrorCode::Canceled => return Err(error),
         Err(_) => {
             result.status = SidecarStatus::Changed;
             return Ok(Some(result));

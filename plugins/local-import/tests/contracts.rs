@@ -781,6 +781,10 @@ async fn downie4_and_yt_dlp_sidecars_offer_fields_without_consuming_sources() {
     assert_eq!(fields.published_at.as_deref(), Some("20260920"));
     let json_target = named(&provider, dir.path(), "downie.json").await;
     assert_eq!(
+        serde_json::from_slice::<serde_json::Value>(&json_target.public_metadata).unwrap(),
+        json!({"companion": "metadata"})
+    );
+    assert_eq!(
         bytes(&provider, read_request(dir.path(), json_target, 0, None)).await,
         downie_bytes
     );
@@ -792,6 +796,7 @@ async fn downie4_and_yt_dlp_sidecars_offer_fields_without_consuming_sources() {
     let standalone = resolve(&provider, &dir.path().join("downie.mp4"), "").await;
     assert!(metadata(&standalone).sidecar.is_none());
     let own_json = resolve(&provider, &dir.path().join("downie.json"), "").await;
+    assert!(own_json.public_metadata.is_empty());
     assert_eq!(
         metadata(&own_json).sidecar.unwrap().status,
         SidecarStatus::Parsed
@@ -799,6 +804,70 @@ async fn downie4_and_yt_dlp_sidecars_offer_fields_without_consuming_sources() {
     assert_eq!(
         fs::read(dir.path().join("downie.json")).unwrap(),
         downie_bytes
+    );
+    provider.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn companion_roles_require_a_readable_media_sibling_inside_the_selection() {
+    let dir = tempfile::tempdir().unwrap();
+    let outside = tempfile::tempdir().unwrap();
+    fs::write(dir.path().join("film.cut.MP4"), b"media").unwrap();
+    fs::write(dir.path().join("show.info.mp4"), b"media").unwrap();
+    fs::write(outside.path().join("outside.mp4"), b"outside").unwrap();
+    symlink(
+        outside.path().join("outside.mp4"),
+        dir.path().join("outside.mp4"),
+    )
+    .unwrap();
+    fs::create_dir(dir.path().join("folder.mp4")).unwrap();
+    let cases = [
+        ("film.cut.srt", Some("subtitle")),
+        ("film.cut.zh-Hant.vtt", Some("subtitle")),
+        ("film.cut.info.json", Some("metadata")),
+        ("show.info.json", Some("metadata")),
+        ("film.cut.json", None),
+        ("orphan.srt", None),
+        ("orphan.info.json", None),
+        ("outside.srt", None),
+        ("folder.info.json", None),
+    ];
+    for (name, _) in cases {
+        let bytes: &[u8] = if name == "show.info.json" {
+            br#"{"extractor":"fixture","title":"Recognized"}"#
+        } else {
+            b"{}"
+        };
+        fs::write(dir.path().join(name), bytes).unwrap();
+    }
+    let provider = LocalImport::new().unwrap();
+    let page = page(&provider, dir.path(), "", Vec::new(), 128).await;
+    for (name, role) in cases {
+        let target = page
+            .targets
+            .iter()
+            .find(|target| target.display_name == name)
+            .unwrap();
+        match role {
+            Some(role) => assert_eq!(
+                serde_json::from_slice::<serde_json::Value>(&target.public_metadata).unwrap(),
+                json!({"companion": role})
+            ),
+            None => assert!(target.public_metadata.is_empty(), "{name}"),
+        }
+        assert_eq!(
+            resolve(&provider, dir.path(), &target.id)
+                .await
+                .public_metadata,
+            target.public_metadata
+        );
+    }
+    let selected = dir.path().join("film.cut.srt");
+    let target = resolve(&provider, &selected, "").await;
+    assert!(target.public_metadata.is_empty());
+    assert_eq!(
+        bytes(&provider, read_request(&selected, target, 0, None)).await,
+        b"{}"
     );
     provider.close().await.unwrap();
 }

@@ -121,6 +121,7 @@ pub(crate) fn discover(
             + target.display_name.len()
             + target.version.len()
             + target.metadata.len()
+            + target.public_metadata.len()
             + 128;
         if total + bound > MAX_PAGE_BYTES {
             break;
