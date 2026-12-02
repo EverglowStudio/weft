@@ -786,6 +786,13 @@ async fn exact_eviction_replays_only_the_original_batch() {
     let linked_contents = fs::read(&linked).unwrap();
     let linked_allocation = fs::metadata(&linked).unwrap().blocks() * 512;
 
+    assert!(
+        cached
+            .replay_exact(&fixture.manifest, operation, 0)
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(cached.coverage(&fixture.manifest).unwrap().cached_blocks, 3);
     let first = cached
         .evict_exact(&fixture.manifest, operation, 0, 1)
         .unwrap();
@@ -808,9 +815,9 @@ async fn exact_eviction_replays_only_the_original_batch() {
     drop(read(&reader, 0, 1, Priority::Foreground).await.unwrap());
     assert_eq!(
         reopened
-            .evict_exact(&fixture.manifest, operation, 0, 1)
+            .replay_exact(&fixture.manifest, operation, 0)
             .unwrap(),
-        first,
+        Some(first),
         "a pin delays new evictions but permits replay of the detached records"
     );
     reader.close().await.unwrap();
@@ -824,6 +831,13 @@ async fn exact_eviction_replays_only_the_original_batch() {
     );
 
     reopened.acknowledge_exact(operation, 1).unwrap();
+    assert!(
+        reopened
+            .replay_exact(&fixture.manifest, operation, 1)
+            .unwrap()
+            .is_none()
+    );
+    assert!(fixture.block(0).exists() && fixture.block(2).exists());
     let last = reopened
         .evict_exact(&fixture.manifest, operation, 1, 2)
         .unwrap();

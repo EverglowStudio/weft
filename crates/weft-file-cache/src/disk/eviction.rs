@@ -31,77 +31,98 @@ impl Disk {
         limit: u32,
     ) -> CacheResult<ExactEviction> {
         self.check_identity(manifest)?;
-        let pinned = self
-            .pins
-            .get(&manifest.hash)
-            .and_then(Weak::upgrade)
-            .is_some_and(|pin| pin.count.load(Ordering::Acquire) != 0);
         self.acknowledge_exact(operation, committed_blocks)?;
-        let scope = operation_path(&self.root, operation);
-        let batch = scope.join(format!("{committed_blocks:016x}"));
-        let mut removed = if directory_exists(&batch)? {
-            read_batch(&batch)?
-        } else {
-            Vec::new()
-        };
-        if removed.is_empty() {
-            if pinned {
-                return Err(CacheError::Busy);
-            }
-            let candidates = self
-                .matching(manifest)
-                .take(limit as usize)
-                .map(|(key, record)| {
-                    let active = self.path(key, "block");
-                    let stat = fs::symlink_metadata(&active)?;
-                    if !stat.is_file() || stat.len() != HEADER + record.len as u64 {
-                        return Err(CacheError::Integrity("cache record identity changed"));
-                    }
-                    let header = read_header(&mut File::open(&active)?, key)?;
-                    if header.manifest != record.manifest || header.digest != record.digest {
-                        return Err(CacheError::Integrity("cache record header changed"));
-                    }
-                    let (allocation, linked) = allocation(&stat);
-                    let staged = staged_path(&batch, key, manifest.size, allocation, linked);
-                    Ok((
-                        active,
-                        RemovedBlock {
-                            path: staged,
-                            key: key.clone(),
-                            manifest: manifest.clone(),
-                            allocation,
-                            linked,
-                            staged_bytes: stat.len(),
-                        },
-                    ))
-                })
-                .collect::<CacheResult<Vec<_>>>()?;
-            if candidates.is_empty() {
-                return Ok(ExactEviction::default());
-            }
-            create_directory(&self.root.join(DIR))?;
-            create_directory(&scope)?;
-            create_directory(&batch)?;
-            for (active, entry) in candidates {
-                fs::rename(active, &entry.path)?;
-                self.records.remove(&entry.key);
-                self.retiring += 1;
-                removed.push(entry);
-            }
+        if let Some(receipt) = self.replay_exact(manifest, operation, committed_blocks)? {
+            return Ok(receipt);
         }
+        if self.is_pinned(manifest) {
+            return Err(CacheError::Busy);
+        }
+
+        let scope = operation_path(&self.root, operation);
+        let batch = batch_path(&scope, committed_blocks);
+        let candidates = self
+            .matching(manifest)
+            .take(limit as usize)
+            .map(|(key, record)| {
+                let active = self.path(key, "block");
+                let stat = fs::symlink_metadata(&active)?;
+                if !stat.is_file() || stat.len() != HEADER + record.len as u64 {
+                    return Err(CacheError::Integrity("cache record identity changed"));
+                }
+                let header = read_header(&mut File::open(&active)?, key)?;
+                if header.manifest != record.manifest || header.digest != record.digest {
+                    return Err(CacheError::Integrity("cache record header changed"));
+                }
+                let (allocation, linked) = allocation(&stat);
+                let staged = staged_path(&batch, key, manifest.size, allocation, linked);
+                Ok((
+                    active,
+                    RemovedBlock {
+                        path: staged,
+                        key: key.clone(),
+                        manifest: manifest.clone(),
+                        allocation,
+                        linked,
+                        staged_bytes: stat.len(),
+                    },
+                ))
+            })
+            .collect::<CacheResult<Vec<_>>>()?;
+        if candidates.is_empty() {
+            return Ok(ExactEviction::default());
+        }
+        create_directory(&self.root.join(DIR))?;
+        create_directory(&scope)?;
+        create_directory(&batch)?;
+        let mut removed = Vec::with_capacity(candidates.len());
+        for (active, entry) in candidates {
+            fs::rename(active, &entry.path)?;
+            self.records.remove(&entry.key);
+            self.retiring += 1;
+            removed.push(entry);
+        }
+        self.finish_eviction(manifest, &batch, removed)
+    }
+
+    pub fn replay_exact(
+        &mut self,
+        manifest: &Manifest,
+        operation: [u8; 32],
+        committed_blocks: u64,
+    ) -> CacheResult<Option<ExactEviction>> {
+        manifest.validate()?;
+        let scope = operation_path(&self.root, operation);
+        let batch = batch_path(&scope, committed_blocks);
+        if !directory_exists(&batch)? {
+            return Ok(None);
+        }
+        let removed = read_batch(&batch)?;
+        if removed.is_empty() {
+            return Ok(None);
+        }
+        self.finish_eviction(manifest, &batch, removed).map(Some)
+    }
+
+    fn finish_eviction(
+        &mut self,
+        manifest: &Manifest,
+        batch: &Path,
+        removed: Vec<RemovedBlock>,
+    ) -> CacheResult<ExactEviction> {
         if removed.iter().any(|entry| entry.manifest != *manifest) {
             return Err(CacheError::Integrity("eviction manifest changed"));
         }
         // Persist the detached names before releasing their backing inodes.
-        sync(&batch)?;
+        sync(batch)?;
         sync(&self.root.join("blocks"))?;
         let mut result = ExactEviction {
-            more: pinned || self.matching(manifest).next().is_some(),
+            more: self.is_pinned(manifest) || self.matching(manifest).next().is_some(),
             ..Default::default()
         };
         for entry in removed {
             if entry.staged_bytes != 0 {
-                compact(&batch, &entry.path)?;
+                compact(batch, &entry.path)?;
                 self.retiring -= 1;
                 self.bytes -= entry.staged_bytes;
             }
@@ -114,7 +135,7 @@ impl Disk {
                 result.allocated_bytes += entry.allocation;
             }
         }
-        sync(&batch)?;
+        sync(batch)?;
         Ok(result)
     }
 
@@ -157,6 +178,13 @@ impl Disk {
             }
         }
         Ok(())
+    }
+
+    fn is_pinned(&self, manifest: &Manifest) -> bool {
+        self.pins
+            .get(&manifest.hash)
+            .and_then(Weak::upgrade)
+            .is_some_and(|pin| pin.count.load(Ordering::Acquire) != 0)
     }
 
     fn matching(&self, manifest: &Manifest) -> impl Iterator<Item = (&Key, &super::Record)> {
@@ -290,6 +318,10 @@ fn compact(batch: &Path, retired: &Path) -> CacheResult<()> {
 fn operation_path(root: &Path, operation: [u8; 32]) -> PathBuf {
     root.join(DIR)
         .join(blake3::Hash::from_bytes(operation).to_hex().as_str())
+}
+
+fn batch_path(scope: &Path, committed_blocks: u64) -> PathBuf {
+    scope.join(format!("{committed_blocks:016x}"))
 }
 
 fn sequence(entry: fs::DirEntry) -> CacheResult<(PathBuf, u64)> {

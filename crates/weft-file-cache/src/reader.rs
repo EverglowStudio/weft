@@ -171,7 +171,23 @@ impl FileCache {
         result
     }
 
-    /// Drop the cache records of finished evictions after durable caller accounting.
+    /// Recover the current operation's already detached records. This can compact
+    /// detached payloads and leaves active cache records untouched, including
+    /// new copies of the same keys. Returns None when this batch has no receipt.
+    pub fn replay_exact(
+        &self,
+        manifest: &Manifest,
+        operation: [u8; 32],
+        committed_blocks: u64,
+    ) -> CacheResult<Option<ExactEviction>> {
+        let _operation = self.maintenance()?;
+        let mut disk = lock(&self.shared.disk);
+        let result = disk.replay_exact(manifest, operation, committed_blocks);
+        self.shared.disk_stats(&disk);
+        result
+    }
+
+    /// Delete eviction receipts after durable caller accounting.
     pub fn acknowledge_exact(&self, operation: [u8; 32], committed_blocks: u64) -> CacheResult<()> {
         let _operation = self.maintenance()?;
         lock(&self.shared.disk).acknowledge_exact(operation, committed_blocks)
