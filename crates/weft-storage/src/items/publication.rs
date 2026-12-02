@@ -97,6 +97,33 @@ pub async fn publication_edges_from(
     after: Option<&str>,
     limit: u32,
 ) -> ItemResult<Vec<ItemEdge>> {
+    retained_edges(tx, key, parent, relation, None, after, limit).await
+}
+
+/// Retained assertions between two exact endpoints, including hidden bindings.
+#[cfg(not(target_arch = "wasm32"))]
+pub async fn publication_edges_between(
+    tx: &DatabaseTransaction,
+    key: &ItemSpaceKey,
+    parent: &str,
+    relation: &str,
+    child: &str,
+    after: Option<&str>,
+    limit: u32,
+) -> ItemResult<Vec<ItemEdge>> {
+    retained_edges(tx, key, parent, relation, Some(child), after, limit).await
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+async fn retained_edges(
+    tx: &DatabaseTransaction,
+    key: &ItemSpaceKey,
+    parent: &str,
+    relation: &str,
+    child: Option<&str>,
+    after: Option<&str>,
+    limit: u32,
+) -> ItemResult<Vec<ItemEdge>> {
     let parent = physical_keys::uuid_bytes(parent)?;
     if !(1..=MAX_ITEM_PAGE).contains(&limit) {
         return Err(ItemError::InvalidPage);
@@ -113,6 +140,9 @@ pub async fn publication_edges_from(
         .filter(edge::Column::RelationId.eq(relation))
         .order_by_asc(edge::Column::EdgeId)
         .limit(u64::from(limit));
+    if let Some(child) = child {
+        query = query.filter(edge::Column::ChildId.eq(physical_keys::uuid_bytes(child)?));
+    }
     if let Some(after) = after {
         query = query.filter(edge::Column::EdgeId.gt(physical_keys::uuid_bytes(after)?));
     }
