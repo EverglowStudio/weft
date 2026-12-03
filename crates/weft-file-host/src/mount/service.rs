@@ -467,20 +467,33 @@ impl MountService for MountHost {
                     inner.authorize_directory(&request.target).await?;
                     inner
                         .read_snapshot(None, |order, file_use| async move {
-                            let observed = inner
-                                .catalog
-                                .lookup_native(
-                                    &inner.options.catalog.mount_id,
-                                    Inner::native_occurrence(&request.target)?,
-                                    request.target.native_incarnation,
-                                    &request.name,
-                                    |entry| {
-                                        inner.admit_native(&request.target, entry)?;
-                                        Ok(entry.kind == catalog::EntryKind::Directory
-                                            && inner.holds_native(&request.target, entry))
-                                    },
-                                )
-                                .await?;
+                            let staged = inner
+                                .live_publications
+                                .staged_lookup(&request.target, &request.name);
+                            let observed = if let Some(staged) = staged {
+                                let parent = inner.native_attributes(&request.target).await?;
+                                if parent.entry.kind != catalog::EntryKind::Directory
+                                    || !inner.holds_native(&request.target, &parent.entry)
+                                {
+                                    return Err(Error::Stale);
+                                }
+                                staged
+                            } else {
+                                inner
+                                    .catalog
+                                    .lookup_native(
+                                        &inner.options.catalog.mount_id,
+                                        Inner::native_occurrence(&request.target)?,
+                                        request.target.native_incarnation,
+                                        &request.name,
+                                        |entry| {
+                                            inner.admit_native(&request.target, entry)?;
+                                            Ok(entry.kind == catalog::EntryKind::Directory
+                                                && inner.holds_native(&request.target, entry))
+                                        },
+                                    )
+                                    .await?
+                            };
                             let entry = observed.entry.clone();
                             let Some(mut snapshot) = inner
                                 .try_read_snapshot(observed, &order, file_use.as_ref())

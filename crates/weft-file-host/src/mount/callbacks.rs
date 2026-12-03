@@ -1,5 +1,6 @@
 use super::{Inner, snapshot};
 use crate::{Error, Result};
+use futures::FutureExt;
 use std::{
     collections::BTreeMap,
     sync::{
@@ -342,16 +343,45 @@ impl Inner {
                     let delivery = slot.clone();
                     let replying = inner.clone();
                     let reply_use = file_use.clone();
-                    let result =
+                    let result = if inner.live_publications.contains(&ticket.operation_id) {
+                        inner
+                            .publisher
+                            .live_callback(
+                                ticket,
+                                actual,
+                                move |operation, actual| async move {
+                                    replying
+                                        .live_publication_callback(
+                                            &operation, actual, &order, &reply_use,
+                                        )
+                                        .await
+                                        .map_err(|error| {
+                                            publisher::Error::Inspection(Arc::new(error))
+                                        })
+                                },
+                                move |result| async move {
+                                    let dto = result.unwrap_or_else(|error| {
+                                        wire::CallbackDelivery::Failed {
+                                            error: snapshot::error(error.into()),
+                                        }
+                                    });
+                                    delivery.delivery.send_replace(Some(dto));
+                                    receive.await.unwrap_or(Err(publisher::Error::ReplyLost))
+                                },
+                            )
+                            .map(|task| task.wait().map(|result| result.map(|_| ())).boxed())
+                    } else {
                         inner
                             .publisher
                             .callback(ticket, actual, move |result| async move {
                                 replying
                                     .reply_callback(delivery, receive, order, result, reply_use)
                                     .await
-                            });
+                            })
+                            .map(|task| task.wait().map(|result| result.map(|_| ())).boxed())
+                    };
                     match result {
-                        Ok(task) => completed.completion_result(task.wait().await.map(|_| ())),
+                        Ok(task) => completed.completion_result(task.await),
                         Err(error) => {
                             // No callback was admitted. There is no native SQL result
                             // to wait for; make rejection replayable without a second lane.

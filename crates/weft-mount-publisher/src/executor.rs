@@ -1,13 +1,14 @@
 use crate::{
-    Error, Inspector, Result,
+    Error, Inspector, LiveChangeOutcome, Result,
     gate::{Disposition, Gate, rejected},
-    native::{self, Directory, Native, Observed},
+    native::{self, Component, Directory, Native, Observed},
     repository::Repository,
     verification::{Check, ordinary_file_put, same_identity},
 };
 use weft_mount_catalog::{
-    AbandonStaged, Entry, EntryKind, NamespaceObservation, OccurrenceId, PublicationCallback,
-    PublicationChange, PublicationStagePhase, StagedPublication,
+    AbandonStaged, Entry, EntryKind, LiveChange, LiveChangeKind, NamespaceObservation,
+    OccurrenceId, PublicationCallback, PublicationChange, PublicationStagePhase, StagedPublication,
+    TemporarySlot, temporary_name,
 };
 
 mod generation;
@@ -95,6 +96,110 @@ pub(crate) enum Forward {
 }
 
 impl Executor {
+    pub(crate) async fn apply_live_change(
+        &self,
+        operation: &str,
+        change: LiveChange,
+    ) -> Result<LiveChangeOutcome> {
+        let native = self.native.clone();
+        let components = change
+            .ancestors
+            .into_iter()
+            .map(|(name, file_id)| Component { name, file_id })
+            .collect::<Vec<_>>();
+        let directory = native::blocking(move || native.directory(&components)).await?;
+        let temp = temporary_name(operation, TemporarySlot::Single)?;
+        let entry = change.member.entry;
+        if change.kind == LiveChangeKind::Removal {
+            let directory = directory.clone();
+            let entry = entry.clone();
+            let absent = native::blocking(move || {
+                let observed = directory.observe(&entry.name)?;
+                if observed.is_none() {
+                    return Ok(true);
+                }
+                identity(observed, &entry)?;
+                Ok(false)
+            })
+            .await?;
+            if absent {
+                return Ok(LiveChangeOutcome::AlreadyAbsent);
+            }
+        }
+        let (source, destination) = match change.kind {
+            LiveChangeKind::Addition => {
+                self.syscall(
+                    operation,
+                    PublicationCallback::Create {
+                        parent: entry.parent,
+                        name: temp.clone(),
+                        kind: entry.kind,
+                        link_target: entry.link_target.clone(),
+                    },
+                    Call::Create {
+                        directory: directory.clone(),
+                        name: temp.clone(),
+                        kind: entry.kind,
+                        link_target: entry.link_target.clone(),
+                    },
+                )
+                .await?
+                .applied()?;
+                (temp.clone(), entry.name.clone())
+            }
+            LiveChangeKind::Removal => (entry.name.clone(), temp.clone()),
+        };
+        self.syscall(
+            operation,
+            PublicationCallback::Rename {
+                file_id: entry.file_id,
+                native_incarnation: entry.native_incarnation,
+                source_parent: entry.parent,
+                source_name: source.clone(),
+                destination_parent: entry.parent,
+                destination_name: destination.clone(),
+                over_file_id: None,
+                over_native_incarnation: None,
+            },
+            Call::Rename {
+                source: directory.clone(),
+                name: source,
+                destination: directory.clone(),
+                name_after: destination,
+                replace: false,
+            },
+        )
+        .await?
+        .applied()?;
+        if change.kind == LiveChangeKind::Removal {
+            self.syscall(
+                operation,
+                PublicationCallback::Remove {
+                    file_id: entry.file_id,
+                    native_incarnation: entry.native_incarnation,
+                    parent: entry.parent,
+                    name: temp.clone(),
+                },
+                Call::Remove {
+                    directory: directory.clone(),
+                    name: temp.clone(),
+                    kind: entry.kind,
+                },
+            )
+            .await?
+            .applied()?;
+        }
+        native::blocking(move || {
+            absent(directory.observe(&temp)?)?;
+            match change.kind {
+                LiveChangeKind::Addition => identity(directory.observe(&entry.name)?, &entry)?,
+                LiveChangeKind::Removal => absent(directory.observe(&entry.name)?)?,
+            }
+            Ok(LiveChangeOutcome::Applied)
+        })
+        .await
+    }
+
     pub(crate) async fn directory(&self, parent: OccurrenceId) -> Result<Directory> {
         let components = self.repository.path(parent).await?;
         let native = self.native.clone();

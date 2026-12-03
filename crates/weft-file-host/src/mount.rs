@@ -9,6 +9,7 @@ mod inspection;
 #[cfg(target_os = "macos")]
 #[allow(unsafe_code)]
 mod inventory;
+mod live;
 mod native_items;
 mod process;
 mod service;
@@ -157,6 +158,7 @@ struct Inner {
     derived_boundaries: Mutex<BTreeMap<String, Weak<DerivedBoundary>>>,
     derived_failure: watch::Sender<Option<Error>>,
     directory_changes: watch::Sender<weft_mount_bridge::LiveDirectoryChanges>,
+    live_publications: live::Publications,
     derived_blocked: Mutex<BTreeMap<String, weft_mount_catalog::CatalogCursor>>,
     #[cfg(test)]
     test_derived_switch: Mutex<Option<TestDerivedSwitch>>,
@@ -341,6 +343,7 @@ impl MountHost {
             derived_boundaries: Mutex::default(),
             derived_failure: watch::channel(None).0,
             directory_changes: watch::channel(Default::default()).0,
+            live_publications: live::Publications::default(),
             derived_blocked: Mutex::new(BTreeMap::new()),
             #[cfg(test)]
             test_derived_switch: Mutex::new(None),

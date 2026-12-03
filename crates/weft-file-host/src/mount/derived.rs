@@ -365,6 +365,10 @@ impl Inner {
             .values()
             .filter_map(|lease| lease.input_generation.clone())
             .collect();
+        leased.extend(
+            self.catalog
+                .deferred_live_generations(&self.options.catalog.mount_id),
+        );
         let retiring: Vec<_> = self
             .catalog
             .derived_generations(&self.options.catalog.mount_id)
@@ -591,23 +595,7 @@ impl Inner {
                 expected: Some(previous.stamp()),
             };
             if live {
-                let _use = self.acquire_writeback_use().await?;
-                let _order = self.snapshots.write().await;
-                let revision = self
-                    .directory_changes
-                    .borrow()
-                    .revision
-                    .checked_add(1)
-                    .ok_or(Error::Capacity)?;
-                self.catalog.publish_live_derived(&switch).await?;
-                let roots = self
-                    .catalog
-                    .live_derived_roots(&self.options.catalog.mount_id);
-                self.directory_changes.send_modify(|changes| {
-                    changes.revision = revision;
-                    changes.roots = roots;
-                    changes.first_alias = weft_mount_catalog::FIRST_DIRECTORY_ALIAS as u64;
-                });
+                self.install_live(switch).await?;
             } else {
                 // No snapshots gate, catalog tx or Owner closure spans this wait.
                 self.publish_derived_switch(switch).await?;

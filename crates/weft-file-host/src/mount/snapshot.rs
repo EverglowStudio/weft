@@ -154,14 +154,17 @@ impl Inner {
         &self,
         target: &wire::ItemRequest,
     ) -> Result<catalog::AttributeSnapshot> {
-        let observed = self
-            .catalog
-            .attributes_native(
-                &self.options.catalog.mount_id,
-                Self::native_occurrence(target)?,
-                target.native_incarnation,
-            )
-            .await?;
+        let observed = if let Some(staged) = self.live_publications.staged_attributes(target) {
+            staged
+        } else {
+            self.catalog
+                .attributes_native(
+                    &self.options.catalog.mount_id,
+                    Self::native_occurrence(target)?,
+                    target.native_incarnation,
+                )
+                .await?
+        };
         self.admit_native(target, &observed.entry)?;
         Ok(observed)
     }

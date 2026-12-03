@@ -23,6 +23,13 @@ pub use types::{
     Progress,
 };
 
+/// Whether publication crossed the native callback or found the real name
+/// already removed by the time it inspected the attached directory.
+pub enum LiveChangeOutcome {
+    Applied,
+    AlreadyAbsent,
+}
+
 /// Each owned queue admits at most this many waiting operations, plus one active.
 pub const QUEUE_CAPACITY: usize = 16;
 

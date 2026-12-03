@@ -1,5 +1,6 @@
 use crate::{
-    CallbackTicket, Direction, Error, Inspector, MountedSession, Progress, Result, Task,
+    CallbackTicket, Direction, Error, Inspector, LiveChangeOutcome, MountedSession, Progress,
+    Result, Task,
     executor::{Executor, is_generation_switch},
     gate::{Gate, obsolete, rejected},
     native::{self, Native},
@@ -20,7 +21,7 @@ use uuid::Uuid;
 use weft_core::service::Owner;
 use weft_core::task::Owned;
 use weft_mount_catalog::{
-    CatalogCursor, CatalogError, EntryKind, MAX_PAGE, MountConfig, OccurrenceId,
+    CatalogCursor, CatalogError, EntryKind, LiveChange, MAX_PAGE, MountConfig, OccurrenceId,
     PendingPublication, PublicationCallback, PublicationCallbackResult, PublicationIntent,
     PublicationStagePhase, StagedPublication,
 };
@@ -244,6 +245,23 @@ impl Publisher {
         self.0.gate.ticket(session, operation)
     }
 
+    /// Apply a compiled live member change through the attached volume.
+    pub fn apply_live_change(
+        &self,
+        operation: String,
+        change: LiveChange,
+    ) -> Result<Task<LiveChangeOutcome>> {
+        self.submit(move |state, repository, gate| {
+            async move {
+                state
+                    .executor(repository, gate)?
+                    .apply_live_change(&operation, change)
+                    .await
+            }
+            .boxed()
+        })
+    }
+
     /// `reply` delivers this exact result to the native handler and joins its
     /// actual reply/error cleanup. SQL completion alone does not release the
     /// callback ticket. Dropping the returned observer cancels neither stage.
@@ -257,14 +275,55 @@ impl Publisher {
         F: FnOnce(Result<PublicationCallbackResult>) -> Fut + Send + 'static,
         Fut: Future<Output = Result<()>> + Send + 'static,
     {
+        let repository = self.0.repository.clone();
+        self.callback_with(
+            ticket,
+            actual,
+            move |operation, actual| async move { repository.callback(operation, actual).await },
+            reply,
+        )
+    }
+
+    /// Live views seal their ready catalog generation in the same callback
+    /// lane as graph publication without fabricating a graph staging receipt.
+    pub fn live_callback<T, F, Fut, R, Reply>(
+        &self,
+        ticket: CallbackTicket,
+        actual: PublicationCallback,
+        apply: F,
+        reply: R,
+    ) -> Result<Task<T>>
+    where
+        T: Clone + Send + 'static,
+        F: FnOnce(String, PublicationCallback) -> Fut + Send + 'static,
+        Fut: Future<Output = Result<T>> + Send + 'static,
+        R: FnOnce(Result<T>) -> Reply + Send + 'static,
+        Reply: Future<Output = Result<()>> + Send + 'static,
+    {
+        self.callback_with(ticket, actual, apply, reply)
+    }
+
+    fn callback_with<T, F, Fut, R, Reply>(
+        &self,
+        ticket: CallbackTicket,
+        actual: PublicationCallback,
+        apply: F,
+        reply: R,
+    ) -> Result<Task<T>>
+    where
+        T: Clone + Send + 'static,
+        F: FnOnce(String, PublicationCallback) -> Fut + Send + 'static,
+        Fut: Future<Output = Result<T>> + Send + 'static,
+        R: FnOnce(Result<T>) -> Reply + Send + 'static,
+        Reply: Future<Output = Result<()>> + Send + 'static,
+    {
         let actual = classify(&ticket, actual)?;
         let lease = self.0.gate.admit(&ticket, &actual)?;
-        let repository = self.0.repository.clone();
         self.0.worker.callback_owned(move || {
             async move {
                 let result = match lease.rejection() {
                     Ok(Some(reason)) => Err(rejected(reason)),
-                    Ok(None) => repository.callback(ticket.operation_id, actual).await,
+                    Ok(None) => apply(ticket.operation_id, actual).await,
                     Err(error) => Err(error),
                 };
                 let result = lease.record(result);

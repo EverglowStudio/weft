@@ -1,5 +1,5 @@
 use super::*;
-use crate::{NativePageRequest, entities::entry};
+use crate::{LiveChangeKind, NativePageRequest, entities::entry};
 
 struct LiveFiles(Arc<dyn DerivedNamespace>);
 impl DerivedNamespace for LiveFiles {
@@ -65,20 +65,60 @@ impl DerivedNamespace for LiveFiles {
     }
 }
 
-async fn refresh(fixture: &Materialized, request: &DerivedMount, previous: EntryStamp) -> Entry {
+async fn refresh(
+    fixture: &Materialized,
+    request: &DerivedMount,
+    previous: EntryStamp,
+    expected: &[(&Entry, &str, LiveChangeKind)],
+) -> Entry {
     let (_, next) = fixture.prepare(request).await;
-    fixture
-        .catalog
-        .publish_live_derived(&GenerationSwitch {
-            operation_id: id(),
-            next,
-            expected: Some(previous),
-        })
-        .await
-        .unwrap();
-    fixture
-        .catalog
-        .applied_lookup(&fixture.config.mount_id, OccurrenceId::ROOT, "adaptive")
+    let switch = GenerationSwitch {
+        operation_id: id(),
+        next,
+        expected: Some(previous),
+    };
+    let catalog = &fixture.catalog;
+    let mount = &fixture.config.mount_id;
+    let held = expected
+        .iter()
+        .map(|(parent, _, _)| parent.occurrence_id)
+        .collect::<Vec<_>>();
+    let changes = catalog.live_changes(&switch, &held).await.unwrap();
+    assert_eq!(changes.len(), expected.len());
+    let deferred = catalog.defer_live_changes(mount, &changes).unwrap();
+    catalog.publish_live_derived(&switch).await.unwrap();
+    assert_eq!(catalog.deferred_live_generations(mount).len(), 1);
+    for (parent, name, kind) in expected {
+        let change = changes
+            .iter()
+            .find(|change| change.member.entry.parent == parent.occurrence_id)
+            .unwrap();
+        assert_eq!(change.kind, *kind);
+        assert_eq!(change.member.entry.name, *name);
+        assert_eq!(change.member.parent_file_id, parent.file_id);
+        assert_eq!(
+            change.ancestors.last(),
+            Some(&(parent.name.clone(), parent.file_id))
+        );
+
+        let prior = child(catalog, mount, parent, name).await;
+        catalog.reveal_live_change(mount, change).unwrap();
+        let current = child(catalog, mount, parent, name).await;
+        match kind {
+            LiveChangeKind::Addition => {
+                assert!(matches!(prior, Err(CatalogError::NotFound)));
+                assert_eq!(current.unwrap(), change.member.entry);
+            }
+            LiveChangeKind::Removal => {
+                assert_eq!(prior.unwrap(), change.member.entry);
+                assert!(matches!(current, Err(CatalogError::NotFound)));
+            }
+        }
+    }
+    assert!(catalog.deferred_live_generations(mount).is_empty());
+    drop(deferred);
+    catalog
+        .applied_lookup(mount, OccurrenceId::ROOT, "adaptive")
         .await
         .unwrap()
         .unwrap()
@@ -190,7 +230,11 @@ async fn live_date_directories_follow_successive_commits_and_keep_old_page_and_b
             )])
             .await;
         let member = result.created_items[name].clone();
-        previous = refresh(&fixture, &request, previous.stamp()).await;
+        let mut expected = vec![(&video, member.as_str(), LiveChangeKind::Addition)];
+        if name == "second" {
+            expected.push((&anchor, "2026-12-04", LiveChangeKind::Addition));
+        }
+        previous = refresh(&fixture, &request, previous.stamp(), &expected).await;
         assert_eq!(previous.occurrence_id, anchor.occurrence_id);
         assert_eq!(previous.native_incarnation, anchor.native_incarnation);
         let date_again = child(catalog, mount, &anchor, "2026-12-03").await.unwrap();
@@ -229,7 +273,13 @@ async fn live_date_directories_follow_successive_commits_and_keep_old_page_and_b
             type_id: "weft:file".into(),
         }])
         .await;
-    previous = refresh(&fixture, &request, previous.stamp()).await;
+    previous = refresh(
+        &fixture,
+        &request,
+        previous.stamp(),
+        &[(&video, &appended[0], LiveChangeKind::Removal)],
+    )
+    .await;
     assert!(matches!(
         child(catalog, mount, &video, &appended[0]).await,
         Err(CatalogError::NotFound)
@@ -240,7 +290,13 @@ async fn live_date_directories_follow_successive_commits_and_keep_old_page_and_b
             type_id: "weft:file".into(),
         }])
         .await;
-    refresh(&fixture, &request, previous.stamp()).await;
+    refresh(
+        &fixture,
+        &request,
+        previous.stamp(),
+        &[(&video, &appended[0], LiveChangeKind::Addition)],
+    )
+    .await;
     let restored = child(catalog, mount, &video, &appended[0]).await.unwrap();
     assert_eq!(restored.file_id, original.file_id);
     assert_eq!(restored.file, original.file);
