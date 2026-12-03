@@ -12,7 +12,6 @@ use std::{
 };
 
 mod unlink;
-use unlink::AcknowledgedRemoval;
 
 /// Runtime directory aliases cannot collide with persisted occurrences or each other.
 pub const FIRST_DIRECTORY_ALIAS: i64 = 1 << 62;
