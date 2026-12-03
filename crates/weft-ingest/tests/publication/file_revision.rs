@@ -321,6 +321,7 @@ async fn placements(url: &str) {
     let pending = jobs.next_placement(&r.key).await.unwrap().unwrap();
     let placement = publish_job_placement(&store, &claim, &pending.parent_item_id, &key)
         .await
+        .unwrap()
         .unwrap();
     assert_eq!(&placement.item_id, id);
     assert!(placement.created);
@@ -375,7 +376,7 @@ async fn placements(url: &str) {
         publish_job_placement(&store, &claim, &pending.parent_item_id, &key)
             .await
             .unwrap(),
-        placement
+        Some(placement)
     );
     assert_eq!(
         publish_job_target(&store, &claim, &key).await.unwrap(),

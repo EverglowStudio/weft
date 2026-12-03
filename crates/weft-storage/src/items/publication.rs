@@ -97,7 +97,20 @@ pub async fn publication_edges_from(
     after: Option<&str>,
     limit: u32,
 ) -> ItemResult<Vec<ItemEdge>> {
-    retained_edges(tx, key, parent, relation, None, after, limit).await
+    retained_edges(tx, key, Some(parent), relation, None, after, limit).await
+}
+
+/// Read retained incoming assertions for a relation, in edge ID order.
+#[cfg(not(target_arch = "wasm32"))]
+pub async fn publication_edges_to(
+    tx: &DatabaseTransaction,
+    key: &ItemSpaceKey,
+    child: &str,
+    relation: &str,
+    after: Option<&str>,
+    limit: u32,
+) -> ItemResult<Vec<ItemEdge>> {
+    retained_edges(tx, key, None, relation, Some(child), after, limit).await
 }
 
 /// Retained assertions between two exact endpoints, including hidden bindings.
@@ -111,20 +124,19 @@ pub async fn publication_edges_between(
     after: Option<&str>,
     limit: u32,
 ) -> ItemResult<Vec<ItemEdge>> {
-    retained_edges(tx, key, parent, relation, Some(child), after, limit).await
+    retained_edges(tx, key, Some(parent), relation, Some(child), after, limit).await
 }
 
 #[cfg(not(target_arch = "wasm32"))]
 async fn retained_edges(
     tx: &DatabaseTransaction,
     key: &ItemSpaceKey,
-    parent: &str,
+    parent: Option<&str>,
     relation: &str,
     child: Option<&str>,
     after: Option<&str>,
     limit: u32,
 ) -> ItemResult<Vec<ItemEdge>> {
-    let parent = physical_keys::uuid_bytes(parent)?;
     if !(1..=MAX_ITEM_PAGE).contains(&limit) {
         return Err(ItemError::InvalidPage);
     }
@@ -136,10 +148,12 @@ async fn retained_edges(
     };
     let mut query = edge::Entity::find()
         .filter(edge::Column::SpaceId.eq(space_id))
-        .filter(edge::Column::ParentId.eq(parent))
         .filter(edge::Column::RelationId.eq(relation))
         .order_by_asc(edge::Column::EdgeId)
         .limit(u64::from(limit));
+    if let Some(parent) = parent {
+        query = query.filter(edge::Column::ParentId.eq(physical_keys::uuid_bytes(parent)?));
+    }
     if let Some(child) = child {
         query = query.filter(edge::Column::ChildId.eq(physical_keys::uuid_bytes(child)?));
     }
@@ -165,7 +179,7 @@ pub async fn publication_edges_touching(
 ) -> ItemResult<Vec<ItemEdge>> {
     crdt::validate_key(key)?;
     let id = physical_keys::uuid_bytes(id)?;
-    if !(1..=MAX_ITEM_PAGE).contains(&limit) {
+    if !(1..=MAX_ITEM_MUTATIONS as u32).contains(&limit) {
         return Err(ItemError::InvalidPage);
     }
     let Some(space_id) = physical_keys::find_space(tx, key).await? else {

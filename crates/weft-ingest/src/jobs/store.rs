@@ -656,6 +656,7 @@ impl JobStore {
             let placements = PE::find()
                 .filter(placement_key(key))
                 .filter(P::EdgeId.is_null())
+                .filter(P::Publication.is_null())
                 .filter(P::TargetKey.not_in_subquery(unpublished.into_query()));
             if current.root_target.is_none()
                 || targets.one(&tx).await?.is_some()

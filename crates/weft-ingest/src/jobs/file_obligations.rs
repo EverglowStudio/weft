@@ -9,7 +9,9 @@ use super::{
 use sea_orm::{
     ColumnTrait, DatabaseTransaction, EntityTrait, QueryFilter, QueryOrder, QuerySelect,
 };
-use weft_storage::items::{ItemEdge, ItemFile, ItemSpaceKey, publication::publication_edge};
+use weft_storage::items::{
+    ItemEdge, ItemFile, ItemSpaceKey, MAX_ITEM_MUTATIONS, publication::publication_edge,
+};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum JobTargetFileRole {
@@ -66,7 +68,7 @@ impl JobStore {
         source_key: &str,
         limit: u32,
     ) -> JobResult<Vec<ItemEdge>> {
-        if !(1..=MAX_PAGE).contains(&limit) {
+        if !(1..=MAX_ITEM_MUTATIONS as u32).contains(&limit) {
             return Err(JobError::Invalid("invalid source placement bound"));
         }
         let marker = source_member_digest(source_key);
@@ -101,6 +103,9 @@ impl JobStore {
             if examined > limit {
                 return Err(JobError::Capacity);
             }
+            let mut baselines = Vec::with_capacity(placements.len());
+            let mut matching = false;
+            let mut competing = false;
             for placement in placements {
                 let baseline = records::edge_baseline(&placement.baseline)?;
                 if baseline.id != placement.edge_id
@@ -109,12 +114,22 @@ impl JobStore {
                 {
                     return Err(JobError::Schema);
                 }
-                if baseline
-                    .properties
-                    .get(SOURCE_MEMBER_PROPERTY)
-                    .and_then(|v| v.as_str())
-                    != Some(marker.as_str())
-                {
+                match baseline.properties.get(SOURCE_MEMBER_PROPERTY) {
+                    Some(value) if value.as_str() == Some(marker.as_str()) => matching = true,
+                    Some(_) => competing = true,
+                    None => {}
+                }
+                baselines.push(baseline);
+            }
+            for baseline in baselines {
+                let owned = match baseline.properties.get(SOURCE_MEMBER_PROPERTY) {
+                    Some(value) => value.as_str() == Some(marker.as_str()),
+                    // Earlier placements of this exact publication did not always
+                    // carry the marker. A marked ledger sibling proves their owner
+                    // when this publication has identified only one source member.
+                    None => matching && !competing,
+                };
+                if !owned {
                     continue;
                 }
                 if let Some(current) = publication_edge(tx, space, &baseline.id).await? {

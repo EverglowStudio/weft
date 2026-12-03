@@ -19,6 +19,7 @@ impl JobStore {
         E::find()
             .filter(placement_key(key))
             .filter(C::EdgeId.is_null())
+            .filter(C::Publication.is_null())
             .filter(Expr::col(C::TargetKey).in_subquery(published.into_query()))
             .order_by_asc(C::ParentItemId)
             .order_by_asc(C::TargetKey)

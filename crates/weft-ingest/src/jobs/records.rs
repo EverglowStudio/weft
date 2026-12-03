@@ -499,8 +499,10 @@ pub(super) fn placement(row: placement::Model) -> JobResult<PlacementSnapshot> {
     if !valid_digest(&row.target_key) {
         return Err(JobError::Schema);
     }
-    let publication: Option<PublicationPlacementReceipt> =
+    let disposition: Option<Option<PublicationPlacementReceipt>> =
         row.publication.as_deref().map(decode).transpose()?;
+    let excluded = disposition == Some(None);
+    let publication = disposition.flatten();
     if publication.is_some() != row.edge_id.is_some() {
         return Err(JobError::Schema);
     }
@@ -538,6 +540,7 @@ pub(super) fn placement(row: placement::Model) -> JobResult<PlacementSnapshot> {
         name: row.name,
         publication,
         edge_id: row.edge_id,
+        excluded,
     })
 }
 pub(super) fn intent_digest(

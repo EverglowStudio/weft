@@ -473,6 +473,7 @@ pub struct PlacementSnapshot {
     pub name: String,
     pub publication: Option<PublicationPlacementReceipt>,
     pub edge_id: Option<String>,
+    pub excluded: bool,
 }
 
 #[derive(Clone, Debug, thiserror::Error)]

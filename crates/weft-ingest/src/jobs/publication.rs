@@ -348,12 +348,14 @@ async fn commit_publication(
         .await?;
     Ok(receipt)
 }
+/// Settle an additional location. A withdrawn source has a durable disposition
+/// without a new edge, while earlier publications replay their exact receipt.
 pub async fn publish_job_placement(
     store: &Store,
     claim: &JobClaim,
     parent_item_id: &str,
     key: &str,
-) -> JobResult<PublicationPlacementReceipt> {
+) -> JobResult<Option<PublicationPlacementReceipt>> {
     let jobs = JobStore::new(store);
     let tx = jobs.begin_reference_write().await?;
     let result = async {
@@ -369,24 +371,39 @@ pub async fn publish_job_placement(
         .await?
         .ok_or(JobError::NotFound)?;
         let placement = records::placement(raw)?;
-        if let Some(receipt) = placement.publication {
-            return Ok((receipt, CommittedItems::default()));
+        if placement.excluded || placement.publication.is_some() {
+            return Ok((placement.publication, CommittedItems::default()));
         }
         ledger::lock_scope(&tx, request).await?;
-        let target = super::targets::read(&tx, &request.key, key)
-            .await?
+        let target = super::targets::read(&tx, &request.key, key).await?;
+        let target_object = &target
             .publication
+            .as_ref()
             .ok_or(JobError::Invalid("target is not published"))?
             .object;
+        let state = publication_state(&tx, &request.space).await?;
+        let source_member = source_member_key(claim, &target)?;
+        if let (Some(policy), Some(member)) = (claim.exclusion, source_member.as_deref())
+            && (policy.excluded)(&tx, request, member).await?
+        {
+            // SQL NULL means pending. JSON null records a settled exclusion.
+            let excluded = encode(&Option::<PublicationPlacementReceipt>::None)?;
+            placement_row(request, parent_item_id, key)
+                .col_expr(placement::Column::Publication, Expr::val(excluded))
+                .exec(&tx)
+                .await?;
+            jobs.guard_in_transaction(&tx, claim).await?;
+            changed(&tx, &request.key).await?;
+            return Ok((None, CommittedItems::default()));
+        }
         let (object, baseline) = records::object(
-            &ledger::object_row(&tx, &target.reference)
+            &ledger::object_row(&tx, &target_object.reference)
                 .await?
                 .ok_or(JobError::Schema)?,
         )?;
-        if target != object {
+        if target_object != &object {
             return Err(JobError::Conflict);
         }
-        let state = publication_state(&tx, &request.space).await?;
         if item_baseline(&tx, &request.space, &object.item_id, Some(&baseline))
             .await?
             .as_ref()
@@ -406,10 +423,12 @@ pub async fn publish_job_placement(
         let mutations = if old.is_some() {
             vec![]
         } else {
-            vec![link(
+            vec![named_link(
+                "entry",
                 parent_item_id,
                 ItemRef::Id(object.item_id.clone()),
                 &placement.name,
+                source_member.as_deref(),
             )]
         };
         let (plan, mutation, committed) = publication_mutate(
@@ -448,26 +467,34 @@ pub async fn publish_job_placement(
             created: old.is_none(),
             item_receipt: mutation.map(|m| m.receipt),
         };
-        placement::Entity::update_many()
+        placement_row(request, parent_item_id, key)
             .col_expr(placement::Column::EdgeId, Expr::val(edge))
             .col_expr(
                 placement::Column::FinalPlan,
                 Expr::val(plan.as_ref().map(encode).transpose()?),
             )
             .col_expr(placement::Column::Publication, Expr::val(encode(&receipt)?))
-            .filter(placement_key(&request.key))
-            .filter(placement::Column::ParentItemId.eq(parent_item_id))
-            .filter(placement::Column::TargetKey.eq(key))
             .exec(&tx)
             .await?;
         jobs.guard_in_transaction(&tx, claim).await?;
         changed(&tx, &request.key).await?;
-        Ok((receipt, committed))
+        Ok((Some(receipt), committed))
     }
     .await;
     let (receipt, committed) = finish(tx, result).await?;
     store.publish_committed_items(&claim.snapshot.request.space, committed);
     Ok(receipt)
+}
+
+fn placement_row(
+    request: &SubmitJob,
+    parent_item_id: &str,
+    key: &str,
+) -> sea_orm::UpdateMany<placement::Entity> {
+    placement::Entity::update_many()
+        .filter(placement_key(&request.key))
+        .filter(placement::Column::ParentItemId.eq(parent_item_id))
+        .filter(placement::Column::TargetKey.eq(key))
 }
 async fn publication_mutate(
     store: &Store,
@@ -673,18 +700,14 @@ async fn plan_target(
     if let Some(parent) = &value.parent_item_id
         && old_edge.is_none()
     {
-        let mut placement = named_link(&edge_temp, parent, child, &value.name);
-        if kind == ItemContentKind::File
-            && let Some(check) = claim.exclusion
-            && let Some(key) = (check.identity)(request, &value.source)?
-            && let ItemMutation::Link { properties, .. } = &mut placement
-        {
-            properties.insert(
-                SOURCE_MEMBER_PROPERTY.into(),
-                source_member_digest(&key).into(),
-            );
-        }
-        mutations.push(placement);
+        let member = source_member_key(claim, &value)?;
+        mutations.push(named_link(
+            &edge_temp,
+            parent,
+            child,
+            &value.name,
+            member.as_deref(),
+        ));
     }
     Ok(Some(Planned::Write(Box::new(TargetPublication {
         value,
@@ -707,10 +730,29 @@ fn publication_time_ms() -> JobResult<i64> {
     i64::try_from(since_epoch.as_millis()).map_err(|_| JobError::Capacity)
 }
 
-fn link(parent: &str, child: ItemRef, name: &str) -> ItemMutation {
-    named_link("entry", parent, child, name)
+fn source_member_key(claim: &JobClaim, target: &TargetSnapshot) -> JobResult<Option<String>> {
+    match claim.exclusion {
+        Some(policy) if !target.source.directory => {
+            (policy.identity)(&claim.snapshot.request, &target.source)
+        }
+        _ => Ok(None),
+    }
 }
-fn named_link(temp_id: &str, parent: &str, child: ItemRef, name: &str) -> ItemMutation {
+
+fn named_link(
+    temp_id: &str,
+    parent: &str,
+    child: ItemRef,
+    name: &str,
+    member: Option<&str>,
+) -> ItemMutation {
+    let mut properties = ItemProperties::new();
+    if let Some(member) = member {
+        properties.insert(
+            SOURCE_MEMBER_PROPERTY.into(),
+            source_member_digest(member).into(),
+        );
+    }
     ItemMutation::Link {
         relation: DIRECTORY_RELATION.into(),
         types: vec![],
@@ -718,7 +760,7 @@ fn named_link(temp_id: &str, parent: &str, child: ItemRef, name: &str) -> ItemMu
         parent: ItemRef::Id(parent.to_owned()),
         child,
         name: name.to_owned(),
-        properties: Default::default(),
+        properties,
         order: ItemOrderTarget::End,
     }
 }

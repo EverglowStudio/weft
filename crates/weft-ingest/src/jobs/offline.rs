@@ -119,6 +119,7 @@ async fn inspect(connection: &impl ConnectionTrait, recovery_node: Option<&str>)
                 return Err(JobError::Schema);
             }
             if row.state == "completed"
+                && !value.excluded
                 && (value.publication.is_none() || (value.source.directory && !value.enumerated))
             {
                 return Err(JobError::Schema);
@@ -176,7 +177,16 @@ async fn inspect(connection: &impl ConnectionTrait, recovery_node: Option<&str>)
                 return Err(JobError::Schema);
             }
             if row.state == "completed" && value.publication.is_none() {
-                return Err(JobError::Schema);
+                let target = super::targets::read(connection, &key, &value.target_key).await?;
+                if target.source.directory
+                    || if value.excluded {
+                        target.publication.is_none()
+                    } else {
+                        !target.excluded
+                    }
+                {
+                    return Err(JobError::Schema);
+                }
             }
         }
         // Compaction removes placements before targets, in committed pages.
