@@ -19,7 +19,7 @@ use futures::{FutureExt, future::BoxFuture};
 use std::{
     collections::BTreeMap,
     path::PathBuf,
-    sync::{Arc, Mutex},
+    sync::{Arc, Mutex, Weak},
     time::{Duration, Instant},
 };
 use tokio::sync::{Notify, Semaphore, watch};
@@ -34,9 +34,13 @@ use weft_writeback::{Limits, Writeback};
 
 pub(crate) type Opening = weft_core::task::Owned<Result<Arc<MountHost>>>;
 type Completion = weft_core::task::Owned<Result<()>>;
+type DerivedBoundary = tokio::sync::Mutex<()>;
 #[cfg(test)]
 type TestDerivedSwitch = Arc<
-    dyn Fn(CatalogStore, weft_mount_catalog::GenerationSwitch) -> BoxFuture<'static, Result<()>>
+    dyn Fn(
+            CatalogStore,
+            weft_mount_catalog::GenerationSwitch,
+        ) -> BoxFuture<'static, Result<weft_mount_catalog::GenerationPublication>>
         + Send
         + Sync,
 >;
@@ -144,7 +148,8 @@ struct Inner {
     root_pin: Mutex<Option<EntryLease>>,
     directory_leases: Mutex<BTreeMap<String, generation::DirectoryLease>>,
     generation_readers: Mutex<BTreeMap<String, weft_core::files::FileReader>>,
-    derived_work: tokio::sync::RwLock<()>,
+    derived_refresh: tokio::sync::RwLock<()>,
+    derived_boundaries: Mutex<BTreeMap<String, Weak<DerivedBoundary>>>,
     derived_failure: watch::Sender<Option<Error>>,
     derived_blocked: Mutex<BTreeMap<String, weft_mount_catalog::CatalogCursor>>,
     #[cfg(test)]
@@ -326,7 +331,8 @@ impl MountHost {
             root_pin: Mutex::new(None),
             directory_leases: Mutex::new(BTreeMap::new()),
             generation_readers: Mutex::new(BTreeMap::new()),
-            derived_work: tokio::sync::RwLock::new(()),
+            derived_refresh: tokio::sync::RwLock::new(()),
+            derived_boundaries: Mutex::default(),
             derived_failure: watch::channel(None).0,
             derived_blocked: Mutex::new(BTreeMap::new()),
             #[cfg(test)]

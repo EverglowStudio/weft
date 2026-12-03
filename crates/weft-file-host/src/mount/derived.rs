@@ -74,22 +74,20 @@ impl MountHost {
         self.inner
             .owned(None, move |inner| {
                 async move {
-                    let _serial = inner.derived_work.write().await;
+                    let _serial = inner
+                        .derived_boundary(&request.boundary_id)
+                        .lock_owned()
+                        .await;
                     let _use = inner.acquire_writeback_use().await?;
                     let boundary_id = request.boundary_id.clone();
                     let next = inner.prepare_derived(request).await?;
-                    let result: Result<GenerationPublication> = async {
-                        Ok(inner
-                            .publisher
-                            .publish_generation(GenerationSwitch {
-                                operation_id,
-                                next: next.clone(),
-                                expected,
-                            })?
-                            .wait()
-                            .await?)
-                    }
-                    .await;
+                    let result = inner
+                        .publish_derived_switch(GenerationSwitch {
+                            operation_id,
+                            next: next.clone(),
+                            expected,
+                        })
+                        .await;
                     let published = match result {
                         Ok(published) => published,
                         Err(error) => {
@@ -132,7 +130,10 @@ impl MountHost {
         self.inner
             .owned(None, move |inner| {
                 async move {
-                    let _serial = inner.derived_work.write().await;
+                    let _serial = inner
+                        .derived_boundary(&request.boundary_id)
+                        .lock_owned()
+                        .await;
                     inner.prepare_derived(request).await
                 }
                 .boxed()
@@ -150,7 +151,7 @@ impl MountHost {
         self.inner
             .owned(None, |inner| {
                 async move {
-                    let _serial = inner.derived_work.write().await;
+                    let _serial = inner.derived_refresh.write().await;
                     match inner.refresh_derived(RefreshLane::Manual).await? {
                         DerivedRefreshStep::Idle => Ok(false),
                         DerivedRefreshStep::More => Ok(true),
@@ -164,6 +165,23 @@ impl MountHost {
 }
 
 impl Inner {
+    /// Serialize compilation and switch ownership for this boundary. The
+    /// catalog and publisher still arbitrate mount-wide state and native work.
+    pub(super) fn derived_boundary(
+        &self,
+        boundary_id: &str,
+    ) -> std::sync::Arc<super::DerivedBoundary> {
+        use std::sync::{Arc, Weak};
+        let mut boundaries = self.derived_boundaries.lock().expect("derived boundaries");
+        if let Some(existing) = boundaries.get(boundary_id).and_then(Weak::upgrade) {
+            return existing;
+        }
+        boundaries.retain(|_, lock| lock.strong_count() > 0);
+        let lock = Arc::new(super::DerivedBoundary::new(()));
+        boundaries.insert(boundary_id.to_owned(), Arc::downgrade(&lock));
+        lock
+    }
+
     async fn prepare_derived(&self, request: DerivedMount) -> Result<GenerationRootRef> {
         self.compile_derived(&request, None)
             .await?
@@ -389,7 +407,10 @@ impl Inner {
         }
     }
 
-    async fn publish_derived_switch(&self, switch: GenerationSwitch) -> Result<()> {
+    async fn publish_derived_switch(
+        &self,
+        switch: GenerationSwitch,
+    ) -> Result<GenerationPublication> {
         #[cfg(test)]
         {
             let hook = self
@@ -401,13 +422,12 @@ impl Inner {
                 return hook(self.catalog.clone(), switch).await;
             }
         }
-        self.publisher.publish_generation(switch)?.wait().await?;
-        Ok(())
+        Ok(self.publisher.publish_generation(switch)?.wait().await?)
     }
 
     pub(super) async fn refresh_derived(&self, lane: RefreshLane) -> Result<DerivedRefreshStep> {
         let _automatic = if lane != RefreshLane::Manual {
-            Some(self.derived_work.read().await)
+            Some(self.derived_refresh.read().await)
         } else {
             None
         };
@@ -440,7 +460,7 @@ impl Inner {
             let mut blocked = self.derived_blocked.lock().expect("derived blocked");
             prune_blocked(&mut blocked, &rows);
         }
-        let eligible = |row: &&DerivedGeneration| {
+        let eligible = |row: &DerivedGeneration, pending: &[GenerationPublication]| {
             row.phase == DerivedPhase::Current
                 && (lane == RefreshLane::Manual
                     || namespace.foreground_refresh(&row.binding.plan)
@@ -449,7 +469,34 @@ impl Inner {
                     .iter()
                     .any(|request| request.request.next.boundary_id == row.boundary_id)
         };
-        for current in rows.iter().filter(eligible) {
+        for selected in rows.iter().filter(|row| eligible(row, &pending)) {
+            if !boundary_needs_work(
+                &rows,
+                selected,
+                &self.derived_blocked.lock().expect("derived blocked"),
+            ) {
+                continue;
+            }
+            let _serial = self
+                .derived_boundary(&selected.boundary_id)
+                .lock_owned()
+                .await;
+            // An explicit publication might have settled since the scan. Read
+            // the latest candidate and intent with this boundary reserved.
+            let pending = self
+                .catalog
+                .pending_generations(&self.options.catalog.mount_id)
+                .await?;
+            let rows = self
+                .catalog
+                .derived_generations(&self.options.catalog.mount_id)
+                .await?;
+            let Some(current) = rows
+                .iter()
+                .find(|row| row.boundary_id == selected.boundary_id && eligible(row, &pending))
+            else {
+                continue;
+            };
             if self
                 .derived_blocked
                 .lock()
@@ -501,7 +548,7 @@ impl Inner {
                             let mut blocked = self.derived_blocked.lock().expect("derived blocked");
                             blocked.insert(current.boundary_id.clone(), current.dirty.clone());
                             rows.iter()
-                                .filter(eligible)
+                                .filter(|row| eligible(row, &pending))
                                 .any(|row| boundary_needs_work(&rows, row, &blocked))
                         };
                         return Ok(DerivedRefreshStep::BoundaryFailed { error, more });
@@ -567,7 +614,10 @@ mod tests {
         uuid::Uuid::now_v7().to_string()
     }
 
-    async fn settle_switch(catalog: CatalogStore, switch: GenerationSwitch) -> Result<()> {
+    async fn settle_switch(
+        catalog: CatalogStore,
+        switch: GenerationSwitch,
+    ) -> Result<GenerationPublication> {
         let mount_id = switch.next.mount_id.clone();
         let operation = switch.operation_id.clone();
         let previous = if switch.expected.is_some() {
@@ -652,15 +702,14 @@ mod tests {
                 )
                 .await?;
         }
-        catalog
+        Ok(catalog
             .settle_generation(
                 &mount_id,
                 &operation,
                 &session,
                 2 + u64::from(previous.is_some()),
             )
-            .await?;
-        Ok(())
+            .await?)
     }
 
     #[cfg(target_os = "macos")]
@@ -754,6 +803,9 @@ mod tests {
             _target: &'a DerivedInputVersion,
         ) -> DerivedFuture<'a, DerivedRefresh> {
             Box::pin(async move {
+                if current.plan.root.key == b"recent" {
+                    return Ok(DerivedRefresh::Unchanged(current.plan.clone()));
+                }
                 if current.plan.root.key == b"view-a" {
                     let attempt = self.a_plan_calls.fetch_add(1, Ordering::SeqCst);
                     if self.fail_a.load(Ordering::SeqCst) {
@@ -786,6 +838,13 @@ mod tests {
             _limit: u32,
         ) -> DerivedFuture<'a, DerivedPage> {
             Box::pin(async move {
+                if binding.plan.bytes == b"empty-recent" {
+                    return Ok(DerivedPage {
+                        entries: Vec::new(),
+                        through: String::new(),
+                        has_more: false,
+                    });
+                }
                 let (item_id, file) = self.file.get().expect("seeded file");
                 let name = format!("leaf-{}.bin", binding.input.version.change_head);
                 Ok(DerivedPage {
@@ -935,7 +994,10 @@ mod tests {
             .prepare_derived(request(&boundary_b, "view-b"))
             .await
             .unwrap();
-        for next in [&gen_a1, &gen_b1] {
+        let mut recent = request(&id(), "recent");
+        recent.plan.bytes = b"empty-recent".to_vec();
+        let recent_empty = mount.prepare_derived(recent.clone()).await.unwrap();
+        for next in [&gen_a1, &gen_b1, &recent_empty] {
             settle_switch(
                 mount.inner.catalog.clone(),
                 GenerationSwitch {
@@ -1025,6 +1087,60 @@ mod tests {
         .await
         .expect("healthy sibling B must refresh without another write or wakeup");
         assert!(failures.borrow().is_none());
+
+        // The private directory is explicitly published by its product owner.
+        // Both updates must settle while the background view remains paused.
+        let mut populated = recent.clone();
+        populated.plan.bytes = b"populated-recent".to_vec();
+        let mounted = &mount;
+        let mounted_id = &mount_id;
+        let publish_recent = |request: DerivedMount| async move {
+            let previous = mounted
+                .inner
+                .catalog
+                .applied_lookup(mounted_id, request.parent, &request.name)
+                .await
+                .unwrap()
+                .unwrap();
+            mounted
+                .publish_derived(id(), request, Some(previous.stamp()))
+                .await
+        };
+        let mut publication = Box::pin(publish_recent(populated));
+        let receipt = match tokio::time::timeout(Duration::from_secs(5), &mut publication).await {
+            Ok(result) => result.unwrap(),
+            Err(_) => {
+                views.finish_a.notify_one();
+                tokio::time::timeout(Duration::from_secs(5), publication)
+                    .await
+                    .expect("private directory still blocked after releasing the background view")
+                    .unwrap();
+                panic!("the private directory publication waited for the background view");
+            }
+        };
+        assert_eq!(receipt.request.next.boundary_id, recent.boundary_id);
+        assert_eq!(receipt.request.next.nodes, 1);
+        #[cfg(target_os = "macos")]
+        assert_eq!(
+            read_view_leaf(
+                &mount,
+                &info.session,
+                &info.root,
+                "recent",
+                &format!("leaf-{head_2}.bin")
+            )
+            .await,
+            payload
+        );
+        let emptied = tokio::time::timeout(Duration::from_secs(5), publish_recent(recent))
+            .await
+            .expect("the private directory could not be emptied during background refresh")
+            .unwrap();
+        assert_eq!(emptied.request.next.nodes, 0);
+        assert_ne!(
+            emptied.request.next.generation_id,
+            receipt.request.next.generation_id
+        );
         views.finish_a.notify_one();
         tokio::time::timeout(Duration::from_secs(5), failures.changed())
             .await

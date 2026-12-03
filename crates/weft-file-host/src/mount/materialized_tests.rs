@@ -325,13 +325,25 @@ async fn concurrent_view_reads_survive_compilation_and_retire_after_last_file_an
         .await
         .unwrap();
 
+    let slow_request = request("background");
     let background = tokio::spawn({
         let mount = mount.clone();
-        async move { mount.prepare_derived(request("background")).await }
+        let slow_request = slow_request.clone();
+        async move { mount.prepare_derived(slow_request).await }
     });
     tokio::time::timeout(Duration::from_secs(5), namespace.entered.notified())
         .await
         .unwrap();
+    let mut same_boundary = Box::pin(mount.prepare_derived(slow_request));
+    assert!(futures::poll!(&mut same_boundary).is_pending());
+    let independent = tokio::time::timeout(
+        Duration::from_secs(5),
+        mount.prepare_derived(request("independent")),
+    )
+    .await
+    .expect("an unrelated boundary must prepare while the slow one is paused")
+    .unwrap();
+    assert!(futures::poll!(&mut same_boundary).is_pending());
     let shared = mount.inner.snapshots.read().await;
     let root = target(&info.session, &info.root);
     // Both complete while another reader and the product compiler are paused.
@@ -346,7 +358,15 @@ async fn concurrent_view_reads_survive_compilation_and_retire_after_last_file_an
     .unwrap();
     drop(shared);
     namespace.resume.notify_one();
-    background.await.unwrap().unwrap();
+    let background = background.await.unwrap().unwrap();
+    assert_ne!(
+        background.root.occurrence_id,
+        independent.root.occurrence_id
+    );
+    assert!(matches!(
+        same_boundary.await,
+        Err(crate::Error::Catalog(catalog::CatalogError::Conflict))
+    ));
 
     install(&mount, mount.prepare_derived(left).await.unwrap()).await;
     install(&mount, mount.prepare_derived(right).await.unwrap()).await;
