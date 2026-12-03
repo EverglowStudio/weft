@@ -99,6 +99,12 @@ impl MountClient {
     method!(disconnect, MountSession, (), true);
     method!(synchronize, MountSession, (), false);
     method!(statistics, MountSession, VolumeStatistics, false);
+    method!(
+        watch_live_directories,
+        WatchLiveDirectoriesRequest,
+        LiveDirectoryChanges,
+        false
+    );
     method!(lookup, LookupRequest, Snapshot, false);
     method!(get, ItemRequest, Snapshot, false);
     pub async fn page(&self, request: PageRequest) -> Result<DirectoryPage> {
@@ -337,6 +343,16 @@ impl Validate for DirectoryLease {
     fn validate(&self) -> Result<()> {
         operation(&self.lease_id)?;
         bound(self.generation.len() <= 128)
+    }
+}
+impl Validate for WatchLiveDirectoriesRequest {
+    fn validate(&self) -> Result<()> {
+        self.session.validate()
+    }
+}
+impl Validate for LiveDirectoryChanges {
+    fn validate(&self) -> Result<()> {
+        bound(self.roots.len() <= 32 && self.roots.iter().all(|id| *id >= 2))
     }
 }
 impl Validate for DirectoryPage {

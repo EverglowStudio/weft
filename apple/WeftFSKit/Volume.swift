@@ -11,6 +11,7 @@ final class WeftVolume: FSVolume, FSVolume.Handler, FSVolume.ReadWriteHandler,
     let items: WeftItems
     let callbacks = NativeCallbacks()
     private let log = Logger(subsystem: "studio.everglow.weft.fskit", category: "Lifecycle")
+    private var directoryCacheWatch: Task<Void, Never>?
 
     init(bridge: MountBridge, info: MountInfo, filesystemType: String) throws {
         let uuid = try required(UUID(uuidString: info.volumeUuid))
@@ -85,7 +86,37 @@ final class WeftVolume: FSVolume, FSVolume.Handler, FSVolume.ReadWriteHandler,
     func mount(options: FSTaskOptions) async throws {
         do { try await bridge.nativeReady() }
         catch { throw nativeError(error) }
+        items.synchronized {
+            directoryCacheWatch = Task { [weak self, bridge] in
+                var after: UInt64 = 0
+                while !Task.isCancelled {
+                    do {
+                        let update = try await bridge.watchLiveDirectories(after: after)
+                        guard !Task.isCancelled, let volume = self else { return }
+                        after = update.revision
+                        volume.invalidateDirectoryNames(update.nativeIds)
+                    } catch {
+                        if !Task.isCancelled {
+                            self?.log.error("Live directory cache notifications stopped")
+                        }
+                        return
+                    }
+                }
+            }
+        }
         // Only the external host can attach after the actual OS mount succeeds.
+    }
+
+    private func invalidateDirectoryNames(_ identifiers: [UInt64]) {
+        for directory in items.retainedDirectories(identifiers) {
+            // FSKit can reenter the module here. Neither Rust nor Swift holds
+            // an item, page, or namespace lock while asking it to purge names.
+            if let error = setCacheState(for: directory, cacheMode: .none,
+                                         coherencyType: .noCache, action: .invalidate) {
+                let code = (error as NSError).code
+                log.error("Live directory name cache invalidation failed errno=\(code, privacy: .public)")
+            }
+        }
     }
 
     func synchronize(flags: FSSyncFlags) async throws {
@@ -94,6 +125,12 @@ final class WeftVolume: FSVolume, FSVolume.Handler, FSVolume.ReadWriteHandler,
     }
 
     func unmount() async {
+        let cacheWatch = items.synchronized {
+            let task = directoryCacheWatch
+            directoryCacheWatch = nil
+            return task
+        }
+        cacheWatch?.cancel()
         callbacks.stopOrdinary()
         await callbacks.drain()
         do {
@@ -105,6 +142,7 @@ final class WeftVolume: FSVolume, FSVolume.Handler, FSVolume.ReadWriteHandler,
             log.error("Unmount drain failed; inspect the library host's typed close result")
         }
         await callbacks.drain()
+        await cacheWatch?.value
     }
 
     func deactivateVolume(options: FSDeactivateOptions) async throws {

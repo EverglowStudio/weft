@@ -12,7 +12,7 @@ use std::{
 };
 
 /// Runtime directory aliases cannot collide with persisted occurrences or each other.
-pub(crate) const FIRST_DIRECTORY_ALIAS: i64 = 1 << 62;
+pub const FIRST_DIRECTORY_ALIAS: i64 = 1 << 62;
 const MAX_DIRECTORY_ALIASES: usize = 1_000_000;
 
 #[derive(Clone)]
@@ -253,6 +253,17 @@ impl CatalogStore {
 
     pub fn is_live_derived_directory(&self, mount: &str, id: OccurrenceId) -> bool {
         self.live_derived.get(mount, id).is_some()
+    }
+
+    pub fn live_derived_roots(&self, mount: &str) -> Vec<u64> {
+        self.live_derived
+            .0
+            .lock()
+            .expect("live directory aliases")
+            .directories
+            .range((mount.into(), 0)..(mount.into(), FIRST_DIRECTORY_ALIAS))
+            .map(|((_, id), _)| *id as u64)
+            .collect()
     }
 
     /// A compiled successor and its exact public anchor move together under

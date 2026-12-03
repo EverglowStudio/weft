@@ -243,6 +243,11 @@ impl MountService for DirectoryFixture {
     unsupported!(disconnect, MountSession, ());
     unsupported!(synchronize, MountSession, ());
     unsupported!(statistics, MountSession, VolumeStatistics);
+    unsupported!(
+        watch_live_directories,
+        WatchLiveDirectoriesRequest,
+        LiveDirectoryChanges
+    );
     unsupported!(readlink, ItemRequest, String);
     unsupported!(set_attributes, SetAttributesRequest, Snapshot);
     unsupported!(get_xattr, XattrRequest, Vec<u8>);

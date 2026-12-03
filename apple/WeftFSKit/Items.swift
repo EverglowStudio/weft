@@ -30,6 +30,10 @@ final class WeftItems: @unchecked Sendable {
 
     init(_ bridge: MountBridge) { self.bridge = bridge }
 
+    func retainedDirectories(_ identifiers: [UInt64]) -> [WeftItem] {
+        synchronized { identifiers.compactMap { values[$0] } }
+    }
+
     func synchronized<T>(_ body: () throws -> T) rethrows -> T {
         lock.lock()
         defer { lock.unlock() }

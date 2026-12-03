@@ -41,6 +41,7 @@ pub fn register(
         "Disconnect",
         "Synchronize",
         "Statistics",
+        "WatchLiveDirectories",
         "Lookup",
         "Get",
         "Page",
@@ -110,6 +111,12 @@ impl p::MountService for Rpc {
     unary!(disconnect, MountSession, MountSession, UnitReply);
     unary!(synchronize, MountSession, MountSession, UnitReply);
     unary!(statistics, MountSession, MountSession, StatisticsReply);
+    unary!(
+        watch_live_directories,
+        WatchLiveDirectoriesRequest,
+        WatchLiveDirectoriesRequest,
+        LiveDirectoryChangesReply
+    );
     unary!(lookup, LookupRequest, LookupRequest, SnapshotReply);
     unary!(get, ItemRequest, ItemRequest, SnapshotReply);
     unary!(page, PageRequest, PageRequest, PageReply);

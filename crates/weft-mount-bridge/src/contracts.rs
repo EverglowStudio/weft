@@ -317,6 +317,11 @@ impl MountService for Fixture {
     unsupported!(disconnect, MountSession, ());
     unsupported!(synchronize, MountSession, ());
     unsupported!(statistics, MountSession, VolumeStatistics);
+    unsupported!(
+        watch_live_directories,
+        WatchLiveDirectoriesRequest,
+        LiveDirectoryChanges
+    );
     fn lookup(&self, request: LookupRequest) -> MountFuture<'_, Snapshot> {
         async move {
             assert_eq!(request.target.session, self.info.session);

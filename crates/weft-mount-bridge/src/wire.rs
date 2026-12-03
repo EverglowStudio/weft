@@ -31,6 +31,7 @@ scalar!(
     i64,
     bool,
     Vec<u8>,
+    Vec<u64>,
     Vec<String>,
     Option<String>,
     Option<u32>,
@@ -231,6 +232,12 @@ record!(DirectoryLease {
     generation
 });
 record!(EndDirectoryRequest { session, lease_id });
+record!(WatchLiveDirectoriesRequest { session, after });
+record!(LiveDirectoryChanges {
+    revision,
+    roots,
+    first_alias
+});
 impl Field for Vec<Snapshot> {
     type Message = Vec<p::Snapshot>;
     fn put(self) -> Self::Message {
@@ -543,6 +550,7 @@ reply!(MountInfoReply, MountInfo);
 reply!(StatisticsReply, VolumeStatistics);
 reply!(PageReply, DirectoryPage);
 reply!(DirectoryLeaseReply, DirectoryLease);
+reply!(LiveDirectoryChangesReply, LiveDirectoryChanges);
 reply!(OpenReply, OpenedHandle);
 reply!(ReadReply, ReadResult);
 reply!(WriteReply, WriteResult);

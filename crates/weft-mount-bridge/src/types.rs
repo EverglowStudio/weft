@@ -260,6 +260,24 @@ pub struct DirectoryLease {
     pub lease_id: String,
     pub generation: String,
 }
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WatchLiveDirectoriesRequest {
+    pub session: MountSession,
+    pub after: u64,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct LiveDirectoryChanges {
+    pub revision: u64,
+    pub roots: Vec<u64>,
+    pub first_alias: u64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
+pub struct NativeDirectoryChanges {
+    pub revision: u64,
+    pub native_ids: Vec<u64>,
+}
 #[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
 pub struct EndDirectoryRequest {
     pub session: MountSession,
@@ -545,6 +563,10 @@ pub trait MountService: Send + Sync + 'static {
     fn disconnect(&self, session: MountSession) -> MountFuture<'_, ()>;
     fn synchronize(&self, session: MountSession) -> MountFuture<'_, ()>;
     fn statistics(&self, session: MountSession) -> MountFuture<'_, VolumeStatistics>;
+    fn watch_live_directories(
+        &self,
+        _: WatchLiveDirectoriesRequest,
+    ) -> MountFuture<'_, LiveDirectoryChanges>;
     fn lookup(&self, request: LookupRequest) -> MountFuture<'_, Snapshot>;
     fn get(&self, request: ItemRequest) -> MountFuture<'_, Snapshot>;
     fn begin_directory(&self, request: BeginDirectoryRequest) -> MountFuture<'_, DirectoryLease>;

@@ -529,6 +529,38 @@ impl MountBridge {
         })
         .await
     }
+
+    pub async fn watch_live_directories(&self, after: u64) -> Result<NativeDirectoryChanges> {
+        let inner = self.inner.clone();
+        self.owned(async move {
+            let change = inner
+                .client
+                .watch_live_directories(WatchLiveDirectoriesRequest {
+                    session: inner.session(),
+                    after,
+                })
+                .await?;
+            let native_ids = if change.revision != after && change.first_alias != 0 {
+                lock(&inner.state)
+                    .items
+                    .iter()
+                    .filter(|(_, item)| {
+                        item.kind == EntryKind::Directory
+                            && (item.identity.occurrence_id >= change.first_alias
+                                || change.roots.contains(&item.identity.occurrence_id))
+                    })
+                    .map(|(&id, _)| id)
+                    .collect()
+            } else {
+                Vec::new()
+            };
+            Ok(NativeDirectoryChanges {
+                revision: change.revision,
+                native_ids,
+            })
+        })
+        .await
+    }
     pub async fn synchronize(&self) -> Result<()> {
         let inner = self.inner.clone();
         self.owned(async move { inner.client.synchronize(inner.session()).await })

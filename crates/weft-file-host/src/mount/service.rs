@@ -429,6 +429,32 @@ impl MountService for MountHost {
         })
     }
 
+    fn watch_live_directories(
+        &self,
+        request: wire::WatchLiveDirectoriesRequest,
+    ) -> MountFuture<'_, wire::LiveDirectoryChanges> {
+        call(
+            self.inner.clone(),
+            Some(request.session),
+            "watch_live_directories",
+            move |inner| {
+                async move {
+                    let mut changes = inner.directory_changes.subscribe();
+                    if changes.borrow_and_update().revision == request.after {
+                        tokio::select! {
+                            _ = inner.scheduler_stop.cancelled() => return Err(Error::Closed),
+                            _ = tokio::time::sleep(std::time::Duration::from_secs(1)) => {}
+                            _ = changes.changed() => {}
+                        }
+                    }
+                    let observed = changes.borrow().clone();
+                    Ok(observed)
+                }
+                .boxed()
+            },
+        )
+    }
+
     fn lookup(&self, request: wire::LookupRequest) -> MountFuture<'_, wire::Snapshot> {
         call(
             self.inner.clone(),

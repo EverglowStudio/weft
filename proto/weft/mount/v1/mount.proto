@@ -11,6 +11,7 @@ service MountService {
   rpc Disconnect(MountSession) returns (UnitReply);
   rpc Synchronize(MountSession) returns (UnitReply);
   rpc Statistics(MountSession) returns (StatisticsReply);
+  rpc WatchLiveDirectories(WatchLiveDirectoriesRequest) returns (LiveDirectoryChangesReply);
   rpc Lookup(LookupRequest) returns (SnapshotReply);
   rpc Get(ItemRequest) returns (SnapshotReply);
   rpc BeginDirectory(BeginDirectoryRequest) returns (DirectoryLeaseReply);
@@ -105,6 +106,13 @@ message BeginDirectoryRequest { ItemRequest target = 1; string lease_id = 2; }
 message DirectoryLease { string lease_id = 1; string generation = 2; }
 message EndDirectoryRequest { MountSession session = 1; string lease_id = 2; }
 message DirectoryLeaseReply { DirectoryLease value = 1; Failure error = 2; }
+message WatchLiveDirectoriesRequest { MountSession session = 1; uint64 after = 2; }
+message LiveDirectoryChanges {
+  uint64 revision = 1;
+  repeated uint64 roots = 2;
+  uint64 first_alias = 3;
+}
+message LiveDirectoryChangesReply { LiveDirectoryChanges value = 1; Failure error = 2; }
 // Unretained metadata for the exact target and its physical parent. Names are
 // catalog names; only the native presentation labels them "." and "..".
 message DirectoryDots { Snapshot current = 1; Snapshot parent = 2; }
