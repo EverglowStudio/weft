@@ -334,7 +334,7 @@ async fn merge_root(
         let DerivedTarget::Directory(directory) = &entry.target else {
             return Err(CatalogError::Invalid);
         };
-        if !source.dirty_subtrees.contains(&directory.key)
+        if !source.dirty_directories.contains(&directory.key)
             || children
                 .get(&entry.name)
                 .is_some_and(|old| old.target != entry.target)
