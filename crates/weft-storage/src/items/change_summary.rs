@@ -350,6 +350,31 @@ async fn check_version(
 }
 
 impl Store {
+    /// Check whether a pinned projection can be published after intervening
+    /// additions. A missing witness or an edit to an existing record invalidates
+    /// that projection. Use the caller's publication transaction.
+    pub async fn item_can_publish_pinned(
+        tx: &DatabaseTransaction,
+        key: &ItemSpaceKey,
+        from: &ItemReadVersion,
+        live: &ItemReadVersion,
+    ) -> ItemResult<bool> {
+        if from == live {
+            return Ok(true);
+        }
+        if from.epoch != live.epoch || from.change_head >= live.change_head {
+            return Ok(false);
+        }
+        let Some(changes) = read_summaries(tx, key, from, live).await? else {
+            return Ok(false);
+        };
+        Ok(changes.iter().all(|change| {
+            !change.definitions_changed
+                && !change.existing_edges_changed
+                && change.touched_item_ids == change.created_item_ids
+        }))
+    }
+
     pub async fn item_change_summary(
         &self,
         key: &ItemSpaceKey,
@@ -365,31 +390,12 @@ impl Store {
             if from.epoch != expected.epoch || from.change_head > expected.change_head {
                 return Ok(ItemChangeDelta::EpochChanged);
             }
-            let count = expected.change_head - from.change_head;
-            if count > MAX_CHANGE_SUMMARY_BATCHES {
+            let Some(changes) = read_summaries(&tx, key, from, expected).await? else {
                 return Ok(ItemChangeDelta::Overflow);
-            }
-            let rows = db!(persistence::operations(key)
-                .select_only()
-                .column(operation::Column::ChangeSummary)
-                .filter(operation::Column::ChangeSequence.gt(from.change_head as i64))
-                .filter(operation::Column::ChangeSequence.lte(expected.change_head as i64))
-                .order_by_asc(operation::Column::ChangeSequence)
-                .limit(MAX_CHANGE_SUMMARY_BATCHES)
-                .into_tuple::<Option<Vec<u8>>>()
-                .all(&tx))?;
-            if rows.len() as u64 != count {
-                return Ok(ItemChangeDelta::Overflow);
-            }
+            };
             let mut merged = ItemChangeSummary::default();
-            for row in rows {
-                let Some(bytes) = row else {
-                    return Ok(ItemChangeDelta::Overflow);
-                };
-                if bytes.len() > MAX_CHANGE_SUMMARY_BYTES {
-                    return Err(ItemError::Schema);
-                }
-                merged.merge(serde_json::from_slice(&bytes).map_err(|_| ItemError::Schema)?);
+            for change in changes {
+                merged.merge(change);
                 if merged.overflowed() {
                     return Ok(ItemChangeDelta::Overflow);
                 }
@@ -487,7 +493,15 @@ impl Store {
                     .to_owned(),
             )
             .to_owned();
-        let row = db!(self.connection.query_one(&query))?.ok_or(ItemError::NotFound)?;
+        #[cfg(not(target_arch = "wasm32"))]
+        let row = if let Some(snapshot) = &self.item_read_snapshot {
+            snapshot.query_one(&query).await?
+        } else {
+            self.connection.query_one(&query).await?
+        };
+        #[cfg(target_arch = "wasm32")]
+        let row = self.connection.query_one(&query)?;
+        let row = row.ok_or(ItemError::NotFound)?;
         if row.try_get::<bool>("", "rebuild_required")? {
             return Err(ItemError::RebuildRequired);
         }
@@ -499,4 +513,44 @@ impl Store {
         }
         Ok(row.try_get("", "incident")?)
     }
+}
+
+async fn read_summaries(
+    tx: &DatabaseTransaction,
+    key: &ItemSpaceKey,
+    from: &ItemReadVersion,
+    through: &ItemReadVersion,
+) -> ItemResult<Option<Vec<ItemChangeSummary>>> {
+    let count = through.change_head - from.change_head;
+    if count > MAX_CHANGE_SUMMARY_BATCHES {
+        return Ok(None);
+    }
+    let rows = db!(persistence::operations(key)
+        .select_only()
+        .column(operation::Column::ChangeSummary)
+        .filter(operation::Column::ChangeSequence.gt(from.change_head as i64))
+        .filter(operation::Column::ChangeSequence.lte(through.change_head as i64))
+        .order_by_asc(operation::Column::ChangeSequence)
+        .limit(MAX_CHANGE_SUMMARY_BATCHES)
+        .into_tuple::<Option<Vec<u8>>>()
+        .all(tx))?;
+    if rows.len() as u64 != count {
+        return Ok(None);
+    }
+    let mut changes = Vec::with_capacity(rows.len());
+    for row in rows {
+        let Some(bytes) = row else {
+            return Ok(None);
+        };
+        if bytes.len() > MAX_CHANGE_SUMMARY_BYTES {
+            return Err(ItemError::Schema);
+        }
+        let change: ItemChangeSummary =
+            serde_json::from_slice(&bytes).map_err(|_| ItemError::Schema)?;
+        if change.overflowed() {
+            return Ok(None);
+        }
+        changes.push(change);
+    }
+    Ok(Some(changes))
 }

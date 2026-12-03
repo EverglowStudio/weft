@@ -23,6 +23,8 @@ pub use changes::{Changes, notify_changed};
 pub use database_error::{DatabaseBackend, DatabaseCategory, DatabaseCode, DatabaseError};
 pub use file_lifecycle::lock_file_lifecycle;
 pub use offline::{OfflineCheck, OfflineFileCursor, OfflineReadyFile, OfflineReadyPage};
+#[cfg(not(target_arch = "wasm32"))]
+pub use repository::ItemReadSnapshot;
 pub use repository::{Store, StoreError};
 
 pub fn random_secret_hex() -> Result<String, getrandom::Error> {

@@ -108,11 +108,33 @@ pub enum DerivedRefresh {
     Full(DerivedPlan),
 }
 
+/// An owned read snapshot and the product adapter bound to that snapshot.
+/// All planning and page reads through it must describe exactly this input.
+pub struct DerivedSnapshot<'a> {
+    pub input: DerivedInputVersion,
+    pub reader: Box<dyn DerivedNamespace + 'a>,
+}
+
 /// One product implementation on the host's existing Owner/Store. Every read,
 /// threshold/count and hydration must use binding.input, including recursion.
 /// Calls occur outside catalog transactions and never inside an Owner closure.
-/// Compilation discards a candidate when the live input version changes.
+/// Live readers must still match the head at finalization. Pinned readers may
+/// publish after intervening changes that preserve existing membership and bytes.
 pub trait DerivedNamespace: Send + Sync {
+    /// Bounded refreshes can proceed while another view compiles. The native
+    /// publisher still serializes all directory switches.
+    fn foreground_refresh(&self, _plan: &DerivedPlan) -> bool {
+        false
+    }
+
+    fn pin<'a>(
+        &'a self,
+        _plan: &'a DerivedPlan,
+        _space: &'a ItemSpaceKey,
+    ) -> DerivedFuture<'a, Option<DerivedSnapshot<'a>>> {
+        Box::pin(async { Ok(None) })
+    }
+
     /// A flat private directory may require its bound revision before exposing names.
     fn root_access_key(&self, _plan: &DerivedPlan) -> CatalogResult<Option<Vec<u8>>> {
         Ok(None)

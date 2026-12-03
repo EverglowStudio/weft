@@ -15,6 +15,13 @@ pub(super) enum DerivedRefreshStep {
     BoundaryFailed { error: Error, more: bool },
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum RefreshLane {
+    Foreground,
+    Background,
+    Manual,
+}
+
 fn boundary_is_dirty(row: &DerivedGeneration) -> bool {
     row.dirty.epoch != row.binding.input.version.epoch
         || row.dirty.through != row.binding.input.version.change_head
@@ -67,7 +74,7 @@ impl MountHost {
         self.inner
             .owned(None, move |inner| {
                 async move {
-                    let _serial = inner.derived_work.lock().await;
+                    let _serial = inner.derived_work.write().await;
                     let _use = inner.acquire_writeback_use().await?;
                     let boundary_id = request.boundary_id.clone();
                     let next = inner.prepare_derived(request).await?;
@@ -125,7 +132,7 @@ impl MountHost {
         self.inner
             .owned(None, move |inner| {
                 async move {
-                    let _serial = inner.derived_work.lock().await;
+                    let _serial = inner.derived_work.write().await;
                     inner.prepare_derived(request).await
                 }
                 .boxed()
@@ -143,7 +150,8 @@ impl MountHost {
         self.inner
             .owned(None, |inner| {
                 async move {
-                    match inner.refresh_derived(true).await? {
+                    let _serial = inner.derived_work.write().await;
+                    match inner.refresh_derived(RefreshLane::Manual).await? {
                         DerivedRefreshStep::Idle => Ok(false),
                         DerivedRefreshStep::More => Ok(true),
                         DerivedRefreshStep::BoundaryFailed { error, .. } => Err(error),
@@ -177,9 +185,18 @@ impl Inner {
         for attempt in 1..=4 {
             let mut candidate = None;
             let result = async {
+                let snapshot = namespace
+                    .pin(&request.plan, &self.options.catalog.space)
+                    .await?;
+                let reader = snapshot
+                    .as_ref()
+                    .map_or(namespace.as_ref(), |source| source.reader.as_ref());
                 let planned = if let Some(old) = current {
-                    let target = self.catalog.derived_input(&old.input.space).await?;
-                    let decision = namespace.plan_refresh(old, &target).await?;
+                    let target = match &snapshot {
+                        Some(source) => source.input.clone(),
+                        None => self.catalog.derived_input(&old.input.space).await?,
+                    };
+                    let decision = reader.plan_refresh(old, &target).await?;
                     match decision {
                         DerivedRefresh::Unchanged(plan) => {
                             if self
@@ -200,24 +217,28 @@ impl Inner {
                 } else {
                     None
                 };
-                let next = self.catalog.begin_derived(mount, request).await?;
+                let next = self
+                    .catalog
+                    .begin_derived_using(mount, request, snapshot.as_ref())
+                    .await?;
                 candidate = Some(next.binding.generation_id.clone());
                 let (plan, reuse) = match planned {
                     Some((target, plan, reuse)) if target == next.binding.input => (plan, reuse),
                     Some(_) => return Err(CatalogError::StaleDirectory),
                     None => (
-                        namespace
+                        reader
                             .prepare(&next.binding.plan, &next.binding.input)
                             .await?,
                         None,
                     ),
                 };
                 self.catalog
-                    .complete_derived_with_reuse(
+                    .complete_derived_using(
                         mount,
                         &next.binding,
                         &plan,
                         reuse.as_ref().map(|(binding, keys)| (*binding, keys)),
+                        snapshot.as_ref(),
                     )
                     .await
                     .map(Some)
@@ -369,18 +390,22 @@ impl Inner {
         Ok(())
     }
 
-    pub(super) async fn refresh_derived(&self, clear_blocked: bool) -> Result<DerivedRefreshStep> {
-        let _serial = self.derived_work.lock().await;
-        if clear_blocked {
+    pub(super) async fn refresh_derived(&self, lane: RefreshLane) -> Result<DerivedRefreshStep> {
+        let _automatic = if lane != RefreshLane::Manual {
+            Some(self.derived_work.read().await)
+        } else {
+            None
+        };
+        if lane == RefreshLane::Manual {
             self.derived_blocked
                 .lock()
                 .expect("derived blocked")
                 .clear();
         }
-        if self.options.derived_namespace.is_none() {
+        let Some(namespace) = &self.options.derived_namespace else {
             return Ok(DerivedRefreshStep::Idle);
-        }
-        if self.retire_derived().await? {
+        };
+        if lane != RefreshLane::Foreground && self.retire_derived().await? {
             return Ok(DerivedRefreshStep::More);
         }
         self.catalog
@@ -392,19 +417,24 @@ impl Inner {
             .await?;
         // Real native recovery owns every existing intent, including a lost
         // observer after rename. Never invent a new operation for that candidate.
-        if !self
+        let pending = self
             .catalog
             .pending_generations(&self.options.catalog.mount_id)
-            .await?
-            .is_empty()
-        {
-            return Ok(DerivedRefreshStep::Idle);
-        }
+            .await?;
         {
             let mut blocked = self.derived_blocked.lock().expect("derived blocked");
             prune_blocked(&mut blocked, &rows);
         }
-        for current in rows.iter().filter(|row| row.phase == DerivedPhase::Current) {
+        let eligible = |row: &&DerivedGeneration| {
+            row.phase == DerivedPhase::Current
+                && (lane == RefreshLane::Manual
+                    || namespace.foreground_refresh(&row.binding.plan)
+                        == (lane == RefreshLane::Foreground))
+                && !pending
+                    .iter()
+                    .any(|request| request.request.next.boundary_id == row.boundary_id)
+        };
+        for current in rows.iter().filter(eligible) {
             if self
                 .derived_blocked
                 .lock()
@@ -456,7 +486,7 @@ impl Inner {
                             let mut blocked = self.derived_blocked.lock().expect("derived blocked");
                             blocked.insert(current.boundary_id.clone(), current.dirty.clone());
                             rows.iter()
-                                .filter(|row| row.phase == DerivedPhase::Current)
+                                .filter(eligible)
                                 .any(|row| boundary_needs_work(&rows, row, &blocked))
                         };
                         return Ok(DerivedRefreshStep::BoundaryFailed { error, more });
@@ -487,6 +517,7 @@ impl Inner {
                 .expect("derived blocked")
                 .remove(&current.boundary_id);
             self.clear_derived_failure_if_unblocked();
+            self.wake.notify_one();
             return Ok(DerivedRefreshStep::More);
         }
         self.clear_derived_failure_if_unblocked();
@@ -693,9 +724,15 @@ mod tests {
         fail_a: AtomicBool,
         a_plan_calls: AtomicUsize,
         b_plan_calls: AtomicUsize,
+        a_started: tokio::sync::Notify,
+        finish_a: tokio::sync::Notify,
     }
 
     impl DerivedNamespace for SiblingViews {
+        fn foreground_refresh(&self, plan: &DerivedPlan) -> bool {
+            plan.root.key == b"view-b"
+        }
+
         fn plan_refresh<'a>(
             &'a self,
             current: &'a DerivedBinding,
@@ -703,8 +740,12 @@ mod tests {
         ) -> DerivedFuture<'a, DerivedRefresh> {
             Box::pin(async move {
                 if current.plan.root.key == b"view-a" {
-                    self.a_plan_calls.fetch_add(1, Ordering::SeqCst);
+                    let attempt = self.a_plan_calls.fetch_add(1, Ordering::SeqCst);
                     if self.fail_a.load(Ordering::SeqCst) {
+                        if attempt == 0 {
+                            self.a_started.notify_one();
+                            self.finish_a.notified().await;
+                        }
                         return Err(CatalogError::Unsupported);
                     }
                 } else {
@@ -913,7 +954,7 @@ mod tests {
             .expect("test derived switch") = Some(Arc::new(|catalog, switch| {
             settle_switch(catalog, switch).boxed()
         }));
-        let failures = mount.derived_failure();
+        let mut failures = mount.derived_failure();
         assert!(failures.borrow().is_none());
 
         views.fail_a.store(true, Ordering::SeqCst);
@@ -946,9 +987,9 @@ mod tests {
             .change_head;
         assert!(head_2 > head_1);
 
-        // Without any second write or manual refresh_derived call, B must publish
-        // and retire its old generation while A remains on head_1.
+        // A cannot finish until B publishes from the same change notification.
         tokio::time::timeout(Duration::from_secs(5), async {
+            views.a_started.notified().await;
             loop {
                 let rows = mount
                     .inner
@@ -956,14 +997,11 @@ mod tests {
                     .derived_generations(&mount_id)
                     .await
                     .unwrap();
-                let b_rows: Vec<_> = rows
-                    .iter()
-                    .filter(|row| row.boundary_id == boundary_b)
-                    .collect();
-                if b_rows.len() == 1
-                    && b_rows[0].phase == DerivedPhase::Current
-                    && b_rows[0].binding.input.version.change_head == head_2
-                {
+                if rows.iter().any(|row| {
+                    row.boundary_id == boundary_b
+                        && row.phase == DerivedPhase::Current
+                        && row.binding.input.version.change_head == head_2
+                }) {
                     break;
                 }
                 tokio::time::sleep(Duration::from_millis(10)).await;
@@ -971,6 +1009,12 @@ mod tests {
         })
         .await
         .expect("healthy sibling B must refresh without another write or wakeup");
+        assert!(failures.borrow().is_none());
+        views.finish_a.notify_one();
+        tokio::time::timeout(Duration::from_secs(5), failures.changed())
+            .await
+            .expect("A's failure should be reported after release")
+            .unwrap();
 
         let rows = mount
             .inner

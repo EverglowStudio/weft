@@ -12,10 +12,14 @@ storage actor, or run background work. Mount publisher supplies the actual OS pu
 
 The product implements `DerivedNamespace::prepare` and `page` on its existing
 Store/Owner. Each view binds a definition, ItemSpace, epoch and change head.
-Compilation walks every product page outside catalog transactions. Short write
+Compilation walks new and dirty product pages outside catalog transactions.
+Proven clean subtrees copy their rows from the previous generation in SQLite.
+Short write
 transactions allocate contiguous occurrence IDs and insert ordered entries in
 `weft_mount_vfs_entry`. Before publication the catalog checks the live version
-again and calculates the generation's file link counts. Product reads and
+and calculates the generation's file link counts. A separate read-only SQLite
+snapshot can seal an intermediate input in the same epoch if every intervening
+commit preserves existing graph membership and file versions. Product reads and
 freshly compiled rows are private until the generation is ready to publish.
 
 A native lookup uses the unique parent/name index, enumeration uses the ordered

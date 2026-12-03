@@ -144,7 +144,7 @@ struct Inner {
     root_pin: Mutex<Option<EntryLease>>,
     directory_leases: Mutex<BTreeMap<String, generation::DirectoryLease>>,
     generation_readers: Mutex<BTreeMap<String, weft_core::files::FileReader>>,
-    derived_work: tokio::sync::Mutex<()>,
+    derived_work: tokio::sync::RwLock<()>,
     derived_failure: watch::Sender<Option<Error>>,
     derived_blocked: Mutex<BTreeMap<String, weft_mount_catalog::CatalogCursor>>,
     #[cfg(test)]
@@ -326,7 +326,7 @@ impl MountHost {
             root_pin: Mutex::new(None),
             directory_leases: Mutex::new(BTreeMap::new()),
             generation_readers: Mutex::new(BTreeMap::new()),
-            derived_work: tokio::sync::Mutex::new(()),
+            derived_work: tokio::sync::RwLock::new(()),
             derived_failure: watch::channel(None).0,
             derived_blocked: Mutex::new(BTreeMap::new()),
             #[cfg(test)]
@@ -553,6 +553,75 @@ impl Inner {
     }
 
     async fn run(self: Arc<Self>) {
+        if self.options.derived_namespace.is_none() {
+            self.run_maintenance(None).await;
+            return;
+        }
+        let (mount_state, mounted) = watch::channel(false);
+        tokio::join!(
+            self.run_maintenance(Some(mount_state)),
+            self.run_foreground_refresh(mounted),
+        );
+    }
+
+    async fn run_foreground_refresh(&self, mut mounted: watch::Receiver<bool>) {
+        let mut changes = self.owner.changes();
+        loop {
+            tokio::select! {
+                biased;
+                _ = self.scheduler_stop.cancelled() => return,
+                changed = mounted.changed() => {
+                    if changed.is_err() { return; }
+                },
+                changed = changes.changed() => {
+                    if changed.is_err() { return; }
+                    if changes.borrow_and_update().is_err() { return; }
+                }
+            }
+            loop {
+                let active = *mounted.borrow();
+                if !active
+                    || self.scheduler_stop.is_cancelled()
+                    || !self.refresh_step(derived::RefreshLane::Foreground).await
+                {
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+        }
+    }
+
+    async fn refresh_step(&self, lane: derived::RefreshLane) -> bool {
+        let started = Instant::now();
+        match self.refresh_derived(lane).await {
+            Ok(derived::DerivedRefreshStep::Idle) => false,
+            Ok(derived::DerivedRefreshStep::More) => true,
+            Ok(derived::DerivedRefreshStep::BoundaryFailed { error, more }) => {
+                database_failure(
+                    "maintenance",
+                    "refresh_derived",
+                    "maintenance_work",
+                    started.elapsed(),
+                    &error,
+                );
+                self.derived_failure.send_replace(Some(error));
+                more
+            }
+            Err(error) => {
+                database_failure(
+                    "maintenance",
+                    "refresh_derived",
+                    "maintenance_work",
+                    started.elapsed(),
+                    &error,
+                );
+                self.derived_failure.send_replace(Some(error));
+                false
+            }
+        }
+    }
+
+    async fn run_maintenance(self: &Arc<Self>, mount_state: Option<watch::Sender<bool>>) {
         let mut changes = self.owner.changes();
         let inspector = self.inspector();
         loop {
@@ -592,37 +661,15 @@ impl Inner {
                 };
                 match result {
                     Ok((mounted, more)) => {
-                        let derived_more = if mounted {
-                            let started = Instant::now();
-                            match self.refresh_derived(false).await {
-                                Ok(derived::DerivedRefreshStep::Idle) => false,
-                                Ok(derived::DerivedRefreshStep::More) => true,
-                                Ok(derived::DerivedRefreshStep::BoundaryFailed { error, more }) => {
-                                    database_failure(
-                                        "maintenance",
-                                        "refresh_derived",
-                                        "maintenance_work",
-                                        started.elapsed(),
-                                        &error,
-                                    );
-                                    self.derived_failure.send_replace(Some(error));
-                                    more
-                                }
-                                Err(error) => {
-                                    database_failure(
-                                        "maintenance",
-                                        "refresh_derived",
-                                        "maintenance_work",
-                                        started.elapsed(),
-                                        &error,
-                                    );
-                                    self.derived_failure.send_replace(Some(error));
-                                    false
-                                }
-                            }
-                        } else {
-                            false
-                        };
+                        if let Some(state) = &mount_state {
+                            state.send_if_modified(|current| {
+                                let changed = *current != mounted;
+                                *current = mounted;
+                                changed
+                            });
+                        }
+                        let derived_more =
+                            mounted && self.refresh_step(derived::RefreshLane::Background).await;
                         if mounted && (more || derived_more) {
                             tokio::task::yield_now().await;
                         } else {

@@ -4,7 +4,7 @@ mod realize;
 
 use crate::{
     CatalogError, CatalogResult, CatalogStore, DerivedBinding, DerivedGeneration,
-    DerivedInputVersion, DerivedMount, DerivedPhase, DerivedPlan, DirectorySource,
+    DerivedInputVersion, DerivedMount, DerivedPhase, DerivedPlan, DerivedSnapshot, DirectorySource,
     GenerationPublication, GenerationRootRef, OccurrenceId,
     entities::{derived, entry, generation, generation_publication, mount, vfs_entry},
     graph, names, sql,
@@ -99,6 +99,7 @@ async fn checked_previous(
         || decode(&row)?.binding != *previous
         || previous.input.space != proposed.input.space
         || previous.input.version.epoch != candidate.input_epoch
+        || previous.input.version.change_head > proposed.input.version.change_head
         || previous.plan.digest != proposed.plan.digest
         || previous.plan.format != proposed.plan.format
         || previous.plan.root != proposed.plan.root
@@ -287,6 +288,15 @@ impl CatalogStore {
         mount: &str,
         request: &DerivedMount,
     ) -> CatalogResult<DerivedGeneration> {
+        self.begin_derived_using(mount, request, None).await
+    }
+
+    pub async fn begin_derived_using(
+        &self,
+        mount: &str,
+        request: &DerivedMount,
+        snapshot: Option<&DerivedSnapshot<'_>>,
+    ) -> CatalogResult<DerivedGeneration> {
         request.plan.validate()?;
         sql::uuid(&request.boundary_id)?;
         if names::normalize_name(&request.name)? != request.name {
@@ -340,7 +350,19 @@ impl CatalogStore {
             }
             let id = uuid::Uuid::now_v7().to_string();
             let space = sql::space(&config);
-            let input = Store::item_state_in_transaction(&tx, &space).await?;
+            let live = Store::item_state_in_transaction(&tx, &space).await?;
+            let input = if let Some(snapshot) = snapshot {
+                let pinned = &snapshot.input;
+                if pinned.space != space
+                    || pinned.version.epoch != live.epoch
+                    || pinned.version.change_head > live.change_head
+                {
+                    return Err(CatalogError::StaleDirectory);
+                }
+                pinned.version.clone()
+            } else {
+                ItemReadVersion::from(&live)
+            };
             let root = realize::root(&tx, mount, &id, request).await?;
             let inode = sql::number(root.occurrence_id.0)?;
             let row = derived::Model {
@@ -356,8 +378,8 @@ impl CatalogStore {
                 public_inode: None,
                 public_snapshot: None,
                 root_access_key: None,
-                dirty_epoch: input.epoch.clone(),
-                dirty_head: sql::number(input.change_head)?,
+                dirty_epoch: live.epoch,
+                dirty_head: sql::number(live.change_head)?,
                 input_epoch: input.epoch,
                 input_head: sql::number(input.change_head)?,
                 app_id: space.app_id,
@@ -443,6 +465,18 @@ impl CatalogStore {
         plan: &DerivedPlan,
         reuse: Option<(&DerivedBinding, &BTreeSet<Vec<u8>>)>,
     ) -> CatalogResult<GenerationRootRef> {
+        self.complete_derived_using(mount, binding, plan, reuse, None)
+            .await
+    }
+
+    pub async fn complete_derived_using(
+        &self,
+        mount: &str,
+        binding: &DerivedBinding,
+        plan: &DerivedPlan,
+        reuse: Option<(&DerivedBinding, &BTreeSet<Vec<u8>>)>,
+        snapshot: Option<&DerivedSnapshot<'_>>,
+    ) -> CatalogResult<GenerationRootRef> {
         plan.validate()?;
         if plan.digest != binding.plan.digest
             || plan.root != binding.plan.root
@@ -467,18 +501,24 @@ impl CatalogStore {
         } else {
             None
         };
-        let count = realize::compile(self, &header, &prepared, prior).await?;
-        let access = self
+        let namespace = self
             .derived_namespace
             .as_ref()
-            .ok_or(CatalogError::Unsupported)?
-            .root_access_key(plan)?;
+            .ok_or(CatalogError::Unsupported)?;
+        let access = namespace.root_access_key(plan)?;
+        if let Some(snapshot) = snapshot
+            && (snapshot.input != binding.input || access.is_some())
+        {
+            return Err(CatalogError::Conflict);
+        }
         if access
             .as_ref()
             .is_some_and(|key| key.is_empty() || key.len() > crate::MAX_DERIVED_KEY_BYTES)
         {
             return Err(CatalogError::Invalid);
         }
+        let reader = snapshot.map_or(namespace.as_ref(), |snapshot| snapshot.reader.as_ref());
+        let count = realize::compile(self, &header, &prepared, prior, reader).await?;
         let tx = self.begin().await?;
         let result = async {
             let row = load(&tx, mount, &binding.generation_id).await?;
@@ -486,7 +526,17 @@ impl CatalogStore {
                 return Err(CatalogError::Conflict);
             }
             let state = Store::item_state_in_transaction(&tx, &binding.input.space).await?;
-            if ItemReadVersion::from(&state) != binding.input.version {
+            let live = ItemReadVersion::from(&state);
+            if live != binding.input.version
+                && (snapshot.is_none()
+                    || !Store::item_can_publish_pinned(
+                        &tx,
+                        &binding.input.space,
+                        &binding.input.version,
+                        &live,
+                    )
+                    .await?)
+            {
                 return Err(CatalogError::StaleDirectory);
             }
             if let Some((previous, _)) = reuse {
@@ -509,6 +559,8 @@ impl CatalogStore {
             let mut row = row.into_active_model();
             row.plan = Set(encode_bounded(plan, MAX_PLAN_RECORD_BYTES)?);
             row.root_access_key = Set(access);
+            row.dirty_epoch = Set(live.epoch);
+            row.dirty_head = Set(sql::number(live.change_head)?);
             row.phase = Set("ready".into());
             derived::Entity::update(row).exec(&tx).await?;
             Ok(root)

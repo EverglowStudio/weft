@@ -67,7 +67,7 @@ impl MountHost {
                     if request.next.mount_id != inner.options.catalog.mount_id {
                         return Err(Error::Conflict);
                     }
-                    let _serial = inner.derived_work.lock().await;
+                    let _serial = inner.derived_work.write().await;
                     let published = inner.publisher.publish_generation(request)?.wait().await?;
                     if inner.options.derived_namespace.is_some() {
                         inner.retire_derived().await?;

@@ -165,11 +165,8 @@ pub(super) async fn compile(
     header: &derived::Model,
     binding: &DerivedBinding,
     reuse: Option<(i64, &BTreeSet<Vec<u8>>)>,
+    namespace: &dyn crate::DerivedNamespace,
 ) -> CatalogResult<u32> {
-    let namespace = catalog
-        .derived_namespace
-        .as_ref()
-        .ok_or(CatalogError::Unsupported)?;
     let root = sql::entry(
         &catalog.connection,
         &header.mount_id,
@@ -314,7 +311,8 @@ async fn clone_clean_subtrees(
             if active.phase != "preparing" {
                 return Err(CatalogError::Conflict);
             }
-            let mut count = 0;
+            let first = sql::mount(&tx, mount).await?.next_occurrence_id;
+            let mut copied = Vec::new();
             let mut completed = 0;
             let mut cursor = after;
             let mut children = Vec::new();
@@ -322,43 +320,48 @@ async fn clone_clean_subtrees(
                 let Some(&(old_parent, new_parent)) = pending.get(completed) else {
                     break;
                 };
-                let limit = (MAX_BATCH_ENTRIES - count).min(MAX_PAGE as usize);
-                let mut rows = vfs_entry::Entity::find()
+                let limit = (MAX_BATCH_ENTRIES - copied.len()).min(MAX_PAGE as usize);
+                let rows = vfs_entry::Entity::find()
                     .filter(vfs_entry::Column::MountId.eq(mount))
                     .filter(vfs_entry::Column::GenerationSequence.eq(previous))
                     .filter(vfs_entry::Column::ParentInode.eq(old_parent))
                     .filter(vfs_entry::Column::SortOrder.gt(cursor))
                     .order_by_asc(vfs_entry::Column::SortOrder)
                     .limit(limit as u64)
+                    .select_only()
+                    .column(vfs_entry::Column::ChildInode)
+                    .column(vfs_entry::Column::SortOrder)
+                    .column(vfs_entry::Column::Kind)
+                    .into_tuple::<(i64, i64, i32)>()
                     .all(&tx)
                     .await?;
                 if rows.len() < limit {
                     completed += 1;
                     cursor = -1;
-                } else if let Some(last) = rows.last() {
-                    cursor = last.sort_order;
+                } else if let Some(&(_, order, _)) = rows.last() {
+                    cursor = order;
                 }
-                if rows.is_empty() {
-                    continue;
-                }
-                let first = catalog::allocate_many(&tx, mount, rows.len() as i64).await?;
-                for (i, row) in rows.iter_mut().enumerate() {
-                    let inode = first + i as i64;
-                    if row.kind == 1 {
-                        children.push((row.child_inode, inode));
+                for (old_inode, _, kind) in rows {
+                    let inode = first
+                        .checked_add(copied.len() as i64)
+                        .ok_or(CatalogError::Capacity)?;
+                    if kind == 1 {
+                        children.push((old_inode, inode));
                     }
-                    row.generation_sequence = header.gen_seq;
-                    row.child_inode = inode;
-                    row.parent_inode = new_parent;
-                    row.link_count = 1;
+                    copied.push((old_inode, inode, new_parent));
                 }
-                insert_entries(&tx, &rows).await?;
-                count += rows.len();
-                if count == MAX_BATCH_ENTRIES {
+                if copied.len() == MAX_BATCH_ENTRIES {
                     break;
                 }
             }
-            Ok((count, completed, cursor, children))
+            if !copied.is_empty() {
+                let reserved = catalog::allocate_many(&tx, mount, copied.len() as i64).await?;
+                if reserved != first {
+                    return Err(CatalogError::Conflict);
+                }
+                copy_derived_rows(&tx, mount, previous, header.gen_seq, &copied).await?;
+            }
+            Ok((copied.len(), completed, cursor, children))
         }
         .await;
         let (count, completed, cursor, children) = sql::finish(tx, result).await?;
@@ -370,6 +373,80 @@ async fn clone_clean_subtrees(
             .ok_or(CatalogError::Capacity)?;
     }
     Ok(total)
+}
+
+async fn copy_derived_rows(
+    tx: &DatabaseTransaction,
+    mount: &str,
+    previous: i64,
+    generation: i64,
+    inodes: &[(i64, i64, i64)],
+) -> CatalogResult<()> {
+    use vfs_entry::Column as V;
+    let old = "old";
+    let mapping = "inodes";
+    // Each tuple binds only the old inode, new inode and new parent. Leave the
+    // other columns in SQLite instead of decoding and rebinding every old row.
+    let metadata = [
+        V::ProductKey,
+        V::ParentFileId,
+        V::SortOrder,
+        V::Name,
+        V::FileId,
+        V::NativeIncarnation,
+        V::Kind,
+        V::ItemKey,
+        V::CanonicalItemId,
+        V::EntryId,
+        V::CasHash,
+        V::Size,
+        V::MediaType,
+        V::MtimeNs,
+        V::Revision,
+    ];
+    for batch in inodes.chunks(256) {
+        let mut source = Query::select();
+        source.exprs([
+            Expr::val(mount),
+            sql::col(mapping, "column2"),
+            Expr::val(generation),
+            sql::col(mapping, "column3"),
+            Expr::val(1_i64),
+        ]);
+        for column in metadata {
+            source.expr(Expr::col((Alias::new(old), column)));
+        }
+        source
+            .from_values(batch.iter().copied(), mapping)
+            .join_as(
+                sea_orm::sea_query::JoinType::InnerJoin,
+                vfs_entry::Entity,
+                Alias::new(old),
+                Expr::col((Alias::new(old), V::ChildInode)).eq(sql::col(mapping, "column1")),
+            )
+            .and_where(Expr::col((Alias::new(old), V::MountId)).eq(mount))
+            .and_where(Expr::col((Alias::new(old), V::GenerationSequence)).eq(previous));
+        let query = Query::insert()
+            .into_table(vfs_entry::Entity)
+            .columns(
+                [
+                    V::MountId,
+                    V::ChildInode,
+                    V::GenerationSequence,
+                    V::ParentInode,
+                    V::LinkCount,
+                ]
+                .into_iter()
+                .chain(metadata),
+            )
+            .select_from(source)
+            .map_err(|_| CatalogError::Schema)?
+            .to_owned();
+        if tx.execute(&query).await?.rows_affected() != batch.len() as u64 {
+            return Err(CatalogError::Conflict);
+        }
+    }
+    Ok(())
 }
 
 #[derive(Clone)]

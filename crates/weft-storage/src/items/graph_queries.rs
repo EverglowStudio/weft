@@ -683,6 +683,10 @@ impl Store {
     }
 
     pub(in crate::items) async fn item_query_snapshot(&self) -> ItemResult<DatabaseTransaction> {
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some(snapshot) = &self.item_read_snapshot {
+            return Ok(snapshot.begin().await?);
+        }
         // PostgreSQL needs repeatable-read to bind declaration admission to the
         // query snapshot. SQLite's deferred read transaction already does this,
         // including the synchronous OPFS driver; it never acquires a write lock.

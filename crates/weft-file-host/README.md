@@ -35,12 +35,15 @@ and directory key. Current and candidate keep separate immutable plans until
 the ordinary expected-stamp publication settles. Candidate-internal plan checks
 and all ownership/page limits still apply.
 
-During compilation every product query checks the supplied live version.
-If the source advances, the host discards the private candidate and retries
-up to four times. Readers keep using the published generation throughout.
+During compilation every product query checks the bound input version. A live
+reader retries on a moving head, up to four times. A pinned reader can publish
+the exact captured SQLite projection while later additions commit. The latest
+dirty head then prompts another refresh. Readers keep using the installed
+generation throughout.
 
 The existing change scheduler coalesces dirty heads, prepares a candidate and
-publishes through the original native queue. `refresh_derived() -> Result<bool>`
+publishes through the original native queue. A product can opt a view into
+foreground refresh alongside one background compilation. `refresh_derived() -> Result<bool>`
 also drives one bounded maintenance step; true means more work. The
 `derived_failure()` watch receiver reports failed preparation/refresh without
 making an intact current boundary unreadable. A failed preparation is retried

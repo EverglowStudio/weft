@@ -58,9 +58,31 @@ pub struct Store {
     pub(crate) connection: DatabaseConnection,
     pub(crate) body_cache: std::sync::Mutex<crate::items::BodyCache>,
     pub(crate) item_cache: std::sync::Mutex<crate::items::ItemCache>,
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) item_read_snapshot: Option<sea_orm::DatabaseTransaction>,
     // Field drop order releases the SQLite connection before closing the OPFS handle.
     #[cfg(target_arch = "wasm32")]
     _lease: crate::browser::Lease,
+}
+
+/// A stable Item projection on a separate, read-only SQLite connection.
+#[cfg(not(target_arch = "wasm32"))]
+pub struct ItemReadSnapshot {
+    store: tokio::sync::Mutex<Store>,
+    version: crate::items::ItemReadVersion,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl ItemReadSnapshot {
+    pub fn version(&self) -> &crate::items::ItemReadVersion {
+        &self.version
+    }
+
+    /// Serialize nested query transactions on the pinned connection.
+    pub async fn read<T>(&self, operation: impl AsyncFnOnce(&Store) -> T) -> T {
+        let store = self.store.lock().await;
+        operation(&store).await
+    }
 }
 
 impl Store {
@@ -117,6 +139,8 @@ impl Store {
             connection,
             body_cache: Default::default(),
             item_cache: Default::default(),
+            #[cfg(not(target_arch = "wasm32"))]
+            item_read_snapshot: None,
             #[cfg(target_arch = "wasm32")]
             _lease: lease,
         };
@@ -324,6 +348,41 @@ impl Store {
     /// Borrow the platform connection without creating another pool or storage owner.
     pub fn connection(&self) -> &DatabaseConnection {
         &self.connection
+    }
+
+    /// Capture a view input without retaining the Owner's SQLite connection.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub async fn pin_item_reads(
+        &self,
+        space: &crate::items::ItemSpaceKey,
+    ) -> crate::items::ItemResult<ItemReadSnapshot> {
+        use crate::items::ItemError;
+        if self.connection.get_database_backend() != DbBackend::Sqlite {
+            return Err(ItemError::InvalidKey);
+        }
+        let pool = self.connection.get_sqlite_connection_pool();
+        let options = (*pool.connect_options())
+            .clone()
+            .create_if_missing(false)
+            .read_only(true);
+        let reads = sqlx::sqlite::SqlitePoolOptions::new()
+            .max_connections(1)
+            .acquire_timeout(Duration::from_secs(5))
+            .connect_with(options)
+            .await
+            .map_err(|error| DbErr::Conn(sea_orm::RuntimeErr::SqlxError(error.into())))?;
+        let connection = sea_orm::SqlxSqliteConnector::from_sqlx_sqlite_pool(reads);
+        let tx = connection.begin().await?;
+        let state = Self::item_state_in_transaction(&tx, space).await?;
+        Ok(ItemReadSnapshot {
+            store: tokio::sync::Mutex::new(Self {
+                connection,
+                body_cache: Default::default(),
+                item_cache: Default::default(),
+                item_read_snapshot: Some(tx),
+            }),
+            version: (&state).into(),
+        })
     }
 
     /// The persistent identity shared by platform services and domain repositories.
