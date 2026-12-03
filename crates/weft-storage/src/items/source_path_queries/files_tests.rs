@@ -369,6 +369,165 @@ async fn files_keep_every_bound_occurrence_after_changes() {
     store.close().await.unwrap();
 }
 
+#[tokio::test]
+async fn source_prefix_pages_preserve_names_and_bindings_with_either_index() {
+    let store = Store::open("sqlite::memory:").await.unwrap();
+    source_prefix_pages(&store).await;
+    store.close().await.unwrap();
+}
+
+async fn source_prefix_pages(store: &Store) {
+    let f = seed(store).await;
+    let first = "é".repeat(33);
+    let mut setup = Vec::new();
+    for (source, relative) in [
+        ("source-a", "selected/leaf"),
+        ("source-b", "selected/leaf"),
+        ("directory", "selected/nested/leaf"),
+        ("outside", "selected/hidden"),
+        ("other", "selected/other-namespace"),
+        ("unowned", "selected/unowned"),
+    ] {
+        setup.push(ItemMutation::SetProperty {
+            item: ItemRef::Id(f.items[source].clone()),
+            key: "relative_path".into(),
+            value: Some(json!(format!("{first}/{relative}"))),
+        });
+    }
+    // A linked, selected Source with the same 64-byte index key belongs to a
+    // different directory. The full byte prefix must still exclude it.
+    setup.extend([
+        create(
+            "sibling",
+            json!({"relative_path": format!("{first}/selected-sibling/leaf")}),
+        ),
+        link(
+            "sibling-namespace",
+            ItemRef::Temp("sibling".into()),
+            ItemRef::Id(f.items["namespace"].clone()),
+            "namespace",
+        ),
+        link(
+            "sibling-selected",
+            ItemRef::Id(f.items["unit"].clone()),
+            ItemRef::Temp("sibling".into()),
+            "source",
+        ),
+        link(
+            "sibling-path",
+            ItemRef::Temp("sibling".into()),
+            ItemRef::Id(f.items["path"].clone()),
+            "owned-path",
+        ),
+    ]);
+    for index in 0..32 {
+        let name = format!("namespace-only-{index}");
+        setup.push(create(&name, json!({})));
+        setup.push(link(
+            &format!("edge-{index}"),
+            ItemRef::Temp(name),
+            ItemRef::Id(f.items["namespace"].clone()),
+            "namespace",
+        ));
+    }
+    let state = store
+        .item_mutate(&f.key, "long-source-prefix", None, &setup)
+        .await
+        .unwrap()
+        .state;
+    let mut request = ItemSourceChildrenRequest {
+        position: Some(ItemSourcePathPosition {
+            namespace_id: f.items["namespace"].clone(),
+            components: vec![first.clone(), "selected".into()],
+        }),
+        identity: None,
+        limit: 2,
+        expected: ItemReadVersion::from(&state),
+        ..f.request
+    };
+    let mut narrow = Vec::new();
+    for prefix_first in [true, false] {
+        if !prefix_first {
+            // Raw prefix visits now outnumber namespace edges. These Sources
+            // belong to different paths and cannot alter the directory.
+            let noise: Vec<_> = (0..40)
+                .map(|index| {
+                    create(
+                        &format!("prefix-only-{index}"),
+                        json!({
+                            "relative_path": format!("{first}/selected-sibling/{index}")
+                        }),
+                    )
+                })
+                .collect();
+            let changed = store
+                .item_mutate(&f.key, "broad-source-prefix", None, &noise)
+                .await
+                .unwrap();
+            request.expected = ItemReadVersion::from(&changed.state);
+        }
+        request.after.clear();
+        if store.connection.get_database_backend() == DbBackend::Sqlite {
+            let plan = store
+                .item_source_children_explain(&f.key, &request)
+                .await
+                .unwrap();
+            let path = plan
+                .iter()
+                .position(|step| step.starts_with("SEARCH path_value "))
+                .unwrap();
+            let namespace = plan
+                .iter()
+                .position(|step| step.starts_with("SEARCH namespace_e0 "))
+                .unwrap();
+            assert_eq!(path < namespace, prefix_first, "{plan:#?}");
+        }
+        let mut entries = Vec::new();
+        for number in 0..4 {
+            let page = store.item_source_children(&f.key, &request).await.unwrap();
+            assert_eq!(page.has_more, number < 3);
+            entries.extend(page.entries);
+            request.after = page.through;
+        }
+        let end = store.item_source_children(&f.key, &request).await.unwrap();
+        assert!(!end.has_more && end.entries.is_empty());
+        assert_eq!(entries.len(), 7);
+        if prefix_first {
+            let files: Vec<_> = entries
+                .iter()
+                .filter_map(|entry| match entry {
+                    ItemSourceChild::File {
+                        identity,
+                        component,
+                        item,
+                        edge,
+                    } => {
+                        assert_eq!(component, "leaf");
+                        assert_eq!(identity.namespace_id, f.items["namespace"]);
+                        assert_eq!(identity.path_id, f.items["path"]);
+                        assert_eq!(identity.edge_id, edge.id);
+                        assert_eq!(edge.child, item.id);
+                        Some((identity.source_id.clone(), item.id.clone()))
+                    }
+                    _ => None,
+                })
+                .collect();
+            let expected: BTreeSet<_> = ["source-a", "source-b"]
+                .into_iter()
+                .flat_map(|source| {
+                    ["file-a", "file-b", "wrong-file"]
+                        .map(|file| (f.items[source].clone(), f.items[file].clone()))
+                })
+                .collect();
+            assert_eq!(files.len(), expected.len());
+            assert_eq!(files.into_iter().collect::<BTreeSet<_>>(), expected);
+            narrow = entries;
+        } else {
+            assert_eq!(entries, narrow);
+        }
+    }
+}
+
 async fn bound_occurrences_contract(store: &Store) {
     let f = seed(store).await;
     let current = store
@@ -689,6 +848,7 @@ async fn postgres_source_files_semantics_and_overflow() {
     assert!(url.starts_with("postgres://") || url.starts_with("postgresql://"));
     Store::migrate(&url).await.unwrap();
     let store = Store::open(&url).await.unwrap();
+    source_prefix_pages(&store).await;
     bound_occurrences_contract(&store).await;
     full_path_or_contract(&store).await;
     overflow_contract(&store).await;

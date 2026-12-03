@@ -183,6 +183,7 @@ pub(super) fn select(
     cursor: &cursor::Cursor,
     namespace_relation: Option<i64>,
     components: &[Vec<u8>],
+    prefix_first: bool,
 ) -> ItemResult<SelectStatement> {
     let (input, key) = (&plan.input, &plan.key);
     let backend = input.backend();
@@ -199,6 +200,7 @@ pub(super) fn select(
                     physical_keys::uuid_bytes(&position.namespace_id)?,
                 ),
                 components,
+                prefix_first,
             )?,
         )
         .materialize("source_child_candidates", candidates(backend)?)

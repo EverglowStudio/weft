@@ -106,11 +106,7 @@ pub(super) fn valid(value: Expr, backend: DbBackend) -> ItemResult<Cond> {
     Ok(result)
 }
 
-pub(super) fn prefix(
-    query: &mut SelectStatement,
-    prefix: &str,
-    backend: DbBackend,
-) -> ItemResult<()> {
+pub(super) fn prefix_key(query: &mut SelectStatement, prefix: &str) -> ItemResult<()> {
     if prefix.is_empty() {
         return Ok(());
     }
@@ -127,6 +123,18 @@ pub(super) fn prefix(
             .and_where(col("path_value", "value_key").gte(key))
             .and_where(col("path_value", "value_key").lt(upper));
     }
+    Ok(())
+}
+
+pub(super) fn prefix(
+    query: &mut SelectStatement,
+    prefix: &str,
+    backend: DbBackend,
+) -> ItemResult<()> {
+    if prefix.is_empty() {
+        return Ok(());
+    }
+    prefix_key(query, prefix)?;
     let n = i32::try_from(prefix.len()).map_err(|_| ItemError::Capacity)?;
     let path = eav::text_bytes(backend, "path_value");
     query

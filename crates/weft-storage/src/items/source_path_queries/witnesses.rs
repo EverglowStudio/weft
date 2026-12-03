@@ -1,5 +1,9 @@
 //! Indexed component/namespace candidates precede known-unit qualification.
 use super::*;
+use crate::repository::db;
+use sea_orm::DatabaseTransaction;
+
+const DRIVER_PROBE_ROWS: u64 = 4097;
 
 pub(super) struct Witnesses<'a> {
     pub plan: &'a plan::Plan,
@@ -19,6 +23,67 @@ impl Witnesses<'_> {
         self.graph()
             .relation("namespace_e0", &self.request.namespace_relation)
             .add(col("namespace_e0", "child_key").eq(namespace))
+    }
+
+    fn directory_prefix(&self) -> String {
+        self.request
+            .position
+            .as_ref()
+            .filter(|position| !position.components.is_empty())
+            .map(|position| format!("{}/", position.components.join("/")))
+            .unwrap_or_default()
+    }
+
+    fn path_values(&self) -> ItemResult<SelectStatement> {
+        let (input, key) = (&self.plan.input, &self.plan.key);
+        let alias = "path_value";
+        Ok(Query::select()
+            .from(input.table_as(QueryTable::String, alias))
+            .and_where(col(alias, "space_id").eq(input.dictionary_space(key)))
+            .and_where(col(alias, "owner_kind").eq(Expr::Constant(
+                physical_keys::OwnerKind::Item.as_i64().into(),
+            )))
+            .and_where(self.graph().value_path(alias, &self.request.path)?)
+            .take())
+    }
+
+    /// SQLite fixes the order of our witness joins. Probe the two bounded
+    /// index slices in the page's own snapshot before choosing which leads.
+    pub(super) async fn prefix_first(&self, tx: &DatabaseTransaction) -> ItemResult<bool> {
+        let (input, key) = (&self.plan.input, &self.plan.key);
+        let Some(position) = &self.request.position else {
+            return Ok(false);
+        };
+        if input.backend() != DbBackend::Sqlite
+            || self.request.identity.is_some()
+            || position.components.is_empty()
+        {
+            return Ok(false);
+        }
+        let mut paths = self.path_values()?;
+        bytes::prefix_key(&mut paths, &self.directory_prefix())?;
+        let namespace = physical_keys::item_key(
+            input.space(key),
+            physical_keys::uuid_bytes(&position.namespace_id)?,
+        );
+        let edges = Query::select()
+            .from(input.table_as(QueryTable::Edge, "namespace_e0"))
+            .cond_where(self.namespace_edge(namespace))
+            .take();
+        let count = |mut rows: SelectStatement, alias| {
+            Query::select()
+                .expr(Expr::val(1).count())
+                .from_subquery(
+                    rows.expr(Expr::val(1)).limit(DRIVER_PROBE_ROWS).take(),
+                    alias,
+                )
+                .take()
+        };
+        let compare =
+            Expr::from(count(paths, "prefix_rows")).lt(Expr::from(count(edges, "namespace_rows")));
+        let probe = Query::select().expr_as(compare, "prefer_prefix").take();
+        let row = db!(tx.query_one(&probe))?.ok_or(ItemError::Schema)?;
+        Ok(row.try_get("", "prefer_prefix")?)
     }
 
     /// A hash-only name has no selective Source fact. Its exact File candidates
@@ -59,13 +124,13 @@ impl Witnesses<'_> {
         Ok(owners)
     }
 
-    /// A hash miss performs no selected-unit work. Otherwise the parents index
-    /// starts with one namespace, then each Source is qualified in a correlated
-    /// EXISTS. All joins use the same read snapshot.
+    /// Drive each Source's correlated qualification from a reduced index
+    /// slice. All joins use the same read snapshot.
     pub(super) fn sources(
         &self,
         namespace: Expr,
         components: &[Vec<u8>],
+        prefix_first: bool,
     ) -> ItemResult<SelectStatement> {
         let (input, key) = (&self.plan.input, &self.plan.key);
         let request = self.request;
@@ -74,7 +139,15 @@ impl Witnesses<'_> {
         let source = self.source();
         let graph = self.graph();
         let mut query = Query::select();
-        if let Some(Identity::DirectoryHash { component_path, .. }) = &request.identity {
+        if prefix_first {
+            query = self.path_values()?;
+            graph.item(
+                &mut query,
+                &source,
+                "local_id",
+                col("path_value", "owner_key"),
+            );
+        } else if let Some(Identity::DirectoryHash { component_path, .. }) = &request.identity {
             query
                 .from(input.table_as(QueryTable::String, "component_value"))
                 .cond_where(input.scope(key, "component_value"))
@@ -129,10 +202,13 @@ impl Witnesses<'_> {
                 );
         }
         let namespace_edge = self.namespace_edge(namespace);
-        let source_first = matches!(
-            request.identity,
-            Some(Identity::DirectoryHash { .. } | Identity::Files { .. } | Identity::File { .. })
-        );
+        let source_first = prefix_first
+            || matches!(
+                request.identity,
+                Some(
+                    Identity::DirectoryHash { .. } | Identity::Files { .. } | Identity::File { .. }
+                )
+            );
         if source_first {
             graph.join(
                 &mut query,
@@ -174,7 +250,9 @@ impl Witnesses<'_> {
             .and_where(col(namespace, "local_id").eq(col("namespace_e0", "child_key")))
             .take();
         query.and_where(Expr::exists(exists));
-        join_string(&mut query, "path_value", &request.path)?;
+        if !prefix_first {
+            join_string(&mut query, "path_value", &request.path)?;
+        }
         // Conflicting scalar entries cannot describe one exact path.
         let other = query_dsl::scalar_witness(
             input,
@@ -194,12 +272,7 @@ impl Witnesses<'_> {
                 eav::text_bytes(backend, "path_value"),
                 backend,
             )?);
-        let prefix = request
-            .position
-            .as_ref()
-            .filter(|p| !p.components.is_empty())
-            .map(|p| format!("{}/", p.components.join("/")))
-            .unwrap_or_default();
+        let prefix = self.directory_prefix();
         bytes::prefix(&mut query, &prefix, backend)?;
         let start = i32::try_from(prefix.len() + 1).map_err(|_| ItemError::Capacity)?;
         let tail = bytes::slice(
@@ -283,7 +356,7 @@ impl Witnesses<'_> {
     }
 
     fn namespace_sources(&self, namespace: Expr) -> ItemResult<SelectStatement> {
-        let mut query = self.sources(namespace, &[])?;
+        let mut query = self.sources(namespace, &[], false)?;
         let source = self.source();
         query
             .and_where(self.qualifies(&source)?)

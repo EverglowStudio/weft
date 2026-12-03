@@ -94,7 +94,19 @@ impl ItemSourceChildrenRequest {
         } else {
             (None, Vec::new())
         };
-        let select = sql::select(&plan, request, &cursor, namespace_relation, &components)?;
+        let witnesses = witnesses::Witnesses {
+            plan: &plan,
+            request,
+        };
+        let prefix_first = !cursor.done && witnesses.prefix_first(tx).await?;
+        let select = sql::select(
+            &plan,
+            request,
+            &cursor,
+            namespace_relation,
+            &components,
+            prefix_first,
+        )?;
         graph_queries::require_bindings(tx.get_database_backend(), &select)?;
         Ok(Prepared {
             select,
