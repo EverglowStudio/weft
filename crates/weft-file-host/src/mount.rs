@@ -6,11 +6,16 @@ mod derived;
 mod generation;
 mod handles;
 mod inspection;
+#[cfg(target_os = "macos")]
+#[allow(unsafe_code)]
+mod inventory;
 mod native_items;
 mod process;
 mod service;
 mod snapshot;
 mod writeback;
+#[cfg(target_os = "macos")]
+pub use inventory::{is_owned_mount, require_unmounted};
 pub use process::identity as extension_process_identity;
 pub use writeback::WritebackPage;
 
