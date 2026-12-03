@@ -63,6 +63,12 @@ pub enum ItemChangeDelta {
     Summary(Box<ItemChangeSummary>),
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ItemChangeSummaryPage {
+    pub through: ItemReadVersion,
+    pub summary: Box<ItemChangeSummary>,
+}
+
 fn add<T: Ord>(set: &mut BTreeSet<T>, value: T, bound: usize, overflow: &mut bool) {
     if set.len() < bound {
         set.insert(value);
@@ -393,16 +399,52 @@ impl Store {
             let Some(changes) = read_summaries(&tx, key, from, expected).await? else {
                 return Ok(ItemChangeDelta::Overflow);
             };
-            let mut merged = ItemChangeSummary::default();
-            for change in changes {
-                merged.merge(change);
-                if merged.overflowed() {
-                    return Ok(ItemChangeDelta::Overflow);
-                }
+            Ok(match summarize(changes) {
+                Some(summary) => ItemChangeDelta::Summary(summary),
+                None => ItemChangeDelta::Overflow,
+            })
+        }
+        .await;
+        queries::finish_read(tx, result).await
+    }
+
+    /// Read a bounded prefix of committed summaries in the checked live snapshot.
+    /// Continue from the returned version if it is earlier than `expected`.
+    /// Returns `None` if the next summary cannot be used or the epochs differ.
+    pub async fn item_change_summary_page(
+        &self,
+        key: &ItemSpaceKey,
+        from: &ItemReadVersion,
+        expected: &ItemReadVersion,
+    ) -> ItemResult<Option<ItemChangeSummaryPage>> {
+        let tx = self.item_query_snapshot().await?;
+        let result = async {
+            check_version(&tx, key, expected).await?;
+            if from.epoch != expected.epoch || from.change_head > expected.change_head {
+                return Ok(None);
             }
-            // The encoding limit applies to one persisted summary. The
-            // in-memory union is bounded by the batch and set limits above.
-            Ok(ItemChangeDelta::Summary(Box::new(merged)))
+            let count = std::cmp::min(
+                expected.change_head - from.change_head,
+                MAX_CHANGE_SUMMARY_BATCHES,
+            );
+            let mut changes = read_summary_prefix(&tx, key, from, count).await?;
+            if count != 0 && changes.is_empty() {
+                return Ok(None);
+            }
+            loop {
+                if let Some(summary) = summarize(changes.iter().cloned()) {
+                    let through = ItemReadVersion {
+                        epoch: from.epoch.clone(),
+                        change_head: from.change_head + changes.len() as u64,
+                    };
+                    return Ok(Some(ItemChangeSummaryPage { through, summary }));
+                }
+                if changes.len() <= 1 {
+                    return Ok(None);
+                }
+                // Shrink an oversized union without rereading the database.
+                changes.truncate(changes.len() / 2);
+            }
         }
         .await;
         queries::finish_read(tx, result).await
@@ -514,6 +556,21 @@ impl Store {
     }
 }
 
+fn summarize(
+    changes: impl IntoIterator<Item = ItemChangeSummary>,
+) -> Option<Box<ItemChangeSummary>> {
+    let mut merged = ItemChangeSummary::default();
+    for change in changes {
+        merged.merge(change);
+        if merged.overflowed() {
+            return None;
+        }
+    }
+    // The encoding limit applies to one persisted summary. The in-memory
+    // union is bounded by the selected batch and set limits.
+    Some(Box::new(merged))
+}
+
 async fn read_summaries(
     tx: &DatabaseTransaction,
     key: &ItemSpaceKey,
@@ -524,32 +581,45 @@ async fn read_summaries(
     if count > MAX_CHANGE_SUMMARY_BATCHES {
         return Ok(None);
     }
+    let changes = read_summary_prefix(tx, key, from, count).await?;
+    Ok((changes.len() as u64 == count).then_some(changes))
+}
+
+async fn read_summary_prefix(
+    tx: &DatabaseTransaction,
+    key: &ItemSpaceKey,
+    from: &ItemReadVersion,
+    count: u64,
+) -> ItemResult<Vec<ItemChangeSummary>> {
     let rows = db!(persistence::operations(key)
         .select_only()
-        .column(operation::Column::ChangeSummary)
+        .columns([
+            operation::Column::ChangeSequence,
+            operation::Column::ChangeSummary
+        ])
         .filter(operation::Column::ChangeSequence.gt(from.change_head as i64))
-        .filter(operation::Column::ChangeSequence.lte(through.change_head as i64))
+        .filter(operation::Column::ChangeSequence.lte((from.change_head + count) as i64))
         .order_by_asc(operation::Column::ChangeSequence)
-        .limit(MAX_CHANGE_SUMMARY_BATCHES)
-        .into_tuple::<Option<Vec<u8>>>()
+        .limit(count)
+        .into_tuple::<(i64, Option<Vec<u8>>)>()
         .all(tx))?;
-    if rows.len() as u64 != count {
-        return Ok(None);
-    }
     let mut changes = Vec::with_capacity(rows.len());
-    for row in rows {
-        let Some(bytes) = row else {
-            return Ok(None);
+    for (offset, row) in rows.into_iter().enumerate() {
+        let (sequence, Some(bytes)) = row else {
+            break;
         };
+        if sequence as u64 != from.change_head + offset as u64 + 1 {
+            break;
+        }
         if bytes.len() > MAX_CHANGE_SUMMARY_BYTES {
             return Err(ItemError::Schema);
         }
         let change: ItemChangeSummary =
             serde_json::from_slice(&bytes).map_err(|_| ItemError::Schema)?;
         if change.overflowed() {
-            return Ok(None);
+            break;
         }
         changes.push(change);
     }
-    Ok(Some(changes))
+    Ok(changes)
 }

@@ -209,6 +209,19 @@ async fn synced_summary_contract(left: Store, right: Store) {
             Err(ItemError::StaleVersion)
         );
         assert_eq!(
+            store.item_change_summary_page(&key, &from, &from).await,
+            Err(ItemError::StaleVersion)
+        );
+        assert_eq!(
+            store
+                .item_change_summary_page(&key, &expected, &expected)
+                .await
+                .unwrap()
+                .unwrap()
+                .through,
+            expected
+        );
+        assert_eq!(
             store
                 .item_incident_relations_checked(&key, &from, &[], &[])
                 .await,
@@ -224,6 +237,13 @@ async fn synced_summary_contract(left: Store, right: Store) {
                 .await
                 .unwrap(),
             ItemChangeDelta::EpochChanged
+        );
+        assert!(
+            store
+                .item_change_summary_page(&key, &previous_epoch, &expected)
+                .await
+                .unwrap()
+                .is_none()
         );
     }
     let before = version(&left, &key).await;
@@ -434,6 +454,13 @@ async fn a_single_large_record_and_too_many_merged_items_still_overflow() {
             .unwrap(),
         ItemChangeDelta::Overflow
     );
+    assert!(
+        store
+            .item_change_summary_page(&key, &before, &after)
+            .await
+            .unwrap()
+            .is_none()
+    );
 
     let mut previous = after.clone();
     let count = MAX_CHANGE_SUMMARY_IDS + 1;
@@ -462,5 +489,24 @@ async fn a_single_large_record_and_too_many_merged_items_still_overflow() {
             .unwrap(),
         ItemChangeDelta::Overflow
     );
+    let mut through = after;
+    let mut seen = std::collections::BTreeSet::new();
+    let mut pages = 0;
+    while through != previous {
+        let page = store
+            .item_change_summary_page(&key, &through, &previous)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(page.through.change_head > through.change_head);
+        assert!(page.summary.created_item_ids.len() <= MAX_CHANGE_SUMMARY_IDS);
+        for id in page.summary.created_item_ids {
+            assert!(seen.insert(id));
+        }
+        through = page.through;
+        pages += 1;
+    }
+    assert!(pages > 1);
+    assert_eq!(seen.len(), count);
     store.close().await.unwrap();
 }
