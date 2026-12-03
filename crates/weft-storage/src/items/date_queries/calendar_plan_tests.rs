@@ -1228,6 +1228,179 @@ async fn related_fixture() -> (Store, ItemSpaceKey) {
     related_fixture_at("sqlite::memory:").await
 }
 
+#[tokio::test]
+async fn scoped_date_assertions_keep_priority_and_page_order() {
+    scoped_date_assertions("sqlite::memory:").await;
+}
+
+#[cfg(feature = "postgres")]
+#[tokio::test]
+#[ignore = "requires a fresh isolated WEFT_TEST_DATABASE_URL PostgreSQL database"]
+async fn postgres_scoped_date_assertions_keep_priority_and_page_order() {
+    let url = std::env::var("WEFT_TEST_DATABASE_URL").expect("isolated PostgreSQL fixture");
+    assert!(url.starts_with("postgres://") || url.starts_with("postgresql://"));
+    Store::migrate(&url).await.unwrap();
+    scoped_date_assertions(&url).await;
+}
+
+async fn scoped_date_assertions(url: &str) {
+    let (store, key) = fixture_at(url).await;
+    let group = format!("{}first", "a".repeat(64));
+    let other_group = format!("{}second", "a".repeat(64));
+    let start = millis("2024-08-08T16:00Z");
+    let end = millis("2024-08-09T16:00Z");
+    let mut seed = vec![create(
+        "index-folder",
+        &[PROPERTY_SCHEMA_TYPE],
+        json!({SCHEMA_DEFINITION_PROPERTY: ItemPropertyDefinition {
+            name: "folder".into(),
+            value_index: true,
+            value_type: ItemSchemaValueType::String,
+            cardinality: ItemSchemaCardinality::One,
+            ref_types: vec![],
+        }}),
+    )];
+    for (name, kind, owner_group, primary, fallback) in [
+        ("third", "allowed", &group, Some(end - 1), None),
+        ("second", "allowed", &group, None, Some(start + 1)),
+        ("first", "allowed", &group, Some(start), None),
+        (
+            "early-primary",
+            "allowed",
+            &group,
+            Some(start - 1),
+            Some(start),
+        ),
+        ("next-day", "allowed", &group, Some(end), None),
+        ("excluded-unit", "excluded", &group, Some(start), None),
+        (
+            "different-group",
+            "allowed",
+            &other_group,
+            Some(start),
+            None,
+        ),
+    ] {
+        let mut dates = json!({"folder": owner_group});
+        if let Some(at) = primary {
+            dates["first_import"] = json!({"ms": at, "day": day("2024-08-07")});
+        }
+        if let Some(at) = fallback {
+            dates["filesystembirth"] = json!({"ms": at});
+        }
+        let child = format!("{name}-item");
+        seed.extend([
+            create(name, &["dated-folder", kind], dates),
+            create(&child, &["artifact"], json!({})),
+            artifact_link(name, &child),
+        ]);
+    }
+    store
+        .item_mutate(&key, "scoped-date-assertions", None, &seed)
+        .await
+        .unwrap();
+    let mut selection = query("dated-folder");
+    selection.group_tz = DateTimeZone::Named {
+        name: "Asia/Shanghai".into(),
+    };
+    let direct_group = ItemGroupConstraint {
+        selector: ItemGroupSelector::Property {
+            source: DateSourceSelector::Unit,
+            path: vec!["folder".into()],
+        },
+        key: ItemGroupKey::Scalar {
+            value: ItemScalar::String(group),
+        },
+    };
+    let mut request = ItemAssertionRequest {
+        selection: ItemAssertionSelection {
+            scope: ItemSelectionScope {
+                selection: ItemSelection::Dated {
+                    selection,
+                    filter: DateMemberFilter::Group {
+                        key: DateGroupKey::Day {
+                            year: 2024,
+                            month: 8,
+                            day: 9,
+                        },
+                    },
+                },
+                groups: vec![],
+                unit_predicate: ItemFilter {
+                    types: vec!["allowed".into()],
+                    properties: vec![],
+                }
+                .into(),
+                generation: "scoped-date-assertions".into(),
+            },
+            steps: vec![DateRelationStep {
+                relation: "artifact".into(),
+                direction: ItemRelationDirection::Outgoing,
+                edge_predicate: ItemEdgePredicate::default(),
+                target_predicate: ItemPredicate::default(),
+            }],
+            groups: vec![],
+            dates: None,
+            expected: ItemReadVersion::from(&store.item_state(&key).await.unwrap()),
+        },
+        order: vec![ItemAssertionOrder::Title {
+            direction: ItemSortDirection::Asc,
+        }],
+        identity: None,
+        after: String::new(),
+        limit: 2,
+    };
+    for (groups, expected) in [
+        (
+            vec![],
+            vec![
+                "different-group-item",
+                "first-item",
+                "second-item",
+                "third-item",
+            ],
+        ),
+        (
+            vec![direct_group],
+            vec!["first-item", "second-item", "third-item"],
+        ),
+    ] {
+        request.selection.scope.groups = groups;
+        request.after.clear();
+        let explained = store
+            .item_selection_explain(
+                &key,
+                &ItemSelectionExplainRequest::Assertions {
+                    request: request.clone(),
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            explained.iter().any(|step| step.contains("group_prop")),
+            !request.selection.scope.groups.is_empty(),
+            "{explained:#?}"
+        );
+        let mut actual = Vec::new();
+        for cursor in 0..2 {
+            let page = store
+                .item_selection_assertions(&key, &request)
+                .await
+                .unwrap();
+            assert_eq!(page.has_more, cursor == 0);
+            actual.extend(page.entries.into_iter().map(|entry| entry.item.title));
+            request.after = page.through;
+        }
+        assert_eq!(actual, expected);
+        let end = store
+            .item_selection_assertions(&key, &request)
+            .await
+            .unwrap();
+        assert!(end.entries.is_empty() && !end.has_more);
+    }
+    store.close().await.unwrap();
+}
+
 async fn related_fixture_at(url: &str) -> (Store, ItemSpaceKey) {
     let (store, key) = fixture_at(url).await;
     let mut seed = vec![create(
@@ -2038,7 +2211,9 @@ mod incremental_members {
             value.query.predicate = predicate;
             let plan = selection::Selection::new(&input, &key, &value).unwrap();
             assert_eq!(
-                plan.member_candidates(&day_filter()).unwrap().is_none(),
+                plan.member_candidates(&day_filter(), &[])
+                    .unwrap()
+                    .is_none(),
                 owner_drives
             );
         }
@@ -2178,7 +2353,7 @@ mod incremental_members {
             let mut listing = member.selection.clone();
             listing.query.predicate = original.clone();
             let listing = selection::Selection::new(&input, &key, &listing).unwrap();
-            let chosen = sql::selection_members(&listing, &member.filter).unwrap();
+            let chosen = sql::selection_members(&listing, &member.filter, &[]).unwrap();
             assert!(
                 tx.get_database_backend()
                     .build(&chosen)
@@ -2232,7 +2407,7 @@ mod incremental_members {
         };
         let statements = |plan, dialect| {
             [
-                sql::selection_members(plan, filter).unwrap(),
+                sql::selection_members(plan, filter, &[]).unwrap(),
                 sql::members(plan, filter, &ordering, dialect, 32).unwrap(),
                 sql::count(plan, &request).unwrap(),
             ]
@@ -2377,7 +2552,7 @@ mod incremental_members {
         date.admit(&tx).await.unwrap();
         let candidates = date
             .plan
-            .member_candidates(&direct.filter)
+            .member_candidates(&direct.filter, &[])
             .unwrap()
             .unwrap();
         let backend = tx.get_database_backend();
@@ -2592,7 +2767,11 @@ mod incremental_members {
         let tx = store.item_query_snapshot().await.unwrap();
         let input = QuerySource::resolve(&tx, &key).await.unwrap();
         let mut plan = selection::Selection::new(&input, &key, &selection()).unwrap();
-        assert!(plan.member_candidates(&day_filter()).unwrap().is_some());
+        assert!(
+            plan.member_candidates(&day_filter(), &[])
+                .unwrap()
+                .is_some()
+        );
         let units = Query::select()
             .expr_as(col("i", "item_id"), Alias::new("unit_id"))
             .expr_as(col("i", "local_id"), Alias::new("unit_key"))
@@ -2611,7 +2790,7 @@ mod incremental_members {
         .unwrap();
         // Both local membership and All must reuse the supplied admitted units.
         for filter in [day_filter(), DateMemberFilter::All] {
-            assert!(plan.member_candidates(&filter).unwrap().is_none());
+            assert!(plan.member_candidates(&filter, &[]).unwrap().is_none());
             let page = sql::members(&plan, &filter, &ordering, DbBackend::Sqlite, 1).unwrap();
             assert_seek_bindings(&page);
             let rows = tx.query_all(&page).await.unwrap();

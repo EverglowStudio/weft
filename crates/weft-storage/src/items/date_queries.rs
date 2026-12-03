@@ -75,7 +75,7 @@ impl DateUnitPlan {
         filter: &DateMemberFilter,
     ) -> ItemResult<Self> {
         let plan = selection::Selection::new(input, key, selection)?;
-        let select = sql::selection_members(&plan, filter)?;
+        let select = sql::selection_members(&plan, filter, &[])?;
         let fingerprint = fingerprint(key, &plan, filter)?;
         Ok(Self {
             plan,
@@ -131,6 +131,18 @@ impl DateUnitPlan {
     /// It has no order/limit/offset. Apply the 900-bind guard after composition.
     pub(in crate::items) fn select(&self) -> SelectStatement {
         self.select.clone()
+    }
+
+    /// An enclosing selection checks these exact unit groups after date
+    /// membership. Use them to select a cheaper candidate source as well.
+    pub(in crate::items) fn select_with_groups(
+        &self,
+        groups: &[ItemGroupConstraint],
+    ) -> ItemResult<SelectStatement> {
+        if groups.is_empty() {
+            return Ok(self.select());
+        }
+        sql::selection_members(&self.plan, &self.filter, groups)
     }
 
     /// One identity Item is the unit and all of its context for this shape.

@@ -9,6 +9,8 @@ use sea_orm::sea_query::IntoTableRef;
 const PATHS: &str = "date_seek_paths";
 const UNITS: &str = "date_seek_units";
 const SELECTED: &str = "date_seek_local_selected";
+const GROUP_KEYS: &str = "date_seek_group_keys";
+const GROUP_KEY_LIMIT: u64 = 4096;
 
 struct Seek<'a> {
     plan: &'a selection::Selection,
@@ -250,6 +252,7 @@ fn bounded(select: SelectStatement) -> Option<SelectStatement> {
 pub(super) fn member_candidates(
     plan: &selection::Selection,
     filter: &DateMemberFilter,
+    groups: &[ItemGroupConstraint],
 ) -> ItemResult<Option<SelectStatement>> {
     if !matches!(plan.value.unit, DateUnitSelector::Identity)
         || plan.calendar_filter.is_some()
@@ -267,6 +270,11 @@ pub(super) fn member_candidates(
         union(&mut ranges, sql::interval_row(constant(family), lo, hi));
     }
     let mut candidates = None;
+    if let Some(group) = group_owners(plan, groups)? {
+        let (with, owners) = scoped_paths(group, seek.paths.clone());
+        seek.with = with;
+        candidates = Some(owners);
+    }
     for (index, source) in seek.sources.iter().enumerate() {
         let query = Query::select()
             .from_as(Alias::new(PATHS), "p")
@@ -293,6 +301,75 @@ pub(super) fn member_candidates(
         .cond_where(seek.item_matching("i")?)
         .distinct();
     Ok(bounded(units.with_cte(seek.with).to_owned()))
+}
+
+/// A positive property group on the Identity Item is a necessary condition
+/// already checked by the consumer. Related and missing groups cannot use it.
+fn group_owners(
+    plan: &selection::Selection,
+    groups: &[ItemGroupConstraint],
+) -> ItemResult<Option<SelectStatement>> {
+    let Some((path, value)) = groups
+        .iter()
+        .find_map(|group| match (&group.selector, &group.key) {
+            (
+                ItemGroupSelector::Property {
+                    source: DateSourceSelector::Unit,
+                    path,
+                },
+                ItemGroupKey::Scalar { value },
+            ) => Some((path, value)),
+            _ => None,
+        })
+    else {
+        return Ok(None);
+    };
+    let value = eav::Value::from_scalar(value)?;
+    let (input, key) = (&plan.input, &plan.key);
+    let alias = "group_prop";
+    Ok(Some(
+        Query::select()
+            .expr_as(col(alias, "owner_key"), "unit_key")
+            .from(input.table_as(value.table(), alias))
+            .cond_where(input.scope(key, alias))
+            .and_where(col(alias, "owner_kind").eq(Expr::Constant(OwnerKind::Item.as_i64().into())))
+            .and_where(
+                col(alias, "path_id")
+                    .eq(physical_keys::path_expr(input.dictionary_space(key), path)?),
+            )
+            .cond_where(value.condition(alias, ItemPropertyOperator::Eq)?)
+            .take(),
+    ))
+}
+
+fn scoped_paths(
+    mut group: SelectStatement,
+    paths: SelectStatement,
+) -> (WithClause, SelectStatement) {
+    let overflow = Expr::exists(
+        rows(GROUP_KEYS, "g")
+            .expr(constant(1))
+            .offset(GROUP_KEY_LIMIT)
+            .limit(1)
+            .take(),
+    );
+    let mut with = WithClause::new();
+    with.materialize(GROUP_KEYS, group.limit(GROUP_KEY_LIMIT + 1).take());
+    // Gate the path relation itself. A narrow group must neither enumerate
+    // the date range nor start the reverse traversal of related date owners.
+    with.materialize(
+        PATHS,
+        Query::select()
+            .columns(["source", "priority", "family", "path_id"].map(|name| ("p", name)))
+            .from_subquery(paths, "p")
+            .and_where(overflow.clone())
+            .take(),
+    );
+    let owners = rows(GROUP_KEYS, "g")
+        .column(("g", "unit_key"))
+        .and_where(overflow.not())
+        .take();
+    (with, owners)
 }
 
 pub(super) fn extent(plan: &selection::Selection) -> ItemResult<Option<SelectStatement>> {

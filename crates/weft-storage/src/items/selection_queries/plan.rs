@@ -54,18 +54,13 @@ impl Plan {
                     .expr_as(col("eligible", "item_id"), "unit_id")
                     .from_subquery(ids, "eligible")
                     .to_owned();
-                (base, None, None, Some(matching))
+                (Some(base), None, None, Some(matching))
             }
             ItemSelection::Dated { selection, filter } => {
                 let date = date_queries::DateUnitPlan::new(input, key, selection, filter)?;
                 dynamic_groups = selector.is_some_and(|selector| date.correlates(selector));
-                let base = if dynamic_groups {
-                    date.candidate_units()?
-                } else {
-                    date.select()
-                };
                 let binding = date.normalized_fingerprint().to_owned();
-                (base, Some(date), Some(binding), None)
+                (None, Some(date), Some(binding), None)
             }
         };
         // DateUnitPlan has now checked its raw recursive inputs too.
@@ -79,6 +74,11 @@ impl Plan {
             };
         }
         scope.groups = normalize_groups(&scope.groups)?;
+        let base = match &date {
+            Some(date) if dynamic_groups => date.candidate_units()?,
+            Some(date) => date.select_with_groups(&scope.groups)?,
+            None => base.ok_or(ItemError::Schema)?,
+        };
         let mut plan = Self {
             input: input.clone(),
             key: key.clone(),

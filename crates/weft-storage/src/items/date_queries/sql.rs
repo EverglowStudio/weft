@@ -140,6 +140,7 @@ impl Budget {
 fn choose_members(
     plan: &selection::Selection,
     filter: &DateMemberFilter,
+    groups: &[ItemGroupConstraint],
     finish: impl Fn(SelectStatement, WithClause) -> ItemResult<SelectStatement>,
     budget: Budget,
 ) -> ItemResult<SelectStatement> {
@@ -163,10 +164,16 @@ fn choose_members(
     let general = matches!(budget, Budget::Embedded).then(broad).transpose()?;
     let mut narrowed = units(&DateMemberFilter::All)?;
     narrowed.and_where(proof);
-    if let Some(source) = plan.member_candidates(filter)? {
-        let candidate = finish(narrowed.clone(), plan.admitted_units(Some(source))?)?;
-        if budget.accepts(&candidate, general.as_ref()) {
-            return Ok(candidate);
+    let drivers = (!groups.is_empty())
+        .then_some(groups)
+        .into_iter()
+        .chain([&[][..]]);
+    for groups in drivers {
+        if let Some(source) = plan.member_candidates(filter, groups)? {
+            let candidate = finish(narrowed.clone(), plan.admitted_units(Some(source))?)?;
+            if budget.accepts(&candidate, general.as_ref()) {
+                return Ok(candidate);
+            }
         }
     }
     let local = finish(narrowed, plan.admitted.clone())?;
@@ -187,6 +194,7 @@ pub(super) fn members(
     choose_members(
         plan,
         filter,
+        &[],
         |page, with| member_page(plan, ordering, backend, limit, with, page),
         Budget::Direct(backend),
     )
@@ -252,10 +260,12 @@ fn member_page(
 pub(super) fn selection_members(
     plan: &selection::Selection,
     filter: &DateMemberFilter,
+    groups: &[ItemGroupConstraint],
 ) -> ItemResult<SelectStatement> {
     choose_members(
         plan,
         filter,
+        groups,
         |mut query, with| Ok(query.with_cte(with).take()),
         Budget::Embedded,
     )
@@ -269,6 +279,7 @@ pub(super) fn count(
     choose_members(
         plan,
         filter,
+        &[],
         |units, with| {
             Ok(count_rows(units, request.mode, "count_units")
                 .with_cte(with)

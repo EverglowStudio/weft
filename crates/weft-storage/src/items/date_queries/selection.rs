@@ -589,6 +589,7 @@ impl Selection {
     pub fn member_candidates(
         &self,
         filter: &DateMemberFilter,
+        groups: &[ItemGroupConstraint],
     ) -> ItemResult<Option<SelectStatement>> {
         // Mandatory IDs already bound admission through the Item UUID index.
         // Drive that lookup first, then prove dates on the admitted owners.
@@ -598,7 +599,7 @@ impl Selection {
         if let Some(units) = self.bounded_unit_candidates(filter)? {
             return Ok(Some(units));
         }
-        seek::member_candidates(self, filter)
+        seek::member_candidates(self, filter, groups)
     }
 
     pub fn has_required_ids(&self) -> bool {
