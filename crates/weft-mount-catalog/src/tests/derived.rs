@@ -487,6 +487,88 @@ async fn an_open_first_directory_allows_two_later_publications() {
 }
 
 #[tokio::test]
+async fn held_derived_inputs_resolve_every_batch_within_the_requested_mount() {
+    let mut f = Materialized::open().await;
+    let request = f.request(&id(), false);
+    let (before, root) = f.prepare(&request).await;
+    f.install(root.clone()).await;
+    let original = f.config.clone();
+    let public = f
+        .catalog
+        .lookup(&original.mount_id, request.parent, &request.name)
+        .await
+        .unwrap();
+    let old = f
+        .catalog
+        .lookup(&original.mount_id, public.occurrence_id, &f.items["old"])
+        .await
+        .unwrap();
+
+    f.config.mount_id = id();
+    f.catalog.create_mount(&f.config).await.unwrap();
+    let foreign_request = f.request(&id(), true);
+    let (_, foreign_root) = f.prepare(&foreign_request).await;
+    assert_eq!(root.root.occurrence_id, foreign_root.root.occurrence_id);
+    f.install(foreign_root).await;
+    let foreign_public = f
+        .catalog
+        .lookup(
+            &f.config.mount_id,
+            foreign_request.parent,
+            &foreign_request.name,
+        )
+        .await
+        .unwrap();
+    let foreign = f
+        .catalog
+        .lookup(
+            &f.config.mount_id,
+            foreign_public.occurrence_id,
+            "group-129",
+        )
+        .await
+        .unwrap();
+
+    f.config = original;
+    let mount = &f.config.mount_id;
+    assert!(
+        f.catalog
+            .held_derived_inputs(mount, &[OccurrenceId::ROOT, foreign.occurrence_id])
+            .await
+            .unwrap()
+            .is_empty()
+    );
+
+    let (after, root) = f.prepare(&request).await;
+    f.install(root).await;
+    let public = f
+        .catalog
+        .lookup(mount, request.parent, &request.name)
+        .await
+        .unwrap();
+    let new = f
+        .catalog
+        .lookup(mount, public.occurrence_id, &f.items["old"])
+        .await
+        .unwrap();
+    assert_eq!(
+        f.catalog
+            .held_derived_inputs(mount, &[old.occurrence_id])
+            .await
+            .unwrap(),
+        [before.binding.generation_id.clone()].into()
+    );
+    let mut held = vec![OccurrenceId::ROOT; MAX_PAGE as usize];
+    held[0] = old.occurrence_id;
+    held.extend([old.occurrence_id, new.occurrence_id]);
+    assert_eq!(
+        f.catalog.held_derived_inputs(mount, &held).await.unwrap(),
+        [before.binding.generation_id, after.binding.generation_id].into()
+    );
+    f.close().await;
+}
+
+#[tokio::test]
 async fn retained_unvisited_members_negative_lookup_and_old_reader_survive_cutover() {
     tokio::time::timeout(WAIT, async {
         let f = Materialized::open().await;

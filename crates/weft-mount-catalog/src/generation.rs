@@ -956,7 +956,7 @@ impl CatalogStore {
         sql::finish(tx, result).await
     }
 
-    /// Resolve retained native directories in bounded sets. No count, path
+    /// Resolve retained native occurrences in bounded sets. No count, path
     /// string or graph lookup proves that an OS client holds a generation.
     pub async fn held_derived_inputs(
         &self,
@@ -970,17 +970,23 @@ impl CatalogStore {
                 .map(|id| sql::number(id.0))
                 .collect::<CatalogResult<Vec<_>>>()?;
             use crate::entities::{derived, vfs_entry};
-            let query = Query::select()
-                .column(vfs_entry::Column::GenerationSequence)
+            // Correlate the bounded generation headers so SQLite can seek the
+            // held inodes by (mount_id, gen, child_inode).
+            let held_members = Query::select()
+                .expr(Expr::val(1))
                 .from(vfs_entry::Entity)
                 .and_where(vfs_entry::Column::MountId.eq(mount))
+                .and_where(
+                    Expr::col(vfs_entry::Column::GenerationSequence.as_column_ref())
+                        .eq(Expr::col(derived::Column::GenSeq.as_column_ref())),
+                )
                 .and_where(vfs_entry::Column::ChildInode.is_in(ids.iter().copied()))
                 .to_owned();
             let flat: Vec<String> = derived::Entity::find()
                 .select_only()
                 .column(derived::Column::GenerationId)
                 .filter(derived::Column::MountId.eq(mount))
-                .filter(Expr::col(derived::Column::GenSeq).in_subquery(query))
+                .filter(Expr::exists(held_members))
                 .into_tuple()
                 .all(&self.connection)
                 .await?;
