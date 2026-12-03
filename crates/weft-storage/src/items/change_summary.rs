@@ -400,9 +400,8 @@ impl Store {
                     return Ok(ItemChangeDelta::Overflow);
                 }
             }
-            if merged.encoded()?.is_none() {
-                return Ok(ItemChangeDelta::Overflow);
-            }
+            // The encoding limit applies to one persisted summary. The
+            // in-memory union is bounded by the batch and set limits above.
             Ok(ItemChangeDelta::Summary(Box::new(merged)))
         }
         .await;

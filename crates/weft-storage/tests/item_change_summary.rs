@@ -252,3 +252,215 @@ async fn synced_summary_contract(left: Store, right: Store) {
     left.close().await.unwrap();
     right.close().await.unwrap();
 }
+
+fn link(id: &str, parent: ItemRef, child: ItemRef, relation: &str) -> ItemMutation {
+    ItemMutation::Link {
+        temp_id: id.into(),
+        parent,
+        child,
+        relation: relation.into(),
+        name: String::new(),
+        types: Vec::new(),
+        order: ItemOrderTarget::End,
+        properties: Default::default(),
+    }
+}
+
+#[tokio::test]
+async fn batches_keep_the_complete_in_memory_summary_past_the_persisted_byte_limit() {
+    use weft_storage::sea_orm::TransactionTrait;
+
+    let dir = tempfile::tempdir().unwrap();
+    let url = format!("sqlite://{}?mode=rwc", dir.path().join("items").display());
+    let store = Store::open(&url).await.unwrap();
+    let key = ItemSpaceKey {
+        app_id: "change-summary".into(),
+        workspace_id: "ordinary-batch".into(),
+    };
+    let base = store
+        .item_mutate(
+            &key,
+            "base",
+            None,
+            &[
+                create("source", None),
+                create("stored", None),
+                create("existing", None),
+            ],
+        )
+        .await
+        .unwrap();
+    let existing = base.created_items["existing"].clone();
+    let source = ItemRef::Id(base.created_items["source"].clone());
+    let stored = ItemRef::Id(base.created_items["stored"].clone());
+    let from = version(&store, &key).await;
+    let work = || ItemRef::Temp("work".into());
+    let member = || ItemRef::Temp("member".into());
+    let append = |file| {
+        vec![
+            create("work", None),
+            create("member", None),
+            link("work-member", work(), member(), "summary:member"),
+            link("member-file", member(), file, "summary:body"),
+            link("source-member", source.clone(), member(), "summary:source"),
+        ]
+    };
+    for i in 0..24 {
+        store
+            .item_mutate(&key, &format!("append-{i}"), None, &append(stored.clone()))
+            .await
+            .unwrap();
+    }
+    let additive = version(&store, &key).await;
+    let prefix = ItemReadVersion {
+        change_head: from.change_head + 23,
+        ..from.clone()
+    };
+    let existing_work = ItemRef::Id(existing.clone());
+    store
+        .item_mutate(
+            &key,
+            "append-to-existing",
+            None,
+            &[
+                create("member", None),
+                ItemMutation::SetTitle {
+                    item: existing_work.clone(),
+                    title: "Updated work".into(),
+                },
+                link("work-member", existing_work, member(), "summary:member"),
+                link("member-file", member(), stored, "summary:body"),
+                link("source-member", source.clone(), member(), "summary:source"),
+            ],
+        )
+        .await
+        .unwrap();
+    store
+        .item_mutate(&key, "control", None, &[create("control", None)])
+        .await
+        .unwrap();
+    let file = store
+        .item_mutate(
+            &key,
+            "store-file",
+            None,
+            &[
+                create(
+                    "file",
+                    Some(ItemFile {
+                        hash: "12".repeat(32),
+                        size: 9,
+                        media_type: "application/octet-stream".into(),
+                    }),
+                ),
+                link(
+                    "source-file",
+                    source.clone(),
+                    ItemRef::Temp("file".into()),
+                    "summary:stored",
+                ),
+            ],
+        )
+        .await
+        .unwrap();
+    store
+        .item_mutate(
+            &key,
+            "append-stored-file",
+            None,
+            &append(ItemRef::Id(file.created_items["file"].clone())),
+        )
+        .await
+        .unwrap();
+
+    let latest = version(&store, &key).await;
+    assert_eq!(latest.change_head - from.change_head, 28);
+    let ItemChangeDelta::Summary(delta) = store
+        .item_change_summary(&key, &from, &latest)
+        .await
+        .unwrap()
+    else {
+        panic!("complete bounded batches must keep their merged witnesses");
+    };
+    assert!(serde_json::to_vec(&delta).unwrap().len() > MAX_CHANGE_SUMMARY_BYTES);
+    assert_eq!(delta.created_item_ids.len(), 53);
+    assert_eq!(delta.touched_item_ids.len(), 54);
+    assert_eq!(delta.added_edges.len(), 79);
+    assert!(delta.title_item_ids.contains(&existing));
+    assert!(delta.files_changed);
+
+    let tx = store.connection().begin().await.unwrap();
+    assert!(
+        Store::item_can_publish_pinned(&tx, &key, &from, &additive)
+            .await
+            .unwrap()
+    );
+    assert!(
+        !Store::item_can_publish_pinned(&tx, &key, &prefix, &latest)
+            .await
+            .unwrap()
+    );
+    tx.rollback().await.unwrap();
+    store.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn a_single_large_record_and_too_many_merged_items_still_overflow() {
+    let dir = tempfile::tempdir().unwrap();
+    let url = format!("sqlite://{}?mode=rwc", dir.path().join("items").display());
+    let store = Store::open(&url).await.unwrap();
+    let key = ItemSpaceKey {
+        app_id: "change-summary".into(),
+        workspace_id: "summary-capacity".into(),
+    };
+    store
+        .item_mutate(&key, "base", None, &[create("base", None)])
+        .await
+        .unwrap();
+    let before = version(&store, &key).await;
+    let oversized = (0..96)
+        .map(|i| create(&format!("one-{i}"), None))
+        .collect::<Vec<_>>();
+    assert!(oversized.len() < MAX_CHANGE_SUMMARY_IDS);
+    store
+        .item_mutate(&key, "oversized-record", None, &oversized)
+        .await
+        .unwrap();
+    let after = version(&store, &key).await;
+    assert_eq!(
+        store
+            .item_change_summary(&key, &before, &after)
+            .await
+            .unwrap(),
+        ItemChangeDelta::Overflow
+    );
+
+    let mut previous = after.clone();
+    let count = MAX_CHANGE_SUMMARY_IDS + 1;
+    for (batch, start) in (0..count).step_by(32).enumerate() {
+        let mutations = (start..count.min(start + 32))
+            .map(|i| create(&format!("small-{i}"), None))
+            .collect::<Vec<_>>();
+        store
+            .item_mutate(&key, &format!("small-{batch}"), None, &mutations)
+            .await
+            .unwrap();
+        let current = version(&store, &key).await;
+        assert!(matches!(
+            store
+                .item_change_summary(&key, &previous, &current)
+                .await
+                .unwrap(),
+            ItemChangeDelta::Summary(_)
+        ));
+        previous = current;
+    }
+    assert_eq!(
+        store
+            .item_change_summary(&key, &after, &previous)
+            .await
+            .unwrap(),
+        ItemChangeDelta::Overflow
+    );
+    store.close().await.unwrap();
+}
