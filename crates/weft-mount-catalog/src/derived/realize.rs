@@ -5,7 +5,7 @@ use crate::{
     MAX_DERIVED_PAGE_BYTES, MAX_PAGE, catalog, entities::derived_identity,
 };
 use sea_orm::{
-    ActiveModelTrait,
+    ActiveModelTrait, EntityName,
     sea_query::{Alias, Asterisk, Cond, IntoIden, TableRef},
 };
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
@@ -435,16 +435,16 @@ async fn copy_derived_rows(
         for column in metadata {
             source.expr(Expr::col((Alias::new(old), column)));
         }
+        // SQLite must drive this bounded copy from the inode values. With an
+        // ordinary join it can scan the entire old generation once per batch.
         source
             .from_values(batch.iter().copied(), mapping)
-            .join_as(
-                sea_orm::sea_query::JoinType::InnerJoin,
-                vfs_entry::Entity,
-                Alias::new(old),
-                Expr::col((Alias::new(old), V::ChildInode)).eq(sql::col(mapping, "column1")),
-            )
+            .cross_join(vfs_entry::Entity.table_ref().alias(old))
             .and_where(Expr::col((Alias::new(old), V::MountId)).eq(mount))
-            .and_where(Expr::col((Alias::new(old), V::GenerationSequence)).eq(previous));
+            .and_where(Expr::col((Alias::new(old), V::GenerationSequence)).eq(previous))
+            .and_where(
+                Expr::col((Alias::new(old), V::ChildInode)).eq(sql::col(mapping, "column1")),
+            );
         let query = Query::insert()
             .into_table(vfs_entry::Entity)
             .columns(
