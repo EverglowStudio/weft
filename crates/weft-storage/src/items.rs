@@ -8,7 +8,7 @@ pub use change_summary::*;
 mod command;
 pub use command::{
     ApplyItemIntent, ApplyItems, ItemCommandIntent, ItemIntentResult,
-    MAX_ITEM_INTENT_OUTCOME_BYTES, QueryItemIntent,
+    MAX_ITEM_INTENT_OUTCOME_BYTES, QueryItemIntent, item_applied_command_read_version,
 };
 mod crdt;
 mod date_queries;

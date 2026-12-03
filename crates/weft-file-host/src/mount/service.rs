@@ -1043,7 +1043,7 @@ impl MountService for MountHost {
                             .ok_or(catalog::CatalogError::PermissionDenied)?;
                         // Pin the selected incarnation before publication can replace it. A NAS
                         // command must never hold up unrelated local snapshots or CAS writers.
-                        let reply = inner
+                        let mut reply = inner
                             .mutation(
                                 selection.entry.clone(),
                                 selection.entry.parent.0,
@@ -1055,10 +1055,23 @@ impl MountService for MountHost {
                             .await?;
                         drop(order);
                         drop(file_use);
-                        if let Err(error) = namespace
-                            .remove_file(&request.operation_id, &selection)
-                            .await
-                        {
+                        let removal = async {
+                            let command = namespace
+                                .remove_file(&request.operation_id, &selection)
+                                .await?;
+                            let _order = inner.snapshots.write().await;
+                            inner
+                                .catalog
+                                .record_live_unlink(
+                                    mount,
+                                    &request.operation_id,
+                                    &selection,
+                                    command,
+                                )
+                                .await
+                        }
+                        .await;
+                        if let Err(error) = removal {
                             let target = wire::ItemRequest {
                                 session: request.session,
                                 item: reply.item.entry.identity(),
@@ -1070,6 +1083,7 @@ impl MountService for MountHost {
                                 inner.reclaim(wire::ReclaimRequest { target, retain_id }),
                             );
                         }
+                        reply.item.entry.present = false;
                         return Ok(reply);
                     }
                     let result = inner

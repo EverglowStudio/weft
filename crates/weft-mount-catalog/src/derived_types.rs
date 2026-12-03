@@ -181,13 +181,14 @@ pub trait DerivedNamespace: Send + Sync {
         Box::pin(async { Err(CatalogError::PermissionDenied) })
     }
 
-    /// A product may commit a logical removal on its library authority.
+    /// Commit a logical removal and identify the command that will replicate
+    /// into the local Item projection.
     /// Read-only namespaces deny the operation.
     fn remove_file<'a>(
         &'a self,
         _operation: &'a str,
         _selection: &'a DerivedFileSelection,
-    ) -> DerivedFuture<'a, ()> {
+    ) -> DerivedFuture<'a, String> {
         Box::pin(async { Err(CatalogError::PermissionDenied) })
     }
 

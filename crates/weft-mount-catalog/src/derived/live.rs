@@ -11,6 +11,9 @@ use std::{
     sync::{Arc, Mutex},
 };
 
+mod unlink;
+use unlink::AcknowledgedRemoval;
+
 /// Runtime directory aliases cannot collide with persisted occurrences or each other.
 pub const FIRST_DIRECTORY_ALIAS: i64 = 1 << 62;
 const MAX_DIRECTORY_ALIASES: usize = 1_000_000;
@@ -344,6 +347,7 @@ impl CatalogStore {
             if next.phase != "ready" || next.boundary_id != request.next.boundary_id {
                 return Err(CatalogError::Conflict);
             }
+            let has_unlinks = unlink::has_removals(&tx, mount, &next.boundary_id).await?;
             let mut changes = Vec::new();
             for id in held.iter().rev().copied() {
                 let Some(directory) = self.live_derived.get(mount, id) else {
@@ -357,7 +361,7 @@ impl CatalogStore {
                     Err(CatalogError::NotFound | CatalogError::StaleDirectory) => continue,
                     Err(error) => return Err(error),
                 };
-                let new_parent = if let Some(file) = directory.file {
+                let (new_parent, copied) = if let Some(file) = directory.file {
                     let Some((new_parent, entry_id)) = vfs_entry::Entity::find()
                         .filter(vfs_entry::Column::MountId.eq(mount))
                         .filter(vfs_entry::Column::GenerationSequence.eq(next.gen_seq))
@@ -372,23 +376,80 @@ impl CatalogStore {
                     else {
                         continue;
                     };
-                    if old
+                    let copied = old
                         .row
                         .as_ref()
-                        .is_some_and(|row| row.native.entry.entry_id == entry_id)
-                    {
-                        // A copied directory row belongs to an unchanged
-                        // subtree. Compiling a directory assigns a new UUID.
-                        continue;
-                    }
-                    new_parent
+                        .is_some_and(|row| row.native.entry.entry_id == entry_id);
+                    (new_parent, copied)
                 } else {
-                    next.root_inode
+                    (next.root_inode, false)
                 };
+                if copied && !has_unlinks {
+                    // A copied directory row belongs to an unchanged
+                    // subtree. Compiling a directory assigns a new UUID.
+                    continue;
+                }
                 let before = (old.generation.gen_seq, old.inode);
                 let after = (next.gen_seq, new_parent);
-                let additions = changed_children(&tx, mount, before, after).await?;
-                let removals = changed_children(&tx, mount, after, before).await?;
+                let parent_file_id = directory
+                    .file
+                    .map_or(directory.anchor_file, |file| FileId(file as u64));
+                let acknowledged = if has_unlinks {
+                    old.acknowledged_removals(&tx, parent_file_id, None).await?
+                } else {
+                    Vec::new()
+                };
+                let mut additions = if copied {
+                    Vec::new()
+                } else {
+                    changed_children(&tx, mount, before, after).await?
+                };
+                additions
+                    .retain(|row| !acknowledged.iter().any(|removal| removal.hides(&next, row)));
+                for removal in &acknowledged {
+                    if removal.pending_in(&old.generation)
+                        && !removal.pending_in(&next)
+                        && !additions
+                            .iter()
+                            .any(|row| row.native.entry.name == removal.name())
+                    {
+                        // The replica can apply removal and restoration before
+                        // compiling either one. That name was still absent to
+                        // native lookups and needs an actual install callback.
+                        let prior =
+                            read::named_child(&tx, mount, before.0, before.1, removal.name()).await;
+                        match prior {
+                            Ok(row) if removal.matches(&row) => {}
+                            Ok(_) | Err(CatalogError::NotFound) => continue,
+                            Err(error) => return Err(error),
+                        }
+                        match read::named_child(&tx, mount, after.0, after.1, removal.name()).await
+                        {
+                            Ok(row)
+                                if !acknowledged
+                                    .iter()
+                                    .any(|receipt| receipt.hides(&next, &row)) =>
+                            {
+                                additions.push(row);
+                            }
+                            Ok(_) | Err(CatalogError::NotFound) => {}
+                            Err(error) => return Err(error),
+                        }
+                    }
+                }
+                let mut removals = if copied {
+                    Vec::new()
+                } else {
+                    changed_children(&tx, mount, after, before).await?
+                };
+                // The successful local unlink already owns the native
+                // removal. Do not race it with another native syscall when
+                // that command later reaches the replicated view.
+                removals.retain(|row| {
+                    !acknowledged
+                        .iter()
+                        .any(|removal| removal.hides(&old.generation, row))
+                });
                 if additions.is_empty() && removals.is_empty() {
                     continue;
                 }
@@ -401,7 +462,6 @@ impl CatalogStore {
                     row: None,
                 };
                 let owner = crate::native::config(&tx, mount).await?;
-                let parent_file_id = old.attributes(&tx, self).await?.entry.file_id;
                 let ancestors = self.live_ancestry(&tx, mount, &old).await?;
                 for (kind, scope, entries) in [
                     (LiveChangeKind::Addition, &upcoming, additions),
@@ -662,6 +722,19 @@ impl CatalogStore {
                         name,
                     )
                     .await?;
+                    if row.native.entry.kind == 2
+                        && snapshot
+                            .acknowledged_removals(
+                                &tx,
+                                current.entry.file_id,
+                                Some(&row.native.entry.name),
+                            )
+                            .await?
+                            .iter()
+                            .any(|removal| removal.hides(&snapshot.generation, &row))
+                    {
+                        return Err(CatalogError::NotFound);
+                    }
                     let owner = crate::native::config(&tx, mount).await?;
                     snapshot.child(self, row.native, &owner)?
                 }
@@ -735,8 +808,16 @@ impl CatalogStore {
                 request.limit,
             )
             .await?;
+            let removals = snapshot
+                .acknowledged_removals(&tx, current.entry.file_id, None)
+                .await?;
             let entries = rows
                 .into_iter()
+                .filter(|row| {
+                    !removals
+                        .iter()
+                        .any(|removal| removal.hides(&snapshot.generation, row))
+                })
                 .map(|row| snapshot.child(self, row.native, &owner))
                 .collect::<CatalogResult<_>>()?;
             let dots = if include_dots {

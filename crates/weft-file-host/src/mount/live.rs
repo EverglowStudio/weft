@@ -155,6 +155,12 @@ impl Inner {
             }
         }
         drop(deferred);
+        {
+            let _order = self.snapshots.write().await;
+            self.catalog
+                .retire_live_unlinks(mount, &switch.next.boundary_id)
+                .await?;
+        }
         let roots = self.catalog.live_derived_roots(mount);
         let notified = self.directory_changes.send_if_modified(|changes| {
             let Some(revision) = changes.revision.checked_add(1) else {

@@ -238,7 +238,7 @@ pub(crate) struct EntryRow {
     pub(crate) file_id: i64,
     pub(crate) native_incarnation: i64,
     pub(crate) kind: i32,
-    name: String,
+    pub(super) name: String,
     pub(super) entry_id: String,
     canonical_item_id: String,
     cas_hash: Option<String>,
@@ -262,6 +262,7 @@ pub(crate) struct StoredRow {
     pub(crate) native: NativeRow,
     #[sea_orm(from_alias = "gen")]
     pub(crate) generation_sequence: i64,
+    pub(super) product_key: Vec<u8>,
     sort_order: i64,
 }
 

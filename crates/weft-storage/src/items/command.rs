@@ -1,6 +1,10 @@
-use super::{crdt, entities::operation, persistence, queries, *};
+use super::{
+    crdt,
+    entities::{operation, space},
+    persistence, queries, *,
+};
 use crate::{Store, repository::db};
-use sea_orm::{ColumnTrait, DatabaseTransaction, QueryFilter};
+use sea_orm::{ColumnTrait, DatabaseTransaction, EntityTrait, QueryFilter, QuerySelect};
 
 pub const MAX_ITEM_INTENT_OUTCOME_BYTES: usize = 64 * 1024;
 
@@ -64,6 +68,42 @@ pub(super) async fn find(
     Ok(db!(persistence::operations(key)
         .filter(operation::Column::CommandId.eq(id))
         .one(tx))?)
+}
+
+/// The local read version that first includes this applied replicated command.
+/// A received manifest alone does not advance the local projection.
+pub async fn item_applied_command_read_version(
+    tx: &DatabaseTransaction,
+    key: &ItemSpaceKey,
+    id: &str,
+) -> ItemResult<Option<ItemReadVersion>> {
+    crdt::validate_key(key)?;
+    if !crdt::valid_id(id) {
+        return Err(ItemError::InvalidMutation);
+    }
+    let change = db!(persistence::operations(key)
+        .filter(operation::Column::CommandId.eq(id))
+        .filter(operation::Column::Durable.eq(true))
+        .filter(operation::Column::Applied.eq(true))
+        .select_only()
+        .column(operation::Column::ChangeSequence)
+        .into_tuple::<Option<i64>>()
+        .one(tx))?;
+    let Some(Some(change)) = change else {
+        return Ok(None);
+    };
+    let row =
+        db!(space::Entity::find_by_id((key.app_id.clone(), key.workspace_id.clone())).one(tx))?
+            .ok_or(ItemError::Schema)?;
+    let state = persistence::state(&row)?;
+    let change_head = u64::try_from(change).map_err(|_| ItemError::Schema)?;
+    if change_head == 0 || change_head > state.change_head {
+        return Err(ItemError::Schema);
+    }
+    Ok(Some(ItemReadVersion {
+        epoch: state.epoch,
+        change_head,
+    }))
 }
 
 pub(super) fn replay(

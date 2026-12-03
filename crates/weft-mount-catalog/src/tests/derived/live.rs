@@ -2,7 +2,7 @@ use super::*;
 use crate::{LiveChangeKind, NativePageRequest, entities::entry};
 use std::collections::BTreeSet;
 
-struct LiveFiles(Arc<dyn DerivedNamespace>);
+struct LiveFiles(Arc<dyn DerivedNamespace>, Option<String>);
 impl DerivedNamespace for LiveFiles {
     fn live_directories(&self, _: &DerivedPlan) -> bool {
         true
@@ -62,7 +62,21 @@ impl DerivedNamespace for LiveFiles {
                 })
             });
         }
-        self.0.page(binding, directory, after, limit)
+        Box::pin(async move {
+            let mut page = self.0.page(binding, directory, after, limit).await?;
+            if let Some(file_id) = &self.1
+                && let Some(mut alias) = page
+                    .entries
+                    .iter()
+                    .find(|entry| &entry.name == file_id)
+                    .cloned()
+            {
+                alias.name = "other-name.bin".into();
+                alias.identity = b"other-name.bin".to_vec();
+                page.entries.push(alias);
+            }
+            Ok(page)
+        })
     }
 }
 
@@ -211,6 +225,7 @@ async fn live_date_directories_follow_successive_commits_and_keep_old_page_and_b
     let mut fixture = Materialized::open().await;
     let adapter = Arc::new(LiveFiles(
         fixture.catalog.derived_namespace.clone().unwrap(),
+        None,
     ));
     fixture.catalog = fixture
         .catalog
@@ -373,5 +388,128 @@ async fn live_date_directories_follow_successive_commits_and_keep_old_page_and_b
         );
     }
     drop(reopened);
+    fixture.close().await;
+}
+
+#[tokio::test]
+async fn acknowledged_live_unlink_masks_one_name_until_its_delete_is_projected() {
+    let mut fixture = Materialized::open().await;
+    let name = fixture.items["old"].clone();
+    let same_file = "other-name.bin";
+    let adapter = Arc::new(LiveFiles(
+        fixture.catalog.derived_namespace.clone().unwrap(),
+        Some(name.clone()),
+    ));
+    fixture.catalog = fixture
+        .catalog
+        .with_derived_namespace(Some(adapter.clone()));
+    let catalog = &fixture.catalog;
+    let mount = &fixture.config.mount_id;
+    let request = fixture.request(&id(), false);
+    let (_, root) = fixture.prepare(&request).await;
+    fixture.install(root).await;
+    catalog.register_live_derived(mount).await.unwrap();
+    let anchor = catalog
+        .applied_lookup(mount, OccurrenceId::ROOT, "adaptive")
+        .await
+        .unwrap()
+        .unwrap();
+    let day = child(catalog, mount, &anchor, "2026-12-03").await.unwrap();
+    let video = child(catalog, mount, &day, "video").await.unwrap();
+    let original = child(catalog, mount, &video, &name).await.unwrap();
+    let alias = child(catalog, mount, &video, same_file).await.unwrap();
+    assert_eq!(alias.file_id, original.file_id);
+    assert_ne!(alias.occurrence_id, original.occurrence_id);
+
+    let selection = catalog
+        .selected_derived_file(mount, original.stamp())
+        .await
+        .unwrap()
+        .unwrap();
+    let command = format!("trove:trash:{}:delete", id());
+    catalog
+        .record_live_unlink(mount, &id(), &selection, command.clone())
+        .await
+        .unwrap();
+    assert!(matches!(
+        child(catalog, mount, &video, &name).await,
+        Err(CatalogError::NotFound)
+    ));
+    assert_eq!(
+        child(catalog, mount, &video, same_file).await.unwrap(),
+        alias
+    );
+    let retained = catalog
+        .attributes_native(mount, original.occurrence_id, original.native_incarnation)
+        .await
+        .unwrap();
+    assert_eq!(retained.entry.file, original.file);
+
+    let reopened = CatalogStore::open(&fixture.store)
+        .await
+        .unwrap()
+        .with_derived_namespace(Some(adapter));
+    reopened.register_live_derived(mount).await.unwrap();
+    let day = child(&reopened, mount, &anchor, "2026-12-03")
+        .await
+        .unwrap();
+    let video = child(&reopened, mount, &day, "video").await.unwrap();
+    assert!(matches!(
+        child(&reopened, mount, &video, &name).await,
+        Err(CatalogError::NotFound)
+    ));
+    let (page, _) = reopened
+        .live_directory_page(
+            mount,
+            NativePageRequest {
+                directory: video.occurrence_id,
+                native_incarnation: video.native_incarnation,
+                after: "",
+                limit: 16,
+                has_lease: false,
+            },
+            None,
+            false,
+            video.file_id,
+        )
+        .await
+        .unwrap();
+    assert!(!page.entries.iter().any(|entry| entry.entry.name == name));
+    assert!(page.entries.iter().any(|entry| entry.entry == alias));
+    drop(reopened);
+
+    let item = ItemRef::Id(name.clone());
+    fixture
+        .store
+        .item_mutate(
+            &fixture.config.space,
+            &command,
+            None,
+            &[ItemMutation::RemoveType {
+                item: item.clone(),
+                type_id: "weft:file".into(),
+            }],
+        )
+        .await
+        .unwrap();
+    fixture
+        .mutate(&[ItemMutation::AddType {
+            item,
+            type_id: "weft:file".into(),
+        }])
+        .await;
+    // Both commands can arrive before any newer generation is compiled.
+    // Publishing the old raw name again still requires a native install.
+    refresh(
+        &fixture,
+        &request,
+        anchor.stamp(),
+        &[(&video, &name, LiveChangeKind::Addition)],
+    )
+    .await;
+    assert_eq!(
+        child(catalog, mount, &video, &name).await.unwrap().file_id,
+        original.file_id
+    );
     fixture.close().await;
 }
