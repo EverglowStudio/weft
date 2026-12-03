@@ -1,5 +1,139 @@
 use super::*;
 
+async fn applied_prefix(rig: &Rig, count: u32) {
+    for counter in 1..=count {
+        let next = operation(&rig.key, u128::from(counter), 100, counter, &[1]).await;
+        seed(&rig.source, &[&next]).await;
+        seed(&rig.target, &[&next]).await;
+    }
+}
+
+#[tokio::test]
+async fn preseeded_replicas_read_back_only_the_new_organization_operations() {
+    let directory = tempfile::tempdir().unwrap();
+    let url = format!(
+        "sqlite://{}?mode=rwc",
+        directory.path().join("target.db").display()
+    );
+    let mut rig = Rig::open(&url).await;
+    let count = ROUND_MANIFESTS + 3;
+    applied_prefix(&rig, count).await;
+    let (progress, old) = rig.step().await.unwrap();
+    assert!(!progress);
+    assert_eq!(rig.cursor.through, u64::from(count));
+    assert_eq!(rig.trace.page_starts(), [u64::from(count - 1)]);
+    assert_eq!(rig.trace.sends(), ["P:", "R:128"]);
+
+    let live = operation(&rig.key, 300, 100, count + 1, &[1]).await;
+    seed(&rig.source, &[&live]).await;
+    rig.trace.clear();
+    let (progress, current) = rig.step().await.unwrap();
+    assert!(progress);
+    assert_eq!(rig.trace.page_starts(), [old.head]);
+    assert_eq!(&rig.trace.sends()[..2], [live.m(), live.c(0)]);
+    assert_eq!(current.item_count, old.item_count + 1);
+
+    rig.target.close().await.unwrap();
+    rig.target = Owner::open(&url).await.unwrap();
+    (rig.clients.1, rig.hooks) = Observed::client(&rig.target, &rig.trace);
+    rig.cursor = Cursor::default();
+    let next = operation(&rig.key, 301, 100, count + 2, &[1]).await;
+    seed(&rig.source, &[&next]).await;
+    rig.trace.clear();
+    let (progress, reopened) = rig.step().await.unwrap();
+    assert!(progress);
+    assert_eq!(reopened.epoch, old.epoch);
+    assert_eq!(reopened.item_count, current.item_count + 1);
+    let item_id = next.manifest.created_items["item-0"].clone();
+    let item = rig
+        .target
+        .item_get(GetItem {
+            space: rig.key.clone(),
+            item_id,
+        })
+        .await
+        .unwrap();
+    assert_eq!(item.summary.title, "native scheduling contract");
+    assert_eq!(
+        rig.trace.page_starts(),
+        [u64::from(count + 2 - ROUND_MANIFESTS)]
+    );
+    assert_eq!(
+        rig.trace.sends(),
+        [next.m(), next.c(0), "P:".into(), "R:128".into()]
+    );
+    assert_eq!(
+        reopened,
+        rig.target.item_state(rig.key.clone()).await.unwrap()
+    );
+    rig.close().await;
+}
+
+#[tokio::test]
+async fn older_missing_operation_keeps_its_raw_position_even_with_a_shared_tail() {
+    let mut rig = Rig::open("sqlite::memory:").await;
+    let missing = operation(&rig.key, 1, 200, 1, &[1]).await;
+    seed(&rig.source, &[&missing]).await;
+    let count = ROUND_MANIFESTS + 3;
+    applied_prefix(&rig, count).await;
+    let (progress, target) = rig.step().await.unwrap();
+    assert!(progress);
+    assert_eq!(
+        rig.trace.page_starts(),
+        [u64::from(count + 1 - ROUND_MANIFESTS), 0]
+    );
+    assert_eq!(&rig.trace.sends()[..2], [missing.m(), missing.c(0)]);
+    assert_eq!(prefix(&target.applied_version, 200), 1);
+    assert_eq!(target.item_count, u64::from(count + 1));
+    rig.close().await;
+}
+
+#[tokio::test]
+async fn incomplete_or_conflicting_history_cannot_certify_a_prefix() {
+    let mut rig = Rig::open("sqlite::memory:").await;
+    let count = ROUND_MANIFESTS + 3;
+    applied_prefix(&rig, count).await;
+    let pending = operation(&rig.key, 301, 200, 1, &[1]).await;
+    let received = pending.stage(&rig.source.item_access()).await;
+    assert_eq!(received.state.pending, 1);
+    let (_, state) = rig.step().await.unwrap();
+    assert_eq!(rig.trace.page_starts(), [0]);
+    assert_eq!(prefix(&state.applied_version, 200), 0);
+    while rig.cursor.through < received.state.head {
+        rig.step().await.unwrap();
+    }
+    let state = rig.target.item_state(rig.key.clone()).await.unwrap();
+    assert_eq!(state.pending, 1);
+    seed(&rig.source, &[&pending]).await;
+    let (_, recovered) = rig.step().await.unwrap();
+    assert_eq!(recovered.pending, 0);
+    assert_eq!(prefix(&recovered.applied_version, 200), 1);
+
+    let left = operation(&rig.key, 401, 100, count + 1, &[1]).await;
+    let right = operation(&rig.key, 402, 100, count + 1, &[1]).await;
+    seed(&rig.source, &[&left]).await;
+    seed(&rig.target, &[&right]).await;
+    assert_eq!(
+        rig.source
+            .item_state(rig.key.clone())
+            .await
+            .unwrap()
+            .applied_version,
+        rig.target
+            .item_state(rig.key.clone())
+            .await
+            .unwrap()
+            .applied_version
+    );
+    rig.cursor = Cursor::default();
+    rig.trace.clear();
+    rig.step().await.unwrap();
+    assert_eq!(rig.trace.page_starts(), [u64::from(count + 1), 0]);
+    assert_eq!(rig.step().await.unwrap_err().code, ErrorCode::Aborted);
+    assert!(rig.cursor.through < recovered.head + 1);
+    rig.close().await;
+}
+
 #[tokio::test]
 async fn source_applied_prefix_is_required_even_when_target_is_at_the_next_counter() {
     let mut rig = Rig::open("sqlite::memory:").await;
@@ -174,7 +308,7 @@ async fn incomplete_forwarder_does_not_wait_for_its_first_writer_gap() {
         !rig.trace
             .events()
             .iter()
-            .any(|e| matches!(e, Event::Page | Event::Manifest(_)))
+            .any(|e| matches!(e, Event::Page(_) | Event::Manifest(_)))
     );
     assert_eq!(prefix(&state.applied_version, 100), 2);
     assert_eq!(state.pending, 0);
@@ -581,7 +715,7 @@ async fn eight_document_large_operation_resumes_persisted_offsets_across_rounds(
                 !rig.trace
                     .events()
                     .iter()
-                    .any(|e| matches!(e, Event::Page | Event::Manifest(_)))
+                    .any(|e| matches!(e, Event::Page(_) | Event::Manifest(_)))
             );
         }
     }

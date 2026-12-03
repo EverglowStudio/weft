@@ -1,7 +1,7 @@
 //! Durable manifest replay and a separate bounded sweep of the persistent inbox.
 use crate::{ConnectError, client::Client, items::*, proto::weft::items::v1::PeerStatus};
 use futures::{StreamExt, stream::BoxStream};
-use std::time::Duration;
+use std::{collections::BTreeSet, time::Duration};
 use tokio::sync::watch;
 use uniffi_core::async_runtime::CancellationToken;
 use weft_storage::pairings::PairingRecord;
@@ -63,9 +63,8 @@ impl Cursor {
             destination.peer_id,
         );
         if let Some(old) = &self.binding
-            && old.0 == binding.0
-            && old.2 == binding.2
-            && *old != binding
+            && ((old.0 == binding.0 && old.1 != binding.1)
+                || (old.2 == binding.2 && old.3 != binding.3))
         {
             return Err(invalid(
                 "organization replica changed inside a database epoch",
@@ -227,6 +226,84 @@ fn prefix(version: &[ItemPeerVersion], peer_id: u64) -> u32 {
         .map_or(0, |v| v.counter)
 }
 
+fn fully_applied(state: &ItemSpaceState) -> bool {
+    state.pending == 0
+        && state.head == state.change_head
+        && state
+            .applied_version
+            .iter()
+            .map(|writer| u64::from(writer.counter))
+            .sum::<u64>()
+            == state.head
+}
+
+// Raw sequence reflects receipt order, which can differ from application order.
+// Probe a bounded suffix, advancing only when every missing logical operation is
+// in that suffix and the receiver has the exact manifest of a shared operation.
+async fn applied_prefix_tail(
+    source: &SyncClient,
+    destination: &SyncClient,
+    state: &ItemSpaceState,
+    target: &ItemSpaceState,
+) -> Result<Option<(u64, ItemRawPage)>, ConnectError> {
+    if state.peer_id == target.peer_id || !fully_applied(state) || !fully_applied(target) {
+        return Ok(None);
+    }
+    let missing: u64 = state
+        .applied_version
+        .iter()
+        .map(|writer| {
+            u64::from(
+                writer
+                    .counter
+                    .saturating_sub(prefix(&target.applied_version, writer.peer_id)),
+            )
+        })
+        .sum();
+    if missing >= u64::from(ROUND_MANIFESTS) {
+        return Ok(None);
+    }
+    let limit = if missing == 0 { 1 } else { ROUND_MANIFESTS };
+    let after = state.head - u64::from(limit);
+    let page = source
+        .item_page(PageItems {
+            space: state.key.clone(),
+            epoch: Some(state.epoch.clone()),
+            after,
+            limit,
+        })
+        .await?;
+    validate_page(state, after, &page)?;
+    if page.through != state.head {
+        return Ok(None);
+    }
+    let mut uncovered = BTreeSet::new();
+    let mut common = None;
+    for entry in &page.entries {
+        let writer = &entry.manifest.writer;
+        if writer.counter == 0 || writer.counter > prefix(&state.applied_version, writer.peer_id) {
+            return Err(invalid(
+                "applied organization journal disagrees with its version",
+            ));
+        }
+        if writer.counter > prefix(&target.applied_version, writer.peer_id) {
+            uncovered.insert((writer.peer_id, writer.counter));
+        } else {
+            common = Some(entry);
+        }
+    }
+    let Some(common) = common.filter(|_| uncovered.len() as u64 == missing) else {
+        return Ok(None);
+    };
+    let retained = destination
+        .item_manifest(GetItemManifest {
+            space: target.key.clone(),
+            batch_id: common.batch_id.clone(),
+        })
+        .await?;
+    Ok((retained.as_ref() == Some(&common.manifest)).then_some((after, page)))
+}
+
 async fn copy_manifests(
     source: &SyncClient,
     destination: &SyncClient,
@@ -239,20 +316,37 @@ async fn copy_manifests(
     if cursor.through == state.head {
         return Ok(false);
     }
-    let page = source
-        .item_page(PageItems {
-            space: state.key.clone(),
-            epoch: Some(state.epoch.clone()),
-            after: cursor.through,
-            limit: ROUND_MANIFESTS,
-        })
-        .await?;
-    validate_page(state, cursor.through, &page)?;
+    let tail = if cursor.through == 0 && state.head > u64::from(ROUND_MANIFESTS) {
+        applied_prefix_tail(source, destination, state, target).await?
+    } else {
+        None
+    };
+    let (page, certified) = if let Some((after, page)) = tail {
+        cursor.through = after;
+        (page, true)
+    } else {
+        let page = source
+            .item_page(PageItems {
+                space: state.key.clone(),
+                epoch: Some(state.epoch.clone()),
+                after: cursor.through,
+                limit: ROUND_MANIFESTS,
+            })
+            .await?;
+        validate_page(state, cursor.through, &page)?;
+        (page, false)
+    };
     let mut early = true;
+    let mut copied = false;
     for entry in page.entries {
         // Retain only bounded metadata across the manifest call, never raw parts.
-        let parts = entry.manifest.parts.clone();
         let writer = entry.manifest.writer.clone();
+        if certified && prefix(&target.applied_version, writer.peer_id) >= writer.counter {
+            cursor.through = entry.sequence;
+            continue;
+        }
+        copied = true;
+        let parts = entry.manifest.parts.clone();
         let base = entry.manifest.base_version.clone();
         let source_applied = prefix(&page.state.applied_version, writer.peer_id) >= writer.counter;
         let ack = destination
@@ -297,7 +391,7 @@ async fn copy_manifests(
             .await?;
         }
     }
-    Ok(true)
+    Ok(copied)
 }
 
 fn validate_pending(after: &str, page: &ItemPendingPage) -> Result<(), ConnectError> {
@@ -827,6 +921,7 @@ mod tests {
         cursor.bind(&new_source, &target).unwrap();
         assert_eq!(cursor.through, 0);
         new_source.peer_id += 1;
+        target.epoch = uuid::Uuid::now_v7().to_string();
         assert!(cursor.bind(&new_source, &target).is_err());
     }
 

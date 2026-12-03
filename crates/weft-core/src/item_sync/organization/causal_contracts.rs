@@ -15,7 +15,7 @@ mod cases;
 #[derive(Clone, Debug)]
 enum Event {
     State,
-    Page,
+    Page(u64),
     Manifest(String),
     ManifestAck(ItemBatchReceipt, u32),
     Lookup,
@@ -60,6 +60,16 @@ impl Trace {
             .into_iter()
             .filter_map(|event| match event {
                 Event::Read(id, offset) => Some((id, offset)),
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn page_starts(&self) -> Vec<u64> {
+        self.events()
+            .into_iter()
+            .filter_map(|event| match event {
+                Event::Page(after) => Some(after),
                 _ => None,
             })
             .collect()
@@ -112,7 +122,7 @@ impl Observed {
     }
 
     pub(super) async fn item_page(&self, request: PageItems) -> Result<ItemRawPage, ConnectError> {
-        self.trace.push(Event::Page);
+        self.trace.push(Event::Page(request.after));
         self.access.item_page(request).await
     }
 
