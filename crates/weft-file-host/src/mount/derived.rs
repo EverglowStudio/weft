@@ -5,8 +5,8 @@ use futures::FutureExt;
 use std::collections::BTreeMap;
 use weft_mount_catalog::{
     CatalogCursor, CatalogError, DerivedBinding, DerivedGeneration, DerivedMount, DerivedPhase,
-    DerivedRefresh, EntryStamp, GenerationPublication, GenerationRootRef, GenerationSwitch,
-    MAX_DERIVED_GENERATIONS,
+    DerivedRefresh, DerivedReuse, EntryStamp, GenerationPublication, GenerationRootRef,
+    GenerationSwitch, MAX_DERIVED_GENERATIONS,
 };
 
 pub(super) enum DerivedRefreshStep {
@@ -211,7 +211,8 @@ impl Inner {
                         DerivedRefresh::Partial {
                             plan,
                             dirty_directories,
-                        } => Some((target, plan, Some((old, dirty_directories)))),
+                            dirty_subtrees,
+                        } => Some((target, plan, Some((old, dirty_directories, dirty_subtrees)))),
                         DerivedRefresh::Full(plan) => Some((target, plan, None)),
                     }
                 } else {
@@ -237,7 +238,15 @@ impl Inner {
                         mount,
                         &next.binding,
                         &plan,
-                        reuse.as_ref().map(|(binding, keys)| (*binding, keys)),
+                        reuse
+                            .as_ref()
+                            .map(
+                                |(previous, dirty_directories, dirty_subtrees)| DerivedReuse {
+                                    previous,
+                                    dirty_directories,
+                                    dirty_subtrees,
+                                },
+                            ),
                         snapshot.as_ref(),
                     )
                     .await

@@ -155,6 +155,13 @@ struct DirectoryWork {
     depth: usize,
     position: i64,
     after: String,
+    compile_subtree: bool,
+}
+
+pub(super) struct Reuse<'a> {
+    pub generation: i64,
+    pub dirty_directories: &'a BTreeSet<Vec<u8>>,
+    pub dirty_subtrees: &'a BTreeSet<Vec<u8>>,
 }
 
 const MAX_BATCH_PAGES: usize = 64;
@@ -164,7 +171,7 @@ pub(super) async fn compile(
     catalog: &CatalogStore,
     header: &derived::Model,
     binding: &DerivedBinding,
-    reuse: Option<(i64, &BTreeSet<Vec<u8>>)>,
+    reuse: Option<Reuse<'_>>,
     namespace: &dyn crate::DerivedNamespace,
 ) -> CatalogResult<u32> {
     let root = sql::entry(
@@ -187,6 +194,9 @@ pub(super) async fn compile(
         depth,
         position: 0,
         after: String::new(),
+        compile_subtree: reuse
+            .as_ref()
+            .is_some_and(|old| old.dirty_subtrees.contains(&binding.plan.root.key)),
     }];
     let mut total = 0u32;
     while !stack.is_empty() {
@@ -224,16 +234,21 @@ pub(super) async fn compile(
             let result = async {
                 for (work, page) in &batch {
                     if !page.entries.is_empty() {
-                        children.extend(
-                            append_derived_vfs_entries(
-                                &tx,
-                                header,
-                                work,
-                                &page.entries,
-                                reuse.map(|v| v.0),
-                            )
-                            .await?,
-                        );
+                        let mut discovered = append_derived_vfs_entries(
+                            &tx,
+                            header,
+                            work,
+                            &page.entries,
+                            reuse.as_ref().map(|v| v.generation),
+                        )
+                        .await?;
+                        if let Some(reuse) = &reuse {
+                            for child in &mut discovered {
+                                child.compile_subtree = work.compile_subtree
+                                    || reuse.dirty_subtrees.contains(&child.directory.key);
+                            }
+                        }
+                        children.extend(discovered);
                     }
                 }
                 Ok(())
@@ -251,9 +266,8 @@ pub(super) async fn compile(
             work.after = page.through;
             stack.push(work);
         }
-        if let Some((previous, dirty)) = reuse {
-            let copied =
-                clone_clean_subtrees(catalog, header, previous, dirty, &mut children).await?;
+        if let Some(reuse) = &reuse {
+            let copied = clone_clean_subtrees(catalog, header, reuse, &mut children).await?;
             total = total.checked_add(copied).ok_or(CatalogError::Capacity)?;
         }
         stack.extend(children.into_iter().rev());
@@ -266,19 +280,21 @@ pub(super) async fn compile(
 async fn clone_clean_subtrees(
     catalog: &CatalogStore,
     header: &derived::Model,
-    previous: i64,
-    dirty: &BTreeSet<Vec<u8>>,
+    reuse: &Reuse<'_>,
     children: &mut Vec<DirectoryWork>,
 ) -> CatalogResult<u32> {
     let mount = &header.mount_id;
     let clean_ids: Vec<_> = children
         .iter()
-        .filter(|child| !dirty.contains(&child.directory.key))
+        .filter(|child| {
+            !child.compile_subtree && !reuse.dirty_directories.contains(&child.directory.key)
+        })
         .map(|child| child.file_id)
         .collect();
     if clean_ids.is_empty() {
         return Ok(0);
     }
+    let previous = reuse.generation;
     let roots: BTreeMap<_, _> = vfs_entry::Entity::find()
         .select_only()
         .column(vfs_entry::Column::FileId)
@@ -295,7 +311,10 @@ async fn clone_clean_subtrees(
         .collect();
     let mut pending = VecDeque::new();
     children.retain(|child| {
-        if let Some(&root) = roots.get(&child.file_id) {
+        if let Some(&root) = roots.get(&child.file_id)
+            && !child.compile_subtree
+            && !reuse.dirty_directories.contains(&child.directory.key)
+        {
             pending.push_front((root, child.inode));
             false
         } else {
@@ -593,6 +612,7 @@ async fn append_derived_vfs_entries(
                     depth: work.depth + 1,
                     position: 0,
                     after: String::new(),
+                    compile_subtree: false,
                 });
                 (1, &header.generation_id, inode, None, None, None)
             }

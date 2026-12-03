@@ -104,8 +104,16 @@ pub enum DerivedRefresh {
     Partial {
         plan: DerivedPlan,
         dirty_directories: std::collections::BTreeSet<Vec<u8>>,
+        /// Recompile the entire subtree at each of these dirty keys.
+        dirty_subtrees: std::collections::BTreeSet<Vec<u8>>,
     },
     Full(DerivedPlan),
+}
+
+pub struct DerivedReuse<'a> {
+    pub previous: &'a DerivedBinding,
+    pub dirty_directories: &'a std::collections::BTreeSet<Vec<u8>>,
+    pub dirty_subtrees: &'a std::collections::BTreeSet<Vec<u8>>,
 }
 
 /// An owned read snapshot and the product adapter bound to that snapshot.

@@ -4,8 +4,8 @@ mod realize;
 
 use crate::{
     CatalogError, CatalogResult, CatalogStore, DerivedBinding, DerivedGeneration,
-    DerivedInputVersion, DerivedMount, DerivedPhase, DerivedPlan, DerivedSnapshot, DirectorySource,
-    GenerationPublication, GenerationRootRef, OccurrenceId,
+    DerivedInputVersion, DerivedMount, DerivedPhase, DerivedPlan, DerivedReuse, DerivedSnapshot,
+    DirectorySource, GenerationPublication, GenerationRootRef, OccurrenceId,
     entities::{derived, entry, generation, generation_publication, mount, vfs_entry},
     graph, names, sql,
 };
@@ -465,6 +465,12 @@ impl CatalogStore {
         plan: &DerivedPlan,
         reuse: Option<(&DerivedBinding, &BTreeSet<Vec<u8>>)>,
     ) -> CatalogResult<GenerationRootRef> {
+        let none = BTreeSet::new();
+        let reuse = reuse.map(|(previous, dirty_directories)| DerivedReuse {
+            previous,
+            dirty_directories,
+            dirty_subtrees: &none,
+        });
         self.complete_derived_using(mount, binding, plan, reuse, None)
             .await
     }
@@ -474,7 +480,7 @@ impl CatalogStore {
         mount: &str,
         binding: &DerivedBinding,
         plan: &DerivedPlan,
-        reuse: Option<(&DerivedBinding, &BTreeSet<Vec<u8>>)>,
+        reuse: Option<DerivedReuse<'_>>,
         snapshot: Option<&DerivedSnapshot<'_>>,
     ) -> CatalogResult<GenerationRootRef> {
         plan.validate()?;
@@ -492,12 +498,18 @@ impl CatalogStore {
             plan: plan.clone(),
             ..binding.clone()
         };
-        let prior = if let Some((old, dirty)) = reuse {
-            if !dirty.contains(&plan.root.key) {
+        let prior = if let Some(reuse) = &reuse {
+            if !reuse.dirty_directories.contains(&plan.root.key)
+                || !reuse.dirty_subtrees.is_subset(reuse.dirty_directories)
+            {
                 return Err(CatalogError::Invalid);
             }
-            let src = checked_previous(&self.connection, &header, old).await?;
-            Some((src.gen_seq, dirty))
+            let src = checked_previous(&self.connection, &header, reuse.previous).await?;
+            Some(realize::Reuse {
+                generation: src.gen_seq,
+                dirty_directories: reuse.dirty_directories,
+                dirty_subtrees: reuse.dirty_subtrees,
+            })
         } else {
             None
         };
@@ -539,8 +551,8 @@ impl CatalogStore {
             {
                 return Err(CatalogError::StaleDirectory);
             }
-            if let Some((previous, _)) = reuse {
-                checked_previous(&tx, &row, previous).await?;
+            if let Some(reuse) = reuse {
+                checked_previous(&tx, &row, reuse.previous).await?;
             }
             realize::finalize_links(&tx, mount, row.gen_seq).await?;
             let record = generation::Model {
