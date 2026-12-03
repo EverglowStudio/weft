@@ -221,6 +221,14 @@ struct DirectoryEnumerationContract {
                       from: typedPartial, verifier: verifier, attempts: [4, 5])
         try await run([.begin(11, v, .invalidDirectoryCookie)], from: partial, verifier: verifier,
                       error: FSError.Code.invalidDirectoryCookie.rawValue)
+        // Lookup and remove forward ordinary POSIX errors, even if their
+        // parent directory was replaced during pathname resolution.
+        let retiredDirectory = MountError.Failure(code: .invalidDirectoryCookie, message: "contract")
+        let lookupError = nativeError(retiredDirectory) as NSError
+        precondition(lookupError.domain == NSPOSIXErrorDomain && lookupError.code == Int(ESTALE))
+        let protectedItem = MountError.Failure(code: .permissionDenied, message: "contract")
+        let removalError = nativeError(protectedItem) as NSError
+        precondition(removalError.domain == NSPOSIXErrorDomain && removalError.code == Int(EPERM))
         // A failure after accepted rows remains the primary error even when releasing the lease fails.
         try await run(initial + [.page(7, v, .failure(.Failure(code: .capacity, message: "contract"))), .end(.io)],
                       attempts: [0, 1, 2], error: Int(EBUSY))

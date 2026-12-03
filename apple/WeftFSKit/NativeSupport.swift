@@ -56,23 +56,22 @@ func nativeErrno(_ code: FailureCode) -> Int {
     case .noSpace: return Int(ENOSPC)
     case .capacity: return Int(EBUSY)
     case .conflict: return Int(EAGAIN)
-    case .stale: return Int(ESTALE)
+    case .stale, .invalidDirectoryCookie: return Int(ESTALE)
     case .closed: return Int(ENODEV)
     case .unavailable, .replyLost: return Int(EIO)
     case .deadlineExceeded: return Int(ETIMEDOUT)
     case .io, .internal: return Int(EIO)
     case .unsupported: return Int(ENOTSUP)
     case .nameTooLong: return Int(ENAMETOOLONG)
-    case .invalidDirectoryCookie:
-        // FSVolume enumeration specifies the POSIX domain with this FSKit code.
-        return FSError.Code.invalidDirectoryCookie.rawValue
     }
 }
 
-func nativeError(_ error: Error) -> Error {
+func nativeError(_ error: Error, enumeratingDirectory: Bool = false) -> Error {
     guard case let MountError.Failure(code, message) = error else { return error }
-    let number = nativeErrno(code)
     if code == .invalidDirectoryCookie {
+        // FSKit interprets its cookie code only in enumeration replies. A
+        // stale directory during pathname resolution is a POSIX failure.
+        let number = enumeratingDirectory ? FSError.Code.invalidDirectoryCookie.rawValue : Int(ESTALE)
         let source: String
         switch message {
         case "directory cookie/verifier has retired": source = "bridge_cookie"
@@ -82,6 +81,7 @@ func nativeError(_ error: Error) -> Error {
         resourceLog.error("source=\(source, privacy: .public) errno=\(number) a=0 b=0")
         return NSError(domain: NSPOSIXErrorDomain, code: number)
     }
+    let number = nativeErrno(code)
     recordResourceError(message, errno: Int32(number))
     return fsError(Int32(number))
 }

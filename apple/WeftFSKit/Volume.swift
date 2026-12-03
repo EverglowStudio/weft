@@ -306,7 +306,9 @@ final class WeftVolume: FSVolume, FSVolume.Handler, FSVolume.ReadWriteHandler,
                 do { try await bridge.endDirectory(leaseId: generationLease) } catch { }
                 throw primary
             }
-        } catch { throw directoryRejection(nativeError(error), stage: stage) }
+        } catch {
+            throw directoryRejection(nativeError(error, enumeratingDirectory: true), stage: stage)
+        }
     }
 
     private func enumeratePages(nativeID: UInt64, generationLease: String, cookie: FSDirectoryCookie,
