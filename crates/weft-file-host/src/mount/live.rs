@@ -218,9 +218,9 @@ impl Inner {
         let source_directory = self.snapshot(parent.0, order, file_use).await?;
         let entry = observed.entry.clone();
         let mut item = self.convert_snapshot(observed, order, file_use).await?;
-        if matches!(actual, PublicationCallback::Create { .. }) {
-            item.retain_id = Some(self.retain_item(entry)?);
-        }
+        // The bridge owns a delivery retain for every applied mutation,
+        // including rename and remove replies for an existing FSItem.
+        item.retain_id = Some(self.retain_item(entry)?);
         self.live_publications.advance(operation, phase)?;
         let destination_directory =
             matches!(actual, PublicationCallback::Rename { .. }).then(|| source_directory.clone());
