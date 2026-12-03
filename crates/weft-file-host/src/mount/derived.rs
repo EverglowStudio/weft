@@ -110,6 +110,10 @@ impl MountHost {
                         }
                     };
                     inner
+                        .catalog
+                        .register_live_derived(&inner.options.catalog.mount_id)
+                        .await?;
+                    inner
                         .derived_blocked
                         .lock()
                         .expect("derived blocked")
@@ -333,6 +337,9 @@ impl Inner {
         }
         // No callback has been admitted on this host yet. Issued/Installed
         // candidates are still Ready; publisher recovery must settle those.
+        self.catalog
+            .register_live_derived(&self.options.catalog.mount_id)
+            .await?;
         // Release drained generations. Mounted maintenance
         // and explicit refresh continue one bounded page at a time.
         self.retire_derived().await?;
@@ -567,13 +574,22 @@ impl Inner {
             if previous.canonical_item_id != current.binding.generation_id {
                 return Err(Error::Conflict);
             }
-            // No snapshots gate, catalog tx or Owner closure spans this wait.
-            self.publish_derived_switch(GenerationSwitch {
+            let live = self
+                .catalog
+                .is_live_derived_directory(&self.options.catalog.mount_id, previous.occurrence_id);
+            let switch = GenerationSwitch {
                 operation_id: uuid::Uuid::now_v7().to_string(),
                 next,
                 expected: Some(previous.stamp()),
-            })
-            .await?;
+            };
+            if live {
+                let _use = self.acquire_writeback_use().await?;
+                let _order = self.snapshots.write().await;
+                self.catalog.publish_live_derived(&switch).await?;
+            } else {
+                // No snapshots gate, catalog tx or Owner closure spans this wait.
+                self.publish_derived_switch(switch).await?;
+            }
             self.derived_blocked
                 .lock()
                 .expect("derived blocked")

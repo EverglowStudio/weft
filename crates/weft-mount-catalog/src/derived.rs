@@ -1,4 +1,5 @@
 //! Immutable published views. Product pages are compiled outside catalog transactions.
+pub(crate) mod live;
 pub(crate) mod read;
 mod realize;
 

@@ -7,6 +7,7 @@ use std::sync::{
 };
 
 mod attribute_page;
+mod live;
 mod member_page;
 mod point_reads;
 mod read_reuse;

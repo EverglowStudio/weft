@@ -16,6 +16,7 @@ use weft_storage::Store;
 pub struct CatalogStore {
     pub(crate) connection: DatabaseConnection,
     pub(crate) derived_namespace: Option<std::sync::Arc<dyn crate::DerivedNamespace>>,
+    pub(crate) live_derived: crate::derived::live::Boundaries,
 }
 
 impl CatalogStore {
@@ -25,6 +26,7 @@ impl CatalogStore {
         Self {
             connection: store.connection().clone(),
             derived_namespace: None,
+            live_derived: Default::default(),
         }
     }
 
@@ -805,7 +807,10 @@ pub(crate) async fn allocate_many(
     let row = sql::mount(tx, mount_id).await?;
     if count < 1
         || row.max_realized_entries - row.realized_entries < count
-        || row.next_occurrence_id.checked_add(count).is_none()
+        || row
+            .next_occurrence_id
+            .checked_add(count)
+            .is_none_or(|end| end > crate::derived::live::FIRST_DIRECTORY_ALIAS)
     {
         return Err(CatalogError::Capacity);
     }

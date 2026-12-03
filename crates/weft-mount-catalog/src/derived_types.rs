@@ -139,6 +139,12 @@ pub struct DerivedSnapshot<'a> {
 /// Live readers must still match the head at finalization. Pinned readers may
 /// publish after intervening changes that preserve existing membership and bytes.
 pub trait DerivedNamespace: Send + Sync {
+    /// Existing native directories follow the boundary's committed snapshot.
+    /// A file or an in-flight enumeration still owns its exact generation.
+    fn live_directories(&self, _plan: &DerivedPlan) -> bool {
+        false
+    }
+
     /// Bounded refreshes can proceed while another view compiles. The native
     /// publisher still serializes all directory switches.
     fn foreground_refresh(&self, _plan: &DerivedPlan) -> bool {

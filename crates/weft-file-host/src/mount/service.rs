@@ -510,7 +510,39 @@ impl MountService for MountHost {
                     inner.authorize_directory(&request.target).await?;
                     inner
                         .read_snapshot(None, |order, file_use| async move {
-                            let (observed, through, has_more, dots) = if let Some(page) =
+                            let directory = Inner::native_occurrence(&request.target)?;
+                            let mount = &inner.options.catalog.mount_id;
+                            let (observed, through, has_more, dots) = if inner
+                                .catalog
+                                .is_live_derived_directory(mount, directory)
+                            {
+                                let lease = inner.page_lease(request)?;
+                                let (page, dots) = inner
+                                    .catalog
+                                    .live_directory_page(
+                                        mount,
+                                        catalog::NativePageRequest {
+                                            directory,
+                                            native_incarnation: request.target.native_incarnation,
+                                            after: &request.through,
+                                            limit,
+                                            has_lease: lease.is_some(),
+                                        },
+                                        lease.as_deref(),
+                                        request.include_dots,
+                                        catalog::FileId(request.target.item.file_id),
+                                    )
+                                    .await?;
+                                let dots = dots
+                                    .map(|(current, parent)| -> Result<_> {
+                                        Ok(wire::DirectoryDots {
+                                            current: inner.directory_snapshot(current, &order)?,
+                                            parent: inner.directory_snapshot(parent, &order)?,
+                                        })
+                                    })
+                                    .transpose()?;
+                                (page.entries, page.through, page.has_more, dots)
+                            } else if let Some(page) =
                                 inner.materialized_page(request, limit).await?
                             {
                                 (page.entries, page.through, page.has_more, None)

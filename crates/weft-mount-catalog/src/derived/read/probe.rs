@@ -481,6 +481,12 @@ impl CatalogStore {
         admit: impl FnOnce(&Entry) -> CatalogResult<bool>,
     ) -> CatalogResult<Option<(Entry, String, String)>> {
         native_key(mount, Some(native))?;
+        if self.is_live_derived_directory(mount, id) {
+            return self
+                .begin_live_directory(mount, id, native, admit)
+                .await
+                .map(Some);
+        }
         let Some(hit) = one(self.read_connection()?, mount, id, Read::Begin).await? else {
             return Ok(None);
         };

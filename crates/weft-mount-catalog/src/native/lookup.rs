@@ -18,6 +18,12 @@ impl CatalogStore {
         if native_incarnation == 0 {
             return Err(CatalogError::StaleNative);
         }
+        if let Some(snapshot) = self
+            .live_lookup_native(mount, parent, native_incarnation, name, &admit)
+            .await?
+        {
+            return Ok(snapshot);
+        }
         if let Some(snapshot) = read::probe::lookup_native(
             self.read_connection()?,
             mount,

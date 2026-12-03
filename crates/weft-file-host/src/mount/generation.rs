@@ -203,7 +203,7 @@ impl Inner {
         Ok(())
     }
 
-    fn page_lease(
+    pub(super) fn page_lease(
         &self,
         request: &wire::PageRequest,
     ) -> weft_mount_catalog::CatalogResult<Option<String>> {

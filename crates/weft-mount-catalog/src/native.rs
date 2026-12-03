@@ -423,6 +423,9 @@ impl CatalogStore {
         mount: &str,
         occurrence: OccurrenceId,
     ) -> CatalogResult<AttributeSnapshot> {
+        if let Some(snapshot) = self.live_attributes(mount, occurrence, None).await? {
+            return Ok(snapshot);
+        }
         if let Some(snapshot) =
             crate::derived::read::probe::native(self.read_connection()?, mount, occurrence, None)
                 .await?
@@ -526,6 +529,12 @@ impl CatalogStore {
         occurrence: OccurrenceId,
         native_incarnation: u64,
     ) -> CatalogResult<AttributeSnapshot> {
+        if let Some(snapshot) = self
+            .live_attributes(mount, occurrence, Some(native_incarnation))
+            .await?
+        {
+            return Ok(snapshot);
+        }
         if let Some(snapshot) = crate::derived::read::probe::native(
             self.read_connection()?,
             mount,

@@ -1,0 +1,279 @@
+use super::*;
+use crate::{NativePageRequest, entities::entry};
+
+struct LiveFiles(Arc<dyn DerivedNamespace>);
+impl DerivedNamespace for LiveFiles {
+    fn live_directories(&self, _: &DerivedPlan) -> bool {
+        true
+    }
+
+    fn prepare<'a>(
+        &'a self,
+        plan: &'a DerivedPlan,
+        input: &'a DerivedInputVersion,
+    ) -> DerivedFuture<'a, DerivedPlan> {
+        self.0.prepare(plan, input)
+    }
+
+    fn page<'a>(
+        &'a self,
+        binding: &'a DerivedBinding,
+        directory: &'a DerivedDirectory,
+        after: &'a str,
+        limit: u32,
+    ) -> DerivedFuture<'a, DerivedPage> {
+        // Preserve the first day and append another day with the second generation.
+        if directory == &binding.plan.root {
+            let days = if binding.plan.digest.starts_with('2') {
+                &["2026-12-03", "2026-12-04"][..]
+            } else {
+                &["2026-12-03"][..]
+            };
+            return Box::pin(async move {
+                Ok(DerivedPage {
+                    entries: days
+                        .iter()
+                        .map(|name| DerivedEntry {
+                            identity: name.as_bytes().to_vec(),
+                            name: (*name).into(),
+                            target: DerivedTarget::Directory(DerivedDirectory {
+                                key: name.as_bytes().to_vec(),
+                            }),
+                        })
+                        .collect(),
+                    through: String::new(),
+                    has_more: false,
+                })
+            });
+        }
+        if directory.key.starts_with(b"2026-") {
+            return Box::pin(async move {
+                let mut key = directory.key.clone();
+                key.extend_from_slice(b"/video");
+                Ok(DerivedPage {
+                    entries: vec![DerivedEntry {
+                        identity: key.clone(),
+                        name: "video".into(),
+                        target: DerivedTarget::Directory(DerivedDirectory { key }),
+                    }],
+                    through: String::new(),
+                    has_more: false,
+                })
+            });
+        }
+        self.0.page(binding, directory, after, limit)
+    }
+}
+
+async fn refresh(fixture: &Materialized, request: &DerivedMount, previous: EntryStamp) -> Entry {
+    let (_, next) = fixture.prepare(request).await;
+    fixture
+        .catalog
+        .publish_live_derived(&GenerationSwitch {
+            operation_id: id(),
+            next,
+            expected: Some(previous),
+        })
+        .await
+        .unwrap();
+    fixture
+        .catalog
+        .applied_lookup(&fixture.config.mount_id, OccurrenceId::ROOT, "adaptive")
+        .await
+        .unwrap()
+        .unwrap()
+}
+
+async fn child(
+    catalog: &CatalogStore,
+    mount: &str,
+    dir: &Entry,
+    name: &str,
+) -> CatalogResult<Entry> {
+    Ok(catalog
+        .lookup_native(
+            mount,
+            dir.occurrence_id,
+            dir.native_incarnation,
+            name,
+            |seen| {
+                assert_eq!(seen.occurrence_id, dir.occurrence_id);
+                assert_eq!(seen.file_id, dir.file_id);
+                Ok(true)
+            },
+        )
+        .await?
+        .entry)
+}
+
+async fn page(
+    catalog: &CatalogStore,
+    mount: &str,
+    dir: &Entry,
+    after: &str,
+    generation: Option<&str>,
+) -> NativeDirectoryPage {
+    let (page, dots) = catalog
+        .live_directory_page(
+            mount,
+            NativePageRequest {
+                directory: dir.occurrence_id,
+                native_incarnation: dir.native_incarnation,
+                after,
+                limit: 1,
+                has_lease: generation.is_some(),
+            },
+            generation,
+            true,
+            dir.file_id,
+        )
+        .await
+        .unwrap();
+    let (current, parent) = dots.unwrap();
+    assert_eq!(current.entry.occurrence_id, dir.occurrence_id);
+    assert_eq!(parent.entry.occurrence_id, dir.parent);
+    assert!(
+        page.entries
+            .iter()
+            .all(|row| row.entry.parent == dir.occurrence_id)
+    );
+    page
+}
+
+#[tokio::test]
+async fn live_date_directories_follow_successive_commits_and_keep_old_page_and_bytes() {
+    let mut fixture = Materialized::open().await;
+    let adapter = Arc::new(LiveFiles(
+        fixture.catalog.derived_namespace.clone().unwrap(),
+    ));
+    fixture.catalog = fixture
+        .catalog
+        .with_derived_namespace(Some(adapter.clone()));
+    let catalog = &fixture.catalog;
+    let mount = &fixture.config.mount_id;
+    let mut request = fixture.request(&id(), false);
+
+    let (first, root) = fixture.prepare(&request).await;
+    fixture.install(root).await;
+    catalog.register_live_derived(mount).await.unwrap();
+    let anchor = catalog
+        .applied_lookup(mount, OccurrenceId::ROOT, "adaptive")
+        .await
+        .unwrap()
+        .unwrap();
+    let date = child(catalog, mount, &anchor, "2026-12-03").await.unwrap();
+    let video = child(catalog, mount, &date, "video").await.unwrap();
+    let (held, lease, input_generation) = catalog
+        .begin_directory_native(mount, video.occurrence_id, video.native_incarnation, |_| {
+            Ok(true)
+        })
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(held.occurrence_id, video.occurrence_id);
+    assert_eq!(lease, first.binding.generation_id);
+    assert_eq!(input_generation, lease);
+    let initial = page(catalog, mount, &video, "", Some(&lease)).await;
+    assert!(initial.has_more);
+    let first_file = initial.entries[0].entry.clone();
+    let old_bytes = first_file.file.clone().unwrap();
+    let mut previous = anchor.clone();
+
+    request.plan.digest = "2".repeat(64);
+    let mut appended = Vec::new();
+    for name in ["second", "third"] {
+        let result = fixture
+            .mutate(&[create(
+                name,
+                ItemContentKind::File,
+                Some(fixture.new.clone()),
+            )])
+            .await;
+        let member = result.created_items[name].clone();
+        previous = refresh(&fixture, &request, previous.stamp()).await;
+        assert_eq!(previous.occurrence_id, anchor.occurrence_id);
+        assert_eq!(previous.native_incarnation, anchor.native_incarnation);
+        let date_again = child(catalog, mount, &anchor, "2026-12-03").await.unwrap();
+        let video_again = child(catalog, mount, &date_again, "video").await.unwrap();
+        assert_eq!(date_again.occurrence_id, date.occurrence_id);
+        assert_eq!(video_again.occurrence_id, video.occurrence_id);
+        assert_eq!(video_again.native_incarnation, video.native_incarnation);
+        let newly_read = child(catalog, mount, &video, &member).await.unwrap();
+        assert_eq!(newly_read.file, Some(fixture.new.clone()));
+        appended.push(member);
+    }
+
+    let next_day = child(catalog, mount, &anchor, "2026-12-04").await.unwrap();
+    assert_eq!(next_day.parent, anchor.occurrence_id);
+    let old_second = page(catalog, mount, &video, &initial.through, Some(&lease)).await;
+    assert!(!old_second.has_more);
+    assert!(
+        appended
+            .iter()
+            .all(|added| old_second.entries[0].entry.name != *added)
+    );
+    let exact = catalog
+        .attributes_native(
+            mount,
+            first_file.occurrence_id,
+            first_file.native_incarnation,
+        )
+        .await
+        .unwrap();
+    assert_eq!(exact.entry.file, Some(old_bytes));
+    let member = ItemRef::Id(appended[0].clone());
+    let original = child(catalog, mount, &video, &appended[0]).await.unwrap();
+    fixture
+        .mutate(&[ItemMutation::RemoveType {
+            item: member.clone(),
+            type_id: "weft:file".into(),
+        }])
+        .await;
+    previous = refresh(&fixture, &request, previous.stamp()).await;
+    assert!(matches!(
+        child(catalog, mount, &video, &appended[0]).await,
+        Err(CatalogError::NotFound)
+    ));
+    fixture
+        .mutate(&[ItemMutation::AddType {
+            item: member,
+            type_id: "weft:file".into(),
+        }])
+        .await;
+    refresh(&fixture, &request, previous.stamp()).await;
+    let restored = child(catalog, mount, &video, &appended[0]).await.unwrap();
+    assert_eq!(restored.file_id, original.file_id);
+    assert_eq!(restored.file, original.file);
+    assert_eq!(
+        entry::Entity::find()
+            .filter(entry::Column::MountId.eq(mount))
+            .filter(entry::Column::OccurrenceId.eq(anchor.occurrence_id.0 as i64))
+            .count(fixture.store.connection())
+            .await
+            .unwrap(),
+        1
+    );
+
+    let reopened = CatalogStore::open(&fixture.store)
+        .await
+        .unwrap()
+        .with_derived_namespace(Some(adapter));
+    reopened.register_live_derived(mount).await.unwrap();
+    let reopened_date = child(&reopened, mount, &anchor, "2026-12-03")
+        .await
+        .unwrap();
+    let reopened_video = child(&reopened, mount, &reopened_date, "video")
+        .await
+        .unwrap();
+    for member in appended {
+        assert_eq!(
+            child(&reopened, mount, &reopened_video, &member)
+                .await
+                .unwrap()
+                .file,
+            Some(fixture.new.clone())
+        );
+    }
+    drop(reopened);
+    fixture.close().await;
+}

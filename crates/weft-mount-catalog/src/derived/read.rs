@@ -25,6 +25,17 @@ pub(crate) struct GenerationState {
     phase: String,
 }
 
+impl From<&derived::Model> for GenerationState {
+    fn from(row: &derived::Model) -> Self {
+        Self {
+            gen_seq: row.gen_seq,
+            root_inode: row.root_inode,
+            public_inode: row.public_inode,
+            phase: row.phase.clone(),
+        }
+    }
+}
+
 fn headers() -> sea_orm::Select<derived::Entity> {
     use derived::Column as C;
     derived::Entity::find().select_only().columns([
@@ -241,7 +252,7 @@ pub(crate) struct EntryRow {
 pub(crate) struct NativeRow {
     #[sea_orm(nested)]
     pub(crate) entry: EntryRow,
-    parent_file_id: i64,
+    pub(crate) parent_file_id: i64,
     pub(crate) mtime_ns: i64,
 }
 
@@ -476,6 +487,30 @@ pub(crate) async fn page(
     after: &str,
     limit: u32,
 ) -> CatalogResult<DirectoryPage> {
+    let (rows, through, has_more) =
+        page_rows(tx, mount, parent, sequence, contents, after, limit).await?;
+    let mut entries = Vec::with_capacity(rows.len());
+    for row in rows {
+        let mut entry = snapshot(row.native.entry)?;
+        entry.parent = parent;
+        entries.push(entry);
+    }
+    Ok(DirectoryPage {
+        entries,
+        through,
+        has_more,
+    })
+}
+
+pub(crate) async fn page_rows(
+    tx: &DatabaseTransaction,
+    mount: &str,
+    parent: OccurrenceId,
+    sequence: i64,
+    contents: i64,
+    after: &str,
+    limit: u32,
+) -> CatalogResult<(Vec<StoredRow>, String, bool)> {
     if !(1..=MAX_PAGE).contains(&limit) {
         return Err(CatalogError::Invalid);
     }
@@ -512,20 +547,10 @@ pub(crate) async fn page(
         Some(row) => sql::encode(&(mount, sequence, parent, row.sort_order))?,
         None => after.into(),
     };
-    let mut entries = Vec::with_capacity(rows.len());
-    for row in rows {
-        let mut entry = snapshot(row.native.entry)?;
-        entry.parent = parent;
-        entries.push(entry);
-    }
-    Ok(DirectoryPage {
-        entries,
-        through,
-        has_more,
-    })
+    Ok((rows, through, has_more))
 }
 
-fn attributes(
+pub(crate) fn attributes(
     row: NativeRow,
     header: &GenerationState,
     owner: &native_mount::Model,
