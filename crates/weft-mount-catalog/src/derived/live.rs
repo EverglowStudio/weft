@@ -39,11 +39,16 @@ struct Directory {
     file: Option<i64>,
 }
 
+struct DeferredDirectory {
+    generation: String,
+    pending: BTreeSet<String>,
+}
+
 #[derive(Default)]
 struct Aliases {
     directories: BTreeMap<(String, i64), Directory>,
     occurrences: BTreeMap<(String, i64, i64), i64>,
-    deferred: BTreeMap<(String, OccurrenceId), String>,
+    deferred: BTreeMap<(String, OccurrenceId), DeferredDirectory>,
     next: i64,
 }
 
@@ -62,7 +67,11 @@ impl Drop for DeferredLiveChanges {
         let mut aliases = self.boundaries.0.lock().expect("live directory aliases");
         for (parent, expected) in &self.parents {
             let key = (self.mount.clone(), *parent);
-            if aliases.deferred.get(&key) == Some(expected) {
+            if aliases
+                .deferred
+                .get(&key)
+                .is_some_and(|directory| &directory.generation == expected)
+            {
                 aliases.deferred.remove(&key);
             }
         }
@@ -100,13 +109,14 @@ impl Boundaries {
         Ok(())
     }
 
-    fn deferred(&self, mount: &str, parent: OccurrenceId) -> Option<String> {
+    fn deferred(&self, mount: &str, parent: OccurrenceId, name: Option<&str>) -> Option<String> {
         self.0
             .lock()
             .expect("live directory aliases")
             .deferred
             .get(&(mount.to_owned(), parent))
-            .cloned()
+            .filter(|directory| name.is_none_or(|name| directory.pending.contains(name)))
+            .map(|directory| directory.generation.clone())
     }
 
     fn occurrence(&self, mount: &str, dir: &Directory, file: i64) -> CatalogResult<OccurrenceId> {
@@ -320,7 +330,7 @@ impl CatalogStore {
             .collect()
     }
 
-    /// Select a real membership change in each affected native directory.
+    /// Select the changed names in each affected native directory.
     /// Directories with no native clients can see the durable switch directly.
     pub async fn live_changes(
         &self,
@@ -377,38 +387,37 @@ impl CatalogStore {
                 };
                 let before = (old.generation.gen_seq, old.inode);
                 let after = (next.gen_seq, new_parent);
-                let (kind, mut member) =
-                    if let Some(found) = changed_child(&tx, mount, before, after).await? {
-                        let mut next = next.clone();
-                        next.public_inode = Some(directory.anchor);
-                        let upcoming = Snapshot {
-                            directory,
-                            generation: next,
-                            inode: new_parent,
-                            row: None,
-                        };
-                        let owner = crate::native::config(&tx, mount).await?;
-                        (
-                            LiveChangeKind::Addition,
-                            upcoming.child(self, found.native, &owner)?,
-                        )
-                    } else if let Some(found) = changed_child(&tx, mount, after, before).await? {
-                        let owner = crate::native::config(&tx, mount).await?;
-                        (
-                            LiveChangeKind::Removal,
-                            old.child(self, found.native, &owner)?,
-                        )
-                    } else {
-                        continue;
-                    };
-                member.parent_file_id = old.attributes(&tx, self).await?.entry.file_id;
+                let additions = changed_children(&tx, mount, before, after).await?;
+                let removals = changed_children(&tx, mount, after, before).await?;
+                if additions.is_empty() && removals.is_empty() {
+                    continue;
+                }
+                let mut generation = next.clone();
+                generation.public_inode = Some(directory.anchor);
+                let upcoming = Snapshot {
+                    directory,
+                    generation,
+                    inode: new_parent,
+                    row: None,
+                };
+                let owner = crate::native::config(&tx, mount).await?;
+                let parent_file_id = old.attributes(&tx, self).await?.entry.file_id;
                 let ancestors = self.live_ancestry(&tx, mount, &old).await?;
-                changes.push(LiveChange {
-                    kind,
-                    ancestors,
-                    member,
-                    previous_generation: old.generation.generation_id,
-                });
+                for (kind, scope, entries) in [
+                    (LiveChangeKind::Addition, &upcoming, additions),
+                    (LiveChangeKind::Removal, &old, removals),
+                ] {
+                    for row in entries {
+                        let mut member = scope.child(self, row.native, &owner)?;
+                        member.parent_file_id = parent_file_id;
+                        changes.push(LiveChange {
+                            kind,
+                            ancestors: ancestors.clone(),
+                            member,
+                            previous_generation: old.generation.generation_id.clone(),
+                        });
+                    }
+                }
             }
             Ok(changes)
         }
@@ -423,27 +432,32 @@ impl CatalogStore {
         mount: &str,
         changes: &[LiveChange],
     ) -> CatalogResult<DeferredLiveChanges> {
-        let parents = changes
-            .iter()
-            .map(|change| {
-                (
-                    change.member.entry.parent,
-                    change.previous_generation.clone(),
-                )
-            })
-            .collect::<Vec<_>>();
+        let mut directories = BTreeMap::new();
+        for change in changes {
+            let deferred = directories
+                .entry((mount.to_owned(), change.member.entry.parent))
+                .or_insert_with(|| DeferredDirectory {
+                    generation: change.previous_generation.clone(),
+                    pending: BTreeSet::new(),
+                });
+            if deferred.generation != change.previous_generation
+                || !deferred.pending.insert(change.member.entry.name.clone())
+            {
+                return Err(CatalogError::Conflict);
+            }
+        }
         let mut aliases = self.live_derived.0.lock().expect("live directory aliases");
-        if parents
-            .iter()
-            .any(|(parent, _)| aliases.deferred.contains_key(&(mount.into(), *parent)))
+        if directories
+            .keys()
+            .any(|key| aliases.deferred.contains_key(key))
         {
             return Err(CatalogError::Conflict);
         }
-        aliases.deferred.extend(
-            parents
-                .iter()
-                .map(|(parent, generation)| ((mount.to_owned(), *parent), generation.clone())),
-        );
+        let parents = directories
+            .iter()
+            .map(|((_, parent), directory)| (*parent, directory.generation.clone()))
+            .collect();
+        aliases.deferred.extend(directories);
         Ok(DeferredLiveChanges {
             boundaries: self.live_derived.clone(),
             mount: mount.to_owned(),
@@ -458,18 +472,27 @@ impl CatalogStore {
             .expect("live directory aliases")
             .deferred
             .range((mount.to_owned(), OccurrenceId(0))..=(mount.to_owned(), OccurrenceId(u64::MAX)))
-            .map(|(_, generation)| generation.clone())
+            .map(|(_, directory)| directory.generation.clone())
             .collect()
     }
 
-    /// Complete the exact parent's membership change at the native callback.
+    /// Update lookup for the exact native name. The parent starts selecting
+    /// the new generation for enumeration after its final name is settled.
     pub fn reveal_live_change(&self, mount: &str, change: &LiveChange) -> CatalogResult<()> {
         let mut aliases = self.live_derived.0.lock().expect("live directory aliases");
         let key = (mount.to_owned(), change.member.entry.parent);
-        if aliases.deferred.get(&key) != Some(&change.previous_generation) {
+        let directory = aliases
+            .deferred
+            .get_mut(&key)
+            .ok_or(CatalogError::Conflict)?;
+        if directory.generation != change.previous_generation
+            || !directory.pending.remove(&change.member.entry.name)
+        {
             return Err(CatalogError::Conflict);
         }
-        aliases.deferred.remove(&key);
+        if directory.pending.is_empty() {
+            aliases.deferred.remove(&key);
+        }
         Ok(())
     }
 
@@ -589,7 +612,7 @@ impl CatalogStore {
         };
         let tx = self.attribute_read_snapshot().await?;
         let result = async {
-            let generation = self.live_derived.deferred(mount, id);
+            let generation = self.live_derived.deferred(mount, id, None);
             let observed = Snapshot::load(&tx, mount, directory, generation.as_deref())
                 .await?
                 .attributes(&tx, self)
@@ -616,7 +639,13 @@ impl CatalogStore {
         };
         let tx = self.attribute_read_snapshot().await?;
         let result = async {
-            let generation = self.live_derived.deferred(mount, parent);
+            let component = match name {
+                "." | ".." => None,
+                _ => Some(names::component(name)?),
+            };
+            let generation = self
+                .live_derived
+                .deferred(mount, parent, component.as_deref());
             let snapshot = Snapshot::load(&tx, mount, directory, generation.as_deref()).await?;
             let current = snapshot.attributes(&tx, self).await?;
             let current = read::exact_anchor(&current, native)?;
@@ -656,7 +685,7 @@ impl CatalogStore {
             .ok_or(CatalogError::NotFound)?;
         let tx = self.attribute_read_snapshot().await?;
         let result = async {
-            let generation = self.live_derived.deferred(mount, id);
+            let generation = self.live_derived.deferred(mount, id, None);
             let snapshot = Snapshot::load(&tx, mount, directory, generation.as_deref()).await?;
             let current = snapshot.attributes(&tx, self).await?;
             let current = read::exact_anchor(&current, native)?;
@@ -687,7 +716,7 @@ impl CatalogStore {
             .ok_or(CatalogError::NotFound)?;
         let tx = self.attribute_read_snapshot().await?;
         let result = async {
-            let deferred = self.live_derived.deferred(mount, request.directory);
+            let deferred = self.live_derived.deferred(mount, request.directory, None);
             let snapshot =
                 Snapshot::load(&tx, mount, directory, generation.or(deferred.as_deref())).await?;
             let current = snapshot.attributes(&tx, self).await?;
@@ -729,12 +758,12 @@ impl CatalogStore {
     }
 }
 
-async fn changed_child(
+async fn changed_children(
     tx: &DatabaseTransaction,
     mount: &str,
     before: (i64, i64),
     after: (i64, i64),
-) -> CatalogResult<Option<read::StoredRow>> {
+) -> CatalogResult<Vec<read::StoredRow>> {
     use vfs_entry::Column as V;
     let prior = Alias::new("prior_child");
     let existing = Query::select()
@@ -752,6 +781,6 @@ async fn changed_child(
         .filter(Expr::exists(existing).not())
         .order_by_asc(V::SortOrder)
         .into_model()
-        .one(tx)
+        .all(tx)
         .await?)
 }

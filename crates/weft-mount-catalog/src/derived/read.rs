@@ -239,7 +239,7 @@ pub(crate) struct EntryRow {
     pub(crate) native_incarnation: i64,
     pub(crate) kind: i32,
     name: String,
-    entry_id: String,
+    pub(super) entry_id: String,
     canonical_item_id: String,
     cas_hash: Option<String>,
     size: Option<i64>,

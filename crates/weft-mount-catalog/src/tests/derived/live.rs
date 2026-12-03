@@ -1,5 +1,6 @@
 use super::*;
 use crate::{LiveChangeKind, NativePageRequest, entities::entry};
+use std::collections::BTreeSet;
 
 struct LiveFiles(Arc<dyn DerivedNamespace>);
 impl DerivedNamespace for LiveFiles {
@@ -82,16 +83,20 @@ async fn refresh(
     let held = expected
         .iter()
         .map(|(parent, _, _)| parent.occurrence_id)
-        .collect::<Vec<_>>();
+        .collect::<BTreeSet<_>>();
+    let held = held.into_iter().collect::<Vec<_>>();
     let changes = catalog.live_changes(&switch, &held).await.unwrap();
     assert_eq!(changes.len(), expected.len());
     let deferred = catalog.defer_live_changes(mount, &changes).unwrap();
     catalog.publish_live_derived(&switch).await.unwrap();
     assert_eq!(catalog.deferred_live_generations(mount).len(), 1);
-    for (parent, name, kind) in expected {
+    for (offset, (parent, name, kind)) in expected.iter().enumerate() {
         let change = changes
             .iter()
-            .find(|change| change.member.entry.parent == parent.occurrence_id)
+            .find(|change| {
+                change.member.entry.parent == parent.occurrence_id
+                    && change.member.entry.name == *name
+            })
             .unwrap();
         assert_eq!(change.kind, *kind);
         assert_eq!(change.member.entry.name, *name);
@@ -104,6 +109,27 @@ async fn refresh(
         let prior = child(catalog, mount, parent, name).await;
         catalog.reveal_live_change(mount, change).unwrap();
         let current = child(catalog, mount, parent, name).await;
+        let (_, _, input) = catalog
+            .begin_directory_native(
+                mount,
+                parent.occurrence_id,
+                parent.native_incarnation,
+                |_| Ok(true),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        let more_names = expected[offset + 1..]
+            .iter()
+            .any(|(remaining, _, _)| remaining.occurrence_id == parent.occurrence_id);
+        assert_eq!(
+            input.as_str(),
+            if more_names {
+                change.previous_generation.as_str()
+            } else {
+                switch.next.generation_id.as_str()
+            }
+        );
         match kind {
             LiveChangeKind::Addition => {
                 assert!(matches!(prior, Err(CatalogError::NotFound)));
@@ -222,15 +248,25 @@ async fn live_date_directories_follow_successive_commits_and_keep_old_page_and_b
     request.plan.digest = "2".repeat(64);
     let mut appended = Vec::new();
     for name in ["second", "third"] {
-        let result = fixture
-            .mutate(&[create(
-                name,
+        let mut contents = vec![create(
+            name,
+            ItemContentKind::File,
+            Some(fixture.new.clone()),
+        )];
+        if name == "second" {
+            contents.push(create(
+                "coalesced",
                 ItemContentKind::File,
                 Some(fixture.new.clone()),
-            )])
-            .await;
+            ));
+        }
+        let result = fixture.mutate(&contents).await;
         let member = result.created_items[name].clone();
         let mut expected = vec![(&video, member.as_str(), LiveChangeKind::Addition)];
+        if let Some(coalesced) = result.created_items.get("coalesced") {
+            expected.push((&video, coalesced, LiveChangeKind::Addition));
+            appended.push(coalesced.clone());
+        }
         if name == "second" {
             expected.push((&anchor, "2026-12-04", LiveChangeKind::Addition));
         }
@@ -265,38 +301,44 @@ async fn live_date_directories_follow_successive_commits_and_keep_old_page_and_b
         .await
         .unwrap();
     assert_eq!(exact.entry.file, Some(old_bytes));
-    let member = ItemRef::Id(appended[0].clone());
     let original = child(catalog, mount, &video, &appended[0]).await.unwrap();
+    let affected = &appended[..2];
     fixture
-        .mutate(&[ItemMutation::RemoveType {
-            item: member.clone(),
-            type_id: "weft:file".into(),
-        }])
+        .mutate(
+            &affected
+                .iter()
+                .map(|member| ItemMutation::RemoveType {
+                    item: ItemRef::Id(member.clone()),
+                    type_id: "weft:file".into(),
+                })
+                .collect::<Vec<_>>(),
+        )
         .await;
-    previous = refresh(
-        &fixture,
-        &request,
-        previous.stamp(),
-        &[(&video, &appended[0], LiveChangeKind::Removal)],
-    )
-    .await;
+    let removed = affected
+        .iter()
+        .map(|name| (&video, name.as_str(), LiveChangeKind::Removal))
+        .collect::<Vec<_>>();
+    previous = refresh(&fixture, &request, previous.stamp(), &removed).await;
     assert!(matches!(
         child(catalog, mount, &video, &appended[0]).await,
         Err(CatalogError::NotFound)
     ));
     fixture
-        .mutate(&[ItemMutation::AddType {
-            item: member,
-            type_id: "weft:file".into(),
-        }])
+        .mutate(
+            &affected
+                .iter()
+                .map(|member| ItemMutation::AddType {
+                    item: ItemRef::Id(member.clone()),
+                    type_id: "weft:file".into(),
+                })
+                .collect::<Vec<_>>(),
+        )
         .await;
-    refresh(
-        &fixture,
-        &request,
-        previous.stamp(),
-        &[(&video, &appended[0], LiveChangeKind::Addition)],
-    )
-    .await;
+    let restored_names = affected
+        .iter()
+        .map(|name| (&video, name.as_str(), LiveChangeKind::Addition))
+        .collect::<Vec<_>>();
+    refresh(&fixture, &request, previous.stamp(), &restored_names).await;
     let restored = child(catalog, mount, &video, &appended[0]).await.unwrap();
     assert_eq!(restored.file_id, original.file_id);
     assert_eq!(restored.file, original.file);
