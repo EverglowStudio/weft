@@ -707,6 +707,16 @@ async fn racing_writer_releases_the_snapshot_gate_before_retrying_read_open() {
     };
     let mut opening = Box::pin(inner.open_handle(request));
     assert!(futures::poll!(&mut opening).is_pending());
+    // The read performs an authorization lookup before entering the snapshot gate.
+    // Queue behind that lookup on the single platform connection and keep polling
+    // the read until it has returned the connection.
+    let platform = f.host.platform();
+    let pool = platform.connection().get_sqlite_connection_pool();
+    tokio::select! {
+        biased;
+        result = &mut opening => panic!("read passed the held snapshot gate: {result:?}"),
+        connection = pool.acquire() => drop(connection.unwrap()),
+    }
     drop(first_read);
     let writer = writer_task.await.unwrap();
     let leases = inner.active.stats().leases;
