@@ -2,7 +2,7 @@
 use crate::{CatalogError, CatalogResult, OccurrenceId};
 use serde::{Deserialize, Serialize};
 use std::{future::Future, pin::Pin};
-use weft_storage::items::{ItemFile, ItemReadVersion, ItemSpaceKey};
+use weft_storage::items::{ItemFile, ItemReadVersion, ItemSortDirection, ItemSpaceKey};
 
 pub const MAX_DERIVED_PLAN_BYTES: usize = 4 * 1024 * 1024;
 pub const MAX_DERIVED_BOUNDARIES: usize = 32;
@@ -96,6 +96,14 @@ pub struct DerivedFileSelection {
     pub entry: crate::Entry,
 }
 
+/// Direct children to merge into a directory-only root. The product proves that
+/// every previous root name and key still holds, and that names determine order.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DerivedRootAppend {
+    pub entries: Vec<DerivedEntry>,
+    pub direction: ItemSortDirection,
+}
+
 /// Rebind a saved plan or materialize only the proven dirty directories. Partial
 /// plans include all ancestors of dirty directories, starting at the boundary.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -106,6 +114,7 @@ pub enum DerivedRefresh {
         dirty_directories: std::collections::BTreeSet<Vec<u8>>,
         /// Recompile the entire subtree at each of these dirty keys.
         dirty_subtrees: std::collections::BTreeSet<Vec<u8>>,
+        root_append: Option<DerivedRootAppend>,
     },
     Full(DerivedPlan),
 }
@@ -114,6 +123,7 @@ pub struct DerivedReuse<'a> {
     pub previous: &'a DerivedBinding,
     pub dirty_directories: &'a std::collections::BTreeSet<Vec<u8>>,
     pub dirty_subtrees: &'a std::collections::BTreeSet<Vec<u8>>,
+    pub root_append: Option<&'a DerivedRootAppend>,
 }
 
 /// An owned read snapshot and the product adapter bound to that snapshot.

@@ -1,8 +1,9 @@
 //! Compile product pages into immutable inode rows. No product call holds a transaction.
 use super::*;
 use crate::{
-    DerivedDirectory, DerivedEntry, DerivedTarget, Entry, MAX_DERIVED_CURSOR_BYTES,
-    MAX_DERIVED_PAGE_BYTES, MAX_PAGE, catalog, entities::derived_identity,
+    DerivedDirectory, DerivedEntry, DerivedPage, DerivedRootAppend, DerivedTarget, Entry,
+    MAX_DERIVED_CURSOR_BYTES, MAX_DERIVED_PAGE_BYTES, MAX_PAGE, catalog,
+    entities::derived_identity,
 };
 use sea_orm::{
     ActiveModelTrait, EntityName,
@@ -160,8 +161,10 @@ struct DirectoryWork {
 
 pub(super) struct Reuse<'a> {
     pub generation: i64,
+    pub root_inode: i64,
     pub dirty_directories: &'a BTreeSet<Vec<u8>>,
     pub dirty_subtrees: &'a BTreeSet<Vec<u8>>,
+    pub root_append: Option<&'a DerivedRootAppend>,
 }
 
 const MAX_BATCH_PAGES: usize = 64;
@@ -198,6 +201,12 @@ pub(super) async fn compile(
             .as_ref()
             .is_some_and(|old| old.dirty_subtrees.contains(&binding.plan.root.key)),
     }];
+    let root_entries = match &reuse {
+        Some(source) if source.root_append.is_some() => {
+            Some(merge_root(catalog, &header.mount_id, source).await?)
+        }
+        _ => None,
+    };
     let mut total = 0u32;
     while !stack.is_empty() {
         let mut batch = Vec::new();
@@ -207,9 +216,24 @@ pub(super) async fn compile(
         // Stop at a branch or cursor so its children still run before the next sibling.
         while batch.len() < MAX_BATCH_PAGES && count + MAX_PAGE as usize <= MAX_BATCH_ENTRIES {
             let Some(work) = stack.pop() else { break };
-            let page = namespace
-                .page(binding, &work.directory, &work.after, MAX_PAGE)
-                .await?;
+            let page = if work.directory == binding.plan.root
+                && let Some(entries) = &root_entries
+            {
+                let start = usize::try_from(work.position).map_err(|_| CatalogError::Capacity)?;
+                let end = (start + MAX_PAGE as usize).min(entries.len());
+                DerivedPage {
+                    entries: entries
+                        .get(start..end)
+                        .ok_or(CatalogError::Invalid)?
+                        .to_vec(),
+                    through: end.to_string(),
+                    has_more: end < entries.len(),
+                }
+            } else {
+                namespace
+                    .page(binding, &work.directory, &work.after, MAX_PAGE)
+                    .await?
+            };
             if page.entries.len() > MAX_PAGE as usize
                 || page.through.len() > MAX_DERIVED_CURSOR_BYTES
                 || (page.has_more && page.through == work.after)
@@ -273,6 +297,67 @@ pub(super) async fn compile(
         stack.extend(children.into_iter().rev());
     }
     Ok(total)
+}
+
+async fn merge_root(
+    catalog: &CatalogStore,
+    mount: &str,
+    source: &Reuse<'_>,
+) -> CatalogResult<Vec<DerivedEntry>> {
+    let append = source.root_append.ok_or(CatalogError::Invalid)?;
+    let rows = vfs_entry::Entity::find()
+        .select_only()
+        .column(vfs_entry::Column::Kind)
+        .column(vfs_entry::Column::Name)
+        .column(vfs_entry::Column::ProductKey)
+        .filter(vfs_entry::Column::MountId.eq(mount))
+        .filter(vfs_entry::Column::GenerationSequence.eq(source.generation))
+        .filter(vfs_entry::Column::ParentInode.eq(source.root_inode))
+        .into_tuple::<(i32, String, Vec<u8>)>()
+        .all(&catalog.connection)
+        .await?;
+    let mut children = BTreeMap::new();
+    for (kind, name, key) in rows {
+        if kind != 1 {
+            return Err(CatalogError::Invalid);
+        }
+        children.insert(
+            name.clone(),
+            DerivedEntry {
+                identity: key.clone(),
+                name,
+                target: DerivedTarget::Directory(DerivedDirectory { key }),
+            },
+        );
+    }
+    for entry in &append.entries {
+        let DerivedTarget::Directory(directory) = &entry.target else {
+            return Err(CatalogError::Invalid);
+        };
+        if !source.dirty_subtrees.contains(&directory.key)
+            || children
+                .get(&entry.name)
+                .is_some_and(|old| old.target != entry.target)
+        {
+            return Err(CatalogError::Invalid);
+        }
+        children.insert(entry.name.clone(), entry.clone());
+    }
+    let mut keys = BTreeSet::new();
+    let mut entries = Vec::with_capacity(children.len());
+    for child in children.into_values() {
+        let DerivedTarget::Directory(directory) = &child.target else {
+            return Err(CatalogError::Invalid);
+        };
+        if !keys.insert(directory.key.clone()) {
+            return Err(CatalogError::Conflict);
+        }
+        entries.push(child);
+    }
+    if append.direction == weft_storage::items::ItemSortDirection::Desc {
+        entries.reverse();
+    }
+    Ok(entries)
 }
 
 /// Copy bounded batches through the old generation's readdir index. Publish the

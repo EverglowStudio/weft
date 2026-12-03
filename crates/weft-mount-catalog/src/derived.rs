@@ -470,6 +470,7 @@ impl CatalogStore {
             previous,
             dirty_directories,
             dirty_subtrees: &none,
+            root_append: None,
         });
         self.complete_derived_using(mount, binding, plan, reuse, None)
             .await
@@ -507,8 +508,10 @@ impl CatalogStore {
             let src = checked_previous(&self.connection, &header, reuse.previous).await?;
             Some(realize::Reuse {
                 generation: src.gen_seq,
+                root_inode: src.root_inode,
                 dirty_directories: reuse.dirty_directories,
                 dirty_subtrees: reuse.dirty_subtrees,
+                root_append: reuse.root_append,
             })
         } else {
             None

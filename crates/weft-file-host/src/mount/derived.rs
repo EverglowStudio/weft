@@ -212,7 +212,12 @@ impl Inner {
                             plan,
                             dirty_directories,
                             dirty_subtrees,
-                        } => Some((target, plan, Some((old, dirty_directories, dirty_subtrees)))),
+                            root_append,
+                        } => Some((
+                            target,
+                            plan,
+                            Some((old, dirty_directories, dirty_subtrees, root_append)),
+                        )),
                         DerivedRefresh::Full(plan) => Some((target, plan, None)),
                     }
                 } else {
@@ -238,15 +243,16 @@ impl Inner {
                         mount,
                         &next.binding,
                         &plan,
-                        reuse
-                            .as_ref()
-                            .map(
-                                |(previous, dirty_directories, dirty_subtrees)| DerivedReuse {
+                        reuse.as_ref().map(
+                            |(previous, dirty_directories, dirty_subtrees, root_append)| {
+                                DerivedReuse {
                                     previous,
                                     dirty_directories,
                                     dirty_subtrees,
-                                },
-                            ),
+                                    root_append: root_append.as_ref(),
+                                }
+                            },
+                        ),
                         snapshot.as_ref(),
                     )
                     .await
