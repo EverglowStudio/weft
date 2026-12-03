@@ -94,6 +94,32 @@ impl Inner {
         Ok(())
     }
 
+    pub(super) async fn authorize_guarded_lookup(&self, snapshot: &wire::Snapshot) -> Result<()> {
+        let mount = &self.options.catalog;
+        let stale = catalog::CatalogError::StaleDirectory;
+        let file = snapshot.entry.file.as_ref().ok_or(stale.clone())?;
+        let key = self
+            .catalog
+            .derived_access_key(&mount.mount_id, catalog::FileId(snapshot.entry.file_id))
+            .await?
+            .ok_or(stale)?;
+        self.options
+            .derived_namespace
+            .as_ref()
+            .ok_or(catalog::CatalogError::PermissionDenied)?
+            .authorize_open(
+                &mount.space,
+                &key,
+                &weft_storage::items::ItemFile {
+                    hash: file.hash.clone(),
+                    size: file.size,
+                    media_type: file.media_type.clone(),
+                },
+            )
+            .await?;
+        Ok(())
+    }
+
     /// The lookup/page may first learn which immutable file it references inside
     /// the read gate. None asks us to drop that observation and retry under CAS
     /// use. Only a completed observation may install a handle or deliver a retain.

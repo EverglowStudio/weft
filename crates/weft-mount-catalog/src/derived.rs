@@ -88,6 +88,23 @@ async fn load(db: &impl ConnectionTrait, mount: &str, id: &str) -> CatalogResult
         .ok_or(CatalogError::StaleDirectory)
 }
 
+async fn guarded_file_key(
+    db: &impl ConnectionTrait,
+    mount: &str,
+    file: i64,
+) -> CatalogResult<Option<Vec<u8>>> {
+    use crate::entities::derived_identity as identity;
+    Ok(identity::Entity::find()
+        .filter(identity::Column::MountId.eq(mount))
+        .filter(identity::Column::FileId.eq(file))
+        .filter(identity::Column::AccessKey.is_not_null())
+        .select_only()
+        .column(identity::Column::AccessKey)
+        .into_tuple::<Vec<u8>>()
+        .one(db)
+        .await?)
+}
+
 async fn checked_previous(
     db: &impl ConnectionTrait,
     candidate: &derived::Model,
@@ -138,16 +155,7 @@ impl CatalogStore {
         mount: &str,
         file_id: crate::FileId,
     ) -> CatalogResult<Option<Vec<u8>>> {
-        use crate::entities::derived_identity as identity;
-        Ok(identity::Entity::find()
-            .filter(identity::Column::MountId.eq(mount))
-            .filter(identity::Column::FileId.eq(sql::number(file_id.0)?))
-            .select_only()
-            .column(identity::Column::AccessKey)
-            .into_tuple::<Option<Vec<u8>>>()
-            .one(&self.connection)
-            .await?
-            .flatten())
+        guarded_file_key(&self.connection, mount, sql::number(file_id.0)?).await
     }
 
     /// Resolve a current, exact product selection before contacting its owner.
@@ -173,6 +181,10 @@ impl CatalogStore {
             }
             if u64::try_from(row.revision).ok() != Some(expected.revision) {
                 return Err(CatalogError::Conflict);
+            }
+            // The same protected member remains read-only through parent retirement.
+            if guarded_file_key(&tx, mount, row.file_id).await?.is_some() {
+                return Err(CatalogError::PermissionDenied);
             }
             let head = read::header(&tx, mount, row.generation_sequence).await?;
             head.activation(&tx, mount, None).await?;

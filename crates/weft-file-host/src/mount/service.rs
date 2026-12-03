@@ -464,8 +464,14 @@ impl MountService for MountHost {
                 async move {
                     let inner = inner.as_ref();
                     let request = &request;
-                    inner.authorize_directory(&request.target).await?;
-                    inner
+                    let stale_guard = match inner.authorize_directory(&request.target).await {
+                        Err(Error::Catalog(catalog::CatalogError::StaleDirectory)) => true,
+                        result => {
+                            result?;
+                            false
+                        }
+                    };
+                    let snapshot = inner
                         .read_snapshot(None, |order, file_use| async move {
                             let staged = inner
                                 .live_publications
@@ -504,7 +510,24 @@ impl MountService for MountHost {
                             snapshot.retain_id = Some(inner.retain_item(entry)?);
                             Ok(Some(snapshot))
                         })
-                        .await
+                        .await?;
+                    // A refresh of another recovery item can obsolete the directory
+                    // revision while this selected file is still recoverable.
+                    if stale_guard
+                        && let Err(error) = inner.authorize_guarded_lookup(&snapshot).await
+                    {
+                        let target = wire::ItemRequest {
+                            session: request.target.session.clone(),
+                            item: snapshot.entry.identity(),
+                            native_incarnation: snapshot.native_incarnation,
+                        };
+                        let retain_id = snapshot.retain_id.ok_or(Error::Conflict)?;
+                        return Error::combine(
+                            Err(error),
+                            inner.reclaim(wire::ReclaimRequest { target, retain_id }),
+                        );
+                    }
+                    Ok(snapshot)
                 }
                 .boxed()
             },
