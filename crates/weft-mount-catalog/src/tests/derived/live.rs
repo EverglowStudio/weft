@@ -46,7 +46,7 @@ impl DerivedNamespace for LiveFiles {
                 })
             });
         }
-        if directory.key.starts_with(b"2026-") {
+        if directory.key.starts_with(b"2026-") && !directory.key.contains(&b'/') {
             return Box::pin(async move {
                 let mut key = directory.key.clone();
                 key.extend_from_slice(b"/video");

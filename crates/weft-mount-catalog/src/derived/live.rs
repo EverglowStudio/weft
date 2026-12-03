@@ -280,7 +280,7 @@ impl CatalogStore {
             {
                 return Err(CatalogError::Conflict);
             }
-            let mut anchor = sql::named(&tx, mount, request.next.parent, &request.next.name)
+            let anchor = sql::named(&tx, mount, request.next.parent, &request.next.name)
                 .await?
                 .ok_or(CatalogError::Conflict)?;
             let observed = sql::snapshot(&anchor)?;
@@ -299,6 +299,14 @@ impl CatalogStore {
             {
                 return Err(CatalogError::Conflict);
             }
+            let parent = sql::entry(&tx, mount, request.next.parent).await?;
+            let config = sql::mount(&tx, mount).await?;
+            if !graph::lookup(&tx, &config, &parent, &request.next.name)
+                .await?
+                .is_empty()
+            {
+                return Err(CatalogError::Conflict);
+            }
 
             let revision = sql::number(sql::revision(&tx).await?)?;
             let mut old = previous.into_active_model();
@@ -310,10 +318,11 @@ impl CatalogStore {
             row.public_inode = Set(Some(anchor.occurrence_id));
             let generation = row.generation_id.as_ref().clone();
             row.update(&tx).await?;
-            anchor.canonical_item_id.clone_from(&generation);
-            anchor.generation_id = Some(generation);
-            anchor.revision = revision;
-            anchor.into_active_model().update(&tx).await?;
+            let mut anchor = anchor.into_active_model();
+            anchor.canonical_item_id = Set(generation.clone());
+            anchor.generation_id = Set(Some(generation));
+            anchor.revision = Set(revision);
+            anchor.update(&tx).await?;
 
             crate::native::namespace_changed(&tx, mount, &observed, &[observed.occurrence_id])
                 .await?;

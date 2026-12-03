@@ -92,6 +92,15 @@ impl CatalogStore {
         key: &str,
         admit: impl FnOnce(&Entry) -> CatalogResult<()>,
     ) -> CatalogResult<Vec<u8>> {
+        if occurrence.0 >= crate::derived::live::FIRST_DIRECTORY_ALIAS as u64
+            && let Some(snapshot) = self
+                .live_attributes(mount, occurrence, Some(native_incarnation))
+                .await?
+        {
+            admit(&snapshot.entry)?;
+            name(key)?;
+            return Err(CatalogError::NoAttribute);
+        }
         let probe_key = name(key).ok().map(|()| key);
         if let Some((entry, XattrValue::Value(value))) = probe::xattr(
             self.read_connection()?,
@@ -160,6 +169,14 @@ impl CatalogStore {
         native_incarnation: u64,
         admit: impl FnOnce(&Entry) -> CatalogResult<()>,
     ) -> CatalogResult<Vec<String>> {
+        if occurrence.0 >= crate::derived::live::FIRST_DIRECTORY_ALIAS as u64
+            && let Some(snapshot) = self
+                .live_attributes(mount, occurrence, Some(native_incarnation))
+                .await?
+        {
+            admit(&snapshot.entry)?;
+            return Ok(Vec::new());
+        }
         if let Some((entry, XattrValue::Empty)) = probe::xattr(
             self.read_connection()?,
             mount,

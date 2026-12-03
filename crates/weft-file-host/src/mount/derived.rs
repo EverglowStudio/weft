@@ -574,9 +574,17 @@ impl Inner {
             if previous.canonical_item_id != current.binding.generation_id {
                 return Err(Error::Conflict);
             }
-            let live = self
-                .catalog
-                .is_live_derived_directory(&self.options.catalog.mount_id, previous.occurrence_id);
+            let live = namespace.live_directories(&current.binding.plan);
+            if live
+                && !self.catalog.is_live_derived_directory(
+                    &self.options.catalog.mount_id,
+                    previous.occurrence_id,
+                )
+            {
+                self.catalog
+                    .register_live_derived(&self.options.catalog.mount_id)
+                    .await?;
+            }
             let switch = GenerationSwitch {
                 operation_id: uuid::Uuid::now_v7().to_string(),
                 next,
