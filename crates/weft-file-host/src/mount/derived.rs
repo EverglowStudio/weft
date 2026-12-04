@@ -43,13 +43,16 @@ fn boundary_needs_work(
     current: &DerivedGeneration,
     blocked: &BTreeMap<String, CatalogCursor>,
 ) -> bool {
+    let candidate = publication_candidate(rows, current);
+    // A failed cleanup can leave a preparation at the blocked head.
+    if candidate.is_some_and(|row| row.phase == DerivedPhase::Preparing) {
+        return true;
+    }
     if blocked.get(&current.boundary_id) == Some(&current.dirty) {
         return false;
     }
-    match publication_candidate(rows, current) {
-        Some(candidate) => candidate.phase == DerivedPhase::Ready,
-        None => rows.len() < MAX_DERIVED_GENERATIONS as usize && boundary_is_dirty(current),
-    }
+    candidate.is_some()
+        || (rows.len() < MAX_DERIVED_GENERATIONS as usize && boundary_is_dirty(current))
 }
 
 fn publication_candidate<'a>(
@@ -520,10 +523,19 @@ impl Inner {
             ) {
                 continue;
             }
-            let _serial = self
-                .derived_boundary(&selected.boundary_id)
-                .lock_owned()
-                .await;
+            let boundary = self.derived_boundary(&selected.boundary_id);
+            let _serial = if publication_candidate(&rows, selected)
+                .is_some_and(|row| row.phase == DerivedPhase::Preparing)
+            {
+                // Every compiler owns this lock until it completes or releases
+                // its preparation. Busy boundaries cannot prove abandonment.
+                let Ok(guard) = boundary.try_lock_owned() else {
+                    continue;
+                };
+                guard
+            } else {
+                boundary.lock_owned().await
+            };
             if self.stopping_refresh(lane) {
                 return Ok(DerivedRefreshStep::Idle);
             }
@@ -543,6 +555,23 @@ impl Inner {
             else {
                 continue;
             };
+            let candidate = publication_candidate(&rows, current);
+            if let Some(preparing) = candidate.filter(|row| row.phase == DerivedPhase::Preparing) {
+                let _use = self.acquire_writeback_use().await?;
+                if self
+                    .catalog
+                    .release_unowned_preparation(&self.options.catalog.mount_id, preparing)
+                    .await?
+                {
+                    self.derived_blocked
+                        .lock()
+                        .expect("derived blocked")
+                        .remove(&current.boundary_id);
+                    self.wake.notify_one();
+                    return Ok(DerivedRefreshStep::More);
+                }
+                continue;
+            }
             if self
                 .derived_blocked
                 .lock()
@@ -552,7 +581,7 @@ impl Inner {
             {
                 continue;
             }
-            let next = match publication_candidate(&rows, current) {
+            let next = match candidate {
                 Some(candidate) if candidate.phase == DerivedPhase::Ready => {
                     self.catalog
                         .generation_root(

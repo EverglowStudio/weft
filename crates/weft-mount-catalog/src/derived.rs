@@ -688,6 +688,48 @@ impl CatalogStore {
         sql::finish(tx, result).await
     }
 
+    /// Release exactly this unpublished preparation. The mount host must own
+    /// its boundary lock and hold the CAS-use guard. The recovery decision
+    /// and update share one transaction with the publication-intent check.
+    pub async fn release_unowned_preparation(
+        &self,
+        mount: &str,
+        expected: &DerivedGeneration,
+    ) -> CatalogResult<bool> {
+        let tx = self.begin().await?;
+        let result = async {
+            let id = &expected.binding.generation_id;
+            let row = match load(&tx, mount, id).await {
+                Ok(row) => row,
+                Err(CatalogError::StaleDirectory) => return Ok(false),
+                Err(error) => return Err(error),
+            };
+            if row.phase != "preparing"
+                || row.public_inode.is_some()
+                || row.public_snapshot.is_some()
+                || decode(&row)? != *expected
+                || generation::Entity::find_by_id((mount.to_owned(), id.clone()))
+                    .one(&tx)
+                    .await?
+                    .is_some()
+                || generation_publication::Entity::find()
+                    .filter(generation_publication::Column::MountId.eq(mount))
+                    .filter(generation_publication::Column::GenerationId.eq(id))
+                    .one(&tx)
+                    .await?
+                    .is_some()
+            {
+                return Ok(false);
+            }
+            let mut row = row.into_active_model();
+            row.phase = Set("released".into());
+            derived::Entity::update(row).exec(&tx).await?;
+            Ok(true)
+        }
+        .await;
+        sql::finish(tx, result).await
+    }
+
     /// Probe for retirement work before taking the host's exclusive admission barrier.
     pub async fn has_derived_retirement(&self, mount: &str) -> CatalogResult<bool> {
         Ok(derived::Entity::find()
