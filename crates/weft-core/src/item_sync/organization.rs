@@ -7,6 +7,7 @@ use uniffi_core::async_runtime::CancellationToken;
 use weft_storage::pairings::PairingRecord;
 
 const ROUND_MANIFESTS: u32 = 16;
+const TAIL_PROBE_PAGES: u64 = 32;
 const ROUND_PENDING: u32 = 16;
 const ROUND_CHUNKS: usize = 64;
 const ROUND_DEPENDENCIES: usize = 16;
@@ -237,15 +238,21 @@ fn fully_applied(state: &ItemSpaceState) -> bool {
             == state.head
 }
 
+struct AppliedTail {
+    after: u64,
+    first_page: Option<ItemRawPage>,
+}
+
 // Raw sequence reflects receipt order, which can differ from application order.
-// Probe a bounded suffix, advancing only when every missing logical operation is
-// in that suffix and the receiver has the exact manifest of a shared operation.
+// Probe a bounded suffix of the observed source head. The skipped history is
+// covered only when this suffix accounts for every missing writer counter and
+// the receiver has the exact manifest of the last shared operation in it.
 async fn applied_prefix_tail(
     source: &SyncClient,
     destination: &SyncClient,
     state: &ItemSpaceState,
     target: &ItemSpaceState,
-) -> Result<Option<(u64, ItemRawPage)>, ConnectError> {
+) -> Result<Option<AppliedTail>, ConnectError> {
     if state.peer_id == target.peer_id || !fully_applied(state) || !fully_applied(target) {
         return Ok(None);
     }
@@ -260,39 +267,79 @@ async fn applied_prefix_tail(
             )
         })
         .sum();
-    if missing >= u64::from(ROUND_MANIFESTS) {
+    let page_size = u64::from(ROUND_MANIFESTS);
+    let tail_len = if missing == 0 {
+        1
+    } else {
+        // Leave room for a shared witness as well as the missing operations.
+        (missing + 1).div_ceil(page_size) * page_size
+    };
+    if tail_len > page_size * TAIL_PROBE_PAGES || tail_len >= state.head {
         return Ok(None);
     }
-    let limit = if missing == 0 { 1 } else { ROUND_MANIFESTS };
-    let after = state.head - u64::from(limit);
-    let page = source
-        .item_page(PageItems {
-            space: state.key.clone(),
-            epoch: Some(state.epoch.clone()),
-            after,
-            limit,
-        })
-        .await?;
-    validate_page(state, after, &page)?;
-    if page.through != state.head {
-        return Ok(None);
-    }
+    let after = state.head - tail_len;
     let mut uncovered = BTreeSet::new();
-    let mut common = None;
-    for entry in &page.entries {
-        let writer = &entry.manifest.writer;
-        if writer.counter == 0 || writer.counter > prefix(&state.applied_version, writer.peer_id) {
-            return Err(invalid(
-                "applied organization journal disagrees with its version",
-            ));
+    let mut first_missing = None;
+    let mut shared = None;
+    let mut first_page = None;
+    let mut through = after;
+    for _ in 0..TAIL_PROBE_PAGES {
+        let limit = (state.head - through).min(page_size) as u32;
+        let mut page = source
+            .item_page(PageItems {
+                space: state.key.clone(),
+                epoch: Some(state.epoch.clone()),
+                after: through,
+                limit,
+            })
+            .await?;
+        validate_page(state, through, &page)?;
+        if page.entries.len() > limit as usize || page.through > state.head {
+            return Err(invalid("organization tail page exceeds the sampled head"));
         }
-        if writer.counter > prefix(&target.applied_version, writer.peer_id) {
-            uncovered.insert((writer.peer_id, writer.counter));
-        } else {
-            common = Some(entry);
+        let mut last_shared = None;
+        for (index, entry) in page.entries.iter().enumerate() {
+            let writer = &entry.manifest.writer;
+            if writer.counter == 0
+                || writer.counter > prefix(&state.applied_version, writer.peer_id)
+            {
+                return Err(invalid(
+                    "applied organization journal disagrees with its version",
+                ));
+            }
+            if writer.counter > prefix(&target.applied_version, writer.peer_id) {
+                first_missing.get_or_insert(entry.sequence);
+                uncovered.insert((writer.peer_id, writer.counter));
+            } else {
+                last_shared = Some(index);
+            }
+        }
+        let single_page = through == after && page.through == state.head;
+        through = page.through;
+        if single_page {
+            let Some(index) = last_shared else {
+                return Ok(None);
+            };
+            first_page = Some((page, index));
+            break;
+        }
+        if let Some(index) = last_shared {
+            // Only this witness crosses a page boundary. Fetch the first page
+            // again after proof instead of keeping the suffix manifests.
+            shared = Some(page.entries.swap_remove(index).manifest);
+        }
+        if through == state.head {
+            break;
         }
     }
-    let Some(common) = common.filter(|_| uncovered.len() as u64 == missing) else {
+    if through != state.head || uncovered.len() as u64 != missing {
+        return Ok(None);
+    }
+    let Some(common) = first_page
+        .as_ref()
+        .map(|(page, index)| &page.entries[*index].manifest)
+        .or(shared.as_ref())
+    else {
         return Ok(None);
     };
     let retained = destination
@@ -301,7 +348,16 @@ async fn applied_prefix_tail(
             batch_id: common.batch_id.clone(),
         })
         .await?;
-    Ok((retained.as_ref() == Some(&common.manifest)).then_some((after, page)))
+    Ok((retained.as_ref() == Some(common)).then(|| AppliedTail {
+        // A multi-page proof has already checked the known rows before the
+        // first gap. Start the bounded transfer at that gap.
+        after: if first_page.is_some() {
+            after
+        } else {
+            first_missing.map_or(through, |sequence| sequence - 1)
+        },
+        first_page: first_page.map(|(page, _)| page),
+    }))
 }
 
 async fn copy_manifests(
@@ -321,27 +377,32 @@ async fn copy_manifests(
     } else {
         None
     };
-    let (page, certified) = if let Some((after, page)) = tail {
-        cursor.through = after;
-        (page, true)
+    let after = tail.as_ref().map_or(cursor.through, |tail| tail.after);
+    let certified = tail.is_some();
+    let page = if let Some(page) = tail.and_then(|tail| tail.first_page) {
+        page
     } else {
         let page = source
             .item_page(PageItems {
                 space: state.key.clone(),
                 epoch: Some(state.epoch.clone()),
-                after: cursor.through,
+                after,
                 limit: ROUND_MANIFESTS,
             })
             .await?;
-        validate_page(state, cursor.through, &page)?;
-        (page, false)
+        validate_page(state, after, &page)?;
+        page
     };
+    cursor.through = after;
     let mut early = true;
     let mut copied = false;
     for entry in page.entries {
         // Retain only bounded metadata across the manifest call, never raw parts.
         let writer = entry.manifest.writer.clone();
-        if certified && prefix(&target.applied_version, writer.peer_id) >= writer.counter {
+        if certified
+            && entry.sequence <= state.head
+            && prefix(&target.applied_version, writer.peer_id) >= writer.counter
+        {
             cursor.through = entry.sequence;
             continue;
         }
