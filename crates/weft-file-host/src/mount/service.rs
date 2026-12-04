@@ -10,17 +10,33 @@ use std::{
 };
 use weft_mount_bridge::{self as wire, MountFuture, MountService};
 use weft_mount_catalog as catalog;
+use weft_storage::{DatabaseCategory, DatabaseError};
+
+enum NativeOperation {
+    ReadOnly(&'static str),
+    Other(&'static str),
+}
+
+impl From<&'static str> for NativeOperation {
+    fn from(name: &'static str) -> Self {
+        Self::Other(name)
+    }
+}
 
 fn call<T, F>(
     inner: Arc<Inner>,
     session: Option<wire::MountSession>,
-    op: &'static str,
+    operation: impl Into<NativeOperation>,
     work: F,
 ) -> MountFuture<'static, T>
 where
     T: Send + 'static,
     F: FnOnce(Arc<Inner>) -> BoxFuture<'static, Result<T>> + Send + 'static,
 {
+    let (op, read_only) = match operation.into() {
+        NativeOperation::ReadOnly(name) => (name, true),
+        NativeOperation::Other(name) => (name, false),
+    };
     async move {
         inner
             .owned(session, move |inner| {
@@ -52,6 +68,18 @@ where
                             started.elapsed(),
                             error,
                         );
+                        // Pure metadata reads have no native reply or mutation
+                        // to settle when SQL cannot acquire its connection.
+                        if read_only
+                            && matches!(
+                                error,
+                                Error::Catalog(catalog::CatalogError::Database(cause))
+                                    if DatabaseError::from(cause.as_ref().clone()).category()
+                                        == DatabaseCategory::PoolTimeout
+                            )
+                        {
+                            return Err(Error::Capacity);
+                        }
                     }
                     // `owned` retains fatal errors only after this future returns.
                     result
@@ -538,7 +566,7 @@ impl MountService for MountHost {
         call(
             self.inner.clone(),
             Some(request.session.clone()),
-            "get",
+            NativeOperation::ReadOnly("get"),
             |inner| {
                 async move {
                     let inner = inner.as_ref();
@@ -733,7 +761,7 @@ impl MountService for MountHost {
         call(
             self.inner.clone(),
             Some(request.session.clone()),
-            "readlink",
+            NativeOperation::ReadOnly("readlink"),
             |inner| {
                 async move {
                     inner
@@ -802,7 +830,7 @@ impl MountService for MountHost {
         call(
             self.inner.clone(),
             Some(request.target.session.clone()),
-            "get_xattr",
+            NativeOperation::ReadOnly("get_xattr"),
             |inner| {
                 async move {
                     Ok(inner
@@ -825,7 +853,7 @@ impl MountService for MountHost {
         call(
             self.inner.clone(),
             Some(request.session.clone()),
-            "list_xattrs",
+            NativeOperation::ReadOnly("list_xattrs"),
             |inner| {
                 async move {
                     Ok(inner

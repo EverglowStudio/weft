@@ -839,37 +839,114 @@ async fn two_reply_ids_share_the_step_without_holding_data_gate_across_native_co
     assert!(f.host.close().await.is_err());
 }
 
-fn assert_db_failure_pool_timeout_record(directory: &std::path::Path, source: [&str; 4]) -> String {
+fn assert_db_failure_pool_timeout_records(
+    directory: &std::path::Path,
+    sources: &[[&str; 4]],
+) -> String {
     let output = std::fs::read_to_string(directory.join(weft_host_logging::ACTIVE_FILE)).unwrap();
     assert!(output.ends_with('\n'));
     let lines: Vec<_> = output.split_inclusive('\n').collect();
-    assert_eq!(
-        lines.len(),
-        1,
-        "one source row, no successful or replay rows"
-    );
-    assert!(lines[0].len() <= weft_host_logging::MAX_RECORD_BYTES);
-    let record: serde_json::Value = serde_json::from_str(lines[0]).unwrap();
-    assert_eq!(record.as_object().unwrap().len(), 4);
-    assert!(record["timestamp_ms"].as_u64().is_some());
-    assert_eq!(record["level"], "WARN");
-    assert_eq!(record["target"], "weft::db_failure");
-    let fields = record["fields"].as_object().unwrap();
-    assert_eq!(
-        fields.len(),
-        6,
-        "exact anonymous schema; no SQLite code for pool timeout"
-    );
-    for (key, expected) in ["entry", "op", "pool", "scope"].into_iter().zip(source) {
-        assert_eq!(fields[key], expected);
+    assert_eq!(lines.len(), sources.len(), "one row per failed operation");
+    let mut remaining = sources.to_vec();
+    for line in lines {
+        assert!(line.len() <= weft_host_logging::MAX_RECORD_BYTES);
+        let record: serde_json::Value = serde_json::from_str(line).unwrap();
+        assert_eq!(record.as_object().unwrap().len(), 4);
+        assert!(record["timestamp_ms"].as_u64().is_some());
+        assert_eq!(record["level"], "WARN");
+        assert_eq!(record["target"], "weft::db_failure");
+        let fields = record["fields"].as_object().unwrap();
+        assert_eq!(fields.len(), 6, "anonymous schema without a SQLite code");
+        let source = ["entry", "op", "pool", "scope"].map(|key| fields[key].as_str().unwrap());
+        let index = remaining
+            .iter()
+            .position(|expected| *expected == source)
+            .unwrap();
+        remaining.swap_remove(index);
+        assert_eq!(fields["db_category"], "pool_timeout");
+        assert!(fields["elapsed_us"].as_u64().is_some());
     }
-    assert_eq!(fields["db_category"], "pool_timeout");
-    assert!(fields["elapsed_us"].as_u64().is_some());
     output
 }
 
 #[tokio::test(flavor = "current_thread")]
-async fn db_failure_native_pool_timeout_is_single_and_keeps_fatal() {
+async fn db_failure_native_read_pool_timeout_is_retryable_in_the_same_session() {
+    use std::time::Duration;
+    use weft_host_logging::{Counts, Logging};
+
+    const WAIT: Duration = Duration::from_secs(15);
+    let logs = tempfile::tempdir().unwrap();
+    let logging = Logging::open(logs.path(), "off,weft::db_failure=warn").unwrap();
+    let dispatch = logging.dispatch();
+    let _default = tracing::dispatcher::set_default(&dispatch);
+    let f = Fixture::new().await;
+    let request = target(&f.session, &f.first);
+    let name = "user.pool-timeout".to_owned();
+    let value = b"existing attribute";
+    f.mount
+        .set_xattr(wire::SetXattrRequest {
+            target: request.clone(),
+            operation_id: id(),
+            name: name.clone(),
+            value: value.to_vec(),
+            policy: wire::XattrPolicy::Create,
+        })
+        .await
+        .unwrap();
+    let xattr = wire::XattrRequest {
+        target: request.clone(),
+        name,
+    };
+    let handle = f.open(&f.first, wire::OpenMode::Read).await;
+    let inner = &f.mount.inner;
+    let pool = inner.store.connection().get_sqlite_connection_pool();
+    assert_eq!(pool.options().get_max_connections(), 1);
+    assert_eq!(pool.options().get_acquire_timeout(), Duration::from_secs(5));
+    let held = tokio::time::timeout(WAIT, pool.acquire())
+        .await
+        .unwrap()
+        .unwrap();
+    let (attr, metadata) = tokio::time::timeout(WAIT, async {
+        tokio::join!(
+            f.mount.get_xattr(xattr.clone()),
+            f.mount.get(request.clone())
+        )
+    })
+    .await
+    .unwrap();
+    for error in [attr.unwrap_err(), metadata.unwrap_err()] {
+        assert!(matches!(
+            error,
+            wire::MountError::Failure {
+                code: wire::FailureCode::Capacity,
+                ..
+            }
+        ));
+    }
+    assert!(inner.failure.borrow().is_none());
+    assert!(inner.host_failure.borrow().is_none());
+    assert!(!inner.admission.lock().unwrap().closing);
+    drop(held);
+
+    assert_eq!(f.mount.get_xattr(xattr).await.unwrap(), value);
+    let snapshot = f.mount.get(request).await.unwrap();
+    assert_eq!(snapshot.entry.identity(), f.first.entry.identity());
+    assert_eq!(snapshot.native_incarnation, f.first.native_incarnation);
+    f.read(&handle, OLD, f.first.native_incarnation).await;
+    f.close(handle).await;
+    tokio::time::timeout(WAIT, f.finish()).await.unwrap();
+    assert_eq!(logging.close().await.unwrap(), Counts::default());
+    assert_db_failure_pool_timeout_records(
+        logs.path(),
+        &[
+            ["native", "get_xattr", "platform", "native_work"],
+            ["native", "get", "platform", "native_work"],
+        ],
+    );
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn db_failure_native_write_pool_timeout_remains_fatal() {
     use std::time::Duration;
     use weft_host_logging::{Counts, Logging};
     use weft_storage::{DatabaseCategory, DatabaseError};
@@ -903,7 +980,14 @@ async fn db_failure_native_pool_timeout_is_single_and_keeps_fatal() {
         .await
         .unwrap()
         .unwrap();
-    let error = tokio::time::timeout(WAIT, f.mount.get(request.clone()))
+    let mutation = wire::SetXattrRequest {
+        target: request.clone(),
+        operation_id: id(),
+        name: "user.pool-timeout".into(),
+        value: vec![1],
+        policy: wire::XattrPolicy::Create,
+    };
+    let error = tokio::time::timeout(WAIT, f.mount.set_xattr(mutation))
         .await
         .unwrap()
         .unwrap_err();
@@ -956,9 +1040,9 @@ async fn db_failure_native_pool_timeout_is_single_and_keeps_fatal() {
             .is_err()
     );
     assert_eq!(logging.close().await.unwrap(), Counts::default());
-    assert_db_failure_pool_timeout_record(
+    assert_db_failure_pool_timeout_records(
         logs.path(),
-        ["native", "get", "platform", "native_work"],
+        &[["native", "set_xattr", "platform", "native_work"]],
     );
 }
 
@@ -1165,14 +1249,14 @@ async fn db_failure_callback_delivery_precedes_complete_and_survives_observer_dr
     // Only this test logger drains here. Production submits the event without
     // flushing, and native Complete has not been signalled by any observer.
     assert_eq!(logging.close().await.unwrap(), Counts::default());
-    let before_complete = assert_db_failure_pool_timeout_record(
+    let before_complete = assert_db_failure_pool_timeout_records(
         logs.path(),
-        [
+        &[[
             "native_callback",
             "callback_delivery",
             "platform",
             "delivery_work",
-        ],
+        ]],
     );
     assert!(!before_complete.contains(PRIVATE));
     assert!(inner.failure.borrow().is_none());
