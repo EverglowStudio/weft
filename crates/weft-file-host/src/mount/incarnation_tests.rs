@@ -899,6 +899,11 @@ async fn db_failure_native_read_pool_timeout_is_retryable_in_the_same_session() 
     };
     let handle = f.open(&f.first, wire::OpenMode::Read).await;
     let inner = &f.mount.inner;
+    // Keep the publisher's separate acquisition and close contract outside
+    // this checkout. Only the two admitted metadata callbacks compete here.
+    inner.scheduler_stop.cancel();
+    inner.background.close();
+    inner.background.wait().await;
     let pool = inner.store.connection().get_sqlite_connection_pool();
     assert_eq!(pool.options().get_max_connections(), 1);
     assert_eq!(pool.options().get_acquire_timeout(), Duration::from_secs(5));
@@ -973,6 +978,9 @@ async fn db_failure_native_write_pool_timeout_remains_fatal() {
     ));
     let inner = &f.mount.inner;
     assert!(inner.failure.borrow().is_none());
+    inner.scheduler_stop.cancel();
+    inner.background.close();
+    inner.background.wait().await;
     let pool = inner.store.connection().get_sqlite_connection_pool();
     assert_eq!(pool.options().get_max_connections(), 1);
     assert_eq!(pool.options().get_acquire_timeout(), Duration::from_secs(5));
