@@ -707,6 +707,8 @@ mod tests {
     };
     use weft_storage::items::{ItemContentKind, ItemFile, ItemMutation, ItemRef, ItemSpaceKey};
 
+    mod recovery;
+
     fn id() -> String {
         uuid::Uuid::now_v7().to_string()
     }
