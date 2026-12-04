@@ -176,6 +176,7 @@ pub(super) async fn compile(
     binding: &DerivedBinding,
     reuse: Option<Reuse<'_>>,
     namespace: &dyn crate::DerivedNamespace,
+    check: &(dyn Fn() -> CatalogResult<()> + Sync),
 ) -> CatalogResult<u32> {
     let root = sql::entry(
         &catalog.connection,
@@ -201,6 +202,7 @@ pub(super) async fn compile(
             .as_ref()
             .is_some_and(|old| old.dirty_subtrees.contains(&binding.plan.root.key)),
     }];
+    check()?;
     let root_entries = match &reuse {
         Some(source) if source.root_append.is_some() => {
             Some(merge_root(catalog, &header.mount_id, source).await?)
@@ -215,6 +217,7 @@ pub(super) async fn compile(
         // Product pages may read through this same single-connection pool.
         // Stop at a branch or cursor so its children still run before the next sibling.
         while batch.len() < MAX_BATCH_PAGES && count + MAX_PAGE as usize <= MAX_BATCH_ENTRIES {
+            check()?;
             let Some(work) = stack.pop() else { break };
             let page = if work.directory == binding.plan.root
                 && let Some(entries) = &root_entries
@@ -252,10 +255,12 @@ pub(super) async fn compile(
                 break;
             }
         }
+        check()?;
         let mut children = Vec::new();
         if count > 0 {
             let tx = catalog.begin().await?;
             let result = async {
+                check()?;
                 for (work, page) in &batch {
                     if !page.entries.is_empty() {
                         let mut discovered = append_derived_vfs_entries(
@@ -291,7 +296,7 @@ pub(super) async fn compile(
             stack.push(work);
         }
         if let Some(reuse) = &reuse {
-            let copied = clone_clean_subtrees(catalog, header, reuse, &mut children).await?;
+            let copied = clone_clean_subtrees(catalog, header, reuse, &mut children, check).await?;
             total = total.checked_add(copied).ok_or(CatalogError::Capacity)?;
         }
         stack.extend(children.into_iter().rev());
@@ -367,7 +372,9 @@ async fn clone_clean_subtrees(
     header: &derived::Model,
     reuse: &Reuse<'_>,
     children: &mut Vec<DirectoryWork>,
+    check: &(dyn Fn() -> CatalogResult<()> + Sync),
 ) -> CatalogResult<u32> {
+    check()?;
     let mount = &header.mount_id;
     let clean_ids: Vec<_> = children
         .iter()
@@ -409,8 +416,10 @@ async fn clone_clean_subtrees(
     let mut after = -1;
     let mut total = 0u32;
     while !pending.is_empty() {
+        check()?;
         let tx = catalog.begin().await?;
         let result = async {
+            check()?;
             let active = load(&tx, mount, &header.generation_id).await?;
             if active.phase != "preparing" {
                 return Err(CatalogError::Conflict);

@@ -497,6 +497,23 @@ impl CatalogStore {
         reuse: Option<DerivedReuse<'_>>,
         snapshot: Option<&DerivedSnapshot<'_>>,
     ) -> CatalogResult<GenerationRootRef> {
+        self.complete_derived_with_checkpoints(mount, binding, plan, reuse, snapshot, &|| Ok(()))
+            .await
+    }
+
+    /// Complete an unissued candidate, checking the caller's lifecycle before
+    /// each batch. A failed checkpoint leaves any committed rows in the
+    /// preparation for the caller to release.
+    pub async fn complete_derived_with_checkpoints(
+        &self,
+        mount: &str,
+        binding: &DerivedBinding,
+        plan: &DerivedPlan,
+        reuse: Option<DerivedReuse<'_>>,
+        snapshot: Option<&DerivedSnapshot<'_>>,
+        check: &(dyn Fn() -> CatalogResult<()> + Sync),
+    ) -> CatalogResult<GenerationRootRef> {
+        check()?;
         plan.validate()?;
         if plan.digest != binding.plan.digest
             || plan.root != binding.plan.root
@@ -546,9 +563,11 @@ impl CatalogStore {
             return Err(CatalogError::Invalid);
         }
         let reader = snapshot.map_or(namespace.as_ref(), |snapshot| snapshot.reader.as_ref());
-        let count = realize::compile(self, &header, &prepared, prior, reader).await?;
+        let count = realize::compile(self, &header, &prepared, prior, reader, check).await?;
+        check()?;
         let tx = self.begin().await?;
         let result = async {
+            check()?;
             let row = load(&tx, mount, &binding.generation_id).await?;
             if row.phase != "preparing" {
                 return Err(CatalogError::Conflict);

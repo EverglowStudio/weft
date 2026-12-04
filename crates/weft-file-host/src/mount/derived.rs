@@ -186,8 +186,12 @@ impl Inner {
         lock
     }
 
+    fn stopping_refresh(&self, lane: RefreshLane) -> bool {
+        lane != RefreshLane::Manual && self.scheduler_stop.is_cancelled()
+    }
+
     async fn prepare_derived(&self, request: DerivedMount) -> Result<GenerationRootRef> {
-        self.compile_derived(&request, None)
+        self.compile_derived(&request, None, RefreshLane::Manual)
             .await?
             .ok_or_else(|| CatalogError::Conflict.into())
     }
@@ -196,7 +200,15 @@ impl Inner {
         &self,
         request: &DerivedMount,
         current: Option<&DerivedBinding>,
+        lane: RefreshLane,
     ) -> Result<Option<GenerationRootRef>> {
+        let check = || {
+            if self.stopping_refresh(lane) {
+                Err(CatalogError::Closed)
+            } else {
+                Ok(())
+            }
+        };
         let namespace = self
             .options
             .derived_namespace
@@ -205,11 +217,15 @@ impl Inner {
         let _use = self.acquire_writeback_use().await?;
         let mount = &self.options.catalog.mount_id;
         for attempt in 1..=4 {
+            if check().is_err() {
+                return Err(Error::Closed);
+            }
             let mut candidate = None;
             let result = async {
                 let snapshot = namespace
                     .pin(&request.plan, &self.options.catalog.space)
                     .await?;
+                check()?;
                 let reader = snapshot
                     .as_ref()
                     .map_or(namespace.as_ref(), |source| source.reader.as_ref());
@@ -219,6 +235,7 @@ impl Inner {
                         None => self.catalog.derived_input(&old.input.space).await?,
                     };
                     let decision = reader.plan_refresh(old, &target).await?;
+                    check()?;
                     match decision {
                         DerivedRefresh::Unchanged(plan) => {
                             if self
@@ -261,7 +278,7 @@ impl Inner {
                     ),
                 };
                 self.catalog
-                    .complete_derived_using(
+                    .complete_derived_with_checkpoints(
                         mount,
                         &next.binding,
                         &plan,
@@ -276,6 +293,7 @@ impl Inner {
                             },
                         ),
                         snapshot.as_ref(),
+                        &check,
                     )
                     .await
                     .map(Some)
@@ -288,20 +306,31 @@ impl Inner {
                 }
                 Err(error) => error,
             };
+            let stale = matches!(error, CatalogError::StaleDirectory);
+            let error = match error {
+                CatalogError::Closed if self.stopping_refresh(lane) => Error::Closed,
+                error => error.into(),
+            };
             if let Some(id) = candidate {
                 let cleanup = async {
                     self.catalog.release_derived(mount, &id).await?;
-                    while self.catalog.prune_derived(mount).await? {}
+                    // Reopen can prune the released rows in bounded batches.
+                    while !self.scheduler_stop.is_cancelled()
+                        && self.catalog.prune_derived(mount).await?
+                    {}
                     Ok(())
                 }
                 .await;
                 self.wake.notify_one();
                 if cleanup.is_err() {
-                    return Error::combine(Err(error.into()), cleanup);
+                    return Error::combine(Err(error), cleanup);
                 }
             }
-            if attempt == 4 || !matches!(error, CatalogError::StaleDirectory) {
-                return Err(error.into());
+            if stale && self.stopping_refresh(lane) {
+                return Err(Error::Closed);
+            }
+            if attempt == 4 || !stale {
+                return Err(error);
             }
         }
         Err(CatalogError::StaleDirectory.into())
@@ -442,6 +471,9 @@ impl Inner {
         } else {
             None
         };
+        if self.stopping_refresh(lane) {
+            return Ok(DerivedRefreshStep::Idle);
+        }
         if lane == RefreshLane::Manual {
             self.derived_blocked
                 .lock()
@@ -492,6 +524,9 @@ impl Inner {
                 .derived_boundary(&selected.boundary_id)
                 .lock_owned()
                 .await;
+            if self.stopping_refresh(lane) {
+                return Ok(DerivedRefreshStep::Idle);
+            }
             // An explicit publication might have settled since the scan. Read
             // the latest candidate and intent with this boundary reserved.
             let pending = self
@@ -540,6 +575,7 @@ impl Inner {
                             plan: current.binding.plan.clone(),
                         },
                         Some(&current.binding),
+                        lane,
                     )
                     .await
                 {
@@ -551,6 +587,9 @@ impl Inner {
                             .remove(&current.boundary_id);
                         self.clear_derived_failure_if_unblocked();
                         return Ok(DerivedRefreshStep::More);
+                    }
+                    Err(Error::Closed) if self.stopping_refresh(lane) => {
+                        return Ok(DerivedRefreshStep::Idle);
                     }
                     Err(error) => {
                         // One attempt per coalesced head. Page completions and
@@ -594,6 +633,9 @@ impl Inner {
                 next,
                 expected: Some(previous.stamp()),
             };
+            if self.stopping_refresh(lane) {
+                return Ok(DerivedRefreshStep::Idle);
+            }
             if live {
                 self.install_live(switch).await?;
             } else {
@@ -906,10 +948,10 @@ mod tests {
         }
     }
 
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn failing_view_plan_refresh_does_not_stall_healthy_sibling_or_spin() {
+    async fn open_derived_mount(
+        namespace: Arc<dyn DerivedNamespace>,
+    ) -> (tempfile::TempDir, Arc<FileHost>, Arc<MountHost>) {
         let temporary = tempfile::tempdir().unwrap();
-        let views = Arc::new(SiblingViews::default());
         let host = FileHost::initialize(Config {
             data_root: temporary.path().join("library"),
             log_filter: "off".into(),
@@ -943,14 +985,13 @@ mod tests {
             )
             .await
             .unwrap();
-        let mount_id = id();
         let mount = host
             .initialize_mount(MountOptions {
                 filesystem_type: wire::FileSystemType::parse("weftfs".into()).unwrap(),
-                derived_namespace: Some(views.clone()),
+                derived_namespace: Some(namespace),
                 catalog: MountConfig {
-                    mount_id: mount_id.clone(),
-                    space: space.clone(),
+                    mount_id: id(),
+                    space,
                     root_item_id: root.created_items["root"].clone(),
                     max_realized_entries: 1000,
                 },
@@ -962,11 +1003,20 @@ mod tests {
                 },
                 uid: 501,
                 gid: 20,
-                volume_name: "Derived sibling scheduler".into(),
+                volume_name: "Derived scheduler".into(),
                 remote: None,
             })
             .await
             .unwrap();
+        (temporary, host, mount)
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn failing_view_plan_refresh_does_not_stall_healthy_sibling_or_spin() {
+        let views = Arc::new(SiblingViews::default());
+        let (temporary, host, mount) = open_derived_mount(views.clone()).await;
+        let mount_id = mount.inner.options.catalog.mount_id.clone();
+        let space = mount.inner.options.catalog.space.clone();
 
         let payload = b"sibling scheduler bytes";
         let path = temporary.path().join("leaf.bin");
@@ -1327,5 +1377,181 @@ mod tests {
         #[cfg(target_os = "macos")]
         mount.detach(info.session).await.unwrap();
         host.close().await.unwrap();
+    }
+    struct PausedPreparation {
+        refresh: AtomicBool,
+        stale: bool,
+        root_pages: AtomicUsize,
+        second_page: tokio::sync::Notify,
+        resume: tokio::sync::Notify,
+    }
+
+    impl DerivedNamespace for PausedPreparation {
+        fn prepare<'a>(
+            &'a self,
+            plan: &'a DerivedPlan,
+            _input: &'a DerivedInputVersion,
+        ) -> DerivedFuture<'a, DerivedPlan> {
+            Box::pin(async move { Ok(plan.clone()) })
+        }
+
+        fn page<'a>(
+            &'a self,
+            binding: &'a DerivedBinding,
+            directory: &'a DerivedDirectory,
+            after: &'a str,
+            _limit: u32,
+        ) -> DerivedFuture<'a, DerivedPage> {
+            Box::pin(async move {
+                if self.refresh.load(Ordering::SeqCst) && *directory == binding.plan.root {
+                    let page = self.root_pages.fetch_add(1, Ordering::SeqCst);
+                    if page == 1 {
+                        assert_eq!(after, "second");
+                        // The first page's candidate entries already committed.
+                        self.second_page.notify_one();
+                        self.resume.notified().await;
+                        if self.stale {
+                            return Err(CatalogError::StaleDirectory);
+                        }
+                    }
+                    if after.is_empty() || after == "second" {
+                        let (name, through) = if after.is_empty() {
+                            ("first-child", "second")
+                        } else {
+                            ("second-child", "last")
+                        };
+                        let key = name.as_bytes().to_vec();
+                        return Ok(DerivedPage {
+                            entries: vec![DerivedEntry {
+                                identity: key.clone(),
+                                name: name.into(),
+                                target: DerivedTarget::Directory(DerivedDirectory { key }),
+                            }],
+                            through: through.into(),
+                            has_more: true,
+                        });
+                    }
+                }
+                Ok(DerivedPage {
+                    entries: Vec::new(),
+                    through: after.into(),
+                    has_more: false,
+                })
+            })
+        }
+    }
+
+    async fn pause_preparation_at_unmount(stale: bool) {
+        const WAIT: Duration = Duration::from_secs(5);
+        let view = Arc::new(PausedPreparation {
+            refresh: AtomicBool::new(false),
+            stale,
+            root_pages: AtomicUsize::new(0),
+            second_page: tokio::sync::Notify::new(),
+            resume: tokio::sync::Notify::new(),
+        });
+        let (_temporary, host, mount) = open_derived_mount(view.clone()).await;
+        let config = &mount.inner.options.catalog;
+        let catalog = &mount.inner.catalog;
+        let mount_id = &config.mount_id;
+        let boundary = DerivedMount {
+            boundary_id: id(),
+            parent: OccurrenceId::ROOT,
+            name: "date-type".into(),
+            plan: DerivedPlan {
+                format: 1,
+                bytes: b"date-type".to_vec(),
+                digest: "a".repeat(64),
+                root: DerivedDirectory {
+                    key: b"date-type".to_vec(),
+                },
+            },
+        };
+        let initial = mount.prepare_derived(boundary.clone()).await.unwrap();
+        settle_switch(
+            catalog.clone(),
+            GenerationSwitch {
+                operation_id: id(),
+                next: initial.clone(),
+                expected: None,
+            },
+        )
+        .await
+        .unwrap();
+        *mount.inner.test_derived_switch.lock().unwrap() = Some(Arc::new(|catalog, switch| {
+            settle_switch(catalog, switch).boxed()
+        }));
+        view.refresh.store(true, Ordering::SeqCst);
+        let space = config.space.clone();
+        let root = config.root_item_id.clone();
+        host.owner()
+            .storage_write(move |store| {
+                Box::pin(async move {
+                    store
+                        .item_mutate(
+                            &space,
+                            &id(),
+                            None,
+                            &[ItemMutation::SetTitle {
+                                item: ItemRef::Id(root),
+                                title: "Trigger refresh".into(),
+                            }],
+                        )
+                        .await
+                        .map_err(|error| weft_core::ConnectError::internal(error.to_string()))
+                })
+            })
+            .await
+            .unwrap();
+        tokio::time::timeout(WAIT, view.second_page.notified())
+            .await
+            .expect("the background refresh should reach its second page");
+        let candidate = catalog
+            .derived_generations(mount_id)
+            .await
+            .unwrap()
+            .into_iter()
+            .find(|row| row.phase == DerivedPhase::Preparing)
+            .expect("the first batch must belong to an unpublished preparation");
+        assert_eq!(candidate.boundary_id, boundary.boundary_id);
+        let mut parking = Box::pin(mount.prepare_unmount());
+        assert!(futures::poll!(&mut parking).is_pending());
+        view.resume.notify_one();
+        tokio::time::timeout(WAIT, parking).await.unwrap().unwrap();
+
+        assert_eq!(view.root_pages.load(Ordering::SeqCst), 2);
+        let rows = catalog.derived_generations(mount_id).await.unwrap();
+        assert!(rows.iter().any(|row| {
+            row.phase == DerivedPhase::Released
+                && row.binding.generation_id == candidate.binding.generation_id
+        }));
+        assert_eq!(
+            catalog
+                .applied_lookup(mount_id, boundary.parent, &boundary.name)
+                .await
+                .unwrap()
+                .unwrap()
+                .canonical_item_id,
+            initial.generation_id
+        );
+        assert!(
+            catalog
+                .pending_generations(mount_id)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        assert!(mount.derived_failure().borrow().is_none());
+        host.close().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn preparing_unmount_stops_a_derived_candidate_between_batches() {
+        pause_preparation_at_unmount(false).await;
+    }
+
+    #[tokio::test]
+    async fn preparing_unmount_skips_retry_of_a_stale_derived_candidate() {
+        pause_preparation_at_unmount(true).await;
     }
 }
