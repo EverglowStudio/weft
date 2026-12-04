@@ -17,6 +17,7 @@ fn fixture() -> (tempfile::TempDir, Scratch, FileStore, Manifest) {
             ffprobe: None,
             vips: None,
             vipsheader: None,
+            ..Default::default()
         },
     )
     .unwrap();
@@ -110,6 +111,7 @@ fn verify_tools_pre_catches_modified_tool_binary_after_seed() {
         ffprobe: Some(ffprobe.clone()),
         vips: None,
         vipsheader: None,
+        ..Default::default()
     };
     let scratch = Scratch::open(
         &root.path().join("scratch"),
@@ -152,6 +154,7 @@ fn verify_tools_post_catches_unchanged_wrapper_version_output_change() {
         ffprobe: Some(ffprobe),
         vips: None,
         vipsheader: None,
+        ..Default::default()
     };
     let scratch = Scratch::open(
         &root.path().join("scratch"),

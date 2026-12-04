@@ -102,6 +102,7 @@ mod tests {
             ffprobe: Some(std::env::var_os("WEFT_M10_FFPROBE").unwrap().into()),
             vips: None,
             vipsheader: None,
+            ..Default::default()
         };
         let input = directory.path().join("input");
         assert!(

@@ -1,4 +1,6 @@
-use crate::{Error, Result, ToolFingerprint, ToolIdentities, ToolIdentity, work::Stop};
+use crate::{
+    Error, Result, ToolFingerprint, ToolIdentities, ToolIdentity, VideoHwAccel, work::Stop,
+};
 use nix::sys::resource::{Resource, setrlimit};
 use serde::{Deserialize, Serialize};
 use std::{
@@ -108,16 +110,26 @@ impl VerifiedTools {
     }
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ToolPaths {
     pub ffmpeg: Option<PathBuf>,
     pub ffprobe: Option<PathBuf>,
     pub vips: Option<PathBuf>,
     pub vipsheader: Option<PathBuf>,
+    /// Explicit hardware media acceleration backend for lossy video transcode,
+    /// playback proxy, and video frame derivation. Defaults to explicit software
+    /// (`VideoHwAccel::None`). Lossless remux never uses hardware acceleration.
+    #[serde(default, skip_serializing_if = "VideoHwAccel::is_none")]
+    pub video_hwaccel: VideoHwAccel,
 }
 
 impl ToolPaths {
+    pub fn with_video_hwaccel(mut self, video_hwaccel: VideoHwAccel) -> Self {
+        self.video_hwaccel = video_hwaccel;
+        self
+    }
+
     pub(crate) fn path(&self, name: &'static str) -> Result<&Path> {
         let path = match name {
             "ffmpeg" => &self.ffmpeg,
@@ -152,6 +164,11 @@ pub(crate) fn inspect_tools_verified(paths: &ToolPaths, stop: &Stop) -> Result<V
     let has_image = paths.vips.is_some() || paths.vipsheader.is_some();
     if !has_video && !has_image {
         return Err(Error::Invalid("configure at least one tool family"));
+    }
+    if !has_video && !paths.video_hwaccel.is_none() {
+        return Err(Error::Invalid(
+            "video hardware acceleration requires ffmpeg and ffprobe",
+        ));
     }
     let (video, image) = match (has_video, has_image) {
         (true, true) => {
@@ -517,6 +534,13 @@ fn run_with<T: Send>(
     if let Some(file_use) = &stop.file_use {
         inherit_file_use(&mut command, file_use)?;
     }
+    let nofile_limit = if name == "ffmpeg" && args.iter().any(|arg| arg == "-hwaccel") {
+        // Hardware media drivers (DRI/VA-API/oneVPL surfaces and VideoToolbox)
+        // allocate extra descriptor-backed buffers beyond software FFmpeg's 64-fd cap.
+        256
+    } else {
+        64
+    };
     // SAFETY: This post-fork closure captures only integers, allocates nothing,
     // takes no locks and calls only the inspected nix setrlimit syscall wrapper.
     // from_raw_os_error stores the integer errno without allocating.
@@ -525,7 +549,7 @@ fn run_with<T: Send>(
             for (resource, value) in [
                 (Resource::RLIMIT_FSIZE, file_limit),
                 (Resource::RLIMIT_CPU, 180),
-                (Resource::RLIMIT_NOFILE, 64),
+                (Resource::RLIMIT_NOFILE, nofile_limit),
                 (Resource::RLIMIT_CORE, 0),
             ] {
                 setrlimit(resource, value, value)
@@ -551,10 +575,14 @@ fn run_with<T: Send>(
                 stdout_reader(stdout, &wakeup)
             }))
             .unwrap_or(Err(Error::Worker));
-            if result.is_err() {
+            let incomplete_progress = matches!(
+                result,
+                Err(Error::Progress(crate::ffmpeg_progress::Error::Incomplete))
+            );
+            if result.is_err() && !incomplete_progress {
                 wakeup.mark_overflow();
             }
-            wakeup.mark_pipe_done(result.is_err());
+            wakeup.mark_pipe_done(result.is_err() && !incomplete_progress);
             result
         });
         let err = scope.spawn(|| {
@@ -763,6 +791,7 @@ mod tests {
             ffprobe: None,
             vips: None,
             vipsheader: None,
+            ..Default::default()
         };
         let root = tempfile::tempdir().unwrap();
         let lock_path = root.path().join("worker.lock");
@@ -831,6 +860,7 @@ mod tests {
             ),
             vips: None,
             vipsheader: None,
+            ..Default::default()
         };
         let stop = Stop::standalone(Duration::from_secs(180));
         assert!(matches!(
@@ -942,6 +972,7 @@ mod tests {
             ffprobe: Some(slow_ffprobe),
             vips: Some(slow_vips),
             vipsheader: Some(slow_vipsheader),
+            ..Default::default()
         };
         let stop = Stop::standalone(Duration::from_secs(15));
         let started = Instant::now();
@@ -961,6 +992,7 @@ mod tests {
             ffprobe: Some(root.path().join("ffprobe")),
             vips: None,
             vipsheader: None,
+            ..Default::default()
         };
         assert!(matches!(
             inspect_tools_using(&missing_first, &stop),

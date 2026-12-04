@@ -6,6 +6,7 @@ fn main() {
         "src/lib.rs",
         "src/types.rs",
         "src/error.rs",
+        "src/hwaccel.rs",
         "src/work.rs",
         "src/process.rs",
         "src/progress.rs",

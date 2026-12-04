@@ -115,6 +115,7 @@ impl Harness {
             ffprobe: None,
             vips: Some(env_path("WEFT_M10_VIPS")),
             vipsheader: Some(env_path("WEFT_M10_VIPSHEADER")),
+            ..Default::default()
         };
         let inspect = paths.clone();
         let tools = tokio::task::spawn_blocking(move || inspect_tools(&inspect))

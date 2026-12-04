@@ -152,6 +152,7 @@ fn production_runner_holds_use_through_child_exit_and_both_pipe_joins() {
             ffprobe: None,
             vips: None,
             vipsheader: None,
+            ..Default::default()
         };
         let stop = Stop::standalone(BOUND).with_file_use(Arc::new(store.acquire_use().unwrap()));
         let args = ["--exact", CHILD, "--ignored", "--nocapture"].map(String::from);
@@ -211,6 +212,7 @@ fn failed_spawn_does_not_leak_a_cas_duplicate() {
         ffprobe: None,
         vips: None,
         vipsheader: None,
+        ..Default::default()
     };
     let stop = Stop::standalone(BOUND).with_file_use(Arc::new(store.acquire_use().unwrap()));
     let result = run(
@@ -239,6 +241,7 @@ async fn cancelled_work_joins_child_and_pipes_before_releasing_use() {
         ffprobe: None,
         vips: None,
         vipsheader: None,
+        ..Default::default()
     };
     let file_use = Arc::new(store.acquire_use().unwrap());
     let args = ["--exact", CHILD, "--ignored", "--nocapture"].map(String::from);
@@ -362,6 +365,7 @@ async fn probe_admission_guard_survives_all_observers_until_owned_startup_reap()
                 ffprobe: None,
                 vips: None,
                 vipsheader: None,
+                ..Default::default()
             },
         },
         wrapper,
@@ -449,6 +453,7 @@ fn overlap_child_entry() {
                 ffprobe: Some(header_path.clone()),
                 vips: Some(decode_path),
                 vipsheader: Some(header_path),
+                ..Default::default()
             };
             let fp = ToolFingerprint {
                 version: "ffmpeg version 7.1.1-Jellyfin".into(),

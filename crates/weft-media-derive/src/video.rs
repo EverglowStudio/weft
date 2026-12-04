@@ -1,7 +1,7 @@
 use crate::ffmpeg_progress::{FFMPEG_ARGS, Stage};
 use crate::{
-    Container, DerivationRequest, Error, MAX_INPUT_PIXELS, Operation, Preset, Result,
-    VideoStreamInfo, VideoStreamKind,
+    AudioProxy, Container, DerivationRequest, Error, MAX_IMAGE_EDGE, MAX_INPUT_PIXELS, Operation,
+    Preset, Result, VideoCodec, VideoHwAccel, VideoStreamInfo, VideoStreamKind,
     process::{self, Directory, ToolPaths},
     work::Stop,
 };
@@ -182,8 +182,11 @@ pub(crate) fn validate_streams(streams: &[VideoStreamInfo]) -> Result<()> {
     Ok(())
 }
 
-fn input_args() -> Vec<String> {
-    [
+fn base_input_args(
+    hwaccel: &VideoHwAccel,
+    clear_display_rotation_stream: Option<u32>,
+) -> Result<Vec<String>> {
+    let mut args: Vec<String> = [
         "-nostdin",
         "-v",
         "error",
@@ -201,14 +204,353 @@ fn input_args() -> Vec<String> {
         "file",
         "-format_whitelist",
         "mov,matroska,webm",
-        "-threads",
-        "2",
-        "-i",
-        "input",
     ]
     .into_iter()
     .map(Into::into)
-    .collect()
+    .collect();
+    args.extend(hwaccel.pre_input_args()?);
+    if let Some(stream_index) = clear_display_rotation_stream {
+        // Override input displaymatrix so FFmpeg does not try to autorotate
+        // hardware surfaces pre-filter or propagate stale rotation metadata;
+        // the explicit post-hwdownload transpose/flip filter orients the video.
+        args.extend([format!("-display_rotation:{stream_index}"), "0".into()]);
+    }
+    args.extend(["-threads".into(), "2".into(), "-i".into(), "input".into()]);
+    Ok(args)
+}
+
+fn preset_name(preset: Preset) -> &'static str {
+    match preset {
+        Preset::Veryfast => "veryfast",
+        Preset::Medium => "medium",
+    }
+}
+
+fn videotoolbox_quality(crf: u8) -> u8 {
+    // Map CRF 18..=35 monotonically into VideoToolbox global quality 75..=41.
+    111_u8.saturating_sub(crf.saturating_mul(2)).clamp(1, 100)
+}
+
+fn scale_filter(max_edge: u32, force_even: bool) -> String {
+    if force_even {
+        format!(
+            "scale=w='min(iw,{max_edge})':h='min(ih,{max_edge})':force_original_aspect_ratio=decrease:force_divisible_by=2:flags=lanczos"
+        )
+    } else {
+        format!(
+            "scale=w='min(iw,{max_edge})':h='min(ih,{max_edge})':force_original_aspect_ratio=decrease:flags=lanczos"
+        )
+    }
+}
+
+fn rotation_filter(video: &Stream) -> Result<Option<&'static str>> {
+    let mut angle = 0_i64;
+    for entry in &video.side_data_list {
+        if let Some(rotation) = entry.get("rotation").and_then(serde_json::Value::as_i64)
+            && rotation != 0
+        {
+            angle = rotation;
+        }
+    }
+    match angle {
+        0 => Ok(None),
+        90 | -270 => Ok(Some("transpose=2")),
+        -90 | 270 => Ok(Some("transpose=1")),
+        180 | -180 => Ok(Some("hflip,vflip")),
+        _ => Err(Error::Media("proxy codec, dimensions, tracks or rotation")),
+    }
+}
+
+fn hw_prefix_filter(download_fmt: &str, rotate: Option<&str>, scale: &str) -> String {
+    match rotate {
+        Some(rotate) => format!("hwdownload,format={download_fmt},{rotate},{scale}"),
+        None => format!("hwdownload,format={download_fmt},{scale}"),
+    }
+}
+
+fn append_tail_args(args: &mut Vec<String>, output: String) {
+    args.extend([
+        "-threads".into(),
+        "2".into(),
+        "-max_muxing_queue_size".into(),
+        "128".into(),
+        "-muxing_queue_data_threshold".into(),
+        "1048576".into(),
+        output,
+    ]);
+}
+
+/// Build FFmpeg arguments for lossless container remux (`-c copy`).
+///
+/// Lossless remux never accepts or enables hardware acceleration.
+fn remux_args(source: &Probe, container: Container, streams: &[u32]) -> Result<Vec<String>> {
+    let mut args = base_input_args(&VideoHwAccel::None, None)?;
+    args.splice(0..0, FFMPEG_ARGS.into_iter().map(Into::into));
+    for index in streams {
+        if !matches!(
+            stream(source, *index)?.codec_type.as_str(),
+            "video" | "audio" | "subtitle"
+        ) {
+            return Err(Error::Media(
+                "remux supports explicitly selected video/audio/subtitle streams",
+            ));
+        }
+        args.extend(["-map".into(), format!("0:{index}")]);
+    }
+    args.extend(
+        [
+            "-c",
+            "copy",
+            "-copyts",
+            "-avoid_negative_ts",
+            "disabled",
+            "-fflags",
+            "+bitexact",
+            "-map_metadata",
+            "-1",
+            "-map_chapters",
+            "-1",
+            "-f",
+        ]
+        .into_iter()
+        .map(Into::into),
+    );
+    let (format_name, extension) = match container {
+        Container::Mp4 => ("mp4", "mp4"),
+        Container::Matroska => ("matroska", "mkv"),
+    };
+    args.push(format_name.into());
+    if container == Container::Mp4 {
+        // Keep MP4 edit-list rounding within the selected streams' tick precision.
+        args.extend([
+            "-movie_timescale".into(),
+            movie_timescale(source, streams)?.to_string(),
+        ]);
+    }
+    append_tail_args(&mut args, format!("output.{extension}"));
+    Ok(args)
+}
+
+/// Build FFmpeg arguments for a lossy SDR playback proxy transcode (`H264` or `Hevc`)
+/// using the explicitly configured `VideoHwAccel` backend (or software when `None`).
+///
+/// Hardware backends enforce `-hwaccel_output_format` and `hwdownload,format=nv12`
+/// before software scaling, and re-upload surfaces for VA-API (`format=nv12,hwupload`)
+/// and Intel QSV (`format=nv12,hwupload=extra_hw_frames=64,format=qsv`).
+pub fn build_transcode_args(
+    hwaccel: &VideoHwAccel,
+    codec: VideoCodec,
+    video_stream: u32,
+    audio: Option<(&AudioProxy, u32)>,
+    max_edge: u32,
+    crf: u8,
+    preset: Preset,
+) -> Result<Vec<String>> {
+    build_transcode_args_with_surface(
+        hwaccel,
+        codec,
+        video_stream,
+        audio,
+        max_edge,
+        crf,
+        preset,
+        "nv12",
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_transcode_args_with_surface(
+    hwaccel: &VideoHwAccel,
+    codec: VideoCodec,
+    video_stream: u32,
+    audio: Option<(&AudioProxy, u32)>,
+    max_edge: u32,
+    crf: u8,
+    preset: Preset,
+    download_fmt: &str,
+    rotate: Option<&str>,
+) -> Result<Vec<String>> {
+    if video_stream > 127
+        || !(64..=1920).contains(&max_edge)
+        || !max_edge.is_multiple_of(2)
+        || !(18..=35).contains(&crf)
+    {
+        return Err(Error::Invalid(
+            "explicit proxy stream/SDR quality parameters",
+        ));
+    }
+    let clear_rotation = (!hwaccel.is_none() && rotate.is_some()).then_some(video_stream);
+    let mut args = base_input_args(hwaccel, clear_rotation)?;
+    args.splice(0..0, FFMPEG_ARGS.into_iter().map(Into::into));
+    args.extend(["-map".into(), format!("0:{video_stream}")]);
+    if let Some((audio, rate)) = audio {
+        if audio.stream > 127
+            || audio.stream == video_stream
+            || !(64..=320).contains(&audio.bitrate_kbps)
+        {
+            return Err(Error::Invalid(
+                "explicit proxy stream/SDR quality parameters",
+            ));
+        }
+        args.extend([
+            "-map".into(),
+            format!("0:{}", audio.stream),
+            "-c:a".into(),
+            "aac".into(),
+            "-b:a".into(),
+            format!("{}k", audio.bitrate_kbps),
+            "-ar".into(),
+            rate.to_string(),
+            "-aac_coder".into(),
+            "twoloop".into(),
+            "-profile:a".into(),
+            "aac_low".into(),
+        ]);
+    }
+    let scale = scale_filter(max_edge, true);
+    let encoder = hwaccel.encoder_for(codec);
+    args.extend(["-c:v".into(), encoder.into()]);
+    match hwaccel {
+        VideoHwAccel::None => {
+            if codec == VideoCodec::Hevc {
+                args.extend(["-tag:v".into(), "hvc1".into()]);
+            }
+            args.extend([
+                "-preset".into(),
+                preset_name(preset).into(),
+                "-crf".into(),
+                crf.to_string(),
+                "-pix_fmt".into(),
+                "yuv420p".into(),
+                "-bf".into(),
+                "0".into(),
+                "-vf".into(),
+                scale,
+            ]);
+        }
+        VideoHwAccel::VideoToolbox => {
+            // Explicitly forbid Apple VideoToolbox from falling back to software encoding.
+            args.extend([
+                "-allow_sw".into(),
+                "0".into(),
+                "-prio_speed".into(),
+                match preset {
+                    Preset::Veryfast => "1",
+                    Preset::Medium => "0",
+                }
+                .into(),
+            ]);
+            if codec == VideoCodec::Hevc {
+                args.extend(["-tag:v".into(), "hvc1".into()]);
+            }
+            args.extend([
+                "-q:v".into(),
+                videotoolbox_quality(crf).to_string(),
+                "-pix_fmt".into(),
+                "yuv420p".into(),
+                "-bf".into(),
+                "0".into(),
+                "-vf".into(),
+                hw_prefix_filter(download_fmt, rotate, &scale),
+            ]);
+        }
+        VideoHwAccel::Vaapi { .. } => {
+            if codec == VideoCodec::Hevc {
+                args.extend(["-tag:v".into(), "hvc1".into()]);
+            }
+            let downloaded_scale = hw_prefix_filter(download_fmt, rotate, &scale);
+            args.extend([
+                "-qp".into(),
+                crf.to_string(),
+                "-bf".into(),
+                "0".into(),
+                "-vf".into(),
+                format!("{downloaded_scale},format=nv12,hwupload"),
+            ]);
+        }
+        VideoHwAccel::Qsv { .. } => {
+            if codec == VideoCodec::Hevc {
+                args.extend(["-tag:v".into(), "hvc1".into()]);
+            }
+            let downloaded_scale = hw_prefix_filter(download_fmt, rotate, &scale);
+            args.extend([
+                "-preset".into(),
+                preset_name(preset).into(),
+                "-global_quality".into(),
+                crf.to_string(),
+                "-bf".into(),
+                "0".into(),
+                "-vf".into(),
+                format!("{downloaded_scale},format=nv12,hwupload=extra_hw_frames=64,format=qsv"),
+            ]);
+        }
+    }
+    args.extend(
+        [
+            "-fps_mode",
+            "passthrough",
+            "-copyts",
+            "-avoid_negative_ts",
+            "disabled",
+            "-map_metadata",
+            "-1",
+            "-map_chapters",
+            "-1",
+            "-f",
+            "mp4",
+        ]
+        .into_iter()
+        .map(Into::into),
+    );
+    append_tail_args(&mut args, "output.mp4".into());
+    Ok(args)
+}
+
+/// Build FFmpeg arguments for single-frame video thumbnail derivation with optional
+/// hardware video decode (`-hwaccel videotoolbox` / `vaapi` / `qsv`).
+///
+/// Hardware backends require `-hwaccel_output_format` + `hwdownload,format=nv12`
+/// before software scaling into PNG so unsupported codecs fail closed instead of
+/// silently decoding on CPU and QSV/VA-API surfaces download cleanly.
+pub fn build_frame_derivation_args(
+    hwaccel: &VideoHwAccel,
+    video_stream: u32,
+    max_edge: u32,
+) -> Result<Vec<String>> {
+    if video_stream > 127 || max_edge == 0 || max_edge > MAX_IMAGE_EDGE {
+        return Err(Error::Invalid(
+            "explicit video frame stream or edge outside budget",
+        ));
+    }
+    let mut args = base_input_args(hwaccel, None)?;
+    let scale = scale_filter(max_edge, false);
+    let vf = if hwaccel.is_none() {
+        scale
+    } else {
+        hw_prefix_filter("nv12", None, &scale)
+    };
+    args.extend([
+        "-map".into(),
+        format!("0:{video_stream}"),
+        "-an".into(),
+        "-sn".into(),
+        "-dn".into(),
+        "-frames:v".into(),
+        "1".into(),
+        "-vf".into(),
+        vf,
+        "-update".into(),
+        "1".into(),
+        "-f".into(),
+        "image2".into(),
+        "-c:v".into(),
+        "png".into(),
+        "-threads".into(),
+        "2".into(),
+        "output.png".into(),
+    ]);
+    Ok(args)
 }
 
 fn stream(probe: &Probe, index: u32) -> Result<&Stream> {
@@ -246,60 +588,19 @@ pub(crate) fn generate(
     )?;
     let source = probe(tools, lock, directory, "input", true, stop)?;
     probing.finish()?;
-    let mut args = input_args();
-    args.splice(0..0, FFMPEG_ARGS.into_iter().map(Into::into));
-    match &request.operation {
-        Operation::Remux { container, streams } => {
-            for index in streams {
-                if !matches!(
-                    stream(&source, *index)?.codec_type.as_str(),
-                    "video" | "audio" | "subtitle"
-                ) {
-                    return Err(Error::Media(
-                        "remux supports explicitly selected video/audio/subtitle streams",
-                    ));
-                }
-                args.extend(["-map".into(), format!("0:{index}")]);
-            }
-            args.extend(
-                [
-                    "-c",
-                    "copy",
-                    "-copyts",
-                    "-avoid_negative_ts",
-                    "disabled",
-                    "-fflags",
-                    "+bitexact",
-                    "-map_metadata",
-                    "-1",
-                    "-map_chapters",
-                    "-1",
-                    "-f",
-                ]
-                .into_iter()
-                .map(Into::into),
-            );
-            args.push(
-                match container {
-                    Container::Mp4 => "mp4",
-                    Container::Matroska => "matroska",
-                }
-                .into(),
-            );
-            if *container == Container::Mp4 {
-                // Keep MP4 edit-list rounding within the selected streams' tick precision.
-                args.extend([
-                    "-movie_timescale".into(),
-                    movie_timescale(&source, streams)?.to_string(),
-                ]);
-            }
-        }
+    let (args, phase, hw_backend) = match &request.operation {
+        Operation::Remux { container, streams } => (
+            remux_args(&source, *container, streams)?,
+            ProgressPhase::Remux,
+            None,
+        ),
         Operation::H264Proxy {
             video_stream,
             audio,
             max_edge,
             crf,
             preset,
+            hwaccel,
         } => {
             let video = stream(&source, *video_stream)?;
             if video.codec_type != "video"
@@ -313,8 +614,7 @@ pub(crate) fn generate(
                     "proxy recipe requires SDR video; no implicit tone mapping",
                 ));
             }
-            args.extend(["-map".into(), format!("0:{video_stream}")]);
-            if let Some(audio) = audio {
+            let audio_spec = if let Some(audio) = audio {
                 let original = stream(&source, audio.stream)?;
                 let (rate, channels) = audio_format(original)?;
                 // The native AAC encoder clamps above 6144 bits/channel/frame.
@@ -324,53 +624,70 @@ pub(crate) fn generate(
                         "requested AAC bitrate exceeds the source format limit",
                     ));
                 }
-                args.extend([
-                    "-map".into(),
-                    format!("0:{}", audio.stream),
-                    "-c:a".into(),
-                    "aac".into(),
-                    "-b:a".into(),
-                    format!("{}k", audio.bitrate_kbps),
-                    "-ar".into(),
-                    rate.to_string(),
-                    "-aac_coder".into(),
-                    "twoloop".into(),
-                    "-profile:a".into(),
-                    "aac_low".into(),
-                ]);
-            }
-            args.extend(["-c:v".into(), "libx264".into(), "-preset".into(), match preset { Preset::Veryfast => "veryfast", Preset::Medium => "medium" }.into(),
-                "-crf".into(), crf.to_string(), "-pix_fmt".into(), "yuv420p".into(), "-bf".into(), "0".into(),
-                "-vf".into(), format!("scale=w='min(iw,{max_edge})':h='min(ih,{max_edge})':force_original_aspect_ratio=decrease:force_divisible_by=2:flags=lanczos"),
-                "-fps_mode".into(), "passthrough".into(), "-copyts".into(), "-avoid_negative_ts".into(), "disabled".into(),
-                "-map_metadata".into(), "-1".into(), "-map_chapters".into(), "-1".into(), "-f".into(), "mp4".into()]);
+                Some((audio, rate))
+            } else {
+                None
+            };
+            let (effective_hwaccel, download_fmt, rotate) = if hwaccel.is_none() {
+                (&VideoHwAccel::None, "nv12", None)
+            } else {
+                if tools.video_hwaccel.backend() != *hwaccel {
+                    return Err(Error::HardwareAccel {
+                        backend: hwaccel.as_str(),
+                        reason: "worker hardware backend does not match requested backend",
+                        code: None,
+                    });
+                }
+                // Validate host OS, DRI render device node, FFmpeg hwaccel/encoder tables,
+                // and probed input stream hardware decode compatibility before spawning ffmpeg.
+                crate::hwaccel::validate_runtime(tools, VideoCodec::H264, stop)?;
+                let download_fmt = crate::hwaccel::validate_hw_decode_stream(
+                    &tools.video_hwaccel,
+                    &video.codec_name,
+                    video.pix_fmt.as_deref(),
+                )?;
+                let rotate = rotation_filter(video)?;
+                (&tools.video_hwaccel, download_fmt, rotate)
+            };
+            let args = build_transcode_args_with_surface(
+                effective_hwaccel,
+                VideoCodec::H264,
+                *video_stream,
+                audio_spec,
+                *max_edge,
+                *crf,
+                *preset,
+                download_fmt,
+                rotate,
+            )?;
+            let active_backend = (!effective_hwaccel.is_none()).then(|| hwaccel.as_str());
+            (args, ProgressPhase::Transcode, active_backend)
         }
         _ => return Err(Error::Invalid("video operation required")),
-    }
-    args.extend([
-        "-threads".into(),
-        "2".into(),
-        "-max_muxing_queue_size".into(),
-        "128".into(),
-        "-muxing_queue_data_threshold".into(),
-        "1048576".into(),
-        format!("output.{}", request.operation.extension()),
-    ]);
+    };
     // copyts uses a tool-specific report baseline. Until the pinned tool's
     // normalization is proven, report raw microseconds with an unknown total.
-    let phase = if matches!(request.operation, Operation::Remux { .. }) {
-        ProgressPhase::Remux
-    } else {
-        ProgressPhase::Transcode
-    };
-    let reported = process::run_progress(
+    let reported = match process::run_progress(
         tools,
         &args,
         Directory::new(directory, lock),
         stop,
         phase,
         defer_progress,
-    )?;
+    ) {
+        Ok(reported) => reported,
+        Err(Error::Tool {
+            tool: "ffmpeg",
+            code,
+        }) if hw_backend.is_some() => {
+            return Err(Error::HardwareAccel {
+                backend: hw_backend.unwrap_or("unknown"),
+                reason: "hardware-accelerated ffmpeg execution failed",
+                code,
+            });
+        }
+        Err(error) => return Err(error),
+    };
     Ok((source, reported))
 }
 
@@ -798,6 +1115,9 @@ fn time_with_tolerance(
         _ => Err(Error::Media("packet timestamp availability changed")),
     }
 }
+
+#[cfg(test)]
+mod hwaccel_tests;
 
 #[cfg(test)]
 mod remux_tests;

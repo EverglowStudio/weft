@@ -222,6 +222,7 @@ fn media_entry_rejects_wrong_cas_and_locator_without_descriptor() {
                 ffprobe: None,
                 vips: None,
                 vipsheader: None,
+                ..Default::default()
             },
         };
         let mut program = if wrong_cas {

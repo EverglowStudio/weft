@@ -166,9 +166,81 @@ fn invalid_hashes_overflow_and_implicit_quality_are_rejected_before_admission() 
         max_edge: 720,
         crf: 23,
         preset: Preset::Medium,
+        hwaccel: VideoHwAccelBackend::None,
     };
     assert!(
         value.key().is_err(),
         "video cannot use a libvips tool identity"
     );
+}
+
+#[test]
+fn lossy_proxy_key_separates_hwaccel_backends_while_remux_key_is_independent() {
+    let tool = ToolFingerprint {
+        version: "ffmpeg version 8.0".into(),
+        executable_blake3: "1".repeat(64),
+        version_output_blake3: "2".repeat(64),
+    };
+    let make_video_request = |operation| DerivationRequest {
+        recipe_version: RECIPE_VERSION,
+        source: CasSource {
+            hash: "3".repeat(64),
+            size: 1024,
+            version: "3".repeat(64),
+        },
+        operation,
+        tools: ToolIdentity::Ffmpeg {
+            ffmpeg: tool.clone(),
+            ffprobe: tool.clone(),
+        },
+    };
+    let make_proxy = |hwaccel| {
+        make_video_request(Operation::H264Proxy {
+            video_stream: 0,
+            audio: Some(AudioProxy {
+                stream: 1,
+                bitrate_kbps: 128,
+            }),
+            max_edge: 1280,
+            crf: 23,
+            preset: Preset::Medium,
+            hwaccel,
+        })
+    };
+
+    let sw = make_proxy(VideoHwAccelBackend::None);
+    let vt = make_proxy(VideoHwAccelBackend::VideoToolbox);
+    let vaapi = make_proxy(VideoHwAccelBackend::Vaapi);
+    let qsv = make_proxy(VideoHwAccelBackend::Qsv);
+
+    // Default software proxy omits `"hwaccel"` for canonical backward compatibility.
+    let sw_canonical = sw.canonical().unwrap();
+    assert!(!sw_canonical.contains("hwaccel"), "{sw_canonical}");
+    assert_eq!(DerivationRequest::parse(&sw_canonical).unwrap(), sw);
+    assert!(
+        vt.canonical()
+            .unwrap()
+            .contains(r#""hwaccel":"videotoolbox""#)
+    );
+    assert!(vaapi.canonical().unwrap().contains(r#""hwaccel":"vaapi""#));
+    assert!(qsv.canonical().unwrap().contains(r#""hwaccel":"qsv""#));
+
+    // All four proxy backends yield pairwise distinct derivation keys (no cache aliasing).
+    let keys: std::collections::HashSet<_> = [&sw, &vt, &vaapi, &qsv]
+        .into_iter()
+        .map(|req| req.key().unwrap())
+        .collect();
+    assert_eq!(keys.len(), 4);
+
+    // Lossless Remux carries no hwaccel field; its canonical JSON and key are invariant.
+    let remux_a = make_video_request(Operation::Remux {
+        container: Container::Mp4,
+        streams: vec![0, 1],
+    });
+    let remux_b = make_video_request(Operation::Remux {
+        container: Container::Mp4,
+        streams: vec![0, 1],
+    });
+    assert!(!remux_a.canonical().unwrap().contains("hwaccel"));
+    assert_eq!(remux_a.key().unwrap(), remux_b.key().unwrap());
 }

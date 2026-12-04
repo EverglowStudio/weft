@@ -105,6 +105,7 @@ async fn completed_compaction_replays_original_receipt_without_provider() {
             ffprobe: None,
             vips: None,
             vipsheader: None,
+            ..Default::default()
         },
     };
     let full = start(

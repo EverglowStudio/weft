@@ -99,8 +99,18 @@ The CAS must already exist. Scratch must have an existing parent, be exclusively
 owned by this worker, and be disjoint from CAS and the host's durable ingest staging root.
 CAS disjointness and scratch locking are enforced; the host supplies a separate
 Durable ingest staging root. Tools are optional by family, with both executables required
-for a configured family. `inspect_tools` is blocking and belongs on a native
-blocking worker before the request is created.
+for a configured family. `ToolPaths.video_hwaccel` defaults to explicit software
+(`VideoHwAccel::None`) and optionally selects a host hardware media engine
+(`VideoHwAccel::VideoToolbox`, `VideoHwAccel::Vaapi { device }`, or `VideoHwAccel::Qsv { device }`,
+defaulting `device` to `/dev/dri/renderD128` in JSON). `inspect_tools` is blocking and fingerprints
+the configured executables without requiring hardware device availability so lossless `Operation::Remux`
+and `render_remux` remain decoupled from hardware media engines. Use `validate_video_hwaccel` (and
+lossy `Operation::H264Proxy` execution) to validate the host platform, character device node
+accessibility, FFmpeg's `-hwaccels`/`-encoders` tables, and probed input stream hardware decode
+compatibility fail-closed with `Error::HardwareAccel` (no silent CPU decode or software encode
+fallback). `Operation::H264Proxy` binds its `hwaccel: VideoHwAccelBackend` into the canonical
+`DerivationRequest::key()` to prevent software/hardware cache aliasing while lossless `Operation::Remux`
+and post-generation software `decode_verify` remain strictly independent of hardware acceleration.
 
 `ReadyDerivation` contains the original typed `request`, durable `JobSnapshot`,
 `item_id`, actual `ItemFile { hash, size, media_type }`, `reused`, and an optional

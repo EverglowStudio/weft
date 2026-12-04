@@ -237,6 +237,7 @@ async fn image_tool_family_and_both_fingerprints_keep_derive_validation() {
             ffprobe: Some(env_path("WEFT_M10_FFPROBE")),
             vips: None,
             vipsheader: None,
+            ..Default::default()
         })
     })
     .await

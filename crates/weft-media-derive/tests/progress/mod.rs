@@ -117,6 +117,7 @@ async fn processing_watch_drop_and_completed_reuse_share_the_original_owned_run(
             Error::Closed => "Closed",
             Error::Media(_) => "Media",
             Error::Tool { .. } => "Tool",
+            Error::HardwareAccel { .. } => "HardwareAccel",
             Error::Worker => "Worker",
             Error::Progress(_) => "Progress",
             Error::Io(_) => "Io",

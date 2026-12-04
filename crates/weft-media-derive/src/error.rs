@@ -24,6 +24,12 @@ pub enum Error {
         tool: &'static str,
         code: Option<i32>,
     },
+    #[error("hardware media acceleration ({backend}) failed: {reason}")]
+    HardwareAccel {
+        backend: &'static str,
+        reason: &'static str,
+        code: Option<i32>,
+    },
     #[error("media worker stopped unexpectedly")]
     Worker,
     #[error("media progress failed: {0}")]
@@ -87,6 +93,9 @@ impl Error {
             Self::Timeout => ConnectError::deadline_exceeded("media derivation timed out"),
             Self::Closed => ConnectError::unavailable("media worker closed"),
             Self::Media(message) => ConnectError::data_loss(message),
+            Self::HardwareAccel { .. } => ConnectError::failed_precondition(
+                "configured hardware media acceleration unavailable or failed",
+            ),
             Self::Progress(_) => ConnectError::data_loss("invalid media progress"),
             _ => ConnectError::internal("media worker or cleanup failed"),
         }

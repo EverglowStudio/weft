@@ -1,4 +1,4 @@
-use crate::{ARTIFACT, Error, PLUGIN_ID, Result};
+use crate::{ARTIFACT, Error, PLUGIN_ID, Result, VideoHwAccelBackend};
 use serde::{Deserialize, Serialize};
 use weft_ingest::{JobKey, SubmitJob};
 use weft_storage::items::ItemSpaceKey;
@@ -157,13 +157,19 @@ pub enum Operation {
         container: Container,
         streams: Vec<u32>,
     },
-    /// Explicitly lossy SDR libx264/yuv420p MP4 and optional AAC audio.
+    /// Explicitly lossy SDR H.264/yuv420p MP4 and optional AAC audio.
+    ///
+    /// `hwaccel` defaults to explicit software (`VideoHwAccelBackend::None`) and
+    /// is bound into the canonical request and content key so software and
+    /// hardware-encoded proxies never alias in scratch or durable ingest caches.
     H264Proxy {
         video_stream: u32,
         audio: Option<AudioProxy>,
         max_edge: u32,
         crf: u8,
         preset: Preset,
+        #[serde(default, skip_serializing_if = "VideoHwAccelBackend::is_none")]
+        hwaccel: VideoHwAccelBackend,
     },
 }
 

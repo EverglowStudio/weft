@@ -37,6 +37,7 @@ pub fn tools(image: bool) -> ToolPaths {
             ffprobe: None,
             vips: Some(env_path("WEFT_M10_VIPS")),
             vipsheader: Some(env_path("WEFT_M10_VIPSHEADER")),
+            ..Default::default()
         }
     } else {
         ToolPaths {
@@ -44,6 +45,7 @@ pub fn tools(image: bool) -> ToolPaths {
             ffprobe: Some(env_path("WEFT_M10_FFPROBE")),
             vips: None,
             vipsheader: None,
+            ..Default::default()
         }
     }
 }
@@ -308,5 +310,6 @@ pub fn proxy(edge: u32) -> Operation {
         max_edge: edge,
         crf: 23,
         preset: Preset::Medium,
+        hwaccel: VideoHwAccelBackend::None,
     }
 }
