@@ -8,6 +8,221 @@ async fn applied_prefix(rig: &Rig, count: u32) {
     }
 }
 
+async fn publish_file(owner: &Owner, key: &ItemSpaceKey, name: &str) -> ItemMutationResult {
+    let file = ItemFile {
+        hash: blake3::hash(name.as_bytes()).to_hex().to_string(),
+        size: name.len() as u64,
+        media_type: "application/octet-stream".into(),
+    };
+    let result = owner
+        .item_apply(ApplyItems {
+            space: key.clone(),
+            command_id: format!("publish:{name}"),
+            expected_version: None,
+            mutations: vec![ItemMutation::Create {
+                temp_id: "file".into(),
+                kind: ItemContentKind::File,
+                types: vec![],
+                title: name.into(),
+                properties: BTreeMap::new(),
+                file: Some(file),
+            }],
+        })
+        .await
+        .unwrap();
+    assert!(result.receipt.durable && result.receipt.applied);
+    result
+}
+
+async fn publication_manifest(owner: &Owner, key: &ItemSpaceKey, batch: &str) -> ItemManifest {
+    owner
+        .item_manifest(GetItemManifest {
+            space: key.clone(),
+            batch_id: batch.into(),
+        })
+        .await
+        .unwrap()
+        .unwrap()
+}
+
+async fn replicate_publication(rig: &Rig, published: &ItemMutationResult) {
+    let manifest = publication_manifest(&rig.target, &rig.key, &published.receipt.batch_id).await;
+    let mut blocks = Vec::new();
+    for part in &manifest.parts {
+        for offset in (0..part.bytes).step_by(MAX_ITEM_FRAGMENT_CHUNK_BYTES) {
+            blocks.push(
+                rig.target
+                    .item_fragment(GetItemFragment {
+                        space: rig.key.clone(),
+                        batch_id: manifest.batch_id.clone(),
+                        doc_id: part.doc_id.clone(),
+                        offset,
+                    })
+                    .await
+                    .unwrap()
+                    .unwrap(),
+            );
+        }
+    }
+    seed(&rig.source, &[&Operation { manifest, blocks }]).await;
+}
+
+async fn finish_history(
+    rig: &mut Rig,
+    source: &ItemSpaceState,
+    mut target: ItemSpaceState,
+) -> ItemSpaceState {
+    for _ in 0..=source.head.div_ceil(u64::from(ROUND_MANIFESTS)) {
+        if rig.cursor.through == source.head {
+            break;
+        }
+        (_, target) = rig.step().await.unwrap();
+    }
+    assert_eq!(rig.cursor.through, source.head);
+    assert_eq!(target.pending, 0);
+    assert_eq!(target.change_head, source.change_head);
+    assert_eq!(target.item_count, source.item_count);
+    assert_eq!(target.applied_version, source.applied_version);
+    target
+}
+
+async fn assert_published_file(rig: &Rig, published: &ItemMutationResult) {
+    let request = GetItem {
+        space: rig.key.clone(),
+        item_id: published.created_items["file"].clone(),
+    };
+    let expected = rig.source.item_get(request.clone()).await.unwrap();
+    assert!(matches!(expected.summary.kind, ItemContentKind::File));
+    assert_eq!(rig.target.item_get(request).await.unwrap(), expected);
+}
+
+#[tokio::test]
+async fn reopened_replica_commits_new_publications_in_the_first_round_with_a_twenty_batch_backlog()
+{
+    let directory = tempfile::tempdir().unwrap();
+    let url = format!(
+        "sqlite://{}?mode=rwc",
+        directory.path().join("target.db").display()
+    );
+    let mut rig = Rig::open(&url).await;
+    let history = 3 * ROUND_MANIFESTS;
+    let mut original = Vec::new();
+    for n in 0..history {
+        original.push(publish_file(&rig.source, &rig.key, &format!("original-{n}")).await);
+    }
+    let (_, first) = rig.step().await.unwrap();
+    let old = finish_history(&mut rig, &original.last().unwrap().state, first).await;
+    assert!(fully_applied(&old));
+
+    let mut backlog = Vec::new();
+    for n in 0..20 {
+        backlog.push(publish_file(&rig.source, &rig.key, &format!("new-{n}")).await);
+    }
+    let source = &backlog.last().unwrap().state;
+    assert!(fully_applied(source));
+    assert_eq!(source.head - old.head, 20);
+    rig.target.close().await.unwrap();
+    rig.target = Owner::open(&url).await.unwrap();
+    (rig.clients.1, rig.hooks) = Observed::client(&rig.target, &rig.trace);
+    rig.cursor = Cursor::default();
+    rig.trace.clear();
+
+    assert_eq!(rig.target.item_state(rig.key.clone()).await.unwrap(), old);
+    let (progress, first) = rig.step().await.unwrap();
+    assert!(progress);
+    assert!(
+        first.change_head > old.change_head,
+        "the first reopened round must durably apply a new publication"
+    );
+    assert_published_file(&rig, &backlog[0]).await;
+    let caught_up = finish_history(&mut rig, source, first).await;
+    assert_eq!(caught_up.epoch, old.epoch);
+    assert_eq!(caught_up.head, old.head + 20);
+
+    let sent: Vec<_> = rig
+        .trace
+        .events()
+        .into_iter()
+        .filter_map(|event| match event {
+            Event::Manifest(batch) => Some(batch),
+            _ => None,
+        })
+        .collect();
+    let expected: Vec<_> = backlog
+        .iter()
+        .map(|result| result.receipt.batch_id.clone())
+        .collect();
+    assert_eq!(sent, expected);
+    assert!(
+        rig.trace
+            .reads()
+            .iter()
+            .all(|(batch, _)| expected.contains(batch))
+    );
+    for publication in original.iter().chain(&backlog) {
+        assert_published_file(&rig, publication).await;
+    }
+    rig.close().await;
+}
+
+#[tokio::test]
+async fn reopened_replica_recovers_a_middle_publication_behind_a_shared_tail() {
+    let mut rig = Rig::open("sqlite::memory:").await;
+    for n in 0..ROUND_MANIFESTS + 3 {
+        let shared = publish_file(&rig.target, &rig.key, &format!("shared-before-{n}")).await;
+        replicate_publication(&rig, &shared).await;
+    }
+    // The original writer's later publications are still independent of the
+    // extra source writer, so both stores can apply the shared tail fully.
+    let gap = publish_file(&rig.source, &rig.key, "source-only-middle").await;
+    let mut shared_last = None;
+    for n in 0..2 * ROUND_MANIFESTS + 3 {
+        let shared = publish_file(&rig.target, &rig.key, &format!("shared-after-{n}")).await;
+        replicate_publication(&rig, &shared).await;
+        shared_last = Some(shared);
+    }
+    let shared_last = shared_last.unwrap();
+    let old = shared_last.state;
+    let tail_batch = &shared_last.receipt.batch_id;
+    assert_eq!(
+        publication_manifest(&rig.source, &rig.key, tail_batch).await,
+        publication_manifest(&rig.target, &rig.key, tail_batch).await
+    );
+    let source = rig.source.item_state(rig.key.clone()).await.unwrap();
+    assert!(fully_applied(&source) && fully_applied(&old));
+    assert!(
+        gap.receipt.sequence > 1 && gap.receipt.sequence + u64::from(ROUND_MANIFESTS) < source.head
+    );
+    assert_eq!(source.head, old.head + 1);
+    assert!(
+        rig.target
+            .item_manifest(GetItemManifest {
+                space: rig.key.clone(),
+                batch_id: gap.receipt.batch_id.clone(),
+            })
+            .await
+            .unwrap()
+            .is_none()
+    );
+
+    let (_, first) = rig.step().await.unwrap();
+    if first.change_head == old.change_head {
+        assert!(
+            rig.trace.page_starts().contains(&0),
+            "a tail that did not reach the missing operation must recheck the journal"
+        );
+    }
+    let recovered = finish_history(&mut rig, &source, first).await;
+    assert_eq!(recovered.head, source.head);
+    assert_published_file(&rig, &gap).await;
+    assert!(rig.trace.events().iter().any(|event| matches!(
+        event,
+        Event::BlockAck(receipt, 0) if receipt.batch_id == gap.receipt.batch_id
+            && receipt.applied && receipt.durable && !receipt.duplicate
+    )));
+    rig.close().await;
+}
+
 #[tokio::test]
 async fn preseeded_replicas_read_back_only_the_new_organization_operations() {
     let directory = tempfile::tempdir().unwrap();
