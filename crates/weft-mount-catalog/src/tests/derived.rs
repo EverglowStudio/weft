@@ -7,6 +7,7 @@ use std::sync::{
 };
 
 mod attribute_page;
+mod equivalent;
 mod live;
 mod member_page;
 mod point_reads;
@@ -494,6 +495,23 @@ async fn held_derived_inputs_resolve_every_batch_within_the_requested_mount() {
     let (before, root) = f.prepare(&request).await;
     f.install(root.clone()).await;
     let original = f.config.clone();
+    let page = f
+        .catalog
+        .page(&original.mount_id, request.parent, "", MAX_PAGE)
+        .await
+        .unwrap();
+    assert!(page.entries.iter().any(|entry| entry.name == request.name));
+    assert!(
+        page.entries
+            .iter()
+            .all(|entry| entry.occurrence_id != root.root.occurrence_id)
+    );
+    assert!(matches!(
+        f.catalog
+            .lookup(&original.mount_id, request.parent, &root.root.name)
+            .await,
+        Err(CatalogError::NotFound)
+    ));
     let public = f
         .catalog
         .lookup(&original.mount_id, request.parent, &request.name)

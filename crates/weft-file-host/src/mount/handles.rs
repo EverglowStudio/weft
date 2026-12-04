@@ -613,6 +613,10 @@ impl Inner {
         // Join accepted work before releasing the `weft-mount-catalog` lease. An acquisition
         // error still completes the original cleanup and is stored as failure.
         handle.lease.lock().expect("handle lease").take();
+        self.items
+            .lock()
+            .expect("native items")
+            .file_released(OccurrenceId(handle.request.target.item.occurrence_id));
         *handle.closed.lock().expect("handle close") = Some(result.clone());
         if let Err(error) = &result {
             self.retain_if_fatal(error);

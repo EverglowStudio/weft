@@ -2,7 +2,8 @@
 //! the immutable attributes/content; a vnode does not own an open file or an
 //! entire copy of the catalog row. Delivery tokens survive until exact reclaim.
 use crate::{Error, Result};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
 use uuid::Uuid;
 use weft_mount_bridge::{ItemRequest, MountSession};
 use weft_mount_catalog::{Entry, EntryKind, OccurrenceId};
@@ -39,6 +40,9 @@ pub(super) struct NativeItems {
     session: Option<MountSession>,
     tokens: BTreeMap<Uuid, NativeIdentity>,
     references: BTreeMap<NativeIdentity, usize>,
+    // Only surviving retired leaves need a wakeup on reclaim or close.
+    watched: BTreeMap<OccurrenceId, Arc<str>>,
+    changed: BTreeMap<Arc<str>, BTreeSet<OccurrenceId>>,
 }
 
 impl NativeItems {
@@ -76,18 +80,59 @@ impl NativeItems {
         *count -= 1;
         if *count == 0 {
             self.references.remove(&key);
+            self.file_released(key.occurrence);
             return Ok(true);
         }
         Ok(false)
     }
 
-    pub(super) fn held_occurrences(&self) -> Vec<OccurrenceId> {
-        self.references.keys().map(|key| key.occurrence).collect()
+    pub(super) fn watch_file(&mut self, inode: OccurrenceId, generation: &Arc<str>) {
+        self.watched.insert(inode, generation.clone());
+    }
+
+    pub(super) fn file_released(&mut self, inode: OccurrenceId) {
+        if let Some(id) = self.watched.remove(&inode) {
+            self.changed.entry(id).or_default().insert(inode);
+        }
+    }
+
+    pub(super) fn has_changes(&self, id: &str) -> bool {
+        self.changed.contains_key(id)
+    }
+
+    pub(super) fn reset_changes(&mut self, id: &str) {
+        self.changed.remove(id);
+    }
+
+    pub(super) fn changed_files(&mut self, id: &str) -> Vec<OccurrenceId> {
+        let Some(changes) = self.changed.get_mut(id) else {
+            return Vec::new();
+        };
+        let batch = (0..4096).map_while(|_| changes.pop_first()).collect();
+        if changes.is_empty() {
+            self.changed.remove(id);
+        }
+        batch
+    }
+
+    pub(super) fn has_files(&self) -> bool {
+        self.references
+            .keys()
+            .next()
+            .is_some_and(|key| !key.directory)
+    }
+
+    pub(super) fn holds_file(&self, occurrence: OccurrenceId) -> bool {
+        self.holds(occurrence, false)
     }
 
     pub(super) fn holds_directory(&self, occurrence: OccurrenceId) -> bool {
+        self.holds(occurrence, true)
+    }
+
+    fn holds(&self, occurrence: OccurrenceId, directory: bool) -> bool {
         let first = NativeIdentity {
-            directory: true,
+            directory,
             occurrence,
             file_id: 0,
             incarnation: 0,
@@ -95,7 +140,7 @@ impl NativeItems {
         self.references
             .range(first..)
             .next()
-            .is_some_and(|(key, _)| key.occurrence == occurrence)
+            .is_some_and(|(key, _)| key.directory == directory && key.occurrence == occurrence)
     }
 
     pub(super) fn directories(&self) -> Vec<OccurrenceId> {

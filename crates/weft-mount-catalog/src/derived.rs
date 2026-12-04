@@ -1,7 +1,9 @@
 //! Immutable published views. Product pages are compiled outside catalog transactions.
+mod equivalent;
 pub(crate) mod live;
 pub(crate) mod read;
 mod realize;
+mod retirement;
 
 use crate::{
     CatalogError, CatalogResult, CatalogStore, DerivedBinding, DerivedGeneration,
@@ -125,6 +127,23 @@ async fn checked_previous(
         return Err(CatalogError::StaleDirectory);
     }
     Ok(row)
+}
+
+async fn advance_unchanged(
+    tx: &DatabaseTransaction,
+    row: derived::Model,
+    target: &DerivedInputVersion,
+    live: &ItemReadVersion,
+    plan: &DerivedPlan,
+) -> CatalogResult<()> {
+    let head = sql::number(target.version.change_head)?;
+    let dirty = std::cmp::max(row.dirty_head, sql::number(live.change_head)?);
+    let mut active = row.into_active_model();
+    active.input_head = Set(head);
+    active.dirty_head = Set(dirty);
+    active.plan = Set(encode_bounded(plan, MAX_PLAN_RECORD_BYTES)?);
+    derived::Entity::update(active).exec(tx).await?;
+    Ok(())
 }
 
 impl CatalogStore {
@@ -448,12 +467,89 @@ impl CatalogStore {
             if ItemReadVersion::from(&state) != target.version {
                 return Err(CatalogError::StaleDirectory);
             }
-            let head = sql::number(target.version.change_head)?;
-            let mut active = row.clone().into_active_model();
-            active.input_head = Set(head);
-            active.dirty_head = Set(std::cmp::max(row.dirty_head, head));
-            active.plan = Set(encode_bounded(plan, MAX_PLAN_RECORD_BYTES)?);
-            derived::Entity::update(active).exec(&tx).await?;
+            advance_unchanged(&tx, row, target, &target.version, plan).await?;
+            Ok(true)
+        }
+        .await;
+        sql::finish(tx, result).await
+    }
+
+    /// A conservative refresh may compile the same visible tree. Keep the
+    /// original activation and release the unpublished copy in one transaction.
+    /// The caller owns the refresh boundary and the candidate until this returns.
+    pub async fn discard_equivalent_derived(
+        &self,
+        previous: &DerivedBinding,
+        candidate: &GenerationRootRef,
+        check: &(dyn Fn() -> CatalogResult<()> + Sync),
+    ) -> CatalogResult<bool> {
+        let mount = &candidate.mount_id;
+        let next = load(&self.connection, mount, &candidate.generation_id).await?;
+        let proposed = decode(&next)?.binding;
+        if proposed.input.version.epoch != previous.input.version.epoch
+            || proposed.input.version.change_head <= previous.input.version.change_head
+        {
+            return Ok(false);
+        }
+        let current = checked_previous(&self.connection, &next, previous).await?;
+        let current_root = self.generation_root(mount, &current.generation_id).await?;
+        let namespace = self
+            .derived_namespace
+            .as_ref()
+            .ok_or(CatalogError::Unsupported)?;
+        if next.phase != "ready" {
+            return Err(CatalogError::Conflict);
+        }
+        // Live directories also publish native events for acknowledged
+        // removals, which a comparison of immutable rows cannot prove.
+        if namespace.live_directories(&previous.plan)
+            || namespace.live_directories(&proposed.plan)
+            || current_root.nodes != candidate.nodes
+            || current_root.root.file_id != candidate.root.file_id
+            || current.root_access_key != next.root_access_key
+            || namespace.foreground_refresh(&previous.plan)
+                != namespace.foreground_refresh(&proposed.plan)
+        {
+            return Ok(false);
+        }
+        if self.generation_root(mount, &next.generation_id).await? != *candidate {
+            return Err(CatalogError::Conflict);
+        }
+        if !equivalent::trees(self, &current, &next, candidate.nodes, check).await? {
+            return Ok(false);
+        }
+
+        check()?;
+        let tx = self.begin().await?;
+        let result = async {
+            check()?;
+            let row = load(&tx, mount, &candidate.generation_id).await?;
+            if row.phase != "ready"
+                || decode(&row)?.binding != proposed
+                || row.root_access_key != next.root_access_key
+                || generation_publication::Entity::find()
+                    .filter(generation_publication::Column::MountId.eq(mount))
+                    .filter(generation_publication::Column::GenerationId.eq(&row.generation_id))
+                    .one(&tx)
+                    .await?
+                    .is_some()
+            {
+                return Err(CatalogError::Conflict);
+            }
+            let current = checked_previous(&tx, &row, previous).await?;
+            let state = Store::item_state_in_transaction(&tx, &proposed.input.space).await?;
+            let live = ItemReadVersion::from(&state);
+            if live.epoch != proposed.input.version.epoch
+                || live.change_head < proposed.input.version.change_head
+            {
+                return Err(CatalogError::StaleDirectory);
+            }
+            // Equality proves only the sealed input. Leave any changes that
+            // arrived during the comparison dirty for the next refresh.
+            advance_unchanged(&tx, current, &proposed.input, &live, &proposed.plan).await?;
+            let mut released = row.into_active_model();
+            released.phase = Set("released".into());
+            derived::Entity::update(released).exec(&tx).await?;
             Ok(true)
         }
         .await;
@@ -653,7 +749,7 @@ impl CatalogStore {
     }
 
     /// Release only an unissued failed preparation or a settled, drained old
-    /// generation. The host must hold its admission barrier and CAS-use guard.
+    /// generation. The host must fence admission first and hold its CAS-use guard.
     /// Issued/Installed are recovered by the real publisher, never by this API.
     pub async fn release_derived(&self, mount: &str, id: &str) -> CatalogResult<()> {
         let tx = self.begin().await?;
@@ -728,19 +824,6 @@ impl CatalogStore {
         }
         .await;
         sql::finish(tx, result).await
-    }
-
-    /// Probe for retirement work before taking the host's exclusive admission barrier.
-    pub async fn has_derived_retirement(&self, mount: &str) -> CatalogResult<bool> {
-        Ok(derived::Entity::find()
-            .select_only()
-            .column(derived::Column::GenSeq)
-            .filter(derived::Column::MountId.eq(mount))
-            .filter(derived::Column::Phase.is_in(["retiring", "released"]))
-            .into_tuple::<i64>()
-            .one(&self.connection)
-            .await?
-            .is_some())
     }
 
     /// Reclaim released rows without reusing an occurrence identifier.
@@ -839,6 +922,14 @@ async fn prune_generation(tx: &DatabaseTransaction, row: &derived::Model) -> Cat
             .exec(tx)
             .await?;
     }
+    subtract_entries(tx, mount, released).await
+}
+
+async fn subtract_entries(
+    tx: &DatabaseTransaction,
+    mount: &str,
+    released: u64,
+) -> CatalogResult<()> {
     let count = sql::number(released)?;
     let updated = mount::Entity::update_many()
         .col_expr(

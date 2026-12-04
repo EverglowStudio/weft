@@ -280,7 +280,8 @@ impl Inner {
                         None,
                     ),
                 };
-                self.catalog
+                let root = self
+                    .catalog
                     .complete_derived_with_checkpoints(
                         mount,
                         &next.binding,
@@ -298,8 +299,17 @@ impl Inner {
                         snapshot.as_ref(),
                         &check,
                     )
-                    .await
-                    .map(Some)
+                    .await?;
+                if let Some(previous) = current
+                    && self
+                        .catalog
+                        .discard_equivalent_derived(previous, &root, &check)
+                        .await?
+                {
+                    self.wake.notify_one();
+                    return Ok(None);
+                }
+                Ok(Some(root))
             }
             .await;
             let error = match result {
@@ -376,60 +386,6 @@ impl Inner {
         // and explicit refresh continue one bounded page at a time.
         self.retire_derived().await?;
         Ok(())
-    }
-
-    /// The snapshots gate is an admission/retirement barrier, never held over
-    /// publisher syscalls. Enumeration leases outlive individual page tasks.
-    pub(super) async fn retire_derived(&self) -> Result<bool> {
-        if !self
-            .catalog
-            .has_derived_retirement(&self.options.catalog.mount_id)
-            .await?
-        {
-            return Ok(false);
-        }
-        let _use = self.acquire_writeback_use().await?;
-        let _order = self.snapshots.write().await;
-        let mut leased: std::collections::BTreeSet<_> = self
-            .directory_leases
-            .lock()
-            .expect("directory leases")
-            .values()
-            .filter_map(|lease| lease.input_generation.clone())
-            .collect();
-        leased.extend(
-            self.catalog
-                .deferred_live_generations(&self.options.catalog.mount_id),
-        );
-        let retiring: Vec<_> = self
-            .catalog
-            .derived_generations(&self.options.catalog.mount_id)
-            .await?
-            .into_iter()
-            .filter(|row| row.phase == DerivedPhase::Retiring)
-            .collect();
-        if !retiring.is_empty() {
-            // A retained directory can open a new child or start a new page
-            // after cutover, even between enumeration callbacks.
-            let mut held = self.items.lock().expect("native items").held_occurrences();
-            held.extend(self.held_handle_occurrences());
-            leased.extend(
-                self.catalog
-                    .held_derived_inputs(&self.options.catalog.mount_id, &held)
-                    .await?,
-            );
-        }
-        for row in retiring {
-            if !leased.contains(&row.binding.generation_id) {
-                self.catalog
-                    .release_derived(&self.options.catalog.mount_id, &row.binding.generation_id)
-                    .await?;
-            }
-        }
-        Ok(self
-            .catalog
-            .prune_derived(&self.options.catalog.mount_id)
-            .await?)
     }
 
     fn clear_derived_failure_if_unblocked(&self) {

@@ -12,6 +12,7 @@ mod inventory;
 mod live;
 mod native_items;
 mod process;
+mod retirement;
 mod service;
 mod snapshot;
 mod writeback;
@@ -151,6 +152,7 @@ struct Inner {
     callbacks: callbacks::Registry,
     handles: Mutex<BTreeMap<String, Arc<handles::Handle>>>,
     items: Mutex<native_items::NativeItems>,
+    retirements: tokio::sync::Mutex<BTreeMap<String, retirement::Progress>>,
     root_pin: Mutex<Option<EntryLease>>,
     directory_leases: Mutex<BTreeMap<String, generation::DirectoryLease>>,
     generation_readers: Mutex<BTreeMap<String, weft_core::files::FileReader>>,
@@ -338,6 +340,7 @@ impl MountHost {
             items: Mutex::default(),
             root_pin: Mutex::new(None),
             directory_leases: Mutex::new(BTreeMap::new()),
+            retirements: Default::default(),
             generation_readers: Mutex::new(BTreeMap::new()),
             derived_refresh: tokio::sync::RwLock::new(()),
             derived_boundaries: Mutex::default(),

@@ -15,7 +15,7 @@ use sea_orm::{
     sea_query::{Alias, Expr, ExprTrait, Query},
 };
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use weft_storage::items::ItemFile;
 
 const MAX_GENERATIONS: u64 = 8;
@@ -963,46 +963,63 @@ impl CatalogStore {
         mount: &str,
         ids: &[OccurrenceId],
     ) -> CatalogResult<BTreeSet<String>> {
-        let mut generations = BTreeSet::new();
+        Ok(self
+            .held_derived_witnesses(mount, ids)
+            .await?
+            .into_keys()
+            .collect())
+    }
+
+    /// A positive witness can defer reclamation while it remains retained.
+    /// Its absence never proves that other references have drained.
+    pub async fn held_derived_witnesses(
+        &self,
+        mount: &str,
+        ids: &[OccurrenceId],
+    ) -> CatalogResult<BTreeMap<String, OccurrenceId>> {
+        use crate::entities::{derived, vfs_entry};
+        use derived::Column as D;
+        use vfs_entry::Column as V;
+
+        let mut generations = BTreeMap::new();
         for chunk in ids.chunks(crate::MAX_PAGE as usize) {
             let ids = chunk
                 .iter()
                 .map(|id| sql::number(id.0))
                 .collect::<CatalogResult<Vec<_>>>()?;
-            use crate::entities::{derived, vfs_entry};
-            // Correlate the bounded generation headers so SQLite can seek the
-            // held inodes by (mount_id, gen, child_inode).
-            let held_members = Query::select()
-                .expr(Expr::val(1))
-                .from(vfs_entry::Entity)
-                .and_where(vfs_entry::Column::MountId.eq(mount))
+            // Drive SQLite from the bounded inode list, through the mount/inode
+            // primary key, then resolve the matching generation exactly once.
+            let query = Query::select()
+                .column(D::GenerationId.as_column_ref())
+                .column(V::ChildInode.as_column_ref())
+                .from_values(ids.iter().copied(), "held")
+                .cross_join(vfs_entry::Entity)
+                .cross_join(derived::Entity)
+                .and_where(Expr::col(V::MountId.as_column_ref()).eq(mount))
+                .and_where(Expr::col(V::ChildInode.as_column_ref()).eq(sql::col("held", "column1")))
+                .and_where(Expr::col(D::MountId.as_column_ref()).eq(mount))
                 .and_where(
-                    Expr::col(vfs_entry::Column::GenerationSequence.as_column_ref())
-                        .eq(Expr::col(derived::Column::GenSeq.as_column_ref())),
+                    Expr::col(D::GenSeq.as_column_ref())
+                        .eq(Expr::col(V::GenerationSequence.as_column_ref())),
                 )
-                .and_where(vfs_entry::Column::ChildInode.is_in(ids.iter().copied()))
                 .to_owned();
-            let flat: Vec<String> = derived::Entity::find()
+            for row in self.connection.query_all(&query).await? {
+                let inode: i64 = row.try_get_by_index(1)?;
+                generations.insert(row.try_get_by_index(0)?, OccurrenceId(inode as u64));
+            }
+            let rows: Vec<(String, i64)> = entry::Entity::find()
                 .select_only()
-                .column(derived::Column::GenerationId)
-                .filter(derived::Column::MountId.eq(mount))
-                .filter(Expr::exists(held_members))
-                .into_tuple()
-                .all(&self.connection)
-                .await?;
-            generations.extend(flat);
-            let rows: Vec<String> = entry::Entity::find()
-                .select_only()
-                .column(entry::Column::GenerationId)
+                .columns([entry::Column::GenerationId, entry::Column::OccurrenceId])
                 .filter(entry::Column::MountId.eq(mount))
                 .filter(entry::Column::OccurrenceId.is_in(ids))
                 .filter(entry::Column::Kind.is_in(["directory", DIRECTORY, frozen::DIRECTORY]))
                 .filter(entry::Column::GenerationId.is_not_null())
-                .distinct()
                 .into_tuple()
                 .all(&self.connection)
                 .await?;
-            generations.extend(rows);
+            for (id, inode) in rows {
+                generations.insert(id, OccurrenceId(inode as u64));
+            }
         }
         Ok(generations)
     }

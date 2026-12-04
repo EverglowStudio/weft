@@ -61,8 +61,15 @@ impl catalog::DerivedNamespace for Views {
                     target: catalog::DerivedTarget::Directory(catalog::DerivedDirectory { key }),
                 }
             };
+            let mut entries = vec![value];
+            if directory.key == b"first/folder" {
+                let mut sibling = entries[0].clone();
+                sibling.name = "sibling.bin".into();
+                sibling.identity = b"sibling".to_vec();
+                entries.push(sibling);
+            }
             Ok(catalog::DerivedPage {
-                entries: vec![value],
+                entries,
                 through: String::new(),
                 has_more: false,
             })
@@ -234,7 +241,7 @@ async fn read_view(
         })
         .await
         .unwrap();
-    assert_eq!(page.entries.len(), 1);
+    assert_eq!(page.entries.len(), if name == "first" { 2 } else { 1 });
     assert_eq!(
         page.dots.as_ref().unwrap().parent.entry.occurrence_id,
         view.entry.occurrence_id
@@ -368,12 +375,34 @@ async fn concurrent_view_reads_survive_compilation_and_retire_after_last_file_an
         Err(crate::Error::Catalog(catalog::CatalogError::Conflict))
     ));
 
+    let first = lookup(&mount, &root, &left.name).await;
+    let folder = lookup(&mount, &target(&info.session, &first), "folder").await;
+    let sibling = lookup(&mount, &target(&info.session, &folder), "sibling.bin").await;
+    reclaim(&mount, &info.session, folder).await;
+    reclaim(&mount, &info.session, first).await;
     install(&mount, mount.prepare_derived(left).await.unwrap()).await;
     install(&mount, mount.prepare_derived(right).await.unwrap()).await;
-    // The first generation now has only a held file, the second only an open FD.
+    // The first generation holds two leaves, the second only an open FD.
     MountService::close(mount.as_ref(), h1).await.unwrap();
     reclaim(&mount, &info.session, f2).await;
-    mount.inner.retire_derived().await.unwrap();
+    while mount.inner.retire_derived().await.unwrap() {}
+    assert_eq!(
+        mount
+            .inner
+            .catalog
+            .retiring_batch(
+                &info.session.mount_id,
+                &g1.generation_id,
+                catalog::OccurrenceId(0),
+            )
+            .await
+            .unwrap()
+            .len(),
+        2
+    );
+    // Releasing a later inode must not wait for the first retained leaf.
+    reclaim(&mount, &info.session, sibling).await;
+    while mount.inner.retire_derived().await.unwrap() {}
     let rows = mount
         .inner
         .catalog
@@ -381,6 +410,18 @@ async fn concurrent_view_reads_survive_compilation_and_retire_after_last_file_an
         .await
         .unwrap();
     for old in [&g1, &g2] {
+        let remaining = mount
+            .inner
+            .catalog
+            .retiring_batch(
+                &info.session.mount_id,
+                &old.generation_id,
+                catalog::OccurrenceId(0),
+            )
+            .await
+            .unwrap();
+        // The unretained parent has drained; only the held leaf survives.
+        assert_eq!(remaining.len(), 1);
         assert_eq!(
             rows.iter()
                 .find(|r| r.binding.generation_id == old.generation_id)

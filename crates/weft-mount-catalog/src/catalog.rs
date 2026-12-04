@@ -1,13 +1,13 @@
 use crate::{
     CatalogCursor, CatalogError, CatalogResult, DesiredEntry, DirectoryPage, Entry, EntryKind,
     MAX_PAGE, MountConfig, OccurrenceId,
-    entities::{entry, mount, object},
+    entities::{derived, entry, mount, object},
     graph, names, schema, sql, staging,
 };
 use sea_orm::{
     ActiveModelTrait, ColumnTrait, Condition, DatabaseConnection, DatabaseTransaction, DbBackend,
     EntityTrait, QueryFilter, QueryOrder, QuerySelect, Set, TransactionTrait,
-    sea_query::{Expr, ExprTrait},
+    sea_query::{Expr, ExprTrait, Query},
 };
 use weft_storage::Store;
 
@@ -409,6 +409,16 @@ impl CatalogStore {
                         ),
                 )
                 .filter(entry::Column::LiveName.is_not_null())
+                // Compilation roots are private, including generations created by older hosts.
+                .filter(
+                    Expr::col(entry::Column::OccurrenceId).not_in_subquery(
+                        Query::select()
+                            .column(derived::Column::RootInode)
+                            .from(derived::Entity)
+                            .and_where(derived::Column::MountId.eq(&mount.mount_id))
+                            .to_owned(),
+                    ),
+                )
                 .order_by_asc(entry::Column::EntryId)
                 .order_by_asc(entry::Column::OccurrenceId)
                 .limit(u64::from(limit) + 1)
@@ -751,6 +761,18 @@ pub(crate) async fn lookup_current(
     }
     let name = names::component(name)?;
     if let Some(row) = sql::named(tx, &mount.mount_id, parent, &name).await? {
+        if let Some(id) = crate::generation_target(&name)
+            && derived::Entity::find_by_id((mount.mount_id.clone(), id))
+                .filter(derived::Column::RootInode.eq(row.occurrence_id))
+                .select_only()
+                .column(derived::Column::RootInode)
+                .into_tuple::<i64>()
+                .one(tx)
+                .await?
+                .is_some()
+        {
+            return Err(CatalogError::NotFound);
+        }
         if let Some(scope) =
             crate::generation::frozen::Scope::for_parent(tx, &mount.mount_id, parent, public_parent)
                 .await?
