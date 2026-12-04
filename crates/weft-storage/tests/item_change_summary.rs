@@ -421,6 +421,68 @@ async fn batches_keep_the_complete_in_memory_summary_past_the_persisted_byte_lim
             .unwrap()
     );
     tx.rollback().await.unwrap();
+
+    let pinned = store.pin_item_reads(&key).await.unwrap();
+    assert_eq!(pinned.version(), &latest);
+    store
+        .item_mutate(&key, "after-pin", None, &[create("after-pin", None)])
+        .await
+        .unwrap();
+    assert_eq!(
+        store
+            .item_change_summary_page_through(&key, &from, &latest, additive.change_head)
+            .await,
+        Err(ItemError::StaleVersion)
+    );
+    pinned
+        .read(async |snapshot| {
+            let page = snapshot
+                .item_change_summary_page_through(&key, &from, &latest, additive.change_head)
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(page.through, additive);
+            assert_eq!(page.summary.created_item_ids.len(), 48);
+            assert!(!page.summary.title_item_ids.contains(&existing));
+            let tail = snapshot
+                .item_change_summary_page(&key, &page.through, &latest)
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(tail.through, latest);
+            assert!(tail.summary.title_item_ids.contains(&existing));
+            for invalid_end in [from.change_head - 1, latest.change_head + 1] {
+                assert!(
+                    snapshot
+                        .item_change_summary_page_through(&key, &from, &latest, invalid_end)
+                        .await
+                        .unwrap()
+                        .is_none()
+                );
+            }
+            let other_epoch = ItemReadVersion {
+                epoch: uuid::Uuid::now_v7().to_string(),
+                change_head: from.change_head,
+            };
+            assert!(
+                snapshot
+                    .item_change_summary_page_through(
+                        &key,
+                        &other_epoch,
+                        &latest,
+                        additive.change_head,
+                    )
+                    .await
+                    .unwrap()
+                    .is_none()
+            );
+            let tx = snapshot.item_query_snapshot().await.unwrap();
+            let state = Store::item_state_in_transaction(&tx, &key).await.unwrap();
+            assert_eq!(ItemReadVersion::from(&state), latest);
+            tx.rollback().await.unwrap();
+        })
+        .await;
+    drop(pinned);
     store.close().await.unwrap();
 }
 
@@ -435,6 +497,11 @@ async fn a_single_large_record_and_too_many_merged_items_still_overflow() {
     };
     store
         .item_mutate(&key, "base", None, &[create("base", None)])
+        .await
+        .unwrap();
+    let initial = version(&store, &key).await;
+    store
+        .item_mutate(&key, "prefix", None, &[create("prefix", None)])
         .await
         .unwrap();
     let before = version(&store, &key).await;
@@ -488,6 +555,25 @@ async fn a_single_large_record_and_too_many_merged_items_still_overflow() {
             .await
             .unwrap(),
         ItemChangeDelta::Overflow
+    );
+    let prefix = store
+        .item_change_summary_page_through(&key, &initial, &previous, after.change_head + 1)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(prefix.through, before);
+    assert_eq!(prefix.summary.created_item_ids.len(), 1);
+    assert!(
+        store
+            .item_change_summary_page_through(
+                &key,
+                &prefix.through,
+                &previous,
+                after.change_head + 1
+            )
+            .await
+            .unwrap()
+            .is_none()
     );
     let mut through = after;
     let mut seen = std::collections::BTreeSet::new();
