@@ -682,7 +682,9 @@ impl Store {
         }
     }
 
-    pub(in crate::items) async fn item_query_snapshot(&self) -> ItemResult<DatabaseTransaction> {
+    /// Begin an Item read transaction, nesting inside a pinned snapshot
+    /// when this Store belongs to one.
+    pub async fn item_query_snapshot(&self) -> ItemResult<DatabaseTransaction> {
         #[cfg(not(target_arch = "wasm32"))]
         if let Some(snapshot) = &self.item_read_snapshot {
             return Ok(snapshot.begin().await?);

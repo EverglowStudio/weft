@@ -417,16 +417,27 @@ impl Store {
         from: &ItemReadVersion,
         expected: &ItemReadVersion,
     ) -> ItemResult<Option<ItemChangeSummaryPage>> {
+        self.item_change_summary_page_through(key, from, expected, expected.change_head)
+            .await
+    }
+
+    /// Read a bounded committed prefix ending no later than `end`, as seen
+    /// at the exact checked `expected` version.
+    pub async fn item_change_summary_page_through(
+        &self,
+        key: &ItemSpaceKey,
+        from: &ItemReadVersion,
+        expected: &ItemReadVersion,
+        end: u64,
+    ) -> ItemResult<Option<ItemChangeSummaryPage>> {
         let tx = self.item_query_snapshot().await?;
         let result = async {
             check_version(&tx, key, expected).await?;
-            if from.epoch != expected.epoch || from.change_head > expected.change_head {
+            if from.epoch != expected.epoch || end < from.change_head || end > expected.change_head
+            {
                 return Ok(None);
             }
-            let count = std::cmp::min(
-                expected.change_head - from.change_head,
-                MAX_CHANGE_SUMMARY_BATCHES,
-            );
+            let count = std::cmp::min(end - from.change_head, MAX_CHANGE_SUMMARY_BATCHES);
             let mut changes = read_summary_prefix(&tx, key, from, count).await?;
             if count != 0 && changes.is_empty() {
                 return Ok(None);
