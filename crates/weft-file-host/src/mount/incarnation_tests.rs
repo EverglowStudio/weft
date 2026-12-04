@@ -897,13 +897,35 @@ async fn db_failure_native_read_pool_timeout_is_retryable_in_the_same_session() 
         target: request.clone(),
         name,
     };
+    let root = f.mount.get_root(f.session.mount_id.clone()).await.unwrap();
+    let parent = target(&f.session, &root);
+    let lookup = wire::LookupRequest {
+        target: parent.clone(),
+        name: f.first.entry.name.clone(),
+    };
+    let directory = f
+        .mount
+        .begin_directory(wire::BeginDirectoryRequest {
+            target: parent.clone(),
+            lease_id: id(),
+        })
+        .await
+        .unwrap();
+    let page = wire::PageRequest {
+        target: parent.clone(),
+        through: String::new(),
+        limit: 16,
+        lease_id: Some(directory.lease_id.clone()),
+        include_dots: false,
+    };
     let handle = f.open(&f.first, wire::OpenMode::Read).await;
     let inner = &f.mount.inner;
     // Keep the publisher's separate acquisition and close contract outside
-    // this checkout. Only the two admitted metadata callbacks compete here.
+    // this checkout. Only the admitted namespace and metadata callbacks compete.
     inner.scheduler_stop.cancel();
     inner.background.close();
     inner.background.wait().await;
+    let items = inner.items.lock().unwrap().len();
     let pool = inner.store.connection().get_sqlite_connection_pool();
     assert_eq!(pool.options().get_max_connections(), 1);
     assert_eq!(pool.options().get_acquire_timeout(), Duration::from_secs(5));
@@ -911,15 +933,22 @@ async fn db_failure_native_read_pool_timeout_is_retryable_in_the_same_session() 
         .await
         .unwrap()
         .unwrap();
-    let (attr, metadata) = tokio::time::timeout(WAIT, async {
+    let (attr, metadata, child, list) = tokio::time::timeout(WAIT, async {
         tokio::join!(
             f.mount.get_xattr(xattr.clone()),
-            f.mount.get(request.clone())
+            f.mount.get(request.clone()),
+            f.mount.lookup(lookup.clone()),
+            f.mount.page(page.clone()),
         )
     })
     .await
     .unwrap();
-    for error in [attr.unwrap_err(), metadata.unwrap_err()] {
+    for error in [
+        attr.unwrap_err(),
+        metadata.unwrap_err(),
+        child.unwrap_err(),
+        list.unwrap_err(),
+    ] {
         assert!(matches!(
             error,
             wire::MountError::Failure {
@@ -931,13 +960,43 @@ async fn db_failure_native_read_pool_timeout_is_retryable_in_the_same_session() 
     assert!(inner.failure.borrow().is_none());
     assert!(inner.host_failure.borrow().is_none());
     assert!(!inner.admission.lock().unwrap().closing);
+    assert_eq!(inner.items.lock().unwrap().len(), items);
     drop(held);
 
     assert_eq!(f.mount.get_xattr(xattr).await.unwrap(), value);
     let snapshot = f.mount.get(request).await.unwrap();
     assert_eq!(snapshot.entry.identity(), f.first.entry.identity());
     assert_eq!(snapshot.native_incarnation, f.first.native_incarnation);
+    let child = f.mount.lookup(lookup).await.unwrap();
+    assert_eq!(child.entry.identity(), snapshot.entry.identity());
+    assert_eq!(child.native_incarnation, snapshot.native_incarnation);
+    let list = f.mount.page(page).await.unwrap();
+    assert!(list.entries.iter().any(|entry| {
+        entry.entry.identity() == child.entry.identity()
+            && entry.native_incarnation == child.native_incarnation
+    }));
     f.read(&handle, OLD, f.first.native_incarnation).await;
+    f.mount
+        .reclaim(wire::ReclaimRequest {
+            target: target(&f.session, &child),
+            retain_id: child.retain_id.unwrap(),
+        })
+        .await
+        .unwrap();
+    f.mount
+        .end_directory(wire::EndDirectoryRequest {
+            session: f.session.clone(),
+            lease_id: directory.lease_id,
+        })
+        .await
+        .unwrap();
+    f.mount
+        .reclaim(wire::ReclaimRequest {
+            target: parent,
+            retain_id: root.retain_id.unwrap(),
+        })
+        .await
+        .unwrap();
     f.close(handle).await;
     tokio::time::timeout(WAIT, f.finish()).await.unwrap();
     assert_eq!(logging.close().await.unwrap(), Counts::default());
@@ -946,6 +1005,8 @@ async fn db_failure_native_read_pool_timeout_is_retryable_in_the_same_session() 
         &[
             ["native", "get_xattr", "platform", "native_work"],
             ["native", "get", "platform", "native_work"],
+            ["native", "lookup", "platform", "native_work"],
+            ["native", "page", "platform", "native_work"],
         ],
     );
 }

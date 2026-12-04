@@ -23,6 +23,19 @@ impl From<&'static str> for NativeOperation {
     }
 }
 
+fn retry_catalog_acquire(op: &'static str, started: Instant, error: Error) -> Error {
+    if matches!(
+        &error,
+        Error::Catalog(catalog::CatalogError::Database(cause))
+            if DatabaseError::from(cause.as_ref().clone()).category() == DatabaseCategory::PoolTimeout
+    ) {
+        super::database_failure("native", op, "native_work", started.elapsed(), &error);
+        Error::Capacity
+    } else {
+        error
+    }
+}
+
 fn call<T, F>(
     inner: Arc<Inner>,
     session: Option<wire::MountSession>,
@@ -43,7 +56,13 @@ where
                 async move {
                     // Start inside the owned worker, before snapshot/CAS gates.
                     let started = Instant::now();
-                    let result = work(inner).await;
+                    let result = work(inner).await.map_err(|error| {
+                        if read_only {
+                            retry_catalog_acquire(op, started, error)
+                        } else {
+                            error
+                        }
+                    });
                     if let Err(error) = &result {
                         if matches!(
                             error,
@@ -68,18 +87,6 @@ where
                             started.elapsed(),
                             error,
                         );
-                        // Pure metadata reads have no native reply or mutation
-                        // to settle when SQL cannot acquire its connection.
-                        if read_only
-                            && matches!(
-                                error,
-                                Error::Catalog(catalog::CatalogError::Database(cause))
-                                    if DatabaseError::from(cause.as_ref().clone()).category()
-                                        == DatabaseCategory::PoolTimeout
-                            )
-                        {
-                            return Err(Error::Capacity);
-                        }
                     }
                     // `owned` retains fatal errors only after this future returns.
                     result
@@ -484,18 +491,21 @@ impl MountService for MountHost {
     }
 
     fn lookup(&self, request: wire::LookupRequest) -> MountFuture<'_, wire::Snapshot> {
+        let op = "lookup";
         call(
             self.inner.clone(),
             Some(request.target.session.clone()),
-            "lookup",
+            op,
             move |inner| {
                 async move {
+                    let started = Instant::now();
+                    let retry = |error| retry_catalog_acquire(op, started, error);
                     let inner = inner.as_ref();
                     let request = &request;
                     let stale_guard = match inner.authorize_directory(&request.target).await {
                         Err(Error::Catalog(catalog::CatalogError::StaleDirectory)) => true,
                         result => {
-                            result?;
+                            result.map_err(retry)?;
                             false
                         }
                     };
@@ -505,7 +515,10 @@ impl MountService for MountHost {
                                 .live_publications
                                 .staged_lookup(&request.target, &request.name);
                             let observed = if let Some(staged) = staged {
-                                let parent = inner.native_attributes(&request.target).await?;
+                                let parent = inner
+                                    .native_attributes(&request.target)
+                                    .await
+                                    .map_err(retry)?;
                                 if parent.entry.kind != catalog::EntryKind::Directory
                                     || !inner.holds_native(&request.target, &parent.entry)
                                 {
@@ -526,7 +539,8 @@ impl MountService for MountHost {
                                                 && inner.holds_native(&request.target, entry))
                                         },
                                     )
-                                    .await?
+                                    .await
+                                    .map_err(|error| retry(error.into()))?
                             };
                             let entry = observed.entry.clone();
                             let Some(mut snapshot) = inner
@@ -550,10 +564,12 @@ impl MountService for MountHost {
                             native_incarnation: snapshot.native_incarnation,
                         };
                         let retain_id = snapshot.retain_id.ok_or(Error::Conflict)?;
+                        // Retry this read only once reclaim has settled the retain.
                         return Error::combine(
                             Err(error),
                             inner.reclaim(wire::ReclaimRequest { target, retain_id }),
-                        );
+                        )
+                        .map_err(retry);
                     }
                     Ok(snapshot)
                 }
@@ -586,18 +602,26 @@ impl MountService for MountHost {
     }
 
     fn page(&self, request: wire::PageRequest) -> MountFuture<'_, wire::DirectoryPage> {
+        let op = "page";
         call(
             self.inner.clone(),
             Some(request.target.session.clone()),
-            "page",
+            op,
             move |inner| {
                 async move {
+                    let started = Instant::now();
+                    let retry = |error| retry_catalog_acquire(op, started, error);
                     let limit = request
                         .child_limit()
                         .ok_or(Error::Invalid("directory page limit"))?;
                     let inner = inner.as_ref();
                     let request = &request;
-                    inner.authorize_directory(&request.target).await?;
+                    inner
+                        .authorize_directory(&request.target)
+                        .await
+                        .map_err(retry)?;
+                    // Page observations leave FSItem retains and the caller's
+                    // existing directory lease untouched.
                     inner
                         .read_snapshot(None, |order, file_use| async move {
                             let directory = Inner::native_occurrence(&request.target)?;
@@ -719,6 +743,7 @@ impl MountService for MountHost {
                             }))
                         })
                         .await
+                        .map_err(retry)
                 }
                 .boxed()
             },
