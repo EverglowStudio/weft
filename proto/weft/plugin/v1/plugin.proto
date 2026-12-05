@@ -184,6 +184,14 @@ message Progress {
   // 1..256 within one Invocation; changes when phase/unit/denominator resets.
   uint64 stage_instance = 7;
 }
+message CacheStats {
+  uint64 cache_hits = 1;
+  uint64 cache_misses = 2;
+  uint64 cache_evictions = 3;
+  uint64 cold_rebuilds = 4;
+  uint64 cache_entries = 5;
+  uint64 cache_bytes = 6;
+}
 message ProgressFrame {
   Invocation invocation = 1;
   // First frame: zero and no progress, confirming the exact lease binding.
@@ -193,6 +201,8 @@ message ProgressFrame {
   // No payload: the original Active.finished barrier has completed. This is
   // not operation success. A clean EOF must follow this terminal frame.
   bool finished = 4;
+  // Optional bounded runtime cache counters for this plugin process instance.
+  optional CacheStats cache_stats = 5;
 }
 message ReadFrame {
   Invocation invocation = 1;

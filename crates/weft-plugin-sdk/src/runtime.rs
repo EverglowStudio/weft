@@ -120,6 +120,12 @@ pub trait Plugin: Send + Sync + 'static {
     fn finish_call(&self, _call: Call) -> impl Future<Output = Result<(), ConnectError>> + Send {
         std::future::ready(Ok(()))
     }
+
+    /// Optional bounded, site-agnostic runtime cache counters for this plugin
+    /// process instance. Return `None` when the plugin has no runtime cache.
+    fn cache_stats(&self) -> Option<CacheStats> {
+        None
+    }
 }
 
 #[derive(Default)]
@@ -563,10 +569,17 @@ impl<P: Plugin> PluginService for Server<P> {
             active
         };
         let mut latest = active.progress.subscribe();
+        let plugin = self.plugin.clone();
         let stream: connectrpc::ServiceStream<ProgressFrame> =
             Box::pin(async_stream::try_stream! {
                 // The stream owns no cancellation guard, admission slot or task.
-                yield ProgressFrame { invocation: Some(invocation).into(), ..Default::default() };
+                let binding = ProgressFrame {
+                    invocation: Some(invocation.clone()).into(),
+                    cache_stats: plugin.cache_stats().into(),
+                    ..Default::default()
+                };
+                check_progress_frame(&binding, &invocation)?;
+                yield binding;
                 let mut next = tokio::time::Instant::now();
                 loop {
                     tokio::select! {
@@ -575,7 +588,9 @@ impl<P: Plugin> PluginService for Server<P> {
                         _ = tokio::time::sleep_until(next) => {},
                     }
                     let frame = latest.borrow_and_update().clone();
-                    if let Some(frame) = frame {
+                    if let Some(mut frame) = frame {
+                        frame.cache_stats = plugin.cache_stats().into();
+                        check_progress_frame(&frame, &invocation)?;
                         yield frame;
                         next = tokio::time::Instant::now() + PROGRESS_INTERVAL;
                     }
@@ -586,7 +601,10 @@ impl<P: Plugin> PluginService for Server<P> {
                     }
                 }
                 tokio::time::sleep_until(next).await;
-                yield active.progress.finished_frame()?;
+                let mut terminal = active.progress.finished_frame()?;
+                terminal.cache_stats = plugin.cache_stats().into();
+                check_progress_frame(&terminal, &invocation)?;
+                yield terminal;
             });
         Ok(Response::new(stream))
     }
