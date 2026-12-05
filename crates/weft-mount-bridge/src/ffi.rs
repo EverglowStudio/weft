@@ -133,10 +133,21 @@ struct NativeRetain {
     native_incarnation: u64,
     native_id: Option<u64>,
 }
+struct HandleSlot {
+    id: String,
+    opened: bool,
+}
+
+impl HandleSlot {
+    fn open_id(&self) -> Option<&str> {
+        self.opened.then_some(self.id.as_str())
+    }
+}
+
 #[derive(Default)]
 struct ItemIo {
-    read: Option<String>,
-    write: Option<String>,
+    read: Option<HandleSlot>,
+    write: Option<HandleSlot>,
     reclaimed: bool,
 }
 

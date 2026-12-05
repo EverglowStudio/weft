@@ -95,6 +95,15 @@ pub enum Fault {
     Etag,
     Range,
     Length,
+    Status(StatusCode),
+}
+
+#[derive(Clone, Copy)]
+pub enum RpcFault {
+    BodyDisconnect,
+    PlainHttp(StatusCode),
+    ConnectError(StatusCode, &'static str),
+    OversizedOk,
 }
 
 #[derive(Default)]
@@ -129,6 +138,7 @@ pub struct Probe {
     pub ranges: Mutex<Vec<(String, u64, u64)>>,
     pub statuses: Mutex<Vec<u16>>,
     faults: Mutex<HashMap<u64, Fault>>,
+    rpc_faults: Mutex<HashMap<String, RpcFault>>,
     gates: Mutex<HashMap<u64, Arc<BodyGate>>>,
 }
 
@@ -147,10 +157,23 @@ impl Probe {
     pub fn fault(&self, index: u64, fault: Fault) {
         self.faults.lock().unwrap().insert(index, fault);
     }
+    pub fn clear_fault(&self, index: u64) {
+        self.faults.lock().unwrap().remove(&index);
+    }
+    pub fn rpc_fault(&self, method_suffix: &str, fault: RpcFault) {
+        self.rpc_faults
+            .lock()
+            .unwrap()
+            .insert(method_suffix.to_owned(), fault);
+    }
+    pub fn clear_rpc_fault(&self, method_suffix: &str) {
+        self.rpc_faults.lock().unwrap().remove(method_suffix);
+    }
 }
 
 /// Real TCP + the existing authenticated FileService/FileHttp; only response delivery is faulty.
 pub struct Server {
+    pub addr: std::net::SocketAddr,
     pub client: Client,
     pub probe: Arc<Probe>,
     stop: CancellationToken,
@@ -165,12 +188,18 @@ impl Server {
         Self::serve(store, listener, client, None)
     }
 
+    pub async fn restart(store: FileStore, addr: std::net::SocketAddr, client: Client) -> Self {
+        let listener = TcpListener::bind(addr).await.unwrap();
+        Self::serve(store, listener, client, None)
+    }
+
     fn serve(
         store: FileStore,
         listener: TcpListener,
         client: Client,
         peer: Option<peer::TlsPeer>,
     ) -> Self {
+        let addr = listener.local_addr().unwrap();
         let probe = Arc::new(Probe::default());
         let state = probe.clone();
         let stop = CancellationToken::new();
@@ -207,7 +236,18 @@ impl Server {
                                         probe.controls.fetch_add(1, Ordering::AcqRel);
                                         if request.uri().path().ends_with("/OpenRead") { probe.tickets.fetch_add(1, Ordering::AcqRel); }
                                         if request.uri().path().ends_with("/DownloadChunk") { probe.chunk_rpcs.fetch_add(1, Ordering::AcqRel); }
-                                        rpc.oneshot(request).await.unwrap().map(connect_body)
+                                        let rpc_fault = probe
+                                            .rpc_faults
+                                            .lock()
+                                            .unwrap()
+                                            .iter()
+                                            .find(|(suffix, _)| path.ends_with(suffix.as_str()))
+                                            .map(|(_, fault)| *fault);
+                                        if let Some(fault) = rpc_fault {
+                                            rpc_fault_response(fault)
+                                        } else {
+                                            rpc.oneshot(request).await.unwrap().map(connect_body)
+                                        }
                                     };
                                     Ok::<_, Infallible>(response)
                                 }
@@ -236,11 +276,22 @@ impl Server {
             }
         });
         Self {
+            addr,
             client,
             probe,
             stop,
             worker: Some(worker),
         }
+    }
+
+    pub async fn stop_listener(mut self) -> (std::net::SocketAddr, Client) {
+        self.stop.cancel();
+        tokio::time::timeout(DEADLINE, self.worker.take().unwrap())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(self.probe.active.load(Ordering::Acquire), 0);
+        (self.addr, self.client.clone())
     }
 
     pub async fn close(mut self) {
@@ -270,6 +321,92 @@ fn empty(status: StatusCode) -> Response<FileHttpBody> {
     response
 }
 
+struct DisconnectingRpcBody {
+    sent: bool,
+}
+
+impl Body for DisconnectingRpcBody {
+    type Data = Bytes;
+    type Error = FileError;
+
+    fn poll_frame(
+        mut self: Pin<&mut Self>,
+        _cx: &mut Context<'_>,
+    ) -> Poll<Option<Result<Frame<Bytes>, FileError>>> {
+        if !self.sent {
+            self.sent = true;
+            return Poll::Ready(Some(Ok(Frame::data(Bytes::from_static(b"\x0a")))));
+        }
+        Poll::Ready(Some(Err(io::Error::new(
+            io::ErrorKind::ConnectionReset,
+            "injected RPC body disconnect",
+        )
+        .into())))
+    }
+
+    fn size_hint(&self) -> SizeHint {
+        SizeHint::with_exact(64)
+    }
+}
+
+fn rpc_fault_response(fault: RpcFault) -> Response<FileHttpBody> {
+    match fault {
+        RpcFault::BodyDisconnect => {
+            let mut response = Response::new(DisconnectingRpcBody { sent: false }.boxed_unsync());
+            *response.status_mut() = StatusCode::OK;
+            response
+                .headers_mut()
+                .insert(header::CONTENT_TYPE, "application/proto".parse().unwrap());
+            response
+                .headers_mut()
+                .insert(header::CONTENT_LENGTH, "64".parse().unwrap());
+            response
+        }
+        RpcFault::PlainHttp(status) => {
+            let mut response = Response::new(
+                Full::new(Bytes::from_static(b"proxy error"))
+                    .map_err(|never| match never {})
+                    .boxed_unsync(),
+            );
+            *response.status_mut() = status;
+            response
+                .headers_mut()
+                .insert(header::CONTENT_TYPE, "text/plain".parse().unwrap());
+            response
+        }
+        RpcFault::ConnectError(status, code) => {
+            let payload = format!(r#"{{"code":"{code}","message":"synthetic rpc error"}}"#);
+            let mut response = Response::new(
+                Full::new(Bytes::from(payload))
+                    .map_err(|never| match never {})
+                    .boxed_unsync(),
+            );
+            *response.status_mut() = status;
+            response
+                .headers_mut()
+                .insert(header::CONTENT_TYPE, "application/json".parse().unwrap());
+            response
+        }
+        RpcFault::OversizedOk => {
+            let payload = vec![0x42; files::MAX_MESSAGE_SIZE + 1024];
+            let len = payload.len();
+            let mut response = Response::new(
+                Full::new(Bytes::from(payload))
+                    .map_err(|never| match never {})
+                    .boxed_unsync(),
+            );
+            *response.status_mut() = StatusCode::OK;
+            response
+                .headers_mut()
+                .insert(header::CONTENT_TYPE, "application/proto".parse().unwrap());
+            response
+                .headers_mut()
+                .insert(header::CONTENT_LENGTH, len.to_string().parse().unwrap());
+            response
+        }
+    }
+}
+
 async fn range_response(
     http: &FileHttp,
     request: Request<Incoming>,
@@ -297,6 +434,12 @@ async fn range_response(
     assert_eq!(request.headers()[header::IF_MATCH], format!("\"{hash}\""));
     probe.ranges.lock().unwrap().push((hash, start, end)); // Never record the capability query.
     probe.gets.fetch_add(1, Ordering::AcqRel);
+    let index = start / CHUNK_SIZE as u64;
+    let fault = probe.faults.lock().unwrap().get(&index).copied();
+    if let Some(Fault::Status(status)) = fault {
+        probe.statuses.lock().unwrap().push(status.as_u16());
+        return empty(status);
+    }
     let mut response = http.handle(request).await;
     probe
         .statuses
@@ -306,8 +449,6 @@ async fn range_response(
     if response.status() != StatusCode::PARTIAL_CONTENT {
         return response;
     }
-    let index = start / CHUNK_SIZE as u64;
-    let fault = probe.faults.lock().unwrap().get(&index).copied();
     let gate = probe.gates.lock().unwrap().get(&index).cloned();
     match fault {
         Some(Fault::Etag) => {

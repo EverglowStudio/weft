@@ -906,6 +906,161 @@ async fn cached_source_cancellation_and_root_ownership_are_explicit() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn transient_remote_hydration_failure_does_not_poison_writeback_while_integrity_does() {
+    let f = Fixture::new(b"local healthy bytes").await;
+    let runtime = f.runtime().await;
+    let cache =
+        weft_file_cache::FileCache::open(f.root.path().join("cache"), Default::default()).unwrap();
+
+    // Bind and immediately drop a loopback listener so the remote peer rejects connections.
+    let closed_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let dead_origin = format!("http://{}/", closed_listener.local_addr().unwrap());
+    drop(closed_listener);
+    let client = weft_core::client::Client::authenticated_loopback(
+        &dead_origin,
+        "writeback-outage-token-000000000001",
+    )
+    .unwrap();
+    let remote_manifest = weft_core::files::Manifest {
+        hash: blake3::hash(b"remote-only content").to_hex().to_string(),
+        size: 19,
+    };
+    let remote_reader = cache
+        .open_remote(remote_manifest.clone(), client.clone(), 60)
+        .unwrap();
+    let remote_request = OpenWrite {
+        session_id: id(),
+        space: f.request.space.clone(),
+        canonical_item_id: id(),
+        initial_file: ItemFile {
+            hash: remote_manifest.hash,
+            size: remote_manifest.size,
+            media_type: "application/octet-stream".into(),
+        },
+    };
+    let err = runtime
+        .open_write(
+            remote_request,
+            Source::cached(remote_reader),
+            CancellationToken::new(),
+            f.file_use().await,
+        )
+        .unwrap()
+        .wait()
+        .await
+        .err()
+        .expect("unreachable remote hydration must fail");
+    assert!(
+        matches!(&err, Error::Cache(cache) if cache.remote_unavailable()),
+        "expected transient Cache(Unavailable), got {err:?}"
+    );
+
+    // Subsequent local write + close must succeed cleanly without RecoveryRequired.
+    let local = f.handle(&runtime).await;
+    local
+        .write_at(
+            id(),
+            0,
+            Bytes::from_static(b"updated"),
+            CancellationToken::new(),
+            f.file_use().await,
+        )
+        .unwrap()
+        .wait()
+        .await
+        .unwrap();
+    local
+        .close(
+            local.request().session_id.clone(),
+            CancellationToken::new(),
+            f.file_use().await,
+        )
+        .unwrap()
+        .wait()
+        .await
+        .unwrap();
+    client.close().await;
+    cache.close().await.unwrap();
+    runtime.close().await.unwrap();
+
+    // Corrupting the base CAS object produces an Integrity hydration failure that MUST poison.
+    let corrupt_fixture = Fixture::new(b"corrupted local cas payload").await;
+    let corrupt_runtime = corrupt_fixture.runtime().await;
+    let corrupt_cache = weft_file_cache::FileCache::open(
+        corrupt_fixture.root.path().join("cache"),
+        Default::default(),
+    )
+    .unwrap();
+    let object = corrupt_fixture
+        .files
+        .ready_path(&corrupt_fixture.request.initial_file.hash)
+        .unwrap();
+    {
+        use std::io::{Seek, SeekFrom, Write};
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .open(&object)
+            .unwrap();
+        file.seek(SeekFrom::Start(0)).unwrap();
+        file.write_all(&[0xff]).unwrap();
+        file.sync_all().unwrap();
+    }
+    let bad_reader = corrupt_cache
+        .open_local(
+            corrupt_fixture
+                .files
+                .open_reader(&corrupt_fixture.request.initial_file.hash)
+                .unwrap(),
+        )
+        .unwrap();
+    let err = corrupt_runtime
+        .open_write(
+            corrupt_fixture.request.clone(),
+            Source::cached(bad_reader),
+            CancellationToken::new(),
+            corrupt_fixture.file_use().await,
+        )
+        .unwrap()
+        .wait()
+        .await
+        .err()
+        .expect("corrupted hydration must fail");
+    let is_integrity = |e: &Error| {
+        matches!(
+            e,
+            Error::Cache(c) if matches!(c.as_ref(), weft_file_cache::CacheError::Integrity(_))
+        )
+    };
+    assert!(
+        is_integrity(&err)
+            || matches!(&err, Error::SourceClose { cause, .. } if is_integrity(cause)),
+        "expected Integrity failure, got {err:?}"
+    );
+    // Worker must now be poisoned and refuse normal writes with RecoveryRequired.
+    let follow_up = corrupt_runtime
+        .open_write(
+            OpenWrite {
+                session_id: id(),
+                ..corrupt_fixture.request.clone()
+            },
+            Source::local(
+                corrupt_fixture
+                    .files
+                    .open_reader(&corrupt_fixture.request.initial_file.hash)
+                    .unwrap(),
+            ),
+            CancellationToken::new(),
+            corrupt_fixture.file_use().await,
+        )
+        .unwrap()
+        .wait()
+        .await;
+    assert!(matches!(follow_up, Err(Error::RecoveryRequired)));
+    assert!(corrupt_cache.close().await.is_err());
+    assert!(corrupt_runtime.close().await.is_err());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn catalog_temp_replace_and_unlink_never_retarget_existing_handle() {
     let f = Fixture::new(b"original").await;
     let runtime = f.runtime().await;

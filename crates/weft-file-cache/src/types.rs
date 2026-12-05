@@ -87,10 +87,50 @@ impl CacheError {
         }
     }
 
+    /// The remote peer or transport was transiently unavailable or timed out.
+    /// Keep the error on the read so the same reader and mount can recover.
+    pub fn remote_unavailable(&self) -> bool {
+        if self.peer_identity_failure().is_some() {
+            return false;
+        }
+        match self {
+            Self::Source(source) => matches!(
+                source.as_ref(),
+                FileError::Remote(error)
+                    if matches!(
+                        error.code,
+                        weft_core::ErrorCode::Unavailable
+                            | weft_core::ErrorCode::DeadlineExceeded
+                            | weft_core::ErrorCode::ResourceExhausted
+                            | weft_core::ErrorCode::Aborted
+                            | weft_core::ErrorCode::Canceled
+                    )
+            ),
+            Self::Http(status) => matches!(*status, 408 | 429 | 500 | 502 | 503 | 504),
+            _ => false,
+        }
+    }
+
+    /// The remote peer or transport request timed out.
+    pub fn remote_timed_out(&self) -> bool {
+        if self.peer_identity_failure().is_some() {
+            return false;
+        }
+        match self {
+            Self::Source(source) => matches!(
+                source.as_ref(),
+                FileError::Remote(error) if error.code == weft_core::ErrorCode::DeadlineExceeded
+            ),
+            Self::Http(status) => matches!(*status, 408 | 504),
+            _ => false,
+        }
+    }
+
     pub(crate) fn retained(&self) -> bool {
         !matches!(self, Self::Cancelled | Self::Busy | Self::Closed)
             && self.peer_identity_failure().is_none()
             && !self.remote_file_missing()
+            && !self.remote_unavailable()
     }
 }
 
@@ -165,4 +205,103 @@ pub struct CacheSnapshot {
     pub disk_bytes: u64,
     pub cached_blocks: usize,
     pub error: Option<CacheError>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use weft_core::{ConnectError, ErrorCode, peer::RouteError};
+
+    fn remote(code: ErrorCode) -> CacheError {
+        CacheError::from(FileError::Remote(ConnectError::new(code, "synthetic")))
+    }
+
+    #[test]
+    fn transient_remote_unavailable_is_not_retained() {
+        for code in [
+            ErrorCode::Unavailable,
+            ErrorCode::DeadlineExceeded,
+            ErrorCode::ResourceExhausted,
+            ErrorCode::Aborted,
+            ErrorCode::Canceled,
+        ] {
+            let error = remote(code);
+            assert!(error.remote_unavailable(), "{code:?}");
+            assert_eq!(
+                error.remote_timed_out(),
+                code == ErrorCode::DeadlineExceeded,
+                "{code:?}"
+            );
+            assert!(!error.retained(), "{code:?}");
+        }
+
+        for status in [408, 429, 500, 502, 503, 504] {
+            let error = CacheError::Http(status);
+            assert!(error.remote_unavailable(), "HTTP {status}");
+            assert_eq!(
+                error.remote_timed_out(),
+                matches!(status, 408 | 504),
+                "HTTP {status}"
+            );
+            assert!(!error.retained(), "HTTP {status}");
+        }
+    }
+
+    #[test]
+    fn peer_identity_failures_keep_distinct_classification() {
+        for (code, reason) in [
+            (ErrorCode::Unavailable, RouteError::Unavailable),
+            (ErrorCode::DeadlineExceeded, RouteError::Timeout),
+            (ErrorCode::Unauthenticated, RouteError::Unauthenticated),
+            (ErrorCode::PermissionDenied, RouteError::ScopeMismatch),
+            (ErrorCode::PermissionDenied, RouteError::NodeMismatch),
+            (ErrorCode::PermissionDenied, RouteError::GenerationMismatch),
+        ] {
+            let error = CacheError::from(FileError::Remote(
+                ConnectError::new(code, "identify")
+                    .with_source(crate::peer::IdentifyFailure(reason)),
+            ));
+            assert_eq!(error.peer_identity_failure(), Some(reason));
+            assert!(!error.remote_unavailable());
+            assert!(!error.remote_timed_out());
+            assert!(!error.retained());
+        }
+    }
+
+    #[test]
+    fn integrity_io_auth_and_protocol_errors_remain_retained() {
+        let retained_cases = [
+            CacheError::Integrity("corrupt"),
+            CacheError::Io(Arc::new(io::Error::other("disk"))),
+            CacheError::Worker,
+            CacheError::Invalid("bad input"),
+            remote(ErrorCode::Unauthenticated),
+            remote(ErrorCode::PermissionDenied),
+            remote(ErrorCode::InvalidArgument),
+            remote(ErrorCode::FailedPrecondition),
+            remote(ErrorCode::Internal),
+            remote(ErrorCode::DataLoss),
+            remote(ErrorCode::Unimplemented),
+            remote(ErrorCode::OutOfRange),
+            remote(ErrorCode::Unknown),
+            CacheError::Http(401),
+            CacheError::Http(403),
+            CacheError::Http(400),
+            CacheError::Http(405),
+            CacheError::Http(412),
+            CacheError::Http(416),
+            CacheError::Http(200),
+        ];
+        for error in retained_cases {
+            assert!(!error.remote_unavailable(), "{error:?}");
+            assert!(!error.remote_timed_out(), "{error:?}");
+            assert!(error.retained(), "{error:?}");
+        }
+
+        for error in [CacheError::Closed, CacheError::Busy, CacheError::Cancelled] {
+            assert!(!error.remote_unavailable());
+            assert!(!error.remote_timed_out());
+            assert!(!error.retained());
+        }
+    }
 }

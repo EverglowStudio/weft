@@ -235,8 +235,15 @@ impl Inner {
         } else {
             &mut io.read
         };
-        // Allocate before the RPC. A lost reply retries the identical host handle.
-        let handle_id = slot.get_or_insert_with(uuid).clone();
+        // Allocate before the RPC. A lost reply retries the identical host handle,
+        // while keeping the slot pending until the host confirms open.
+        let handle_id = slot
+            .get_or_insert_with(|| HandleSlot {
+                id: uuid(),
+                opened: false,
+            })
+            .id
+            .clone();
         let opened = self
             .client
             .open(OpenRequest {
@@ -249,13 +256,16 @@ impl Inner {
             return Err(stale());
         }
         item.check(&opened.snapshot)?;
+        if let Some(slot) = slot.as_mut() {
+            slot.opened = true;
+        }
         Ok(opened)
     }
     async fn close_handles(&self, io: &mut ItemIo) -> Result<()> {
         let mut failure = None;
         for slot in [&mut io.read, &mut io.write] {
-            if let Some(id) = slot.as_ref() {
-                match self.client.close(self.handle(id.clone())).await {
+            if let Some(handle) = slot.as_ref() {
+                match self.client.close(self.handle(handle.id.clone())).await {
                     Ok(()) => *slot = None,
                     Err(error) => {
                         failure.get_or_insert(error);
@@ -539,8 +549,8 @@ impl MountBridge {
             if io.reclaimed {
                 return Err(stale());
             }
-            let handle_id = if let Some(write) = &io.write {
-                write.clone()
+            let handle_id = if let Some(write) = io.write.as_ref().and_then(HandleSlot::open_id) {
+                write.to_owned()
             } else {
                 inner
                     .open_handle(&item, &mut io, OpenMode::Read)
@@ -616,8 +626,13 @@ impl MountBridge {
             if io.reclaimed {
                 return Err(stale());
             }
-            let snapshot = if let Some(id) = io.write.as_ref().or(io.read.as_ref()) {
-                inner.client.flush(inner.handle(id.clone())).await?
+            let snapshot = if let Some(id) = io
+                .write
+                .as_ref()
+                .and_then(HandleSlot::open_id)
+                .or_else(|| io.read.as_ref().and_then(HandleSlot::open_id))
+            {
+                inner.client.flush(inner.handle(id.to_owned())).await?
             } else {
                 inner.client.get(item.target(inner.session())).await?
             };

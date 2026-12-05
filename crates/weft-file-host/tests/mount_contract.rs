@@ -262,6 +262,389 @@ async fn missing_remote_body_preserves_the_mount_and_the_open_reader() {
     owner.close().await.unwrap();
 }
 
+#[cfg(target_os = "macos")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn transient_remote_outage_preserves_the_mount_and_the_open_reader() {
+    use futures::FutureExt;
+    use weft_core::{
+        client::Client,
+        files::{CHUNK_SIZE, FileStore},
+        lan::{AccessConfig, serve_ssh_loopback},
+        service::Owner,
+    };
+    use weft_storage::items::{DIRECTORY_RELATION, ItemFile, ItemOrderTarget, ItemRef};
+
+    let payload: Vec<u8> = (0..(CHUNK_SIZE * 2)).map(|i| (i % 251) as u8).collect();
+    let source = tempfile::tempdir().unwrap();
+    let files = FileStore::open(source.path().join("cas")).unwrap();
+    let input = source.path().join("restarting.bin");
+    std::fs::write(&input, &payload).unwrap();
+    let manifest = files.import_file(&input).unwrap();
+
+    let owner = Owner::open("sqlite::memory:").await.unwrap();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let origin = format!("http://{addr}");
+    let peer = weft_file_cache::ReadPeer::from(
+        Client::authenticated_loopback(&origin, MOUNT_TOKEN).unwrap(),
+    );
+    let access = AccessConfig::new(MOUNT_TOKEN)
+        .unwrap()
+        .with_files(files.clone());
+    let remote_stop = weft_core::CancellationToken::new();
+    let remote = tokio::spawn(serve_ssh_loopback(
+        listener,
+        owner.clone(),
+        remote_stop.clone(),
+        access,
+    ));
+
+    let f = Fixture::with_sources(None, Some(peer.clone())).await;
+    f.host
+        .platform()
+        .item_mutate(
+            &f.options.catalog.space,
+            &id(),
+            None,
+            &[
+                ItemMutation::Create {
+                    temp_id: "restarting.bin".into(),
+                    kind: ItemContentKind::File,
+                    types: Vec::new(),
+                    title: "restarting.bin".into(),
+                    properties: Default::default(),
+                    file: Some(ItemFile {
+                        hash: manifest.hash.clone(),
+                        size: manifest.size,
+                        media_type: "application/octet-stream".into(),
+                    }),
+                },
+                ItemMutation::Link {
+                    temp_id: id(),
+                    relation: DIRECTORY_RELATION.into(),
+                    parent: ItemRef::Id(f.options.catalog.root_item_id.clone()),
+                    child: ItemRef::Temp("restarting.bin".into()),
+                    name: "restarting.bin".into(),
+                    order: ItemOrderTarget::End,
+                    types: Vec::new(),
+                    properties: Default::default(),
+                },
+            ],
+        )
+        .await
+        .unwrap();
+
+    let (url, stop, server) = serve_mount(f.mount.clone()).await;
+    let client = wire::MountClient::authenticated_loopback(&url, MOUNT_TOKEN).unwrap();
+    let mount_id = f.options.catalog.mount_id.clone();
+    let info = client
+        .bootstrap(wire::BootstrapRequest {
+            mount_id: mount_id.clone(),
+            process: weft_file_host::mount::extension_process_identity(std::process::id(), id())
+                .unwrap(),
+        })
+        .await
+        .unwrap();
+    let root = client.get_root(mount_id).await.unwrap();
+    let root_target = wire::ItemRequest {
+        session: info.session.clone(),
+        item: root.entry.identity(),
+        native_incarnation: root.native_incarnation,
+    };
+    let file = client
+        .lookup(wire::LookupRequest {
+            target: root_target,
+            name: "restarting.bin".into(),
+        })
+        .await
+        .unwrap();
+    let opened = client
+        .open(wire::OpenRequest {
+            target: wire::ItemRequest {
+                session: info.session.clone(),
+                item: file.entry.identity(),
+                native_incarnation: file.native_incarnation,
+            },
+            handle_id: id(),
+            mode: wire::OpenMode::Read,
+        })
+        .await
+        .unwrap();
+    let handle = wire::HandleRequest {
+        session: info.session.clone(),
+        handle_id: opened.handle_id,
+    };
+    let chunk0 = wire::ReadRequest {
+        handle: handle.clone(),
+        offset: 0,
+        length: 64,
+    };
+    let chunk1 = wire::ReadRequest {
+        handle: handle.clone(),
+        offset: CHUNK_SIZE as u64,
+        length: 64,
+    };
+
+    // Prime chunk 0 and a cached ticket before stopping the remote peer.
+    assert_eq!(
+        client.read(chunk0.clone()).await.unwrap().data,
+        &payload[0..64]
+    );
+
+    // Stop the remote server so cold reads fail with a transient transport error.
+    remote_stop.cancel();
+    remote.await.unwrap().unwrap();
+
+    assert!(
+        matches!(
+            client.read(chunk1.clone()).await,
+            Err(wire::MountError::Failure {
+                code: wire::FailureCode::Unavailable,
+                message,
+            }) if message == "remote read peer unavailable"
+        ),
+        "cold read against stopped peer should fail with Unavailable"
+    );
+    assert!(
+        f.mount.wait_failure().now_or_never().is_none(),
+        "a transient remote outage must not fail the mount"
+    );
+    // Warm cached chunks stay readable while the remote peer is down.
+    assert_eq!(client.read(chunk0).await.unwrap().data, &payload[0..64]);
+
+    // Restart the remote server on the same address and verify the same handle recovers.
+    let restarted_listener = tokio::net::TcpListener::bind(addr).await.unwrap();
+    let restarted_access = AccessConfig::new(MOUNT_TOKEN)
+        .unwrap()
+        .with_files(files.clone());
+    let restarted_stop = weft_core::CancellationToken::new();
+    let restarted = tokio::spawn(serve_ssh_loopback(
+        restarted_listener,
+        owner.clone(),
+        restarted_stop.clone(),
+        restarted_access,
+    ));
+
+    assert_eq!(
+        client.read(chunk1).await.unwrap().data,
+        &payload[CHUNK_SIZE..CHUNK_SIZE + 64]
+    );
+    assert!(f.mount.wait_failure().now_or_never().is_none());
+
+    client.close(handle).await.unwrap();
+    client.detach(info.session).await.unwrap();
+    f.host.close().await.unwrap();
+    client.close_transport().await;
+    stop.cancel();
+    server.await.unwrap().unwrap();
+    peer.close().await;
+    restarted_stop.cancel();
+    restarted.await.unwrap().unwrap();
+    owner.close().await.unwrap();
+}
+
+#[cfg(target_os = "macos")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn failed_write_open_during_remote_outage_preserves_bridge_reads_and_writeback() {
+    use futures::FutureExt;
+    use weft_core::{
+        client::Client,
+        files::{CHUNK_SIZE, FileStore},
+        lan::{AccessConfig, serve_ssh_loopback},
+        service::Owner,
+    };
+    use weft_storage::items::{DIRECTORY_RELATION, ItemFile, ItemOrderTarget, ItemRef};
+
+    let payload: Vec<u8> = (0..(CHUNK_SIZE * 2)).map(|i| (i % 251) as u8).collect();
+    let source = tempfile::tempdir().unwrap();
+    let remote_files = FileStore::open(source.path().join("remote-cas")).unwrap();
+    let remote_input = source.path().join("remote.bin");
+    std::fs::write(&remote_input, &payload).unwrap();
+    let remote_manifest = remote_files.import_file(&remote_input).unwrap();
+
+    let owner = Owner::open("sqlite::memory:").await.unwrap();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let origin = format!("http://{addr}");
+    let peer = weft_file_cache::ReadPeer::from(
+        Client::authenticated_loopback(&origin, MOUNT_TOKEN).unwrap(),
+    );
+    let access = AccessConfig::new(MOUNT_TOKEN)
+        .unwrap()
+        .with_files(remote_files.clone());
+    let remote_stop = weft_core::CancellationToken::new();
+    let remote = tokio::spawn(serve_ssh_loopback(
+        listener,
+        owner.clone(),
+        remote_stop.clone(),
+        access,
+    ));
+
+    let f = Fixture::with_sources(None, Some(peer.clone())).await;
+    let local_input = source.path().join("local.bin");
+    std::fs::write(&local_input, b"local-initial-data").unwrap();
+    let local_manifest = f.host.files().import_file(local_input).await.unwrap();
+
+    f.host
+        .platform()
+        .item_mutate(
+            &f.options.catalog.space,
+            &id(),
+            None,
+            &[
+                ItemMutation::Create {
+                    temp_id: "remote.bin".into(),
+                    kind: ItemContentKind::File,
+                    types: Vec::new(),
+                    title: "remote.bin".into(),
+                    properties: Default::default(),
+                    file: Some(ItemFile {
+                        hash: remote_manifest.hash.clone(),
+                        size: remote_manifest.size,
+                        media_type: "application/octet-stream".into(),
+                    }),
+                },
+                ItemMutation::Link {
+                    temp_id: id(),
+                    relation: DIRECTORY_RELATION.into(),
+                    parent: ItemRef::Id(f.options.catalog.root_item_id.clone()),
+                    child: ItemRef::Temp("remote.bin".into()),
+                    name: "remote.bin".into(),
+                    order: ItemOrderTarget::End,
+                    types: Vec::new(),
+                    properties: Default::default(),
+                },
+                ItemMutation::Create {
+                    temp_id: "local.bin".into(),
+                    kind: ItemContentKind::File,
+                    types: Vec::new(),
+                    title: "local.bin".into(),
+                    properties: Default::default(),
+                    file: Some(ItemFile {
+                        hash: local_manifest.hash.clone(),
+                        size: local_manifest.size,
+                        media_type: "application/octet-stream".into(),
+                    }),
+                },
+                ItemMutation::Link {
+                    temp_id: id(),
+                    relation: DIRECTORY_RELATION.into(),
+                    parent: ItemRef::Id(f.options.catalog.root_item_id.clone()),
+                    child: ItemRef::Temp("local.bin".into()),
+                    name: "local.bin".into(),
+                    order: ItemOrderTarget::End,
+                    types: Vec::new(),
+                    properties: Default::default(),
+                },
+            ],
+        )
+        .await
+        .unwrap();
+
+    let (url, stop, server) = serve_mount(f.mount.clone()).await;
+    let mount_id = f.options.catalog.mount_id.clone();
+    let resource_url = format!(
+        "{}?token={MOUNT_TOKEN}&mount={mount_id}",
+        url.replacen("http://", "weftfs://", 1)
+    );
+    let bridge = wire::MountBridge::connect(
+        resource_url,
+        "weftfs".into(),
+        weft_file_host::mount::extension_process_identity(std::process::id(), id()).unwrap(),
+    )
+    .await
+    .unwrap();
+    let root = bridge.root_item().await.unwrap();
+    let root_id = bridge.retain_item(root).unwrap();
+    let remote_snap = bridge
+        .lookup_item(root_id, "remote.bin".into())
+        .await
+        .unwrap();
+    let remote_id = bridge.retain_item(remote_snap).unwrap();
+    let local_snap = bridge
+        .lookup_item(root_id, "local.bin".into())
+        .await
+        .unwrap();
+    let local_id = bridge.retain_item(local_snap).unwrap();
+
+    // Warm chunk 0 on the bridge read handle.
+    assert_eq!(
+        bridge.read_item(remote_id, 0, 64).await.unwrap().data,
+        &payload[0..64]
+    );
+
+    // Stop the remote peer, then attempt a write open that requires hydrating chunk 1.
+    remote_stop.cancel();
+    remote.await.unwrap().unwrap();
+    assert!(matches!(
+        bridge.open_item(remote_id, wire::OpenMode::Write).await,
+        Err(wire::MountError::Failure {
+            code: wire::FailureCode::Unavailable,
+            message,
+        }) if message == "remote read peer unavailable"
+    ));
+    assert!(
+        f.mount.wait_failure().now_or_never().is_none(),
+        "failed remote hydration must not fail the mount"
+    );
+
+    // Warm reads and flush on the same item must still use the active read handle, not fail Conflict.
+    assert_eq!(
+        bridge.read_item(remote_id, 0, 64).await.unwrap().data,
+        &payload[0..64]
+    );
+    bridge.flush_item(remote_id).await.unwrap();
+
+    // Unrelated local writes on the same Writeback runtime must NOT fail with RecoveryRequired.
+    bridge
+        .write_item(local_id, 0, b"local-ok".to_vec())
+        .await
+        .unwrap();
+    bridge.flush_item(local_id).await.unwrap();
+    bridge.close_item(local_id).await.unwrap();
+
+    // Restart the remote peer; cold reads and retrying the pending write open both recover cleanly.
+    let restarted_listener = tokio::net::TcpListener::bind(addr).await.unwrap();
+    let restarted_access = AccessConfig::new(MOUNT_TOKEN)
+        .unwrap()
+        .with_files(remote_files.clone());
+    let restarted_stop = weft_core::CancellationToken::new();
+    let restarted = tokio::spawn(serve_ssh_loopback(
+        restarted_listener,
+        owner.clone(),
+        restarted_stop.clone(),
+        restarted_access,
+    ));
+
+    assert_eq!(
+        bridge
+            .read_item(remote_id, CHUNK_SIZE as u64, 64)
+            .await
+            .unwrap()
+            .data,
+        &payload[CHUNK_SIZE..CHUNK_SIZE + 64]
+    );
+    bridge
+        .open_item(remote_id, wire::OpenMode::Write)
+        .await
+        .unwrap();
+    bridge
+        .write_item(remote_id, 0, b"edited".to_vec())
+        .await
+        .unwrap();
+    bridge.flush_item(remote_id).await.unwrap();
+    bridge.close_item(remote_id).await.unwrap();
+
+    bridge.detach().await.unwrap();
+    f.host.close().await.unwrap();
+    stop.cancel();
+    server.await.unwrap().unwrap();
+    peer.close().await;
+    restarted_stop.cancel();
+    restarted.await.unwrap().unwrap();
+    owner.close().await.unwrap();
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn real_unmounted_catalog_and_strict_storage_reopen() {
     let f = Fixture::new().await;

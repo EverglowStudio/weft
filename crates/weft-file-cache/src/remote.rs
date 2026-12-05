@@ -1,25 +1,224 @@
-use crate::{CacheError, CacheResult, CancellationToken, Manifest, ReadPeer};
-use connectrpc::client::ClientTransport;
-use http::{Request, StatusCode, Uri, header};
+use crate::{CacheError, CacheResult, CancellationToken, Manifest, ReadPeer, lifetime::lock};
+use bytes::Bytes;
+use connectrpc::client::{ClientBody, ClientConfig, ClientTransport};
+use futures::future::BoxFuture;
+use http::{HeaderMap, Request, Response, StatusCode, Uri, header};
+use http_body::{Body as HttpBody, Frame, SizeHint};
 use http_body_util::{BodyExt, Empty};
-use std::{sync::Arc, time::Duration};
+use std::{
+    pin::Pin,
+    sync::{Arc, Mutex as StdMutex},
+    task::{Context, Poll},
+    time::Duration,
+};
 use tokio::sync::Mutex;
 use weft_core::{
-    file_reads::ReadTicket,
-    files::{CHUNK_SIZE, FileClient, FileError, FileRemote, MAX_MANIFEST_PAGE_CHUNKS},
-    transport::Transport,
+    ConnectError, ErrorCode,
+    file_reads::{MAX_TICKET_MESSAGE, ReadTicket},
+    files::{
+        CHUNK_SIZE, FileClient, FileError, FileRemote, MAX_MANIFEST_PAGE_CHUNKS, MAX_MESSAGE_SIZE,
+    },
+    transport::{Body as TransportBody, Transport},
 };
 
 /// Reuses the pairing's transport, TLS trust and authentication. No second HTTP client or routes.
 pub(crate) struct Remote {
     manifest: Manifest,
     peer: ReadPeer,
-    rpc: FileClient,
     transport: Transport,
-    base: Uri,
-    headers: http::HeaderMap,
+    config: ClientConfig,
     ttl: u32,
     ticket: Mutex<Option<ReadTicket>>,
+}
+
+#[derive(Default)]
+struct RpcObservation {
+    send_timed_out: bool,
+    http_status: Option<StatusCode>,
+    connect_error_response: bool,
+    body_transport_error: bool,
+    body_timed_out: bool,
+    body_bytes: usize,
+}
+
+#[derive(Clone)]
+struct ObservedTransport {
+    inner: Transport,
+    observation: Arc<StdMutex<RpcObservation>>,
+}
+
+struct ObservedBody {
+    inner: TransportBody,
+    observation: Arc<StdMutex<RpcObservation>>,
+}
+
+impl HttpBody for ObservedBody {
+    type Data = Bytes;
+    type Error = ConnectError;
+
+    fn poll_frame(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+    ) -> Poll<Option<Result<Frame<Self::Data>, Self::Error>>> {
+        match Pin::new(&mut self.inner).poll_frame(cx) {
+            Poll::Ready(Some(Ok(frame))) => {
+                if let Some(data) = frame.data_ref() {
+                    let mut state = lock(&self.observation);
+                    state.body_bytes = state.body_bytes.saturating_add(data.len());
+                }
+                Poll::Ready(Some(Ok(frame)))
+            }
+            Poll::Ready(Some(Err(error))) => {
+                let timed_out =
+                    error.code == ErrorCode::DeadlineExceeded || is_timeout_error(&error);
+                {
+                    let mut state = lock(&self.observation);
+                    state.body_transport_error = true;
+                    state.body_timed_out |= timed_out;
+                }
+                Poll::Ready(Some(Err(error)))
+            }
+            other => other,
+        }
+    }
+
+    fn is_end_stream(&self) -> bool {
+        self.inner.is_end_stream()
+    }
+
+    fn size_hint(&self) -> SizeHint {
+        self.inner.size_hint()
+    }
+}
+
+impl ClientTransport for ObservedTransport {
+    type ResponseBody = ObservedBody;
+    type Error = ConnectError;
+
+    fn send(
+        &self,
+        request: Request<ClientBody>,
+    ) -> BoxFuture<'static, Result<Response<Self::ResponseBody>, Self::Error>> {
+        let inner = self.inner.clone();
+        let observation = self.observation.clone();
+        Box::pin(async move {
+            match inner.send(request).await {
+                Ok(response) => {
+                    {
+                        let mut state = lock(&observation);
+                        state.http_status = Some(response.status());
+                        state.connect_error_response =
+                            is_connect_error_content_type(response.headers());
+                    }
+                    Ok(response.map(|body| ObservedBody {
+                        inner: body,
+                        observation,
+                    }))
+                }
+                Err(error) => {
+                    if error.code == ErrorCode::DeadlineExceeded || is_timeout_error(&error) {
+                        lock(&observation).send_timed_out = true;
+                        if error.code != ErrorCode::DeadlineExceeded {
+                            return Err(ConnectError::deadline_exceeded(
+                                "remote file RPC timed out",
+                            )
+                            .with_source(error));
+                        }
+                    }
+                    Err(error)
+                }
+            }
+        })
+    }
+}
+
+fn is_connect_error_content_type(headers: &HeaderMap) -> bool {
+    let Some(value) = headers
+        .get(header::CONTENT_TYPE)
+        .and_then(|value| value.to_str().ok())
+    else {
+        return false;
+    };
+    let media_type = value.split(';').next().unwrap_or("").trim();
+    media_type.eq_ignore_ascii_case("application/json")
+        || media_type.eq_ignore_ascii_case("application/grpc")
+        || media_type
+            .to_ascii_lowercase()
+            .starts_with("application/grpc+")
+        || media_type
+            .to_ascii_lowercase()
+            .starts_with("application/connect+")
+}
+
+fn is_timeout_error(mut current: &(dyn std::error::Error + 'static)) -> bool {
+    loop {
+        if let Some(io) = current.downcast_ref::<std::io::Error>()
+            && io.kind() == std::io::ErrorKind::TimedOut
+        {
+            return true;
+        }
+        if current.is::<tokio::time::error::Elapsed>() {
+            return true;
+        }
+        let Some(next) = current.source() else {
+            return false;
+        };
+        current = next;
+    }
+}
+
+fn map_range_transport_error(error: ConnectError, timeout_message: &'static str) -> CacheError {
+    if error.code != ErrorCode::DeadlineExceeded && is_timeout_error(&error) {
+        return FileError::Remote(
+            ConnectError::deadline_exceeded(timeout_message).with_source(error),
+        )
+        .into();
+    }
+    FileError::from(error).into()
+}
+
+fn classify_rpc_error(
+    error: FileError,
+    observation: &StdMutex<RpcObservation>,
+    max_body_bytes: usize,
+) -> CacheError {
+    let obs = lock(observation);
+    if let FileError::Remote(remote) = &error {
+        if obs.body_transport_error {
+            let normalized = if obs.body_timed_out || remote.code == ErrorCode::DeadlineExceeded {
+                ConnectError::deadline_exceeded("remote file RPC body timed out")
+            } else {
+                ConnectError::unavailable("remote file RPC body interrupted")
+            };
+            return FileError::Remote(normalized).into();
+        }
+        if remote.code == ErrorCode::ResourceExhausted
+            && (obs.http_status.is_some_and(|status| status.is_success())
+                || obs.body_bytes > max_body_bytes)
+        {
+            return CacheError::Integrity("oversized remote file RPC response");
+        }
+        if !obs.connect_error_response
+            && let Some(status) = obs.http_status
+        {
+            if status == StatusCode::INTERNAL_SERVER_ERROR && remote.code == ErrorCode::Unknown {
+                return CacheError::Http(status.as_u16());
+            }
+            if matches!(
+                status,
+                StatusCode::REQUEST_TIMEOUT | StatusCode::GATEWAY_TIMEOUT
+            ) {
+                return CacheError::Http(status.as_u16());
+            }
+        }
+        if (obs.send_timed_out || is_timeout_error(remote))
+            && remote.code != ErrorCode::DeadlineExceeded
+        {
+            return FileError::Remote(ConnectError::deadline_exceeded("remote file RPC timed out"))
+                .into();
+        }
+    }
+    CacheError::from(error)
 }
 
 impl Remote {
@@ -41,13 +240,20 @@ impl Remote {
         Ok(Arc::new(Self {
             manifest,
             peer,
-            rpc: FileClient::new(transport.clone(), config.clone()),
             transport,
-            base: config.base_uri().clone(),
-            headers: config.default_headers().clone(),
+            config,
             ttl,
             ticket: Mutex::new(None),
         }))
+    }
+
+    fn observed_rpc(&self) -> (FileClient<ObservedTransport>, Arc<StdMutex<RpcObservation>>) {
+        let observation = Arc::new(StdMutex::new(RpcObservation::default()));
+        let transport = ObservedTransport {
+            inner: self.transport.clone(),
+            observation: observation.clone(),
+        };
+        (FileClient::new(transport, self.config.clone()), observation)
     }
 
     pub async fn read(
@@ -63,7 +269,7 @@ impl Remote {
             _ = lifetime.cancelled() => Err(CacheError::Closed),
             result = tokio::time::timeout(Duration::from_secs(30), self.fetch(index)) => {
                 result.map_err(|_| CacheError::Source(Arc::new(FileError::Remote(
-                    weft_core::ConnectError::deadline_exceeded("cache read deadline")))))?
+                    ConnectError::deadline_exceeded("cache read deadline")))))?
             },
             _ = stop.cancelled() => Err(CacheError::Cancelled),
         }
@@ -76,7 +282,11 @@ impl Remote {
         {
             return Ok(ticket.clone());
         }
-        let ticket = self.rpc.open_read(&self.manifest.hash, self.ttl).await?;
+        let (rpc, observation) = self.observed_rpc();
+        let ticket = rpc
+            .open_read(&self.manifest.hash, self.ttl)
+            .await
+            .map_err(|error| classify_rpc_error(error, &observation, MAX_TICKET_MESSAGE))?;
         if ticket.hash != self.manifest.hash
             || ticket.size != self.manifest.size
             || ticket.etag != format!("\"{}\"", self.manifest.hash)
@@ -92,15 +302,20 @@ impl Remote {
     async fn fetch(&self, index: u64) -> CacheResult<(Vec<u8>, [u8; 32])> {
         let len = self.manifest.chunk_len(index)?;
         self.peer.verify().await?;
-        let summary = self.rpc.manifest(&self.manifest.hash).await?;
+        let (rpc, observation) = self.observed_rpc();
+        let summary = rpc
+            .manifest(&self.manifest.hash)
+            .await
+            .map_err(|error| classify_rpc_error(error, &observation, MAX_MESSAGE_SIZE))?;
         if summary != self.manifest {
             return Err(CacheError::Integrity("remote hash/size changed"));
         }
         let start_page = index / MAX_MANIFEST_PAGE_CHUNKS as u64 * MAX_MANIFEST_PAGE_CHUNKS as u64;
-        let page = self
-            .rpc
+        let (rpc, observation) = self.observed_rpc();
+        let page = rpc
             .manifest_page(&self.manifest.hash, start_page)
-            .await?;
+            .await
+            .map_err(|error| classify_rpc_error(error, &observation, MAX_MESSAGE_SIZE))?;
         page.validate(&self.manifest, start_page)?;
         let digest = page.chunk_hashes[(index - start_page) as usize];
         let start = index
@@ -109,16 +324,15 @@ impl Remote {
         let end = start + len as u64 - 1;
         let mut ticket = self.ticket(None).await?;
         for attempt in 0..2 {
+            let base = self.config.base_uri();
             let uri = Uri::builder()
                 .scheme(
-                    self.base
-                        .scheme()
+                    base.scheme()
                         .cloned()
                         .ok_or(CacheError::Invalid("origin scheme"))?,
                 )
                 .authority(
-                    self.base
-                        .authority()
+                    base.authority()
                         .cloned()
                         .ok_or(CacheError::Invalid("origin authority"))?,
                 )
@@ -127,12 +341,12 @@ impl Remote {
                 .map_err(|_| CacheError::Invalid("ticket path"))?;
             let mut request = Request::get(uri)
                 .body(
-                    Empty::<bytes::Bytes>::new()
+                    Empty::<Bytes>::new()
                         .map_err(|never| match never {})
                         .boxed(),
                 )
                 .map_err(|_| CacheError::Invalid("HTTP request"))?;
-            *request.headers_mut() = self.headers.clone();
+            *request.headers_mut() = self.config.default_headers().clone();
             request.headers_mut().insert(
                 header::RANGE,
                 format!("bytes={start}-{end}")
@@ -150,11 +364,9 @@ impl Remote {
                 header::ACCEPT_ENCODING,
                 http::HeaderValue::from_static("identity"),
             );
-            let response = self
-                .transport
-                .send(request)
-                .await
-                .map_err(FileError::from)?;
+            let response = self.transport.send(request).await.map_err(|error| {
+                map_range_transport_error(error, "remote range request timed out")
+            })?;
             if matches!(
                 response.status(),
                 StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN
@@ -184,7 +396,9 @@ impl Remote {
             let mut body = response.into_body();
             let mut bytes = Vec::with_capacity(len);
             while let Some(frame) = body.frame().await {
-                let frame = frame.map_err(FileError::from)?;
+                let frame = frame.map_err(|error| {
+                    map_range_transport_error(error, "remote range body timed out")
+                })?;
                 if let Ok(data) = frame.into_data() {
                     if data.len() > len - bytes.len() {
                         return Err(CacheError::Integrity("oversized HTTP chunk"));
@@ -201,5 +415,189 @@ impl Remote {
             return Ok((bytes, digest));
         }
         Err(CacheError::Worker)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rpc_error_classification_distinguishes_transport_proxy_and_oversized_faults() {
+        // Mid-stream body disconnect (classified as Internal by Connect before deadline)
+        // becomes transient Unavailable, while genuine server Internal stays retained.
+        let body_drop = StdMutex::new(RpcObservation {
+            http_status: Some(StatusCode::OK),
+            body_transport_error: true,
+            ..Default::default()
+        });
+        let mapped = classify_rpc_error(
+            FileError::Remote(ConnectError::internal("body read failed")),
+            &body_drop,
+            MAX_MESSAGE_SIZE,
+        );
+        assert!(mapped.remote_unavailable());
+        assert!(!mapped.remote_timed_out());
+        assert!(!mapped.retained());
+
+        let body_timeout = StdMutex::new(RpcObservation {
+            http_status: Some(StatusCode::OK),
+            body_transport_error: true,
+            body_timed_out: true,
+            ..Default::default()
+        });
+        let mapped = classify_rpc_error(
+            FileError::Remote(ConnectError::internal("body read failed")),
+            &body_timeout,
+            MAX_MESSAGE_SIZE,
+        );
+        assert!(mapped.remote_unavailable());
+        assert!(mapped.remote_timed_out());
+        assert!(!mapped.retained());
+
+        let server_internal = StdMutex::new(RpcObservation {
+            http_status: Some(StatusCode::INTERNAL_SERVER_ERROR),
+            connect_error_response: true,
+            ..Default::default()
+        });
+        let mapped = classify_rpc_error(
+            FileError::Remote(ConnectError::internal("file storage failed")),
+            &server_internal,
+            MAX_MESSAGE_SIZE,
+        );
+        assert!(!mapped.remote_unavailable());
+        assert!(mapped.retained());
+
+        // Plain proxy HTTP 500 becomes Http(500); Connect JSON Unknown stays retained.
+        let proxy_500 = StdMutex::new(RpcObservation {
+            http_status: Some(StatusCode::INTERNAL_SERVER_ERROR),
+            connect_error_response: false,
+            ..Default::default()
+        });
+        let mapped = classify_rpc_error(
+            FileError::Remote(ConnectError::unknown("HTTP error 500")),
+            &proxy_500,
+            MAX_MESSAGE_SIZE,
+        );
+        assert!(matches!(mapped, CacheError::Http(500)));
+        assert!(mapped.remote_unavailable());
+        assert!(!mapped.remote_timed_out());
+        assert!(!mapped.retained());
+
+        let connect_unknown = StdMutex::new(RpcObservation {
+            http_status: Some(StatusCode::INTERNAL_SERVER_ERROR),
+            connect_error_response: true,
+            ..Default::default()
+        });
+        let mapped = classify_rpc_error(
+            FileError::Remote(ConnectError::unknown("server bug")),
+            &connect_unknown,
+            MAX_MESSAGE_SIZE,
+        );
+        assert!(!mapped.remote_unavailable());
+        assert!(mapped.retained());
+
+        // Plain proxy HTTP 504 preserves timeout semantics (remote_timed_out == true).
+        let proxy_504 = StdMutex::new(RpcObservation {
+            http_status: Some(StatusCode::GATEWAY_TIMEOUT),
+            connect_error_response: false,
+            ..Default::default()
+        });
+        let mapped = classify_rpc_error(
+            FileError::Remote(ConnectError::unavailable("HTTP error 504")),
+            &proxy_504,
+            MAX_MESSAGE_SIZE,
+        );
+        assert!(matches!(mapped, CacheError::Http(504)));
+        assert!(mapped.remote_unavailable());
+        assert!(mapped.remote_timed_out());
+        assert!(!mapped.retained());
+
+        // Oversized HTTP 200 reply becomes retained Integrity; HTTP 429 peer refusal stays transient.
+        let oversized_200 = StdMutex::new(RpcObservation {
+            http_status: Some(StatusCode::OK),
+            ..Default::default()
+        });
+        let mapped = classify_rpc_error(
+            FileError::Remote(ConnectError::resource_exhausted("message exceeds limit")),
+            &oversized_200,
+            MAX_MESSAGE_SIZE,
+        );
+        assert!(matches!(mapped, CacheError::Integrity(_)));
+        assert!(!mapped.remote_unavailable());
+        assert!(mapped.retained());
+
+        let peer_429 = StdMutex::new(RpcObservation {
+            http_status: Some(StatusCode::TOO_MANY_REQUESTS),
+            connect_error_response: true,
+            body_bytes: 64,
+            ..Default::default()
+        });
+        let mapped = classify_rpc_error(
+            FileError::Remote(ConnectError::resource_exhausted("file RPC capacity")),
+            &peer_429,
+            MAX_MESSAGE_SIZE,
+        );
+        assert!(mapped.remote_unavailable());
+        assert!(!mapped.retained());
+    }
+
+    #[tokio::test]
+    async fn transport_establishment_timeout_maps_to_deadline_exceeded() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        // Accept TCP without speaking TLS so establishment_timeout fires before any 30s deadline.
+        let stall = tokio::spawn(async move {
+            let (_socket, _) = listener.accept().await.unwrap();
+            futures::future::pending::<()>().await;
+        });
+
+        let rcgen::CertifiedKey { cert, .. } =
+            rcgen::generate_simple_self_signed(vec!["127.0.0.1".to_owned()]).unwrap();
+        let mut roots = tokio_rustls::rustls::RootCertStore::empty();
+        roots.add(cert.der().clone()).unwrap();
+        let tls = tokio_rustls::rustls::ClientConfig::builder_with_provider(Arc::new(
+            tokio_rustls::rustls::crypto::ring::default_provider(),
+        ))
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+        let http = connectrpc::client::HttpClient::builder()
+            .establishment_timeout(Duration::from_millis(50))
+            .with_tls(Arc::new(tls));
+        let transport = Transport::Http(Arc::new(http));
+        let config = ClientConfig::new(format!("https://{addr}/").parse().unwrap());
+
+        // Exercise ObservedTransport + FileClient RPC path.
+        let observation = Arc::new(StdMutex::new(RpcObservation::default()));
+        let rpc = FileClient::new(
+            ObservedTransport {
+                inner: transport.clone(),
+                observation: observation.clone(),
+            },
+            config,
+        );
+        let hash = "a".repeat(64);
+        let rpc_err = rpc
+            .manifest(&hash)
+            .await
+            .map_err(|error| classify_rpc_error(error, &observation, MAX_MESSAGE_SIZE))
+            .unwrap_err();
+        assert!(rpc_err.remote_unavailable(), "{rpc_err:?}");
+        assert!(rpc_err.remote_timed_out(), "{rpc_err:?}");
+        assert!(!rpc_err.retained(), "{rpc_err:?}");
+
+        // Exercise Range GET transport error normalization too.
+        let timed_out = ConnectError::unavailable_from_transport(
+            "HTTPS request failed",
+            std::io::Error::new(std::io::ErrorKind::TimedOut, "connect timed out"),
+        );
+        let range_err = map_range_transport_error(timed_out, "remote range request timed out");
+        assert!(range_err.remote_unavailable(), "{range_err:?}");
+        assert!(range_err.remote_timed_out(), "{range_err:?}");
+        assert!(!range_err.retained(), "{range_err:?}");
+
+        stall.abort();
     }
 }

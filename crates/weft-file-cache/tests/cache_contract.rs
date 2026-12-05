@@ -10,7 +10,7 @@ use std::{
     sync::atomic::Ordering,
     time::{Duration, Instant},
 };
-use support::{DEADLINE, Fault, Fixture, Server, pattern};
+use support::{DEADLINE, Fault, Fixture, RpcFault, Server, pattern};
 use weft_core::files::CHUNK_SIZE;
 use weft_file_cache::{
     CacheError, CacheLimits, CacheReader, CacheResult, CancellationToken, FileCache, Manifest,
@@ -633,14 +633,16 @@ async fn rejected_body(fault: Fault) {
         Err(error) => error,
         Ok(_) => panic!("faulty chunk was returned"),
     };
-    if matches!(fault, Fault::Short | Fault::Disconnect) {
-        assert!(matches!(
-            &error,
-            CacheError::Source(_) | CacheError::Integrity(_)
-        ));
-    } else {
-        assert!(matches!(&error, CacheError::Integrity(_)));
+    match fault {
+        Fault::Status(status) => {
+            assert!(
+                matches!(&error, CacheError::Http(code) if *code == status.as_u16()),
+                "{error:?}"
+            );
+        }
+        _ => assert!(matches!(&error, CacheError::Integrity(_)), "{error:?}"),
     }
+    assert!(!error.remote_unavailable());
     assert_eq!(cache.coverage(&fixture.manifest).unwrap().cached_bytes, 0);
     assert_eq!(fixture.record_count(), 0);
     assert_eq!(cache.snapshot().resident_bytes, 0);
@@ -653,22 +655,234 @@ async fn rejected_body(fault: Fault) {
     server.close().await;
 }
 
+async fn transient_body_fault(fault: Fault) {
+    let fixture = Fixture::new(CHUNK_SIZE * 2);
+    let server = Server::start(fixture.store.clone()).await;
+    server.probe.fault(1, fault);
+    let cache = cache(&fixture);
+    let reader = remote(&cache, &fixture, &server);
+    let error = read(
+        &reader,
+        CHUNK_SIZE + 1,
+        CHUNK_SIZE + 8,
+        Priority::Foreground,
+    )
+    .await
+    .err()
+    .expect("faulty chunk was returned");
+    match fault {
+        Fault::Disconnect | Fault::Short => {
+            assert!(matches!(&error, CacheError::Source(_)), "{error:?}");
+            assert!(error.remote_unavailable(), "{error:?}");
+        }
+        Fault::Status(status) => {
+            assert!(
+                matches!(&error, CacheError::Http(code) if *code == status.as_u16()),
+                "{error:?}"
+            );
+            assert!(error.remote_unavailable(), "{error:?}");
+            assert_eq!(
+                error.remote_timed_out(),
+                matches!(status.as_u16(), 408 | 504),
+                "{error:?}"
+            );
+        }
+        _ => panic!("expected transient fault"),
+    }
+    assert_eq!(cache.coverage(&fixture.manifest).unwrap().cached_bytes, 0);
+    assert_eq!(fixture.record_count(), 0);
+    assert_eq!(cache.snapshot().resident_bytes, 0);
+    assert!(cache.snapshot().error.is_none());
+
+    server.probe.clear_fault(1);
+    let buffer = read(
+        &reader,
+        CHUNK_SIZE + 1,
+        CHUNK_SIZE + 8,
+        Priority::Foreground,
+    )
+    .await
+    .unwrap();
+    assert_eq!(buffer.as_slice(), pattern(CHUNK_SIZE + 1, CHUNK_SIZE + 8));
+    drop(buffer);
+    assert_eq!(
+        cache.coverage(&fixture.manifest).unwrap().cached_bytes,
+        CHUNK_SIZE as u64
+    );
+    close(&cache, &reader).await;
+    server.close().await;
+}
+
 #[tokio::test]
 async fn corruption_never_publishes_or_returns_a_slice() {
     rejected_body(Fault::Corrupt).await;
 }
 #[tokio::test]
 async fn short_body_never_becomes_cached_coverage() {
-    rejected_body(Fault::Short).await;
+    transient_body_fault(Fault::Short).await;
 }
 #[tokio::test]
-async fn disconnected_body_keeps_close_error() {
-    rejected_body(Fault::Disconnect).await;
+async fn disconnected_body_stays_local_and_allows_retry() {
+    transient_body_fault(Fault::Disconnect).await;
+}
+#[tokio::test]
+async fn transient_http_status_stays_local_and_allows_retry() {
+    for status in [
+        http::StatusCode::REQUEST_TIMEOUT,
+        http::StatusCode::TOO_MANY_REQUESTS,
+        http::StatusCode::INTERNAL_SERVER_ERROR,
+        http::StatusCode::BAD_GATEWAY,
+        http::StatusCode::SERVICE_UNAVAILABLE,
+        http::StatusCode::GATEWAY_TIMEOUT,
+    ] {
+        transient_body_fault(Fault::Status(status)).await;
+    }
+}
+#[tokio::test]
+async fn persistent_unauthorized_http_status_remains_retained() {
+    for status in [http::StatusCode::UNAUTHORIZED, http::StatusCode::FORBIDDEN] {
+        rejected_body(Fault::Status(status)).await;
+    }
 }
 #[tokio::test]
 async fn mismatched_range_identity_is_rejected() {
     for fault in [Fault::Etag, Fault::Range, Fault::Length] {
         rejected_body(fault).await;
+    }
+}
+
+#[tokio::test]
+async fn remote_server_restart_preserves_reader_and_renews_ticket() {
+    let fixture = Fixture::new(CHUNK_SIZE * 2);
+    let server = Server::start(fixture.store.clone()).await;
+    let cache = cache(&fixture);
+    let reader = remote(&cache, &fixture, &server);
+
+    // Populate chunk 0 and cache a read ticket before stopping the server.
+    let first = read(&reader, 0, 13, Priority::Foreground).await.unwrap();
+    assert_eq!(first.as_slice(), pattern(0, 13));
+    drop(first);
+    assert_eq!(server.probe.tickets.load(Ordering::Acquire), 1);
+
+    let (addr, client) = server.stop_listener().await;
+    let error = read(
+        &reader,
+        CHUNK_SIZE + 5,
+        CHUNK_SIZE + 19,
+        Priority::Foreground,
+    )
+    .await
+    .err()
+    .expect("read against stopped server must fail");
+    assert!(matches!(&error, CacheError::Source(_)), "{error:?}");
+    assert!(error.remote_unavailable(), "{error:?}");
+    assert!(!error.remote_timed_out(), "{error:?}");
+    let coverage = cache.coverage(&fixture.manifest).unwrap();
+    assert_eq!(coverage.cached_blocks, 1);
+    assert_eq!(coverage.cached_bytes, CHUNK_SIZE as u64);
+    assert_eq!(fixture.record_count(), 1);
+    assert_eq!(cache.snapshot().resident_bytes, 0);
+    assert!(cache.snapshot().error.is_none());
+
+    // Restart with a fresh FileHttp instance so the cached ticket must renew.
+    let restarted = Server::restart(fixture.store.clone(), addr, client).await;
+    let second = read(
+        &reader,
+        CHUNK_SIZE + 5,
+        CHUNK_SIZE + 19,
+        Priority::Foreground,
+    )
+    .await
+    .unwrap();
+    assert_eq!(second.as_slice(), pattern(CHUNK_SIZE + 5, CHUNK_SIZE + 19));
+    drop(second);
+    assert_eq!(
+        restarted.probe.statuses.lock().unwrap().as_slice(),
+        &[403, 206]
+    );
+    assert_eq!(restarted.probe.tickets.load(Ordering::Acquire), 1);
+    assert!(cache.coverage(&fixture.manifest).unwrap().all_blocks_cached);
+    close(&cache, &reader).await;
+    restarted.close().await;
+}
+
+#[tokio::test]
+async fn rpc_body_disconnect_proxy_outages_and_peer_429_stay_local_while_oversized_and_server_errors_remain_retained()
+ {
+    // Transient RPC failures: body disconnect, plain proxy 500/504, and genuine peer 429.
+    for (method, fault, timed_out) in [
+        ("/ManifestPage", RpcFault::BodyDisconnect, false),
+        ("/OpenRead", RpcFault::BodyDisconnect, false),
+        (
+            "/Manifest",
+            RpcFault::PlainHttp(http::StatusCode::INTERNAL_SERVER_ERROR),
+            false,
+        ),
+        (
+            "/ManifestPage",
+            RpcFault::PlainHttp(http::StatusCode::GATEWAY_TIMEOUT),
+            true,
+        ),
+        (
+            "/ManifestPage",
+            RpcFault::ConnectError(http::StatusCode::TOO_MANY_REQUESTS, "resource_exhausted"),
+            false,
+        ),
+    ] {
+        let fixture = Fixture::new(CHUNK_SIZE * 2);
+        let server = Server::start(fixture.store.clone()).await;
+        server.probe.rpc_fault(method, fault);
+        let cache = cache(&fixture);
+        let reader = remote(&cache, &fixture, &server);
+        let error = read(&reader, 0, 13, Priority::Foreground)
+            .await
+            .err()
+            .expect("injected RPC fault must fail read");
+        assert!(error.remote_unavailable(), "{method}: {error:?}");
+        assert_eq!(error.remote_timed_out(), timed_out, "{method}: {error:?}");
+        assert_eq!(cache.coverage(&fixture.manifest).unwrap().cached_bytes, 0);
+        assert_eq!(cache.snapshot().resident_bytes, 0);
+        assert!(cache.snapshot().error.is_none());
+
+        server.probe.clear_rpc_fault(method);
+        let buffer = read(&reader, 0, 13, Priority::Foreground).await.unwrap();
+        assert_eq!(buffer.as_slice(), pattern(0, 13));
+        drop(buffer);
+        close(&cache, &reader).await;
+        server.close().await;
+    }
+
+    // Retained RPC failures: oversized HTTP 200 reply and genuine Connect server Internal/Unknown.
+    for (method, fault, expect_integrity) in [
+        ("/ManifestPage", RpcFault::OversizedOk, true),
+        (
+            "/Manifest",
+            RpcFault::ConnectError(http::StatusCode::INTERNAL_SERVER_ERROR, "internal"),
+            false,
+        ),
+        (
+            "/Manifest",
+            RpcFault::ConnectError(http::StatusCode::INTERNAL_SERVER_ERROR, "unknown"),
+            false,
+        ),
+    ] {
+        let fixture = Fixture::new(CHUNK_SIZE * 2);
+        let server = Server::start(fixture.store.clone()).await;
+        server.probe.rpc_fault(method, fault);
+        let cache = cache(&fixture);
+        let reader = remote(&cache, &fixture, &server);
+        let error = read(&reader, 0, 13, Priority::Foreground)
+            .await
+            .err()
+            .expect("retained RPC fault must fail read");
+        assert!(!error.remote_unavailable(), "{method}: {error:?}");
+        if expect_integrity {
+            assert!(matches!(error, CacheError::Integrity(_)), "{error:?}");
+        }
+        assert_eq!(cache.coverage(&fixture.manifest).unwrap().cached_bytes, 0);
+        assert!(reader.close().await.is_err());
+        assert!(cache.close().await.is_err());
+        server.close().await;
     }
 }
 

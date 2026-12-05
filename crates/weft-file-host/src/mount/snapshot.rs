@@ -460,6 +460,14 @@ pub(super) fn error(error: Error) -> wire::MountError {
             };
             return wire::MountError::new(code, "remote read peer unavailable or unauthorized");
         }
+        if cache.remote_unavailable() {
+            let code = if cache.remote_timed_out() {
+                F::DeadlineExceeded
+            } else {
+                F::Unavailable
+            };
+            return wire::MountError::new(code, "remote read peer unavailable");
+        }
     }
     let code = match &error {
         Error::Invalid(_) | Error::Catalog(C::Invalid | C::Item(I::InvalidVersion)) => {
@@ -507,4 +515,78 @@ pub(super) fn error(error: Error) -> wire::MountError {
     };
     // Do not send SQL strings, input names, paths, or transport credentials.
     wire::MountError::new(code, "mount operation failed")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use weft_core::{ConnectError, ErrorCode, files::FileError};
+    use weft_file_cache::CacheError;
+
+    fn remote(code: ErrorCode) -> CacheError {
+        CacheError::from(FileError::Remote(ConnectError::new(
+            code,
+            "raw peer detail",
+        )))
+    }
+
+    #[test]
+    fn remote_cache_failures_map_to_redacted_wire_errors() {
+        for wrapped in [
+            Error::Cache(remote(ErrorCode::Unavailable)),
+            Error::Writeback(weft_writeback::Error::from(remote(ErrorCode::Unavailable))),
+            Error::Cache(CacheError::Http(503)),
+            Error::Cache(CacheError::Http(502)),
+            Error::Cache(CacheError::Http(429)),
+        ] {
+            assert_eq!(
+                error(wrapped),
+                wire::MountError::new(
+                    wire::FailureCode::Unavailable,
+                    "remote read peer unavailable"
+                )
+            );
+        }
+
+        for wrapped in [
+            Error::Cache(remote(ErrorCode::DeadlineExceeded)),
+            Error::Writeback(weft_writeback::Error::from(remote(
+                ErrorCode::DeadlineExceeded,
+            ))),
+            Error::Cache(CacheError::Http(408)),
+            Error::Cache(CacheError::Http(504)),
+        ] {
+            assert_eq!(
+                error(wrapped),
+                wire::MountError::new(
+                    wire::FailureCode::DeadlineExceeded,
+                    "remote read peer unavailable",
+                )
+            );
+        }
+
+        for wrapped in [
+            Error::Cache(remote(ErrorCode::Unauthenticated)),
+            Error::Cache(remote(ErrorCode::PermissionDenied)),
+            Error::Writeback(weft_writeback::Error::from(remote(
+                ErrorCode::PermissionDenied,
+            ))),
+            Error::Cache(CacheError::Http(401)),
+            Error::Cache(CacheError::Http(403)),
+            Error::Cache(CacheError::Integrity("corrupt")),
+        ] {
+            assert_eq!(
+                error(wrapped),
+                wire::MountError::new(wire::FailureCode::Io, "mount operation failed")
+            );
+        }
+
+        assert_eq!(
+            error(Error::Cache(remote(ErrorCode::NotFound))),
+            wire::MountError::new(
+                wire::FailureCode::Unavailable,
+                "remote file content unavailable",
+            )
+        );
+    }
 }

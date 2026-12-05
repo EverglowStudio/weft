@@ -3,15 +3,17 @@
 use crate::{
     client::{Backend, Client},
     proto::weft::files::v1 as wire,
-    transport::Transport,
 };
-use connectrpc::{ConnectError, client::CallOptions};
+use connectrpc::{
+    ConnectError,
+    client::{CallOptions, ClientTransport},
+};
 use std::time::Duration;
 
 pub const MAX_FILE_SIZE: u64 = weft_storage::items::MAX_ITEM_FILE_BYTES;
 pub const MAX_READ_TTL_SECONDS: u32 = 300;
 const OPEN_READ_TIMEOUT: Duration = Duration::from_secs(10);
-const MAX_TICKET_MESSAGE: usize = 1024;
+pub const MAX_TICKET_MESSAGE: usize = 1024;
 
 /// Do not derive Debug, to keep bearer capability paths out of Rust logs.
 #[derive(Clone)]
@@ -46,11 +48,15 @@ impl Client {
 }
 
 /// Native FileClient and cross-platform Client share argument/response validation and request deadlines.
-pub(crate) async fn request_ticket(
-    rpc: &wire::FileServiceClient<Transport>,
+pub(crate) async fn request_ticket<T>(
+    rpc: &wire::FileServiceClient<T>,
     hash: &str,
     ttl_seconds: u32,
-) -> Result<ReadTicket, ConnectError> {
+) -> Result<ReadTicket, ConnectError>
+where
+    T: ClientTransport,
+    <T::ResponseBody as http_body::Body>::Error: std::fmt::Display,
+{
     validate_request(hash, ttl_seconds)?;
     let mut rpc = rpc.clone();
     *rpc.config_mut() = rpc

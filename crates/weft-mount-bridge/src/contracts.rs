@@ -432,7 +432,9 @@ impl MountService for Fixture {
     }
     unsupported!(write, WriteRequest, WriteResult);
     unsupported!(truncate, TruncateRequest, Snapshot);
-    unsupported!(flush, HandleRequest, Snapshot);
+    fn flush(&self, request: HandleRequest) -> MountFuture<'_, Snapshot> {
+        async move { self.fixture_flush(request) }.boxed()
+    }
     fn close(&self, request: HandleRequest) -> MountFuture<'_, ()> {
         async move { self.fixture_close(request) }.boxed()
     }

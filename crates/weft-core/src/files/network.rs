@@ -44,13 +44,17 @@ impl FileRemote for FileStore {
 }
 
 #[derive(Clone)]
-pub struct FileClient {
-    rpc: wire::FileServiceClient<Transport>,
+pub struct FileClient<T = Transport> {
+    rpc: wire::FileServiceClient<T>,
 }
 
-impl FileClient {
+impl<T> FileClient<T>
+where
+    T: connectrpc::client::ClientTransport,
+    <T::ResponseBody as http_body::Body>::Error: std::fmt::Display,
+{
     /// Pairing code supplies the transport/config, preserving certificates and authentication.
-    pub fn new(transport: Transport, config: connectrpc::client::ClientConfig) -> Self {
+    pub fn new(transport: T, config: connectrpc::client::ClientConfig) -> Self {
         Self {
             rpc: wire::FileServiceClient::new(
                 transport,
@@ -139,7 +143,11 @@ impl FileRemote for FixedRemote {
     }
 }
 
-impl FileRemote for FileClient {
+impl<T> FileRemote for FileClient<T>
+where
+    T: connectrpc::client::ClientTransport,
+    <T::ResponseBody as http_body::Body>::Error: std::fmt::Display,
+{
     fn manifest<'a>(&'a self, hash: &'a str) -> BoxFuture<'a, FileResult<Manifest>> {
         Box::pin(async move {
             validate_hash(hash)?;

@@ -515,7 +515,9 @@ impl Inner {
 
     fn retain_if_fatal(&self, error: &Error) {
         if cache_failure(error).is_some_and(|cache| {
-            cache.remote_file_missing() || cache.peer_identity_failure().is_some()
+            cache.remote_file_missing()
+                || cache.remote_unavailable()
+                || cache.peer_identity_failure().is_some()
         }) {
             return;
         }

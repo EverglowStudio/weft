@@ -31,29 +31,25 @@ impl ClientTransport for Transport {
             match transport {
                 Self::Port(endpoint) => endpoint.send_request(request).await,
                 #[cfg(not(target_arch = "wasm32"))]
-                Self::Http(client) => client
-                    .send(request)
-                    .await
-                    .map(|r| {
-                        r.map(|b| {
-                            b.map_err(|e| ConnectError::unavailable(e.to_string()))
-                                .boxed_unsync()
+                Self::Http(client) => client.send(request).await.map(|r| {
+                    r.map(|b| {
+                        b.map_err(|e| {
+                            ConnectError::unavailable_from_transport("HTTP response body failed", e)
                         })
+                        .boxed_unsync()
                     })
-                    .map_err(|e| ConnectError::unavailable(e.to_string())),
+                }),
                 #[cfg(target_arch = "wasm32")]
                 Self::Fetch => crate::fetch::send(request).await,
                 #[cfg(all(unix, not(target_arch = "wasm32")))]
-                Self::Unix(client) => client
-                    .send(request)
-                    .await
-                    .map(|r| {
-                        r.map(|b| {
-                            b.map_err(|e| ConnectError::unavailable(e.to_string()))
-                                .boxed_unsync()
+                Self::Unix(client) => client.send(request).await.map(|r| {
+                    r.map(|b| {
+                        b.map_err(|e| {
+                            ConnectError::unavailable_from_transport("HTTP response body failed", e)
                         })
+                        .boxed_unsync()
                     })
-                    .map_err(|e| ConnectError::unavailable(e.to_string())),
+                }),
             }
         })
     }

@@ -12,6 +12,7 @@ pub(super) struct FixtureIo {
     closes: Vec<String>,
     creates: VecDeque<Snapshot>,
     wrong_incarnation: Option<u64>,
+    fail_write_open: Option<MountError>,
 }
 
 fn stale_fixture() -> MountError {
@@ -51,6 +52,12 @@ impl Fixture {
     pub(super) fn fixture_open(&self, request: OpenRequest) -> Result<OpenedHandle> {
         self.binding(&request.target)?;
         let mut io = self.io.lock().unwrap();
+        if request.mode == OpenMode::Write
+            && let Some(error) = io.fail_write_open.clone()
+        {
+            io.opens.push(request);
+            return Err(error);
+        }
         let data = if let Some((opened, data)) = io.handles.get(&request.handle_id) {
             assert_eq!(
                 opened, &request,
@@ -102,6 +109,16 @@ impl Fixture {
             data: data.data[start..end].to_vec(),
             snapshot,
         })
+    }
+
+    pub(super) fn fixture_flush(&self, request: HandleRequest) -> Result<Snapshot> {
+        assert_eq!(request.session, self.info.session);
+        let io = self.io.lock().unwrap();
+        let (_, data) = io
+            .handles
+            .get(&request.handle_id)
+            .ok_or_else(|| MountError::new(FailureCode::Conflict, "unknown handle"))?;
+        Ok(data.snapshot.clone())
     }
 
     pub(super) fn fixture_close(&self, request: HandleRequest) -> Result<()> {
@@ -393,6 +410,62 @@ async fn native_get_open_and_read_reject_new_incarnation_echo() {
         bridge.read_item(native, 0, 128).await.unwrap().data,
         vec![1; 78]
     );
+    bridge.close_item(native).await.unwrap();
+    bridge.detach().await.unwrap();
+    server.close().await;
+}
+
+#[tokio::test]
+async fn failed_write_open_keeps_active_reader_and_reuses_pending_write_id() {
+    let fixture = Fixture::new(delivery());
+    let server = Server::start(fixture.clone()).await;
+    let bridge = MountBridge::new(server.client(), fixture.info.clone());
+    let content = fixture.content(70, 51, 20, b"warm-cached-bytes".to_vec());
+    let native = bridge.retain_item(fixture.pin(content)).unwrap();
+
+    // Open and read cleanly on the read handle.
+    assert_eq!(
+        bridge.read_item(native, 0, 64).await.unwrap().data,
+        b"warm-cached-bytes"
+    );
+
+    // Inject a transient remote outage on write open.
+    fixture.io.lock().unwrap().fail_write_open = Some(MountError::new(
+        FailureCode::Unavailable,
+        "remote read peer unavailable",
+    ));
+    assert!(matches!(
+        bridge.open_item(native, OpenMode::Write).await,
+        Err(MountError::Failure {
+            code: FailureCode::Unavailable,
+            ..
+        })
+    ));
+
+    // Pending failed write handle must NOT displace the active read handle on read or flush.
+    assert_eq!(
+        bridge.read_item(native, 0, 64).await.unwrap().data,
+        b"warm-cached-bytes"
+    );
+    bridge.flush_item(native).await.unwrap();
+
+    // Retrying write open after recovery reuses the same pending handle UUID and succeeds.
+    fixture.io.lock().unwrap().fail_write_open = None;
+    bridge.open_item(native, OpenMode::Write).await.unwrap();
+    let write_ids: Vec<String> = fixture
+        .io
+        .lock()
+        .unwrap()
+        .opens
+        .iter()
+        .filter(|req| req.mode == OpenMode::Write)
+        .map(|req| req.handle_id.clone())
+        .collect();
+    assert_eq!(write_ids.len(), 2);
+    assert_eq!(write_ids[0], write_ids[1]);
+
+    // Now that write is confirmed open, flush and close drain cleanly.
+    bridge.flush_item(native).await.unwrap();
     bridge.close_item(native).await.unwrap();
     bridge.detach().await.unwrap();
     server.close().await;
