@@ -227,7 +227,10 @@ fn cache_stats_is_additive_v4_optional_and_bounded_on_progress_frames() {
     };
     check_progress_frame(&zero, &invocation).unwrap();
     let decoded = ProgressFrame::decode_from_slice(&zero.encode_to_vec()).unwrap();
-    assert_eq!(decoded.cache_stats.as_option(), Some(&CacheStats::default()));
+    assert_eq!(
+        decoded.cache_stats.as_option(),
+        Some(&CacheStats::default())
+    );
 
     // Nonzero CacheStats on binding, progress, and terminal frames all validate and roundtrip.
     let stats = CacheStats {
@@ -237,6 +240,7 @@ fn cache_stats_is_additive_v4_optional_and_bounded_on_progress_frames() {
         cold_rebuilds: 0,
         cache_entries: 4,
         cache_bytes: 512 * 1024 * 1024,
+        sample_revision: 7,
         ..Default::default()
     };
     for frame in [

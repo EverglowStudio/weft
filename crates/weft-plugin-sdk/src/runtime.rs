@@ -163,8 +163,21 @@ struct State {
     calls: Mutex<Calls>,
     tracker: TaskTracker,
     next_lease: AtomicU64,
+    // Serializes plugin.cache_stats() sampling with monotonic revision assignment
+    // so concurrent streams can never assign a higher revision to an older sample.
+    cache_stats_revision: Mutex<u64>,
 }
 impl State {
+    fn sample_cache_stats<P: Plugin>(&self, plugin: &P) -> Option<CacheStats> {
+        let mut revision = self
+            .cache_stats_revision
+            .lock()
+            .expect("plugin cache stats sample lock");
+        let mut stats = plugin.cache_stats()?;
+        *revision = revision.saturating_add(1);
+        stats.sample_revision = *revision;
+        Some(stats)
+    }
     fn cleanup_result(&self) -> Result<(), ConnectError> {
         self.calls
             .lock()
@@ -284,6 +297,7 @@ impl<P: Plugin> Server<P> {
                 calls: Mutex::new(Calls::default()),
                 tracker: TaskTracker::new(),
                 next_lease: AtomicU64::new(1),
+                cache_stats_revision: Mutex::new(0),
             }),
         })
     }
@@ -570,12 +584,13 @@ impl<P: Plugin> PluginService for Server<P> {
         };
         let mut latest = active.progress.subscribe();
         let plugin = self.plugin.clone();
+        let state = self.state.clone();
         let stream: connectrpc::ServiceStream<ProgressFrame> =
             Box::pin(async_stream::try_stream! {
                 // The stream owns no cancellation guard, admission slot or task.
                 let binding = ProgressFrame {
                     invocation: Some(invocation.clone()).into(),
-                    cache_stats: plugin.cache_stats().into(),
+                    cache_stats: state.sample_cache_stats(&*plugin).into(),
                     ..Default::default()
                 };
                 check_progress_frame(&binding, &invocation)?;
@@ -589,7 +604,7 @@ impl<P: Plugin> PluginService for Server<P> {
                     }
                     let frame = latest.borrow_and_update().clone();
                     if let Some(mut frame) = frame {
-                        frame.cache_stats = plugin.cache_stats().into();
+                        frame.cache_stats = state.sample_cache_stats(&*plugin).into();
                         check_progress_frame(&frame, &invocation)?;
                         yield frame;
                         next = tokio::time::Instant::now() + PROGRESS_INTERVAL;
@@ -602,7 +617,7 @@ impl<P: Plugin> PluginService for Server<P> {
                 }
                 tokio::time::sleep_until(next).await;
                 let mut terminal = active.progress.finished_frame()?;
-                terminal.cache_stats = plugin.cache_stats().into();
+                terminal.cache_stats = state.sample_cache_stats(&*plugin).into();
                 check_progress_frame(&terminal, &invocation)?;
                 yield terminal;
             });

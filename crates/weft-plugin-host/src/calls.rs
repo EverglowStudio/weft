@@ -16,7 +16,7 @@ use weft_plugin_sdk::*;
 #[allow(dead_code)]
 enum Permits {
     Listing(OwnedSemaphorePermit, OwnedSemaphorePermit),
-    File(SlotPermit, SlotPermit),
+    File(SlotPermit),
 }
 
 struct CancelOnDrop(CancellationToken);
@@ -161,9 +161,12 @@ impl Runtime {
                         .map_err(|_| Error::Closed)?;
                     Ok(Permits::Listing(local, global))
                 } else {
-                    let local = self.slots.acquire(continuation).await;
-                    let global = self.scheduler.slots.acquire(continuation).await;
-                    Ok(Permits::File(local, global))
+                    let permit = self
+                        .scheduler
+                        .file_slots
+                        .acquire(self.plugin_key, continuation)
+                        .await;
+                    Ok(Permits::File(permit))
                 }
             })
             .await?;
@@ -700,7 +703,18 @@ impl PluginHandle {
         request: ReadRequest,
         timeout: Duration,
     ) -> Result<ReadStream, Error> {
-        self.read_admitted(attempt, request, Admission::new(timeout)?)
+        self.read_admitted(attempt, request, Admission::new(timeout)?, false)
+    }
+
+    /// Enqueue a subsequent-window continuation read with bounded continuation priority.
+    /// Callers must only use this after a prior window for the same transfer drained cleanly.
+    pub fn read_continuation(
+        &self,
+        attempt: &Attempt,
+        request: ReadRequest,
+        timeout: Duration,
+    ) -> Result<ReadStream, Error> {
+        self.read_admitted(attempt, request, Admission::new(timeout)?, true)
     }
 
     /// Wait for room in the host queue within the original call deadline.
@@ -715,7 +729,23 @@ impl PluginHandle {
             .runtime
             .wait_for_admission(attempt, false, timeout)
             .await?;
-        self.read_admitted(attempt, request, admission)
+        self.read_admitted(attempt, request, admission, false)
+    }
+
+    /// Wait for room in the host queue and schedule a subsequent-window continuation read
+    /// with bounded continuation priority. Callers must only use this after a prior window
+    /// for the same transfer drained cleanly.
+    pub async fn read_continuation_when_ready(
+        &self,
+        attempt: &Attempt,
+        request: ReadRequest,
+        timeout: Duration,
+    ) -> Result<ReadStream, Error> {
+        let admission = self
+            .runtime
+            .wait_for_admission(attempt, false, timeout)
+            .await?;
+        self.read_admitted(attempt, request, admission, true)
     }
 
     fn read_admitted(
@@ -723,6 +753,7 @@ impl PluginHandle {
         attempt: &Attempt,
         mut request: ReadRequest,
         admission: Admission,
+        continuation: bool,
     ) -> Result<ReadStream, Error> {
         let deadline = admission.deadline;
         request.invocation = Some(attempt.invocation()).into();
@@ -731,7 +762,6 @@ impl PluginHandle {
         let (send, receive) = mpsc::channel(1);
         let (lease_tx, lease) = tokio::sync::watch::channel(None);
         let progress_attempt = attempt.clone();
-        let continuation = request.offset > 0;
         let completion = self.runtime.launch(
             attempt.clone(),
             admission,

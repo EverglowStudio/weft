@@ -15,7 +15,7 @@ pub use process::{
     Registration,
 };
 pub use progress::{ProgressAvailability, ProgressReceiver, ProgressSink, ProgressUpdate};
-pub use slots::CONTINUATION_PRIORITY_LIMIT;
+pub use slots::{CONTINUATION_PRIORITY_LIMIT, FileSlotStatus};
 
 use std::sync::Arc;
 use weft_plugin_sdk::ConnectError;
@@ -67,17 +67,18 @@ pub enum Error {
     WorkerStopped,
 }
 impl Error {
+    fn is_unmarked_wire_failure(error: &ConnectError) -> bool {
+        use weft_plugin_sdk::{ErrorCode, REQUEST_CAPACITY_DETAIL, REQUEST_DATA_LOSS_DETAIL};
+        let detail = match error.code {
+            ErrorCode::DataLoss => REQUEST_DATA_LOSS_DETAIL,
+            ErrorCode::ResourceExhausted => REQUEST_CAPACITY_DETAIL,
+            _ => return false,
+        };
+        !error.details.iter().any(|value| value.type_url == detail)
+    }
+
     /// Whether this call's failure requires the host to retire its plugin instance.
     pub fn requires_quarantine(&self) -> bool {
-        use weft_plugin_sdk::{ErrorCode, REQUEST_CAPACITY_DETAIL, REQUEST_DATA_LOSS_DETAIL};
-        if let Self::Rpc(error) = self {
-            let detail = match error.code {
-                ErrorCode::DataLoss => REQUEST_DATA_LOSS_DETAIL,
-                ErrorCode::ResourceExhausted => REQUEST_CAPACITY_DETAIL,
-                _ => return false,
-            };
-            return !error.details.iter().any(|value| value.type_url == detail);
-        }
         self.has_cleanup() || self.is_protocol()
     }
 
@@ -94,7 +95,9 @@ impl Error {
     pub fn is_protocol(&self) -> bool {
         match self {
             Self::Protocol(_) => true,
-            Self::CallCleanup { cause, .. } => cause.is_protocol(),
+            Self::Rpc(error) => Self::is_unmarked_wire_failure(error),
+            Self::Cleanup(cleanup) => cleanup.is_protocol(),
+            Self::CallCleanup { cause, cleanup } => cause.is_protocol() || cleanup.is_protocol(),
             Self::CallObservation { cause, observation } => {
                 cause.is_protocol() || observation.is_protocol()
             }
@@ -207,6 +210,47 @@ mod tests {
                 Error::from(ConnectError::new(code, "synthetic RPC")),
                 Error::Rpc(error) if error.code == code
             ));
+        }
+    }
+
+    #[test]
+    fn unmarked_wire_data_loss_and_resource_exhausted_are_protocol_violations() {
+        use weft_plugin_sdk::{
+            ErrorDetail, REQUEST_CAPACITY_DETAIL, REQUEST_DATA_LOSS_DETAIL, RequestCapacity,
+            RequestDataLoss,
+        };
+
+        for unmarked in [
+            Error::from(ConnectError::data_loss("malformed wire frame")),
+            Error::from(ConnectError::resource_exhausted("oversized wire frame")),
+        ] {
+            assert!(unmarked.is_protocol());
+            assert!(unmarked.requires_quarantine());
+            let wrapped = Error::CallCleanup {
+                cause: Arc::new(unmarked.clone()),
+                cleanup: Arc::new(Error::Timeout),
+            };
+            assert!(wrapped.is_protocol());
+            assert!(wrapped.has_cleanup());
+            assert!(wrapped.requires_quarantine());
+            let in_cleanup = Error::CallCleanup {
+                cause: Arc::new(Error::Cancelled),
+                cleanup: Arc::new(unmarked),
+            };
+            assert!(in_cleanup.is_protocol());
+        }
+
+        let marked_data_loss = Error::from(ConnectError::data_loss("source corrupt").with_detail(
+            ErrorDetail::from_message(REQUEST_DATA_LOSS_DETAIL, &RequestDataLoss::default()),
+        ));
+        let marked_capacity = Error::from(
+            ConnectError::resource_exhausted("provider busy").with_detail(
+                ErrorDetail::from_message(REQUEST_CAPACITY_DETAIL, &RequestCapacity::default()),
+            ),
+        );
+        for marked in [marked_data_loss, marked_capacity] {
+            assert!(!marked.is_protocol());
+            assert!(!marked.requires_quarantine());
         }
     }
 }

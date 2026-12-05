@@ -1,4 +1,7 @@
-use crate::{Error, protocol, slots::SlotPool};
+use crate::{
+    Error, protocol,
+    slots::{FileSlotCoordinator, FileSlotStatus},
+};
 use connectrpc::client::CallOptions;
 use std::{
     collections::{BTreeMap, HashMap},
@@ -9,7 +12,10 @@ use std::{
     },
     path::PathBuf,
     process::{ExitStatus, Stdio},
-    sync::{Arc, Mutex, OnceLock},
+    sync::{
+        Arc, Mutex, OnceLock,
+        atomic::{AtomicU64, Ordering},
+    },
     time::Duration,
 };
 use tokio::{
@@ -37,6 +43,7 @@ pub struct ObservedCacheStats {
     pub cold_rebuilds: u64,
     pub cache_entries: u64,
     pub cache_bytes: u64,
+    pub sample_revision: u64,
 }
 
 /// Environment inheritance is deliberately explicit. The host always sets
@@ -135,7 +142,8 @@ pub struct ExitReport {
 
 pub(crate) struct Scheduler {
     capacity: ProviderCapacity,
-    pub slots: Arc<SlotPool>,
+    pub file_slots: Arc<FileSlotCoordinator>,
+    pub next_plugin_key: AtomicU64,
     pub listings: Arc<Semaphore>,
     pub queue: Arc<Semaphore>,
     pub listing_queue: Arc<Semaphore>,
@@ -160,7 +168,7 @@ pub(crate) struct Runtime {
     pub manifest: OnceLock<Manifest>,
     pub listings: Arc<Semaphore>,
     pub scheduler: Arc<Scheduler>,
-    pub slots: Arc<SlotPool>,
+    pub plugin_key: u64,
     failure: Mutex<Option<Error>>,
     cache_stats: Mutex<Option<ObservedCacheStats>>,
     done: watch::Receiver<Option<Result<ExitReport, Error>>>,
@@ -201,13 +209,16 @@ impl Runtime {
         if manifest.instance_id != instance_id {
             return false;
         }
-        let mut saved = self.cache_stats.lock().expect("plugin cache stats lock");
-        observe_cache_stats_into(
-            &mut saved,
-            &manifest.plugin_id,
-            instance_id,
-            stats,
-        )
+        let (accepted, log) = {
+            let mut saved = self.cache_stats.lock().expect("plugin cache stats lock");
+            observe_cache_stats_into(&mut saved, instance_id, stats)
+        };
+        // Emit tracing events strictly after releasing the cache_stats mutex so
+        // synchronous subscribers calling `PluginHandle::cache_stats()` cannot deadlock.
+        if let Some(log) = log {
+            emit_cache_stats_log(&manifest.plugin_id, log);
+        }
+        accepted
     }
     pub fn client(&self) -> Result<Arc<UnixClient>, Error> {
         self.client
@@ -240,30 +251,172 @@ fn retain_failure(saved: &mut Option<Error>, error: Error) {
     }
 }
 
-// Cumulative counters must never regress within a single process instance.
-// Concurrent streams can reorder frames in flight; non-monotonic samples for
-// the same instance are ignored so the highest consistent observation is kept.
-// A fresh Runtime/instance_id naturally starts unobserved (`None`) and resets.
+enum CacheStatsLog {
+    Updated(ObservedCacheStats),
+    Regressed { instance_id: String },
+}
+
+fn is_canonical_nonnil_uuid(value: &str) -> bool {
+    let bytes = value.as_bytes();
+    if bytes.len() != 36 {
+        return false;
+    }
+    let mut nonzero = false;
+    for (idx, &b) in bytes.iter().enumerate() {
+        if matches!(idx, 8 | 13 | 18 | 23) {
+            if b != b'-' {
+                return false;
+            }
+        } else if matches!(b, b'0'..=b'9' | b'a'..=b'f') {
+            if b != b'0' {
+                nonzero = true;
+            }
+        } else {
+            return false;
+        }
+    }
+    nonzero
+}
+
+fn sha256_hex(input: &[u8]) -> String {
+    const K: [u32; 64] = [
+        0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4,
+        0xab1c5ed5, 0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe,
+        0x9bdc06a7, 0xc19bf174, 0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f,
+        0x4a7484aa, 0x5cb0a9dc, 0x76f988da, 0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7,
+        0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967, 0x27b70a85, 0x2e1b2138, 0x4d2c6dfc,
+        0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85, 0xa2bfe8a1, 0xa81a664b,
+        0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070, 0x19a4c116,
+        0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+        0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7,
+        0xc67178f2,
+    ];
+    let mut h: [u32; 8] = [
+        0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab,
+        0x5be0cd19,
+    ];
+    let bit_len = (input.len() as u64).wrapping_mul(8);
+    let mut padded = Vec::with_capacity((input.len() + 9).div_ceil(64) * 64);
+    padded.extend_from_slice(input);
+    padded.push(0x80);
+    while padded.len() % 64 != 56 {
+        padded.push(0);
+    }
+    padded.extend_from_slice(&bit_len.to_be_bytes());
+    for chunk in padded.as_chunks::<64>().0 {
+        let mut w = [0u32; 64];
+        for (i, word) in chunk.as_chunks::<4>().0.iter().enumerate() {
+            w[i] = u32::from_be_bytes(*word);
+        }
+        for i in 16..64 {
+            let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
+            let s1 = w[i - 2].rotate_right(17) ^ w[i - 2].rotate_right(19) ^ (w[i - 2] >> 10);
+            w[i] = w[i - 16]
+                .wrapping_add(s0)
+                .wrapping_add(w[i - 7])
+                .wrapping_add(s1);
+        }
+        let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut hh] = h;
+        for i in 0..64 {
+            let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
+            let ch = (e & f) ^ ((!e) & g);
+            let temp1 = hh
+                .wrapping_add(s1)
+                .wrapping_add(ch)
+                .wrapping_add(K[i])
+                .wrapping_add(w[i]);
+            let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
+            let maj = (a & b) ^ (a & c) ^ (b & c);
+            let temp2 = s0.wrapping_add(maj);
+            hh = g;
+            g = f;
+            f = e;
+            e = d.wrapping_add(temp1);
+            d = c;
+            c = b;
+            b = a;
+            a = temp1.wrapping_add(temp2);
+        }
+        for (slot, delta) in h.iter_mut().zip([a, b, c, d, e, f, g, hh]) {
+            *slot = slot.wrapping_add(delta);
+        }
+    }
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(64);
+    for word in h {
+        for byte in word.to_be_bytes() {
+            out.push(HEX[(byte >> 4) as usize] as char);
+            out.push(HEX[(byte & 0x0f) as usize] as char);
+        }
+    }
+    out
+}
+
+fn sanitize_instance_id_for_log(instance_id: &str) -> std::borrow::Cow<'_, str> {
+    if is_canonical_nonnil_uuid(instance_id) {
+        std::borrow::Cow::Borrowed(instance_id)
+    } else {
+        std::borrow::Cow::Owned(format!("sha256:{}", sha256_hex(instance_id.as_bytes())))
+    }
+}
+
+fn emit_cache_stats_log(plugin_id: &str, log: CacheStatsLog) {
+    match log {
+        CacheStatsLog::Updated(observed) => {
+            let instance_id = sanitize_instance_id_for_log(&observed.instance_id);
+            tracing::debug!(
+                target: "weft.plugin_host",
+                event = "plugin.cache_stats",
+                plugin_id = %plugin_id,
+                instance_id = %instance_id,
+                sample_revision = observed.sample_revision,
+                cache_hits = observed.cache_hits,
+                cache_misses = observed.cache_misses,
+                cache_evictions = observed.cache_evictions,
+                cold_rebuilds = observed.cold_rebuilds,
+                cache_entries = observed.cache_entries,
+                cache_bytes = observed.cache_bytes,
+            );
+        }
+        CacheStatsLog::Regressed { instance_id } => {
+            let instance_id = sanitize_instance_id_for_log(&instance_id);
+            tracing::warn!(
+                target: "weft.plugin_host",
+                event = "plugin.cache_stats.regressed",
+                plugin_id = %plugin_id,
+                instance_id = %instance_id,
+            );
+        }
+    }
+}
+
+// Cumulative counters must never regress within a single process instance, and
+// sample_revision orders concurrent gauge snapshots so delayed frames cannot
+// overwrite newer cache_entries/cache_bytes values. A fresh Runtime/instance_id
+// naturally starts unobserved (`None`) and resets.
 fn observe_cache_stats_into(
     saved: &mut Option<ObservedCacheStats>,
-    plugin_id: &str,
     instance_id: &str,
     stats: &CacheStats,
-) -> bool {
+) -> (bool, Option<CacheStatsLog>) {
     if let Some(previous) = saved.as_ref()
         && previous.instance_id == instance_id
-        && (stats.cache_hits < previous.cache_hits
+    {
+        if previous.sample_revision != 0 && stats.sample_revision <= previous.sample_revision {
+            return (false, None);
+        }
+        if stats.cache_hits < previous.cache_hits
             || stats.cache_misses < previous.cache_misses
             || stats.cache_evictions < previous.cache_evictions
-            || stats.cold_rebuilds < previous.cold_rebuilds)
-    {
-        tracing::warn!(
-            target: "weft.plugin_host",
-            event = "plugin.cache_stats.regressed",
-            plugin_id = %plugin_id,
-            instance_id = %instance_id,
-        );
-        return false;
+            || stats.cold_rebuilds < previous.cold_rebuilds
+        {
+            return (
+                false,
+                Some(CacheStatsLog::Regressed {
+                    instance_id: instance_id.to_owned(),
+                }),
+            );
+        }
     }
     let observed = ObservedCacheStats {
         instance_id: instance_id.to_owned(),
@@ -273,24 +426,22 @@ fn observe_cache_stats_into(
         cold_rebuilds: stats.cold_rebuilds,
         cache_entries: stats.cache_entries,
         cache_bytes: stats.cache_bytes,
+        sample_revision: stats.sample_revision,
     };
-    let changed = saved.as_ref() != Some(&observed);
-    if changed {
-        tracing::debug!(
-            target: "weft.plugin_host",
-            event = "plugin.cache_stats",
-            plugin_id = %plugin_id,
-            instance_id = %observed.instance_id,
-            cache_hits = observed.cache_hits,
-            cache_misses = observed.cache_misses,
-            cache_evictions = observed.cache_evictions,
-            cold_rebuilds = observed.cold_rebuilds,
-            cache_entries = observed.cache_entries,
-            cache_bytes = observed.cache_bytes,
-        );
-        *saved = Some(observed);
-    }
-    true
+    let counters_changed = saved.as_ref().is_none_or(|prev| {
+        prev.instance_id != observed.instance_id
+            || prev.cache_hits != observed.cache_hits
+            || prev.cache_misses != observed.cache_misses
+            || prev.cache_evictions != observed.cache_evictions
+            || prev.cold_rebuilds != observed.cold_rebuilds
+            || prev.cache_entries != observed.cache_entries
+            || prev.cache_bytes != observed.cache_bytes
+    });
+    *saved = Some(observed.clone());
+    (
+        true,
+        counters_changed.then_some(CacheStatsLog::Updated(observed)),
+    )
 }
 
 impl Default for Host {
@@ -310,7 +461,11 @@ impl Host {
             }),
             scheduler: Arc::new(Scheduler {
                 capacity,
-                slots: Arc::new(SlotPool::new(capacity.global())),
+                file_slots: Arc::new(FileSlotCoordinator::new(
+                    capacity.global(),
+                    capacity.per_provider(),
+                )),
+                next_plugin_key: AtomicU64::new(1),
                 listings: Arc::new(Semaphore::new(capacity.global())),
                 queue: Arc::new(Semaphore::new(MAX_QUEUED)),
                 listing_queue: Arc::new(Semaphore::new(MAX_QUEUED)),
@@ -321,6 +476,11 @@ impl Host {
     /// The admission limits shared by this host and its owned plugin processes.
     pub fn capacity(&self) -> ProviderCapacity {
         self.scheduler.capacity
+    }
+
+    /// Live active and queued counts for this host's shared file slot coordinator.
+    pub fn file_slot_status(&self) -> watch::Receiver<FileSlotStatus> {
+        self.scheduler.file_slots.subscribe()
     }
 
     pub async fn register(&self, registration: Registration) -> Result<PluginHandle, Error> {
@@ -341,6 +501,10 @@ impl Host {
         }
         let (done_tx, done) = watch::channel(None);
         let (ready_tx, ready) = oneshot::channel();
+        let plugin_key = self
+            .scheduler
+            .next_plugin_key
+            .fetch_add(1, Ordering::Relaxed);
         let runtime = Arc::new(Runtime {
             gate: Mutex::new(false),
             stop: CancellationToken::new(),
@@ -349,7 +513,7 @@ impl Host {
             manifest: OnceLock::new(),
             listings: Arc::new(Semaphore::new(self.scheduler.capacity.per_provider())),
             scheduler: self.scheduler.clone(),
-            slots: Arc::new(SlotPool::new(self.scheduler.capacity.per_provider())),
+            plugin_key,
             failure: Mutex::new(None),
             cache_stats: Mutex::new(None),
             done,
@@ -806,7 +970,7 @@ mod tests {
     }
 
     #[test]
-    fn cache_stats_validation_enforces_monotonic_counters_and_instance_reset() {
+    fn cache_stats_validation_enforces_revision_order_monotonic_counters_and_instance_reset() {
         let mut saved: Option<ObservedCacheStats> = None;
         assert!(saved.is_none());
 
@@ -817,9 +981,11 @@ mod tests {
             cold_rebuilds: 0,
             cache_entries: 3,
             cache_bytes: 300,
+            sample_revision: 2,
             ..Default::default()
         };
-        assert!(observe_cache_stats_into(&mut saved, "fixture", "inst-1", &first));
+        let (ok, log) = observe_cache_stats_into(&mut saved, "inst-1", &first);
+        assert!(ok && matches!(log, Some(CacheStatsLog::Updated(_))));
         assert_eq!(
             saved,
             Some(ObservedCacheStats {
@@ -830,10 +996,38 @@ mod tests {
                 cold_rebuilds: 0,
                 cache_entries: 3,
                 cache_bytes: 300,
+                sample_revision: 2,
             })
         );
 
-        // Monotonic cumulative counters with lower gauges (entries/bytes can shrink on eviction) succeed.
+        // Newer revision with equal cumulative counters and lower gauges (entries/bytes shrank) succeeds.
+        let newer_gauge = CacheStats {
+            cache_entries: 1,
+            cache_bytes: 100,
+            sample_revision: 3,
+            ..first.clone()
+        };
+        let (ok, log) = observe_cache_stats_into(&mut saved, "inst-1", &newer_gauge);
+        assert!(ok && matches!(log, Some(CacheStatsLog::Updated(_))));
+        assert_eq!(saved.as_ref().unwrap().cache_entries, 1);
+        assert_eq!(saved.as_ref().unwrap().cache_bytes, 100);
+        assert_eq!(saved.as_ref().unwrap().sample_revision, 3);
+
+        // Delayed concurrent frame with older sample_revision (equal cumulative counters, older
+        // larger gauges) MUST NOT overwrite the newer gauges!
+        let delayed = CacheStats {
+            cache_entries: 4,
+            cache_bytes: 400,
+            sample_revision: 2,
+            ..first.clone()
+        };
+        let (ok, log) = observe_cache_stats_into(&mut saved, "inst-1", &delayed);
+        assert!(!ok && log.is_none());
+        assert_eq!(saved.as_ref().unwrap().cache_entries, 1);
+        assert_eq!(saved.as_ref().unwrap().cache_bytes, 100);
+        assert_eq!(saved.as_ref().unwrap().sample_revision, 3);
+
+        // Monotonic cumulative counters with newer sample_revision succeed.
         let monotonic = CacheStats {
             cache_hits: 5,
             cache_misses: 2,
@@ -841,29 +1035,50 @@ mod tests {
             cold_rebuilds: 1,
             cache_entries: 2,
             cache_bytes: 200,
+            sample_revision: 4,
             ..Default::default()
         };
-        assert!(observe_cache_stats_into(&mut saved, "fixture", "inst-1", &monotonic));
-        assert_eq!(saved.as_ref().unwrap().cache_hits, 5);
-        assert_eq!(saved.as_ref().unwrap().cold_rebuilds, 1);
-        assert_eq!(saved.as_ref().unwrap().cache_entries, 2);
-        assert_eq!(saved.as_ref().unwrap().cache_bytes, 200);
+        let (ok, _) = observe_cache_stats_into(&mut saved, "inst-1", &monotonic);
+        assert!(ok);
 
-        // Regressing any cumulative counter for the same instance_id is ignored and preserves prior stats.
-        for regressed in [
-            CacheStats { cache_hits: 4, ..monotonic.clone() },
-            CacheStats { cache_misses: 1, ..monotonic.clone() },
-            CacheStats { cache_evictions: 1, ..monotonic.clone() },
-            CacheStats { cold_rebuilds: 0, ..monotonic.clone() },
-        ] {
-            assert!(!observe_cache_stats_into(&mut saved, "fixture", "inst-1", &regressed));
+        // Regressing any cumulative counter at a newer sample_revision is rejected and warns.
+        for (idx, regressed) in [
+            CacheStats {
+                cache_hits: 4,
+                sample_revision: 5,
+                ..monotonic.clone()
+            },
+            CacheStats {
+                cache_misses: 1,
+                sample_revision: 6,
+                ..monotonic.clone()
+            },
+            CacheStats {
+                cache_evictions: 1,
+                sample_revision: 7,
+                ..monotonic.clone()
+            },
+            CacheStats {
+                cold_rebuilds: 0,
+                sample_revision: 8,
+                ..monotonic.clone()
+            },
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let (ok, log) = observe_cache_stats_into(&mut saved, "inst-1", &regressed);
+            assert!(
+                !ok && matches!(log, Some(CacheStatsLog::Regressed { .. })),
+                "case {idx}"
+            );
             assert_eq!(saved.as_ref().unwrap().cache_hits, 5);
             assert_eq!(saved.as_ref().unwrap().cache_misses, 2);
             assert_eq!(saved.as_ref().unwrap().cache_evictions, 2);
             assert_eq!(saved.as_ref().unwrap().cold_rebuilds, 1);
         }
 
-        // A new instance_id naturally resets cumulative counters.
+        // A new instance_id naturally resets cumulative counters and sample_revision.
         let restarted = CacheStats {
             cache_hits: 0,
             cache_misses: 1,
@@ -871,11 +1086,140 @@ mod tests {
             cold_rebuilds: 0,
             cache_entries: 1,
             cache_bytes: 100,
+            sample_revision: 1,
             ..Default::default()
         };
-        assert!(observe_cache_stats_into(&mut saved, "fixture", "inst-2", &restarted));
+        let (ok, _) = observe_cache_stats_into(&mut saved, "inst-2", &restarted);
+        assert!(ok);
         assert_eq!(saved.as_ref().unwrap().instance_id, "inst-2");
-        assert_eq!(saved.as_ref().unwrap().cache_hits, 0);
-        assert_eq!(saved.as_ref().unwrap().cache_misses, 1);
+        assert_eq!(saved.as_ref().unwrap().sample_revision, 1);
+    }
+
+    #[test]
+    fn cache_stats_tracing_sanitizes_non_uuid_instance_id_and_releases_mutex_before_emit() {
+        use std::collections::BTreeMap as StdBTreeMap;
+        use tracing::field::{Field, Visit};
+        use tracing::subscriber::Interest;
+        use tracing::{Event, Metadata, Subscriber};
+
+        assert_eq!(
+            sha256_hex(b""),
+            "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        );
+        let uuid = "0195823d-1b12-7c90-a555-000000000001";
+        assert_eq!(sanitize_instance_id_for_log(uuid).as_ref(), uuid);
+        let secret_instance = "https://private.invalid/token=secret-instance-value";
+        let sanitized = sanitize_instance_id_for_log(secret_instance);
+        assert!(sanitized.starts_with("sha256:"));
+        assert!(!sanitized.contains("private.invalid"));
+        assert!(!sanitized.contains("secret"));
+
+        let host = Host::new();
+        let (_, done) = watch::channel(None);
+        let runtime = Arc::new(Runtime {
+            gate: Mutex::new(false),
+            stop: CancellationToken::new(),
+            tracker: TaskTracker::new(),
+            client: Mutex::new(None),
+            manifest: OnceLock::new(),
+            listings: Arc::new(Semaphore::new(1)),
+            scheduler: host.scheduler.clone(),
+            plugin_key: 1,
+            failure: Mutex::new(None),
+            cache_stats: Mutex::new(None),
+            done,
+        });
+        runtime
+            .manifest
+            .set(Manifest {
+                protocol_version: PROTOCOL_VERSION,
+                plugin_id: "fixture".into(),
+                artifact: "v1".into(),
+                capabilities: vec!["read".into()],
+                instance_id: secret_instance.into(),
+                ..Default::default()
+            })
+            .unwrap();
+        let handle = PluginHandle {
+            runtime: runtime.clone(),
+        };
+
+        #[derive(Default)]
+        struct Fields(StdBTreeMap<String, String>);
+        impl Visit for Fields {
+            fn record_debug(&mut self, field: &Field, value: &dyn std::fmt::Debug) {
+                self.0.insert(field.name().to_owned(), format!("{value:?}"));
+            }
+            fn record_str(&mut self, field: &Field, value: &str) {
+                self.0.insert(field.name().to_owned(), value.to_owned());
+            }
+            fn record_u64(&mut self, field: &Field, value: u64) {
+                self.0.insert(field.name().to_owned(), value.to_string());
+            }
+        }
+        struct ReentrantSubscriber {
+            handle: PluginHandle,
+            events: Arc<Mutex<Vec<StdBTreeMap<String, String>>>>,
+        }
+        impl Subscriber for ReentrantSubscriber {
+            fn enabled(&self, meta: &Metadata<'_>) -> bool {
+                meta.target() == "weft.plugin_host"
+            }
+            fn register_callsite(&self, meta: &'static Metadata<'static>) -> Interest {
+                if meta.target() == "weft.plugin_host" {
+                    Interest::always()
+                } else {
+                    Interest::never()
+                }
+            }
+            fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+                tracing::span::Id::from_u64(1)
+            }
+            fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
+            fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
+            fn event(&self, event: &Event<'_>) {
+                // Re-entering PluginHandle::cache_stats() synchronously inside the
+                // tracing subscriber must never deadlock.
+                let observed = self.handle.cache_stats();
+                assert!(observed.is_some());
+                let mut fields = Fields::default();
+                event.record(&mut fields);
+                self.events.lock().unwrap().push(fields.0);
+            }
+            fn enter(&self, _: &tracing::span::Id) {}
+            fn exit(&self, _: &tracing::span::Id) {}
+        }
+
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let subscriber = ReentrantSubscriber {
+            handle: handle.clone(),
+            events: events.clone(),
+        };
+        tracing::subscriber::with_default(subscriber, || {
+            assert!(runtime.observe_cache_stats(
+                secret_instance,
+                &CacheStats {
+                    cache_hits: 5,
+                    sample_revision: 1,
+                    ..Default::default()
+                }
+            ));
+            assert!(!runtime.observe_cache_stats(
+                secret_instance,
+                &CacheStats {
+                    cache_hits: 2,
+                    sample_revision: 2,
+                    ..Default::default()
+                }
+            ));
+        });
+
+        let recorded = events.lock().unwrap();
+        assert_eq!(recorded.len(), 2);
+        for fields in recorded.iter() {
+            let logged_id = fields.get("instance_id").expect("instance_id logged");
+            assert_eq!(logged_id, sanitized.as_ref());
+            assert!(!logged_id.contains("private.invalid"));
+        }
     }
 }

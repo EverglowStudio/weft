@@ -635,17 +635,20 @@ async fn plugin_handle_exposes_health_quarantine_failure_and_monotonic_cache_sta
         .unwrap();
     while r1.message().await.unwrap().is_some() {}
     r1.cancel_and_wait().await.unwrap();
+    let stats1 = cached.cache_stats().expect("observed first cache stats");
+    assert!(stats1.sample_revision > 0);
     assert_eq!(
-        cached.cache_stats(),
-        Some(ObservedCacheStats {
+        stats1,
+        ObservedCacheStats {
             instance_id: cached.manifest().instance_id.clone(),
+            sample_revision: stats1.sample_revision,
             cache_hits: 0,
             cache_misses: 1,
             cache_evictions: 0,
             cold_rebuilds: 0,
             cache_entries: 1,
             cache_bytes: 64,
-        })
+        }
     );
     let mut r2 = cached
         .read(
@@ -660,17 +663,20 @@ async fn plugin_handle_exposes_health_quarantine_failure_and_monotonic_cache_sta
         .unwrap();
     while r2.message().await.unwrap().is_some() {}
     r2.cancel_and_wait().await.unwrap();
+    let stats2 = cached.cache_stats().expect("observed second cache stats");
+    assert!(stats2.sample_revision > stats1.sample_revision);
     assert_eq!(
-        cached.cache_stats(),
-        Some(ObservedCacheStats {
+        stats2,
+        ObservedCacheStats {
             instance_id: cached.manifest().instance_id.clone(),
+            sample_revision: stats2.sample_revision,
             cache_hits: 1,
             cache_misses: 1,
             cache_evictions: 0,
             cold_rebuilds: 0,
             cache_entries: 1,
             cache_bytes: 64,
-        })
+        }
     );
     // Restarting under a new instance_id resets cache_stats() back to None until observed.
     let old_instance = cached.manifest().instance_id.clone();
@@ -699,12 +705,42 @@ async fn plugin_handle_exposes_health_quarantine_failure_and_monotonic_cache_sta
         regressing.cache_stats(),
         Some(ObservedCacheStats {
             instance_id: regressing.manifest().instance_id.clone(),
+            sample_revision: 1,
             cache_hits: 10,
             cache_misses: 3,
             cache_evictions: 2,
             cold_rebuilds: 1,
             cache_entries: 4,
             cache_bytes: 4096,
+        })
+    );
+
+    // 3b. Delayed older sample_revision frames do not overwrite newer gauges, while a
+    // newer sample_revision with decreased cache_entries/cache_bytes is accepted.
+    let (stale_rev, stale_rev_marker) =
+        start(&host, dir.path(), "wire-cache-stats-stale-rev", "stale-rev").await;
+    stale_rev
+        .describe(
+            &Attempt::new("stale-rev-describe", 1).unwrap(),
+            DiscoverRequest {
+                target: "file-0".into(),
+                ..Default::default()
+            },
+            CALL_TIMEOUT,
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        stale_rev.cache_stats(),
+        Some(ObservedCacheStats {
+            instance_id: stale_rev.manifest().instance_id.clone(),
+            sample_revision: 6,
+            cache_hits: 10,
+            cache_misses: 3,
+            cache_evictions: 2,
+            cold_rebuilds: 1,
+            cache_entries: 2,
+            cache_bytes: 2048,
         })
     );
 
@@ -755,6 +791,7 @@ async fn plugin_handle_exposes_health_quarantine_failure_and_monotonic_cache_sta
         cached_marker,
         restarted_marker,
         reg_marker,
+        stale_rev_marker,
         proto_marker,
         cleanup_marker,
     ] {
@@ -770,6 +807,7 @@ async fn continuation_priority_k4_yields_to_short_fresh_read_and_drains_prior_wi
     let gate_path = dir.path().join("frame.gate");
     let gate = tokio::net::UnixListener::bind(&gate_path).unwrap();
     let host = Host::with_capacity(ProviderCapacity::new(1, 1).unwrap());
+    let mut slots = host.file_slot_status();
     let marker = dir.path().join("slot-order.events");
     let mut spec = registration("slot-order", &marker, "slot-order");
     let Endpoint::Executable(exec) = &mut spec.endpoint else {
@@ -799,14 +837,23 @@ async fn continuation_priority_k4_yields_to_short_fresh_read_and_drains_prior_wi
         .unwrap();
     assert_eq!(holder_gate.read_u64().await.unwrap(), 1);
 
-    // Queue a regular fresh read, 5 continuation reads, and 2 waiters that will be cancelled.
+    // Queue each waiter in deterministic order synchronized by Host::file_slot_status(),
+    // including a first-time non-zero-offset read() that must stay regular (not continuation).
     let mut cancel_c = plugin
-        .read(
+        .read_continuation(
             &Attempt::new("cancel-cont", 1).unwrap(),
             range_req(50),
             CALL_TIMEOUT,
         )
         .unwrap();
+    tokio::time::timeout(
+        CALL_TIMEOUT,
+        slots.wait_for(|s| s.queued_continuations == 1 && s.queued_regular == 0),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+
     let mut cancel_r = plugin
         .read(
             &Attempt::new("cancel-reg", 1).unwrap(),
@@ -814,6 +861,14 @@ async fn continuation_priority_k4_yields_to_short_fresh_read_and_drains_prior_wi
             CALL_TIMEOUT,
         )
         .unwrap();
+    tokio::time::timeout(
+        CALL_TIMEOUT,
+        slots.wait_for(|s| s.queued_continuations == 1 && s.queued_regular == 1),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+
     let fresh = plugin
         .read(
             &Attempt::new("fresh-job", 1).unwrap(),
@@ -821,27 +876,60 @@ async fn continuation_priority_k4_yields_to_short_fresh_read_and_drains_prior_wi
             CALL_TIMEOUT,
         )
         .unwrap();
+    tokio::time::timeout(
+        CALL_TIMEOUT,
+        slots.wait_for(|s| s.queued_continuations == 1 && s.queued_regular == 2),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+
+    let range_fresh = plugin
+        .read(
+            &Attempt::new("range-fresh", 1).unwrap(),
+            range_req(77),
+            CALL_TIMEOUT,
+        )
+        .unwrap();
+    tokio::time::timeout(
+        CALL_TIMEOUT,
+        slots.wait_for(|s| s.queued_continuations == 1 && s.queued_regular == 3),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+
     let mut continuations = Vec::new();
     for idx in 0..5u64 {
         let offset = (idx + 1) * 100;
         let stream = plugin
-            .read(
+            .read_continuation(
                 &Attempt::new(format!("cont-{idx}"), 1).unwrap(),
                 range_req(offset),
                 CALL_TIMEOUT,
             )
             .unwrap();
+        let expected_cont = idx as usize + 2;
+        tokio::time::timeout(
+            CALL_TIMEOUT,
+            slots.wait_for(|s| s.queued_continuations == expected_cont && s.queued_regular == 3),
+        )
+        .await
+        .unwrap()
+        .unwrap();
         continuations.push((offset, format!("cont-{idx}"), stream));
     }
 
-    // On current_thread Tokio, yielding lets every spawned worker park in SlotPool.
-    for _ in 0..32 {
-        tokio::task::yield_now().await;
-    }
-
-    // Cancel both queued waiters before releasing the holder.
+    // Cancel both queued waiters before releasing the holder and verify removal.
     cancel_c.cancel_and_wait().await.unwrap();
     cancel_r.cancel_and_wait().await.unwrap();
+    tokio::time::timeout(
+        CALL_TIMEOUT,
+        slots.wait_for(|s| s.queued_continuations == 5 && s.queued_regular == 2),
+    )
+    .await
+    .unwrap()
+    .unwrap();
 
     // Release holder and wait for full cleanup drain.
     holder_gate.write_u8(1).await.unwrap();
@@ -851,13 +939,14 @@ async fn continuation_priority_k4_yields_to_short_fresh_read_and_drains_prior_wi
     let mut streams: std::collections::HashMap<u64, (&'static str, weft_plugin_host::ReadStream)> =
         std::collections::HashMap::new();
     streams.insert(0, ("fresh-job", fresh));
+    streams.insert(77, ("range-fresh", range_fresh));
     let names = ["cont-0", "cont-1", "cont-2", "cont-3", "cont-4"];
     for ((offset, _, stream), name) in continuations.into_iter().zip(names) {
         streams.insert(offset, (name, stream));
     }
 
     let mut observed_order = Vec::new();
-    for _ in 0..6 {
+    for _ in 0..7 {
         let (mut conn, _) = tokio::time::timeout(CALL_TIMEOUT, gate.accept())
             .await
             .unwrap()
@@ -871,10 +960,19 @@ async fn continuation_priority_k4_yields_to_short_fresh_read_and_drains_prior_wi
         stream.cancel_and_wait().await.unwrap();
     }
 
-    // Exact K = 4 continuation priority, then yield to fresh-job, then cont-4.
+    // Exact K = 4 continuation priority, then yield to fresh-job, then cont-4,
+    // and finally the first-time offset > 0 regular read (which never jumped the queue).
     assert_eq!(
         observed_order,
-        vec!["cont-0", "cont-1", "cont-2", "cont-3", "fresh-job", "cont-4"]
+        vec![
+            "cont-0",
+            "cont-1",
+            "cont-2",
+            "cont-3",
+            "fresh-job",
+            "cont-4",
+            "range-fresh",
+        ]
     );
 
     // Verify cancelled waiters never executed and every prior window finished
@@ -890,6 +988,7 @@ async fn continuation_priority_k4_yields_to_short_fresh_read_and_drains_prior_wi
         "cont-3",
         "fresh-job",
         "cont-4",
+        "range-fresh",
     ];
     for pair in full_order.windows(2) {
         let prev_finish = lines
@@ -910,4 +1009,152 @@ async fn continuation_priority_k4_yields_to_short_fresh_read_and_drains_prior_wi
 
     host.close().await.unwrap();
     assert_reaped(&marker);
+}
+
+#[tokio::test]
+async fn shared_global_slot_enforces_k4_yield_across_two_plugins() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let dir = tempfile::tempdir().unwrap();
+    let gate_path = dir.path().join("shared.gate");
+    let gate = tokio::net::UnixListener::bind(&gate_path).unwrap();
+    let host = Host::with_capacity(ProviderCapacity::new(1, 1).unwrap());
+    let mut slots = host.file_slot_status();
+
+    let marker_a = dir.path().join("plugin-a.events");
+    let mut spec_a = registration("slot-order", &marker_a, "plugin-a");
+    let Endpoint::Executable(exec_a) = &mut spec_a.endpoint else {
+        unreachable!()
+    };
+    exec_a.env.insert(
+        "WEFT_FIXTURE_FRAME_GATE".into(),
+        gate_path.clone().into_os_string(),
+    );
+    let plugin_a = host.register(spec_a).await.unwrap();
+
+    let marker_b = dir.path().join("plugin-b.events");
+    let mut spec_b = registration("slot-order", &marker_b, "plugin-b");
+    let Endpoint::Executable(exec_b) = &mut spec_b.endpoint else {
+        unreachable!()
+    };
+    exec_b
+        .env
+        .insert("WEFT_FIXTURE_FRAME_GATE".into(), gate_path.into_os_string());
+    let plugin_b = host.register(spec_b).await.unwrap();
+
+    let range_req = |offset: u64| ReadRequest {
+        offset,
+        length: Some(1),
+        ..read_request()
+    };
+
+    // Hold the single shared global slot on plugin A.
+    let mut holder = plugin_a
+        .read(
+            &Attempt::new("holder-a", 1).unwrap(),
+            range_req(0),
+            CALL_TIMEOUT,
+        )
+        .unwrap();
+    let (mut holder_gate, _) = tokio::time::timeout(CALL_TIMEOUT, gate.accept())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(holder_gate.read_u64().await.unwrap(), 1);
+
+    // Queue a regular read on plugin A, a continuation on plugin B, and four continuations on A.
+    let a_reg = plugin_a
+        .read(
+            &Attempt::new("a-reg", 1).unwrap(),
+            range_req(10),
+            CALL_TIMEOUT,
+        )
+        .unwrap();
+    tokio::time::timeout(
+        CALL_TIMEOUT,
+        slots.wait_for(|s| s.queued_continuations == 0 && s.queued_regular == 1),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+
+    let b_cont = plugin_b
+        .read_continuation(
+            &Attempt::new("b-cont", 1).unwrap(),
+            range_req(20),
+            CALL_TIMEOUT,
+        )
+        .unwrap();
+    tokio::time::timeout(
+        CALL_TIMEOUT,
+        slots.wait_for(|s| s.queued_continuations == 1 && s.queued_regular == 1),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+
+    let mut a_conts = Vec::new();
+    for idx in 0..4u64 {
+        let offset = (idx + 1) * 100;
+        let stream = plugin_a
+            .read_continuation(
+                &Attempt::new(format!("a-cont-{idx}"), 1).unwrap(),
+                range_req(offset),
+                CALL_TIMEOUT,
+            )
+            .unwrap();
+        let expected_cont = idx as usize + 2;
+        tokio::time::timeout(
+            CALL_TIMEOUT,
+            slots.wait_for(|s| s.queued_continuations == expected_cont && s.queued_regular == 1),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        a_conts.push((offset, stream));
+    }
+
+    // Release holder and drain all 6 queued reads.
+    holder_gate.write_u8(1).await.unwrap();
+    while holder.message().await.unwrap().is_some() {}
+    holder.cancel_and_wait().await.unwrap();
+
+    let mut streams: std::collections::HashMap<u64, (&'static str, weft_plugin_host::ReadStream)> =
+        std::collections::HashMap::new();
+    streams.insert(10, ("a-reg", a_reg));
+    streams.insert(20, ("b-cont", b_cont));
+    for ((offset, stream), name) in a_conts
+        .into_iter()
+        .zip(["a-cont-0", "a-cont-1", "a-cont-2", "a-cont-3"])
+    {
+        streams.insert(offset, (name, stream));
+    }
+
+    let mut observed_order = Vec::new();
+    for _ in 0..6 {
+        let (mut conn, _) = tokio::time::timeout(CALL_TIMEOUT, gate.accept())
+            .await
+            .unwrap()
+            .unwrap();
+        let end_offset = conn.read_u64().await.unwrap();
+        let start_offset = end_offset - 1;
+        let (name, mut stream) = streams.remove(&start_offset).expect("matching stream");
+        observed_order.push(name);
+        conn.write_u8(1).await.unwrap();
+        while stream.message().await.unwrap().is_some() {}
+        stream.cancel_and_wait().await.unwrap();
+    }
+
+    // Across plugin B and plugin A combined, at most K = 4 consecutive continuations
+    // run before the waiting fresh read `a-reg` is admitted.
+    assert_eq!(
+        observed_order,
+        vec![
+            "b-cont", "a-cont-0", "a-cont-1", "a-cont-2", "a-reg", "a-cont-3"
+        ]
+    );
+
+    host.close().await.unwrap();
+    assert_reaped(&marker_a);
+    assert_reaped(&marker_b);
 }

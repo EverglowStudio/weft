@@ -101,6 +101,7 @@ impl PluginService for Raw {
                             cold_rebuilds: 1,
                             cache_entries: 4,
                             cache_bytes: 4096,
+                            sample_revision: 1,
                             ..Default::default()
                         }).into(),
                         ..Default::default()
@@ -117,6 +118,59 @@ impl PluginService for Raw {
                             cold_rebuilds: 1,
                             cache_entries: 1,
                             cache_bytes: 1024,
+                            sample_revision: 2,
+                            ..Default::default()
+                        }).into(),
+                        ..Default::default()
+                    };
+                    return;
+                }
+                if mode == "cache-stats-stale-rev" {
+                    yield ProgressFrame {
+                        invocation: Some(invocation.clone()).into(),
+                        sequence: 1,
+                        progress: Some(progress(1, 1)).into(),
+                        cache_stats: Some(CacheStats {
+                            cache_hits: 10,
+                            cache_misses: 3,
+                            cache_evictions: 2,
+                            cold_rebuilds: 1,
+                            cache_entries: 4,
+                            cache_bytes: 4096,
+                            sample_revision: 5,
+                            ..Default::default()
+                        }).into(),
+                        ..Default::default()
+                    };
+                    yield ProgressFrame {
+                        invocation: Some(invocation.clone()).into(),
+                        sequence: 2,
+                        progress: Some(progress(1, 2)).into(),
+                        cache_stats: Some(CacheStats {
+                            cache_hits: 10,
+                            cache_misses: 3,
+                            cache_evictions: 2,
+                            cold_rebuilds: 1,
+                            cache_entries: 99,
+                            cache_bytes: 99_999,
+                            sample_revision: 3,
+                            ..Default::default()
+                        }).into(),
+                        ..Default::default()
+                    };
+                    finished.cancelled().await;
+                    yield ProgressFrame {
+                        invocation: Some(invocation).into(),
+                        sequence: 3,
+                        finished: true,
+                        cache_stats: Some(CacheStats {
+                            cache_hits: 10,
+                            cache_misses: 3,
+                            cache_evictions: 2,
+                            cold_rebuilds: 1,
+                            cache_entries: 2,
+                            cache_bytes: 2048,
+                            sample_revision: 6,
                             ..Default::default()
                         }).into(),
                         ..Default::default()

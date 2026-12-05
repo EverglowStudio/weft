@@ -191,6 +191,8 @@ message CacheStats {
   uint64 cold_rebuilds = 4;
   uint64 cache_entries = 5;
   uint64 cache_bytes = 6;
+  // Process-local strictly monotonic revision assigned by the SDK when sampled.
+  uint64 sample_revision = 7;
 }
 message ProgressFrame {
   Invocation invocation = 1;
