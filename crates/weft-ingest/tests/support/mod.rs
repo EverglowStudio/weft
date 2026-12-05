@@ -147,7 +147,9 @@ impl Fixture {
         let mode = self.mode.clone();
         let marker = self.marker.clone();
         let checkpoint_gate = marker.with_extension("checkpoint");
-        let lag_gate = marker.with_extension("lag-gate");
+        let lag_start = marker.with_extension("lag-start");
+        let lag_past_cap = marker.with_extension("lag-past-cap");
+        let w1_gate = marker.with_extension("w1-gate");
         let split_window = request.offset == 0
             && matches!(mode.as_str(), "window-split-gated" | "window-frame-gated");
         let corrupt_window = (mode == "window-corrupt-complete" && request.offset == WINDOW_BYTES)
@@ -158,6 +160,9 @@ impl Fixture {
             let end = request.offset + length;
             let mut offset = request.offset;
             let mut sequence = 1;
+            if mode == "window-extended-lag" && request.offset == 0 {
+                wait_for_checkpoint(&lag_start).await;
+            }
             while offset < end {
                 let count = (end - offset).min(MAX_CHUNK_BYTES as u64) as usize;
                 let completed = offset + count as u64 - request.offset;
@@ -172,12 +177,17 @@ impl Fixture {
                 if split_window && end - offset == MAX_CHUNK_BYTES as u64 {
                     wait_for_checkpoint(&checkpoint_gate).await;
                 }
+                if mode == "window-continuation-priority"
+                    && request.offset == 0
+                    && end - offset == MAX_CHUNK_BYTES as u64
+                {
+                    wait_for_checkpoint(&w1_gate).await;
+                }
                 if mode == "window-extended-lag"
                     && request.offset == 0
-                    && (offset == WINDOW_BYTES + MAX_CHUNK_BYTES as u64
-                        || offset == 2 * WINDOW_BYTES + MAX_CHUNK_BYTES as u64)
+                    && offset == WINDOW_BYTES + 4 * 1024 * 1024
                 {
-                    wait_for_checkpoint(&lag_gate).await;
+                    wait_for_checkpoint(&lag_past_cap).await;
                 }
                 if mode == "window-extended-cancel"
                     && request.offset == 0
@@ -422,6 +432,40 @@ impl Plugin for Fixture {
     async fn read(&self, call: Call, request: ReadRequest) -> Result<PluginStream, ConnectError> {
         self.mark("read");
         self.check_context(&call, &request.context)?;
+        if self.mode == "window-continuation-priority" {
+            self.mark(&format!(
+                "prio-order {}:{}",
+                request.target.id, request.offset
+            ));
+            if matches!(
+                request.target.id.as_str(),
+                "holder-file" | "reg-fresh-file" | "reg-range-file"
+            ) {
+                let marker = self.marker.clone();
+                let is_holder = request.target.id == "holder-file";
+                let offset = request.offset;
+                return Ok(Box::pin(async_stream::try_stream! {
+                    let _reading = Reading(marker.clone());
+                    if is_holder {
+                        wait_for_checkpoint(&marker.with_extension("holder-gate")).await;
+                    }
+                    yield ReadFrame {
+                        invocation: Some(call.invocation.clone()).into(),
+                        sequence: 1,
+                        offset,
+                        data: vec![0x55],
+                        ..Default::default()
+                    };
+                    yield ReadFrame {
+                        invocation: Some(call.invocation).into(),
+                        sequence: 2,
+                        offset: offset + 1,
+                        complete: true,
+                        ..Default::default()
+                    };
+                }));
+            }
+        }
         if request.target.id.starts_with("window-") {
             return self.read_window(call, request).await;
         }

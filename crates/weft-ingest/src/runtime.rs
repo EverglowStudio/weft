@@ -506,7 +506,7 @@ impl IngestRuntime {
             self.inner.config.provider_capacity.per_provider(),
         );
         progress.queued(&snapshot, &transfer);
-        progress.phase(
+        let queued_event = progress.phase_deferred(
             weft_plugin_sdk::ProgressPhase::Queued,
             weft_plugin_sdk::ProgressStageState::Running,
         );
@@ -518,7 +518,9 @@ impl IngestRuntime {
         // Start before spawn so executor scheduling and the actual slot wait
         // both belong to queue time, even when no subscriber is installed.
         let queue = observed.phase(Phase::Queue, WaitReason::IngestSlot);
+        let (start_tx, start_rx) = tokio::sync::oneshot::channel::<()>();
         let task = tokio::spawn(async move {
+            let _ = start_rx.await;
             let result = observed
                 .scope(async {
                     // The original task owns the admission guard even before its first poll,
@@ -578,6 +580,14 @@ impl IngestRuntime {
                 progress: progress.clone(),
             },
         );
+        // Release Inner.admission before emitting the Queued stage event so a
+        // synchronous tracing subscriber calling progress()/active_attempts()
+        // never deadlocks, then release the spawned task after emission.
+        drop(admission);
+        if let Some(event) = queued_event {
+            event.emit();
+        }
+        let _ = start_tx.send(());
         Ok(RunHandle {
             done,
             stop,

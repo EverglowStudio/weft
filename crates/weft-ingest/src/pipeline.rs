@@ -671,6 +671,7 @@ async fn prepare_file(
             let checkpoint_stage: Arc<str> = Arc::from(name.as_str());
             let read_window = read_window_bytes(inner.config.call_timeout);
             let mut window_start = bytes;
+            let mut continuation = false;
             let (received, cleanup) = loop {
                 if let Err(error) = attempt.ensure_current() {
                     break (Err(error.into()), Ok(()));
@@ -679,22 +680,30 @@ async fn prepare_file(
                 let end = length.map(|length| bytes + length).or(size);
                 let final_window = end == size;
                 let (provider_attempt, receiver) = progress.provider_attempt(attempt);
-                let mut stream = match pipeline
-                    .plugin
-                    .read_when_ready(
-                        &provider_attempt,
-                        ReadRequest {
-                            // The resolved identity and full size remain pinned across calls.
-                            target: Some(resolved.clone()).into(),
-                            offset: bytes,
-                            length,
-                            context: pipeline.context.to_vec(),
-                            ..Default::default()
-                        },
-                        inner.config.call_timeout,
-                    )
-                    .await
-                {
+                let request = ReadRequest {
+                    // The resolved identity and full size remain pinned across calls.
+                    target: Some(resolved.clone()).into(),
+                    offset: bytes,
+                    length,
+                    context: pipeline.context.to_vec(),
+                    ..Default::default()
+                };
+                let read_result = if continuation {
+                    pipeline
+                        .plugin
+                        .read_continuation_when_ready(
+                            &provider_attempt,
+                            request,
+                            inner.config.call_timeout,
+                        )
+                        .await
+                } else {
+                    pipeline
+                        .plugin
+                        .read_when_ready(&provider_attempt, request, inner.config.call_timeout)
+                        .await
+                };
+                let mut stream = match read_result {
                     Ok(stream) => stream,
                     Err(error) => break (Err(error.into()), Ok(())),
                 };
@@ -764,6 +773,7 @@ async fn prepare_file(
                     break (received, cleanup);
                 }
                 window_start = bytes;
+                continuation = true;
             };
             if received.is_err() || cleanup.is_err() {
                 writer_stop.cancel();

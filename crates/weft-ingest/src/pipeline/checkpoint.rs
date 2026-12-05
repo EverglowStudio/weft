@@ -546,6 +546,107 @@ mod tests {
         .await;
     }
 
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn max_lag_64_mib_blocks_reserve_while_sql_is_held_then_commits_and_unblocks() {
+        use weft_storage::{Store, sea_orm::ConnectionTrait};
+
+        let directory = tempfile::tempdir().unwrap();
+        let url = format!("sqlite:{}", directory.path().join("jobs.db").display());
+        let store = fixture_store::open(&url).await.unwrap();
+        store
+            .connection()
+            .execute_unprepared("PRAGMA busy_timeout = 60000")
+            .await
+            .unwrap();
+        let node = store.identity().await.unwrap();
+        let jobs = JobStore::new(&store);
+        let writes = ProgressWrites::new(jobs.clone());
+        let request = request(&node, MAX_LAG as u64 * 4);
+        jobs.submit(request.clone()).await.unwrap();
+        let claim = jobs
+            .claim(&request.key, &node, "lag-worker", 60_000)
+            .await
+            .unwrap();
+        let target = jobs
+            .record_root(
+                &claim,
+                SourceTarget {
+                    id: "file-0".into(),
+                    name: "file-0".into(),
+                    version: "v1".into(),
+                    size: Some(MAX_LAG as u64 * 4),
+                    directory: false,
+                    public_metadata: Default::default(),
+                },
+            )
+            .await
+            .unwrap();
+        jobs.pin_publication(&claim, &target.key).await.unwrap();
+        jobs.start_staging(&claim, &target.key, "fixture.part")
+            .await
+            .unwrap();
+
+        let blocker_store = Store::open_existing(&url).await.unwrap();
+        let blocker_jobs = JobStore::new(&blocker_store);
+        let observer_store = Store::open_existing(&url).await.unwrap();
+        let observer_jobs = JobStore::new(&observer_store);
+
+        let (checkpoints, worker) = Checkpoints::start(
+            &writes,
+            claim,
+            60_000,
+            watch::channel(Instant::now()).0,
+            weft_plugin_sdk::ProviderCapacity::DEFAULT.per_provider(),
+        );
+        let target_key: Arc<str> = Arc::from(target.key);
+        let stage: Arc<str> = Arc::from("fixture.part");
+
+        // Hold SQLite's WAL write lock on a separate connection before filling MAX_LAG.
+        let held = blocker_jobs.begin().await.unwrap();
+        const CHUNK: usize = 256 * 1024;
+        const CHUNKS_TO_CAP: usize = MAX_LAG / CHUNK;
+        for n in 1..=CHUNKS_TO_CAP {
+            let credit = checkpoints.reserve(CHUNK).await.unwrap();
+            checkpoints
+                .received(&target_key, &stage, (n * CHUNK) as u64, credit)
+                .await
+                .unwrap();
+        }
+
+        // The 64 MiB + 256 KiB reservation MUST block until SQLite commits the held lag.
+        let mut next_reserve = Box::pin(checkpoints.reserve(CHUNK));
+        assert!(
+            tokio::time::timeout(Duration::from_millis(150), &mut next_reserve)
+                .await
+                .is_err(),
+            "reserve past 64 MiB MAX_LAG must block while SQL commit is held"
+        );
+        let before = observer_jobs.targets(&request.key, "", 16).await.unwrap();
+        assert_eq!(before.len(), 1);
+        assert_eq!(before[0].staged_bytes, 0);
+
+        // Releasing the SQL lock must immediately commit 64 MiB and unblock reserve.
+        held.rollback().await.unwrap();
+        let next_credit = tokio::time::timeout(Duration::from_secs(5), next_reserve)
+            .await
+            .expect("reserve must unblock once SQL commit lands")
+            .unwrap();
+        let after = observer_jobs.targets(&request.key, "", 16).await.unwrap();
+        assert_eq!(after.len(), 1);
+        assert_eq!(after[0].staged_bytes, MAX_LAG as u64);
+
+        drop(next_credit);
+        drop(checkpoints);
+        worker.await.unwrap().unwrap();
+        drop(observer_jobs);
+        drop(blocker_jobs);
+        drop(writes);
+        drop(jobs);
+        observer_store.close().await.unwrap();
+        blocker_store.close().await.unwrap();
+        store.close().await.unwrap();
+    }
+
     #[cfg(feature = "postgres")]
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     #[ignore = "requires an isolated PostgreSQL database"]

@@ -313,8 +313,7 @@ async fn interleaved_concurrent_targets_keep_active_targets_separate_and_remove_
     use tokio::io::AsyncWriteExt;
 
     let h = Harness::open("progress-interleaved", WAIT, SIZE * 4).await;
-    let gate_a =
-        tokio::net::UnixListener::bind(h.marker.with_extension("interleaved-a")).unwrap();
+    let gate_a = tokio::net::UnixListener::bind(h.marker.with_extension("interleaved-a")).unwrap();
     let gate_b_start =
         tokio::net::UnixListener::bind(h.marker.with_extension("interleaved-b-start")).unwrap();
     let gate_b_done =
@@ -340,9 +339,9 @@ async fn interleaved_concurrent_targets_keep_active_targets_separate_and_remove_
         .unwrap()
         .unwrap();
     let snap_a = observe(&mut stream, |s| {
-        s.active_targets.iter().any(|t| {
-            t.phase == ProgressPhase::SourceDownload && t.completed == 20
-        })
+        s.active_targets
+            .iter()
+            .any(|t| t.phase == ProgressPhase::SourceDownload && t.completed == 20)
     })
     .await;
     let key_a = snap_a
@@ -371,9 +370,9 @@ async fn interleaved_concurrent_targets_keep_active_targets_separate_and_remove_
             && s.active_targets
                 .iter()
                 .any(|t| t.target_key == key_a && t.phase == ProgressPhase::SourceDownload)
-            && s.active_targets
-                .iter()
-                .any(|t| t.target_key != key_a && t.phase == ProgressPhase::Remux && t.completed == 1)
+            && s.active_targets.iter().any(|t| {
+                t.target_key != key_a && t.phase == ProgressPhase::Remux && t.completed == 1
+            })
     })
     .await;
     let key_b = snap_both
@@ -391,15 +390,30 @@ async fn interleaved_concurrent_targets_keep_active_targets_separate_and_remove_
             && s.active_targets.len() == 1
             && s.active_targets[0].target_key == key_b
             && s.active_targets[0].phase == ProgressPhase::Remux
+            && s.publish_stage.as_ref().is_some_and(|p| {
+                p.phase == ProgressPhase::Publish
+                    && p.stage_state == ProgressStageState::Finished
+                    && p.target_key.as_deref() == Some(key_a.as_str())
+            })
     })
     .await;
-    assert!(!snap_after_a.active_targets.iter().any(|t| t.target_key == key_a));
+    assert!(
+        !snap_after_a
+            .active_targets
+            .iter()
+            .any(|t| t.target_key == key_a)
+    );
     assert_eq!(
-        snap_after_a
-            .publish_stage
-            .as_ref()
-            .map(|p| (p.phase, p.stage_state)),
-        Some((ProgressPhase::Publish, ProgressStageState::Finished))
+        snap_after_a.publish_stage.as_ref().map(|p| (
+            p.phase,
+            p.stage_state,
+            p.target_key.as_deref()
+        )),
+        Some((
+            ProgressPhase::Publish,
+            ProgressStageState::Finished,
+            Some(key_a.as_str()),
+        ))
     );
 
     // Release Target B and verify clean completion with empty active_targets.
@@ -420,4 +434,139 @@ async fn interleaved_concurrent_targets_keep_active_targets_separate_and_remove_
         Some((ProgressPhase::Cleanup, ProgressStageState::Finished))
     );
     h.close(false).await;
+}
+
+#[tokio::test]
+async fn queued_stage_event_allows_synchronous_runtime_queries_without_deadlock() {
+    use buffa::Enumeration;
+    use std::sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    };
+    use tracing::Metadata;
+    use tracing::field::{Field, Visit};
+    use tracing::subscriber::Interest;
+    use tracing::{Event, Subscriber};
+
+    struct PhaseVisitor {
+        event: Option<String>,
+        phase: Option<i64>,
+    }
+    impl Visit for PhaseVisitor {
+        fn record_debug(&mut self, field: &Field, value: &dyn std::fmt::Debug) {
+            if field.name() == "event" {
+                self.event = Some(format!("{value:?}"));
+            }
+        }
+        fn record_str(&mut self, field: &Field, value: &str) {
+            if field.name() == "event" {
+                self.event = Some(value.to_owned());
+            }
+        }
+        fn record_i64(&mut self, field: &Field, value: i64) {
+            if field.name() == "phase" {
+                self.phase = Some(value);
+            }
+        }
+        fn record_u64(&mut self, field: &Field, value: u64) {
+            if field.name() == "phase" {
+                self.phase = Some(value as i64);
+            }
+        }
+    }
+
+    struct ReentrantSubscriber {
+        runtime: Arc<IngestRuntime>,
+        key: weft_ingest::JobKey,
+        queued_hits: Arc<AtomicUsize>,
+        observed_active: Arc<AtomicUsize>,
+    }
+    impl Subscriber for ReentrantSubscriber {
+        fn enabled(&self, meta: &Metadata<'_>) -> bool {
+            meta.target() == "weft.ingest"
+        }
+        fn register_callsite(&self, meta: &'static Metadata<'static>) -> Interest {
+            if meta.target() == "weft.ingest" {
+                Interest::always()
+            } else {
+                Interest::never()
+            }
+        }
+        fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+            tracing::span::Id::from_u64(1)
+        }
+        fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
+        fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
+        fn event(&self, event: &Event<'_>) {
+            let mut visitor = PhaseVisitor {
+                event: None,
+                phase: None,
+            };
+            event.record(&mut visitor);
+            if visitor.event.as_deref() == Some("ingest.stage")
+                && visitor.phase == Some(i64::from(ProgressPhase::Queued.to_i32()))
+            {
+                // Both synchronous methods acquire `Inner.admission`; this deadlocks
+                // if `start_inner` emits the `Queued` stage event while still holding it.
+                let active = self.runtime.active_attempts();
+                let snapshot = self.runtime.progress(&self.key).unwrap();
+                assert_eq!(
+                    snapshot.stage.as_ref().and_then(|s| s.phase.as_known()),
+                    Some(ProgressPhase::Queued)
+                );
+                self.observed_active.fetch_add(active, Ordering::SeqCst);
+                self.queued_hits.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+        fn enter(&self, _: &tracing::span::Id) {}
+        fn exit(&self, _: &tracing::span::Id) {}
+    }
+
+    let h = Harness::open("normal", WAIT, SIZE * 4).await;
+    let request = h.request("a").await;
+    h.runtime.submit(request.clone()).await.unwrap();
+    let Harness {
+        root: _root,
+        store,
+        files,
+        host,
+        plugin,
+        runtime,
+        marker: _marker,
+    } = h;
+    let runtime = Arc::new(runtime);
+    let queued_hits = Arc::new(AtomicUsize::new(0));
+    let observed_active = Arc::new(AtomicUsize::new(0));
+    let subscriber = ReentrantSubscriber {
+        runtime: runtime.clone(),
+        key: request.key.clone(),
+        queued_hits: queued_hits.clone(),
+        observed_active: observed_active.clone(),
+    };
+
+    let run = {
+        let _guard = tracing::subscriber::set_default(subscriber);
+        tokio::time::timeout(
+            WAIT,
+            runtime.start(&request.key, plugin.clone(), Vec::new()),
+        )
+        .await
+        .expect("start must not deadlock when tracing subscriber queries runtime")
+        .unwrap()
+    };
+
+    assert_eq!(queued_hits.load(Ordering::SeqCst), 1);
+    assert!(observed_active.load(Ordering::SeqCst) >= 1);
+    let completed = tokio::time::timeout(WAIT, run.wait())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(completed.state, JobState::Completed);
+
+    runtime.close().await.unwrap();
+    host.close().await.unwrap();
+    drop(runtime);
+    drop(plugin);
+    drop(files);
+    Arc::try_unwrap(store).ok().unwrap().close().await.unwrap();
 }

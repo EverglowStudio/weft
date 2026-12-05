@@ -876,7 +876,11 @@ async fn deadline_adaptive_read_window_selects_64_or_256_mib() {
         .unwrap()
         .unwrap();
     assert_complete_bytes(&h_short, &req_short, WINDOW_BYTES + WINDOW_TAIL).await;
-    assert_ranges(&h_short, &[(0, WINDOW_BYTES), (WINDOW_BYTES, WINDOW_TAIL)], 2);
+    assert_ranges(
+        &h_short,
+        &[(0, WINDOW_BYTES), (WINDOW_BYTES, WINDOW_TAIL)],
+        2,
+    );
     assert_drained(run_short.observation_run_id(), 2, true);
     h_short.close(false).await;
 
@@ -925,7 +929,10 @@ async fn deadline_adaptive_read_window_selects_64_or_256_mib() {
             .skip(1)
             .map(|&(_, offset, length)| (offset, length))
             .collect::<Vec<_>>(),
-        vec![(0, EXTENDED_WINDOW_BYTES), (EXTENDED_WINDOW_BYTES, WINDOW_TAIL)]
+        vec![
+            (0, EXTENDED_WINDOW_BYTES),
+            (EXTENDED_WINDOW_BYTES, WINDOW_TAIL)
+        ]
     );
     assert_drained(run_ext.observation_run_id(), 2, true);
     h_long.close(false).await;
@@ -934,11 +941,13 @@ async fn deadline_adaptive_read_window_selects_64_or_256_mib() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn extended_256_mib_window_respects_64_mib_sql_lag_mid_window() {
     use std::time::Duration;
+    use weft_ingest::jobs::JobStore;
+    use weft_storage::{Store, sea_orm::ConnectionTrait};
 
     let h = Harness::database_config(
         "window-extended-lag",
         Config {
-            lease_ms: 10_000,
+            lease_ms: 60_000,
             call_timeout: Duration::from_secs(600),
             provider_capacity: Default::default(),
             max_staging_bytes: 2 * EXTENDED_WINDOW_BYTES,
@@ -946,53 +955,110 @@ async fn extended_256_mib_window_respects_64_mib_sql_lag_mid_window() {
         None,
     )
     .await;
-    let lag_gate = UnixListener::bind(h.marker.with_extension("lag-gate")).unwrap();
+    // Allow the runtime's single SQLite connection to wait patiently while our
+    // separate blocker connection holds the WAL write lock across the 64 MiB fill.
+    h.store
+        .connection()
+        .execute_unprepared("PRAGMA busy_timeout = 60000")
+        .await
+        .unwrap();
+    let db_url = format!("sqlite:{}", h.root.path().join("jobs.db").display());
+    let blocker_store = Store::open_existing(&db_url).await.unwrap();
+    let blocker_jobs = JobStore::new(&blocker_store);
+    let observer_store = Store::open_existing(&db_url).await.unwrap();
+    let observer_jobs = JobStore::new(&observer_store);
+
+    let lag_start = UnixListener::bind(h.marker.with_extension("lag-start")).unwrap();
+    let lag_past_cap = UnixListener::bind(h.marker.with_extension("lag-past-cap")).unwrap();
     let mut request = h.request("window-extended-tail").await;
     request.max_file_bytes = EXTENDED_WINDOW_BYTES + WINDOW_TAIL;
     h.runtime.submit(request.clone()).await.unwrap();
     let run = h
         .runtime
-        .start(
-            &request.key,
-            h.plugin.clone(),
-            b"windowed-context".to_vec(),
-        )
+        .start(&request.key, h.plugin.clone(), b"windowed-context".to_vec())
         .await
         .unwrap();
+    let mut progress = run.progress();
 
-    // Gate 1 at 64 MiB + 256 KiB inside the single 256 MiB Read window:
-    // MAX_LAG = 64 MiB pressure must have forced a durable SQL commit already!
-    let (mut gate1, _) = tokio::time::timeout(WAIT * 2, lag_gate.accept())
+    // Pause right before frame 1 of the 256 MiB window (after claim + resolve_for_transfer
+    // have committed), then hold SQLite's WAL write lock via a separate connection so zero
+    // checkpoints can commit without triggering pool checkout timeouts.
+    let (mut start_conn, _) = tokio::time::timeout(WAIT * 2, lag_start.accept())
         .await
         .unwrap()
         .unwrap();
-    let mid1 = checkpoint(&h, &request, WINDOW_BYTES).await;
-    assert!(
-        mid1.staged_bytes >= WINDOW_BYTES,
-        "MAX_LAG pressure must commit >= 64 MiB mid-window, got {}",
-        mid1.staged_bytes
-    );
-    assert!(
-        (WINDOW_BYTES + MAX_CHUNK_BYTES as u64).saturating_sub(mid1.staged_bytes) <= WINDOW_BYTES
-    );
-    assert_unpublished(&h, &request).await;
-    assert_eq!(reads(&h).len(), 1);
-    gate1.write_u8(1).await.unwrap();
+    let held = blocker_jobs.begin().await.unwrap();
+    let held_at = std::time::Instant::now();
+    start_conn.write_u8(1).await.unwrap();
 
-    // Gate 2 at 128 MiB + 256 KiB inside the same 256 MiB Read window.
-    let (mut gate2, _) = tokio::time::timeout(WAIT * 2, lag_gate.accept())
+    // Wait for the writer to block on the held SQLite write lock: either right at
+    // the 64 MiB MAX_LAG credit cap (when streaming faster than the 2s interval)
+    // or at the 2s checkpoint flush ceiling (<= 64 MiB under parallel debug CPU load).
+    let mut blocked_bytes = 0u64;
+    let deadline = tokio::time::Instant::now() + WAIT * 4;
+    loop {
+        if blocked_bytes >= WINDOW_BYTES {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "timed out waiting for writer to reach SQL lag ceiling"
+        );
+        let elapsed = held_at.elapsed();
+        let after_interval = elapsed >= Duration::from_millis(2200);
+        let quiet_budget = if blocked_bytes > 0 && after_interval {
+            Duration::from_millis(500)
+        } else if blocked_bytes > 0 {
+            Duration::from_millis(2200)
+                .saturating_sub(elapsed)
+                .max(Duration::from_millis(50))
+        } else {
+            deadline.saturating_duration_since(tokio::time::Instant::now())
+        };
+        match tokio::time::timeout(quiet_budget, progress.message()).await {
+            Ok(Some(s)) => blocked_bytes = s.received_bytes,
+            Ok(None) => panic!("progress stream closed before writer blocked on held SQL commit"),
+            Err(_) if blocked_bytes > 0 && after_interval => break,
+            Err(_) => continue,
+        }
+    }
+    assert!(
+        blocked_bytes > 0 && blocked_bytes <= WINDOW_BYTES,
+        "writer must stop at or below the 64 MiB MAX_LAG cap while SQL commits are blocked, got {blocked_bytes}"
+    );
+
+    // While SQL is STILL blocked:
+    // 1) No SQL checkpoint has committed (`staged_bytes == 0`),
+    // 2) The provider stream cannot advance past 68 MiB (`lag-past-cap` stays unreached),
+    // 3) No additional bytes beyond `blocked_bytes` are admitted into the writer.
+    let targets_while_held = observer_jobs.targets(&request.key, "", 16).await.unwrap();
+    assert_eq!(targets_while_held.len(), 1);
+    assert_eq!(targets_while_held[0].staged_bytes, 0);
+    assert!(
+        tokio::time::timeout(Duration::from_millis(200), lag_past_cap.accept())
+            .await
+            .is_err(),
+        "stream must block before 68 MiB while SQL commit is held"
+    );
+    assert_eq!(run.progress().latest().received_bytes, blocked_bytes);
+    assert_eq!(reads(&h).len(), 1);
+
+    // Release the SQL barrier: checkpoints must immediately commit >= 64 MiB mid-window
+    // and unblock the single 256 MiB Read stream past 68 MiB.
+    held.rollback().await.unwrap();
+    let (mut past_conn, _) = tokio::time::timeout(WAIT * 2, lag_past_cap.accept())
         .await
         .unwrap()
         .unwrap();
-    let mid2 = checkpoint(&h, &request, 2 * WINDOW_BYTES).await;
+    let mid = checkpoint(&h, &request, WINDOW_BYTES).await;
     assert!(
-        mid2.staged_bytes >= 2 * WINDOW_BYTES,
-        "MAX_LAG pressure must commit >= 128 MiB mid-window, got {}",
-        mid2.staged_bytes
+        mid.staged_bytes >= WINDOW_BYTES,
+        "releasing SQL barrier must commit >= 64 MiB mid-window, got {}",
+        mid.staged_bytes
     );
     assert_unpublished(&h, &request).await;
     assert_eq!(reads(&h).len(), 1);
-    gate2.write_u8(1).await.unwrap();
+    past_conn.write_u8(1).await.unwrap();
 
     tokio::time::timeout(WAIT * 10, run.wait())
         .await
@@ -1001,10 +1067,164 @@ async fn extended_256_mib_window_respects_64_mib_sql_lag_mid_window() {
     assert_complete_bytes(&h, &request, EXTENDED_WINDOW_BYTES + WINDOW_TAIL).await;
     assert_ranges(
         &h,
-        &[(0, EXTENDED_WINDOW_BYTES), (EXTENDED_WINDOW_BYTES, WINDOW_TAIL)],
+        &[
+            (0, EXTENDED_WINDOW_BYTES),
+            (EXTENDED_WINDOW_BYTES, WINDOW_TAIL),
+        ],
         2,
     );
     assert_drained(run.observation_run_id(), 2, true);
+    drop(observer_jobs);
+    drop(blocker_jobs);
+    observer_store.close().await.unwrap();
+    blocker_store.close().await.unwrap();
+    h.close(false).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn windowed_read_loop_promotes_only_continuation_windows_ahead_of_regular_waiters() {
+    use weft_plugin_host::Attempt;
+    use weft_plugin_sdk::{ReadRequest, Target};
+
+    let h = Harness::database_config(
+        "window-continuation-priority",
+        Config {
+            lease_ms: 10_000,
+            call_timeout: WAIT,
+            provider_capacity: weft_ingest::ProviderCapacity::new(1, 1).unwrap(),
+            max_staging_bytes: 4 * WINDOW_BYTES,
+        },
+        None,
+    )
+    .await;
+    let mut slots = h.host.file_slot_status();
+    let w1_gate = UnixListener::bind(h.marker.with_extension("w1-gate")).unwrap();
+    let holder_gate = UnixListener::bind(h.marker.with_extension("holder-gate")).unwrap();
+
+    let request = submit(&h, "window-tail").await;
+    let run = h
+        .runtime
+        .start(&request.key, h.plugin.clone(), b"windowed-context".to_vec())
+        .await
+        .unwrap();
+
+    // Window 1 (offset 0) holds the single (1, 1) file slot and pauses before its last chunk.
+    let (mut w1_conn, _) = tokio::time::timeout(WAIT * 2, w1_gate.accept())
+        .await
+        .unwrap()
+        .unwrap();
+
+    let regular_req = |id: &str, offset: u64| ReadRequest {
+        target: Some(Target {
+            id: id.into(),
+            display_name: id.into(),
+            version: "v1".into(),
+            size: Some(offset + 1),
+            ..Default::default()
+        })
+        .into(),
+        offset,
+        length: Some(1),
+        context: b"windowed-context".to_vec(),
+        ..Default::default()
+    };
+
+    // Enqueue a holder, a fresh offset-0 regular read, and a first-time offset > 0 regular read.
+    // All three MUST queue as regular (queued_continuations stays 0!).
+    let mut holder = h
+        .plugin
+        .read(
+            &Attempt::new("holder", 1).unwrap(),
+            regular_req("holder-file", 0),
+            WAIT,
+        )
+        .unwrap();
+    tokio::time::timeout(
+        WAIT,
+        slots.wait_for(|s| s.queued_regular == 1 && s.queued_continuations == 0),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+
+    let mut reg_fresh = h
+        .plugin
+        .read(
+            &Attempt::new("reg-fresh", 1).unwrap(),
+            regular_req("reg-fresh-file", 0),
+            WAIT,
+        )
+        .unwrap();
+    tokio::time::timeout(
+        WAIT,
+        slots.wait_for(|s| s.queued_regular == 2 && s.queued_continuations == 0),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+
+    let mut reg_range = h
+        .plugin
+        .read(
+            &Attempt::new("reg-range", 1).unwrap(),
+            regular_req("reg-range-file", 4096),
+            WAIT,
+        )
+        .unwrap();
+    tokio::time::timeout(
+        WAIT,
+        slots.wait_for(|s| s.queued_regular == 3 && s.queued_continuations == 0),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+
+    // Release window 1 -> holder acquires the slot next and parks at holder_gate.
+    w1_conn.write_u8(1).await.unwrap();
+    let (mut holder_conn, _) = tokio::time::timeout(WAIT * 2, holder_gate.accept())
+        .await
+        .unwrap()
+        .unwrap();
+
+    // Once window 1 finishes draining, weft-ingest's loop calls read_continuation_when_ready
+    // for window 2, which MUST enqueue in queued_continuations ahead of reg_fresh & reg_range.
+    tokio::time::timeout(
+        WAIT * 2,
+        slots.wait_for(|s| s.queued_continuations == 1 && s.queued_regular == 2),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+
+    // Release holder and drain all streams + ingest job.
+    holder_conn.write_u8(1).await.unwrap();
+    while holder.message().await.unwrap().is_some() {}
+    holder.cancel_and_wait().await.unwrap();
+
+    tokio::time::timeout(WAIT * 4, run.wait())
+        .await
+        .unwrap()
+        .unwrap();
+    while reg_fresh.message().await.unwrap().is_some() {}
+    reg_fresh.cancel_and_wait().await.unwrap();
+    while reg_range.message().await.unwrap().is_some() {}
+    reg_range.cancel_and_wait().await.unwrap();
+
+    let order: Vec<String> = events(&h)
+        .into_iter()
+        .filter_map(|line| line.strip_prefix("prio-order ").map(str::to_owned))
+        .collect();
+    assert_eq!(
+        order,
+        vec![
+            "window-tail:0",
+            "holder-file:0",
+            &format!("window-tail:{WINDOW_BYTES}"),
+            "reg-fresh-file:0",
+            "reg-range-file:4096",
+        ]
+    );
+    assert_complete_bytes(&h, &request, WINDOW_BYTES + WINDOW_TAIL).await;
     h.close(false).await;
 }
 
@@ -1028,11 +1248,7 @@ async fn extended_256_mib_window_cancels_mid_window_and_crash_recovery_resumes_v
     h.runtime.submit(request.clone()).await.unwrap();
     let run = h
         .runtime
-        .start(
-            &request.key,
-            h.plugin.clone(),
-            b"windowed-context".to_vec(),
-        )
+        .start(&request.key, h.plugin.clone(), b"windowed-context".to_vec())
         .await
         .unwrap();
 
@@ -1081,11 +1297,7 @@ async fn extended_256_mib_window_cancels_mid_window_and_crash_recovery_resumes_v
 
     let resumed = h
         .runtime
-        .start(
-            &request.key,
-            h.plugin.clone(),
-            b"windowed-context".to_vec(),
-        )
+        .start(&request.key, h.plugin.clone(), b"windowed-context".to_vec())
         .await
         .unwrap();
     let complete = tokio::time::timeout(WAIT * 10, resumed.wait())
@@ -1121,7 +1333,8 @@ async fn extended_256_mib_window_cancels_mid_window_and_crash_recovery_resumes_v
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn extended_256_mib_window_trailing_data_loss_discards_window_and_rereads_from_window_start() {
+async fn extended_256_mib_window_trailing_data_loss_discards_window_and_rereads_from_window_start()
+{
     use std::time::Duration;
 
     let total = EXTENDED_WINDOW_BYTES + 2 * MAX_CHUNK_BYTES as u64;
@@ -1192,7 +1405,11 @@ async fn extended_256_mib_window_trailing_data_loss_discards_window_and_rereads_
             .attempt,
         2
     );
-    assert_ranges(&h, &[(EXTENDED_WINDOW_BYTES, 2 * MAX_CHUNK_BYTES as u64)], 1);
+    assert_ranges(
+        &h,
+        &[(EXTENDED_WINDOW_BYTES, 2 * MAX_CHUNK_BYTES as u64)],
+        1,
+    );
     assert_complete_bytes(&h, &request, total).await;
     h.close(true).await;
 }
@@ -1218,19 +1435,26 @@ async fn two_independent_jobs_long_continuation_vs_short_fresh_read_do_not_starv
 
     let long_run = h
         .runtime
-        .start(&long_job.key, h.plugin.clone(), b"windowed-context".to_vec())
+        .start(
+            &long_job.key,
+            h.plugin.clone(),
+            b"windowed-context".to_vec(),
+        )
         .await
         .unwrap();
     let short_run = h
         .runtime
-        .start(&short_job.key, h.plugin.clone(), b"windowed-context".to_vec())
+        .start(
+            &short_job.key,
+            h.plugin.clone(),
+            b"windowed-context".to_vec(),
+        )
         .await
         .unwrap();
 
-    let (long_done, short_done) = tokio::time::timeout(
-        WAIT * 10,
-        async { tokio::join!(long_run.wait(), short_run.wait()) },
-    )
+    let (long_done, short_done) = tokio::time::timeout(WAIT * 10, async {
+        tokio::join!(long_run.wait(), short_run.wait())
+    })
     .await
     .unwrap();
     let long_done = long_done.unwrap();
@@ -1250,8 +1474,16 @@ async fn two_independent_jobs_long_continuation_vs_short_fresh_read_do_not_starv
         .into_iter()
         .filter(|line| line.starts_with("priority-read "))
         .collect();
-    assert!(priority_events.iter().any(|l| l.contains(&format!(" {WINDOW_BYTES} "))));
-    assert!(priority_events.iter().any(|l| l.contains(&format!(" {} ", 2 * WINDOW_BYTES))));
+    assert!(
+        priority_events
+            .iter()
+            .any(|l| l.contains(&format!(" {WINDOW_BYTES} ")))
+    );
+    assert!(
+        priority_events
+            .iter()
+            .any(|l| l.contains(&format!(" {} ", 2 * WINDOW_BYTES)))
+    );
     h.close(false).await;
 }
 
@@ -1307,7 +1539,11 @@ async fn single_concurrent_job_plugin_serializes_three_jobs_with_zero_cache_thra
                 .map(str::to_owned)
         })
         .collect();
-    assert_eq!(job_sequence.len(), 24, "3 jobs x 4 files x 2 windows = 24 reads");
+    assert_eq!(
+        job_sequence.len(),
+        24,
+        "3 jobs x 4 files x 2 windows = 24 reads"
+    );
     let mut contiguous_runs = 0;
     let mut prev: Option<&str> = None;
     for req_id in &job_sequence {
