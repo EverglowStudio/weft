@@ -27,6 +27,7 @@ struct Fixture {
     frame_gate: Option<PathBuf>,
     first_read: std::sync::Arc<std::sync::OnceLock<()>>,
     first_read_socket: Option<PathBuf>,
+    cache_stats: Option<Arc<Mutex<CacheStats>>>,
 }
 struct ReadLifetime {
     fixture: Fixture,
@@ -219,14 +220,22 @@ impl Plugin for Fixture {
             }
         }))
     }
-    async fn finish_call(&self, _call: Call) -> Result<(), ConnectError> {
+    async fn finish_call(&self, call: Call) -> Result<(), ConnectError> {
         if self.mode == "progress-finish-stall" {
             self.mark("finish-start");
             // The real SDK keeps Active.finished unset and Cancel/Shutdown
             // pending until the existing Host supervisor forcibly reaps us.
             std::future::pending::<()>().await;
         }
+        if self.mode == "slot-order" {
+            self.mark(&format!("finish:{}", call.invocation.request_id));
+        }
         Ok(())
+    }
+    fn cache_stats(&self) -> Option<CacheStats> {
+        self.cache_stats
+            .as_ref()
+            .map(|stats| stats.lock().expect("fixture cache stats lock").clone())
     }
     async fn read(&self, call: Call, request: ReadRequest) -> Result<PluginStream, ConnectError> {
         let lifetime = ReadLifetime {
@@ -234,6 +243,23 @@ impl Plugin for Fixture {
             cancelled: call.cancelled.clone(),
         };
         self.mark("read");
+        if self.mode == "slot-order" {
+            self.mark(&format!(
+                "read-start:{}:{}",
+                call.invocation.request_id, request.offset
+            ));
+        }
+        if let Some(stats) = &self.cache_stats {
+            let mut stats = stats.lock().expect("fixture cache stats lock");
+            let length = request.length.unwrap_or(self.file_size - request.offset);
+            if request.offset == 0 {
+                stats.cache_misses += 1;
+                stats.cache_entries += 1;
+                stats.cache_bytes += length;
+            } else {
+                stats.cache_hits += 1;
+            }
+        }
         if let Some(socket) = &self.first_read_socket
             && self.first_read.set(()).is_ok()
         {
@@ -364,6 +390,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         frame_gate: std::env::var_os("WEFT_FIXTURE_FRAME_GATE").map(PathBuf::from),
         first_read: Default::default(),
         first_read_socket: std::env::var_os("WEFT_FIXTURE_FIRST_READ_SOCKET").map(PathBuf::from),
+        cache_stats: (std::env::var("WEFT_FIXTURE_MODE").unwrap_or_default() == "cache-stats")
+            .then(|| Arc::new(Mutex::new(CacheStats::default()))),
     };
     if fixture.page_size == 0 || fixture.chunk_bytes == 0 {
         return Err(std::io::Error::other("fixture page and chunk size must be positive").into());

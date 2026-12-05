@@ -1025,6 +1025,7 @@ dependencies = [
  "thiserror",
  "tokio",
  "tokio-util",
+ "tracing",
  "weft-plugin-sdk",
 ]
 

@@ -15,6 +15,8 @@ use weft_plugin_host::{Attempt, Endpoint, Error, Host, PluginHandle, Registratio
 use weft_plugin_sdk::*;
 
 const CALL_TIMEOUT: Duration = Duration::from_secs(5);
+// Reaping a hung Cancel + Shutdown uses up to 2 * CONTROL_TIMEOUT + shutdown_timeout.
+const CONTROL_REAP_TIMEOUT: Duration = Duration::from_secs(15);
 fn registration(mode: &str, marker: &Path, id: &str) -> Registration {
     let mut value =
         Registration::executable(id, "fixture-v1", env!("CARGO_BIN_EXE_weft-plugin-fixture"));
@@ -355,7 +357,7 @@ async fn cancel_rpc_failures_are_reported_after_process_reaping() {
             )
             .unwrap();
         assert!(stream.message().await.unwrap().is_some());
-        let error = tokio::time::timeout(CALL_TIMEOUT, stream.cancel_and_wait())
+        let error = tokio::time::timeout(CONTROL_REAP_TIMEOUT, stream.cancel_and_wait())
             .await
             .expect("cleanup must not wait on its own tracked worker")
             .unwrap_err();

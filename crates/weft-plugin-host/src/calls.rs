@@ -3,6 +3,7 @@ use crate::{
     process::{CONTROL_TIMEOUT, Runtime},
     progress::ObserveValidator,
     protocol,
+    slots::SlotPermit,
 };
 use connectrpc::client::CallOptions;
 use std::{future::Future, sync::Arc, time::Duration};
@@ -11,6 +12,12 @@ use tokio::{
     time::Instant,
 };
 use weft_plugin_sdk::*;
+
+#[allow(dead_code)]
+enum Permits {
+    Listing(OwnedSemaphorePermit, OwnedSemaphorePermit),
+    File(SlotPermit, SlotPermit),
+}
 
 struct CancelOnDrop(CancellationToken);
 impl Drop for CancelOnDrop {
@@ -77,6 +84,7 @@ impl Runtime {
         admission: Admission,
         cancelled: CancellationToken,
         listing: bool,
+        continuation: bool,
         operation: F,
     ) -> Result<oneshot::Receiver<Result<T, Error>>, Error>
     where
@@ -102,7 +110,15 @@ impl Runtime {
         let deadline = admission.deadline;
         self.tracker.spawn(async move {
             let result = runtime
-                .run(attempt, deadline, cancelled, queued, listing, operation)
+                .run(
+                    attempt,
+                    deadline,
+                    cancelled,
+                    queued,
+                    listing,
+                    continuation,
+                    operation,
+                )
                 .await;
             let _ = send.send(result);
         });
@@ -110,6 +126,7 @@ impl Runtime {
         Ok(receive)
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn run<T, F, Fut>(
         &self,
         attempt: Attempt,
@@ -117,6 +134,7 @@ impl Runtime {
         cancelled: CancellationToken,
         queued: OwnedSemaphorePermit,
         listing: bool,
+        continuation: bool,
         operation: F,
     ) -> Result<T, Error>
     where
@@ -127,21 +145,26 @@ impl Runtime {
         // global slots while waiting. Waiting admissions retain a queue permit.
         let permits = self
             .select(&attempt, &cancelled, Some(deadline), async {
-                let local = if listing { &self.listings } else { &self.slots }
-                    .clone()
-                    .acquire_owned()
-                    .await
-                    .map_err(|_| Error::Closed)?;
-                let global = if listing {
-                    &self.scheduler.listings
+                if listing {
+                    let local = self
+                        .listings
+                        .clone()
+                        .acquire_owned()
+                        .await
+                        .map_err(|_| Error::Closed)?;
+                    let global = self
+                        .scheduler
+                        .listings
+                        .clone()
+                        .acquire_owned()
+                        .await
+                        .map_err(|_| Error::Closed)?;
+                    Ok(Permits::Listing(local, global))
                 } else {
-                    &self.scheduler.slots
+                    let local = self.slots.acquire(continuation).await;
+                    let global = self.scheduler.slots.acquire(continuation).await;
+                    Ok(Permits::File(local, global))
                 }
-                .clone()
-                .acquire_owned()
-                .await
-                .map_err(|_| Error::Closed)?;
-                Ok((local, global))
             })
             .await?;
         drop(queued);
@@ -222,6 +245,9 @@ impl Runtime {
                         "progress binding must precede operation",
                     )));
                 }
+                if let Some(stats) = binding.cache_stats.as_option() {
+                    self.observe_cache_stats(&invocation.instance_id, stats);
+                }
                 attempt.publish_progress(|sink| {
                     sink.bind(&invocation);
                     Ok(())
@@ -239,9 +265,13 @@ impl Runtime {
                         frame = async { observer.as_mut().expect("active progress reader").message().await }, if observer.is_some() => {
                             match frame {
                                 Ok(Some(frame)) => {
-                                    if let Err(error) = attempt.observe_progress(&mut observation, &invocation, &frame.to_owned_message()) {
+                                    let frame = frame.to_owned_message();
+                                    if let Err(error) = attempt.observe_progress(&mut observation, &invocation, &frame) {
                                         attempt.finish_progress(&invocation, Some(error.clone()));
                                         return Err(error);
+                                    }
+                                    if let Some(stats) = frame.cache_stats.as_option() {
+                                        self.observe_cache_stats(&invocation.instance_id, stats);
                                     }
                                 }
                                 Ok(None) if observation.finished() => { observer = None; },
@@ -329,7 +359,12 @@ impl Runtime {
                 }, if observer.is_some() => {
                     let failure = match frame {
                         Ok(Some(frame)) => match attempt.observe_progress(&mut observation, &invocation, &frame) {
-                            Ok(()) => continue,
+                            Ok(()) => {
+                                if let Some(stats) = frame.cache_stats.as_option() {
+                                    self.observe_cache_stats(&invocation.instance_id, stats);
+                                }
+                                continue;
+                            }
                             Err(error) => Some(error),
                         },
                         Ok(None) if observation.finished() => None,
@@ -546,6 +581,7 @@ impl PluginHandle {
                 Admission::new(timeout)?,
                 guard.0.clone(),
                 false,
+                false,
                 move |client, invocation, options| async move {
                     request.invocation = Some(invocation.clone()).into();
                     check_action_request(&request)?;
@@ -615,6 +651,7 @@ impl PluginHandle {
             admission,
             cancelled.clone(),
             listing,
+            false,
             move |client, invocation, options| async move {
                 request.invocation = Some(invocation.clone()).into();
                 let mut validator = DiscoveryValidator::new(&request)?;
@@ -694,11 +731,13 @@ impl PluginHandle {
         let (send, receive) = mpsc::channel(1);
         let (lease_tx, lease) = tokio::sync::watch::channel(None);
         let progress_attempt = attempt.clone();
+        let continuation = request.offset > 0;
         let completion = self.runtime.launch(
             attempt.clone(),
             admission,
             cancelled.clone(),
             false,
+            continuation,
             move |client, invocation, options| async move {
                 request.invocation = Some(invocation.clone()).into();
                 let mut validator = ReadValidator::new(&request)?;

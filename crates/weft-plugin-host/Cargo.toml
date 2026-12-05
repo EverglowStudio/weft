@@ -13,4 +13,5 @@ tokio = { workspace = true, features = ["process", "time", "net"] }
 tokio-util = { version = "0.7", features = ["rt"] }
 tempfile = "3"
 thiserror.workspace = true
+tracing.workspace = true
 nix = { version = "0.31", default-features = false }

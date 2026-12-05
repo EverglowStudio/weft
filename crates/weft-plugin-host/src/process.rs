@@ -1,4 +1,4 @@
-use crate::{Error, protocol};
+use crate::{Error, protocol, slots::SlotPool};
 use connectrpc::client::CallOptions;
 use std::{
     collections::{BTreeMap, HashMap},
@@ -18,12 +18,26 @@ use tokio::{
 };
 use tokio_util::task::TaskTracker;
 use weft_plugin_sdk::{
-    CancellationToken, Empty, Hello, MAX_QUEUED, Manifest, PLUGIN_SLOTS_ENV, PROTOCOL_VERSION,
-    ProviderCapacity, UnixClient,
+    CacheStats, CancellationToken, Empty, Hello, MAX_QUEUED, Manifest, PLUGIN_SLOTS_ENV,
+    PROTOCOL_VERSION, ProviderCapacity, UnixClient,
 };
 
-pub(crate) const CONTROL_TIMEOUT: Duration = Duration::from_secs(1);
+pub const CONTROL_TIMEOUT: Duration = Duration::from_secs(5);
 const MAX_REGISTERED: usize = 64;
+
+/// Bounded, site-agnostic runtime cache statistics observed from a plugin process
+/// instance. Absent (`None` on `PluginHandle::cache_stats`) when the plugin never
+/// reported cache statistics.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ObservedCacheStats {
+    pub instance_id: String,
+    pub cache_hits: u64,
+    pub cache_misses: u64,
+    pub cache_evictions: u64,
+    pub cold_rebuilds: u64,
+    pub cache_entries: u64,
+    pub cache_bytes: u64,
+}
 
 /// Environment inheritance is deliberately explicit. The host always sets
 /// WEFT_PLUGIN_SOCKET, WEFT_PLUGIN_PROTOCOL_VERSION, WEFT_PLUGIN_SLOTS and its descriptor locator
@@ -121,7 +135,7 @@ pub struct ExitReport {
 
 pub(crate) struct Scheduler {
     capacity: ProviderCapacity,
-    pub slots: Arc<Semaphore>,
+    pub slots: Arc<SlotPool>,
     pub listings: Arc<Semaphore>,
     pub queue: Arc<Semaphore>,
     pub listing_queue: Arc<Semaphore>,
@@ -146,8 +160,9 @@ pub(crate) struct Runtime {
     pub manifest: OnceLock<Manifest>,
     pub listings: Arc<Semaphore>,
     pub scheduler: Arc<Scheduler>,
-    pub slots: Arc<Semaphore>,
+    pub slots: Arc<SlotPool>,
     failure: Mutex<Option<Error>>,
+    cache_stats: Mutex<Option<ObservedCacheStats>>,
     done: watch::Receiver<Option<Result<ExitReport, Error>>>,
 }
 impl Runtime {
@@ -169,6 +184,30 @@ impl Runtime {
             .expect("plugin failure lock")
             .clone()
             .unwrap_or(Error::Closed)
+    }
+    pub fn failure(&self) -> Option<Error> {
+        self.failure.lock().expect("plugin failure lock").clone()
+    }
+    pub fn cache_stats(&self) -> Option<ObservedCacheStats> {
+        self.cache_stats
+            .lock()
+            .expect("plugin cache stats lock")
+            .clone()
+    }
+    pub(crate) fn observe_cache_stats(&self, instance_id: &str, stats: &CacheStats) -> bool {
+        let Some(manifest) = self.manifest.get() else {
+            return false;
+        };
+        if manifest.instance_id != instance_id {
+            return false;
+        }
+        let mut saved = self.cache_stats.lock().expect("plugin cache stats lock");
+        observe_cache_stats_into(
+            &mut saved,
+            &manifest.plugin_id,
+            instance_id,
+            stats,
+        )
     }
     pub fn client(&self) -> Result<Arc<UnixClient>, Error> {
         self.client
@@ -201,6 +240,59 @@ fn retain_failure(saved: &mut Option<Error>, error: Error) {
     }
 }
 
+// Cumulative counters must never regress within a single process instance.
+// Concurrent streams can reorder frames in flight; non-monotonic samples for
+// the same instance are ignored so the highest consistent observation is kept.
+// A fresh Runtime/instance_id naturally starts unobserved (`None`) and resets.
+fn observe_cache_stats_into(
+    saved: &mut Option<ObservedCacheStats>,
+    plugin_id: &str,
+    instance_id: &str,
+    stats: &CacheStats,
+) -> bool {
+    if let Some(previous) = saved.as_ref()
+        && previous.instance_id == instance_id
+        && (stats.cache_hits < previous.cache_hits
+            || stats.cache_misses < previous.cache_misses
+            || stats.cache_evictions < previous.cache_evictions
+            || stats.cold_rebuilds < previous.cold_rebuilds)
+    {
+        tracing::warn!(
+            target: "weft.plugin_host",
+            event = "plugin.cache_stats.regressed",
+            plugin_id = %plugin_id,
+            instance_id = %instance_id,
+        );
+        return false;
+    }
+    let observed = ObservedCacheStats {
+        instance_id: instance_id.to_owned(),
+        cache_hits: stats.cache_hits,
+        cache_misses: stats.cache_misses,
+        cache_evictions: stats.cache_evictions,
+        cold_rebuilds: stats.cold_rebuilds,
+        cache_entries: stats.cache_entries,
+        cache_bytes: stats.cache_bytes,
+    };
+    let changed = saved.as_ref() != Some(&observed);
+    if changed {
+        tracing::debug!(
+            target: "weft.plugin_host",
+            event = "plugin.cache_stats",
+            plugin_id = %plugin_id,
+            instance_id = %observed.instance_id,
+            cache_hits = observed.cache_hits,
+            cache_misses = observed.cache_misses,
+            cache_evictions = observed.cache_evictions,
+            cold_rebuilds = observed.cold_rebuilds,
+            cache_entries = observed.cache_entries,
+            cache_bytes = observed.cache_bytes,
+        );
+        *saved = Some(observed);
+    }
+    true
+}
+
 impl Default for Host {
     fn default() -> Self {
         Self::new()
@@ -218,7 +310,7 @@ impl Host {
             }),
             scheduler: Arc::new(Scheduler {
                 capacity,
-                slots: Arc::new(Semaphore::new(capacity.global())),
+                slots: Arc::new(SlotPool::new(capacity.global())),
                 listings: Arc::new(Semaphore::new(capacity.global())),
                 queue: Arc::new(Semaphore::new(MAX_QUEUED)),
                 listing_queue: Arc::new(Semaphore::new(MAX_QUEUED)),
@@ -257,8 +349,9 @@ impl Host {
             manifest: OnceLock::new(),
             listings: Arc::new(Semaphore::new(self.scheduler.capacity.per_provider())),
             scheduler: self.scheduler.clone(),
-            slots: Arc::new(Semaphore::new(self.scheduler.capacity.per_provider())),
+            slots: Arc::new(SlotPool::new(self.scheduler.capacity.per_provider())),
             failure: Mutex::new(None),
+            cache_stats: Mutex::new(None),
             done,
         });
         {
@@ -373,6 +466,19 @@ impl PluginHandle {
             .manifest
             .get()
             .expect("registered plugin manifest")
+    }
+    /// Whether this plugin instance has been stopped (closed, crashed, or quarantined).
+    pub fn is_stopped(&self) -> bool {
+        self.runtime.stop.is_cancelled()
+    }
+    /// Cloned sticky terminal failure for this plugin instance, if any.
+    pub fn failure(&self) -> Option<Error> {
+        self.runtime.failure()
+    }
+    /// Latest validated runtime cache statistics observed from this plugin instance,
+    /// or `None` when the plugin has never reported cache statistics.
+    pub fn cache_stats(&self) -> Option<ObservedCacheStats> {
+        self.runtime.cache_stats()
     }
     pub async fn close(&self) -> Result<ExitReport, Error> {
         self.runtime.stop();
@@ -692,5 +798,84 @@ mod tests {
             retain_failure(&mut failure, second);
             assert!(matches!(failure, Some(Error::CallCleanup { .. })));
         }
+    }
+
+    #[test]
+    fn control_timeout_is_five_seconds() {
+        assert_eq!(CONTROL_TIMEOUT, Duration::from_secs(5));
+    }
+
+    #[test]
+    fn cache_stats_validation_enforces_monotonic_counters_and_instance_reset() {
+        let mut saved: Option<ObservedCacheStats> = None;
+        assert!(saved.is_none());
+
+        let first = CacheStats {
+            cache_hits: 4,
+            cache_misses: 2,
+            cache_evictions: 1,
+            cold_rebuilds: 0,
+            cache_entries: 3,
+            cache_bytes: 300,
+            ..Default::default()
+        };
+        assert!(observe_cache_stats_into(&mut saved, "fixture", "inst-1", &first));
+        assert_eq!(
+            saved,
+            Some(ObservedCacheStats {
+                instance_id: "inst-1".into(),
+                cache_hits: 4,
+                cache_misses: 2,
+                cache_evictions: 1,
+                cold_rebuilds: 0,
+                cache_entries: 3,
+                cache_bytes: 300,
+            })
+        );
+
+        // Monotonic cumulative counters with lower gauges (entries/bytes can shrink on eviction) succeed.
+        let monotonic = CacheStats {
+            cache_hits: 5,
+            cache_misses: 2,
+            cache_evictions: 2,
+            cold_rebuilds: 1,
+            cache_entries: 2,
+            cache_bytes: 200,
+            ..Default::default()
+        };
+        assert!(observe_cache_stats_into(&mut saved, "fixture", "inst-1", &monotonic));
+        assert_eq!(saved.as_ref().unwrap().cache_hits, 5);
+        assert_eq!(saved.as_ref().unwrap().cold_rebuilds, 1);
+        assert_eq!(saved.as_ref().unwrap().cache_entries, 2);
+        assert_eq!(saved.as_ref().unwrap().cache_bytes, 200);
+
+        // Regressing any cumulative counter for the same instance_id is ignored and preserves prior stats.
+        for regressed in [
+            CacheStats { cache_hits: 4, ..monotonic.clone() },
+            CacheStats { cache_misses: 1, ..monotonic.clone() },
+            CacheStats { cache_evictions: 1, ..monotonic.clone() },
+            CacheStats { cold_rebuilds: 0, ..monotonic.clone() },
+        ] {
+            assert!(!observe_cache_stats_into(&mut saved, "fixture", "inst-1", &regressed));
+            assert_eq!(saved.as_ref().unwrap().cache_hits, 5);
+            assert_eq!(saved.as_ref().unwrap().cache_misses, 2);
+            assert_eq!(saved.as_ref().unwrap().cache_evictions, 2);
+            assert_eq!(saved.as_ref().unwrap().cold_rebuilds, 1);
+        }
+
+        // A new instance_id naturally resets cumulative counters.
+        let restarted = CacheStats {
+            cache_hits: 0,
+            cache_misses: 1,
+            cache_evictions: 0,
+            cold_rebuilds: 0,
+            cache_entries: 1,
+            cache_bytes: 100,
+            ..Default::default()
+        };
+        assert!(observe_cache_stats_into(&mut saved, "fixture", "inst-2", &restarted));
+        assert_eq!(saved.as_ref().unwrap().instance_id, "inst-2");
+        assert_eq!(saved.as_ref().unwrap().cache_hits, 0);
+        assert_eq!(saved.as_ref().unwrap().cache_misses, 1);
     }
 }

@@ -6,11 +6,16 @@ mod attempt;
 mod calls;
 mod process;
 mod progress;
+mod slots;
 
 pub use attempt::Attempt;
 pub use calls::{DiscoveryStream, FrameStream, ReadStream};
-pub use process::{Endpoint, Executable, ExitReport, Host, PluginHandle, Registration};
+pub use process::{
+    CONTROL_TIMEOUT, Endpoint, Executable, ExitReport, Host, ObservedCacheStats, PluginHandle,
+    Registration,
+};
 pub use progress::{ProgressAvailability, ProgressReceiver, ProgressSink, ProgressUpdate};
+pub use slots::CONTINUATION_PRIORITY_LIMIT;
 
 use std::sync::Arc;
 use weft_plugin_sdk::ConnectError;
@@ -76,7 +81,7 @@ impl Error {
         self.has_cleanup() || self.is_protocol()
     }
 
-    pub(crate) fn has_cleanup(&self) -> bool {
+    pub fn has_cleanup(&self) -> bool {
         match self {
             Self::Cleanup(_) | Self::CallCleanup { .. } => true,
             Self::CallObservation { cause, observation } => {
@@ -86,7 +91,7 @@ impl Error {
         }
     }
 
-    pub(crate) fn is_protocol(&self) -> bool {
+    pub fn is_protocol(&self) -> bool {
         match self {
             Self::Protocol(_) => true,
             Self::CallCleanup { cause, .. } => cause.is_protocol(),

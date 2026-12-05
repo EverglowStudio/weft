@@ -398,7 +398,7 @@ async fn failed_cancel_with_unfinished_observe_reaps_before_long_business_deadli
         counter(&mut receiver).await;
         wait_for(&marker, |lines| lines.iter().any(|line| line == "resolve")).await;
         attempt.cancel();
-        let error = tokio::time::timeout(CALL_TIMEOUT, task).await
+        let error = tokio::time::timeout(CONTROL_REAP_TIMEOUT, task).await
             .expect("Cancel/Observe must release the tracked worker within the original control/reap budgets")
             .unwrap().unwrap_err();
         let (cause, cleanup) = call_cleanup(&error);
@@ -456,7 +456,7 @@ async fn sdk_stuck_finish_releases_host_tracker_for_original_shutdown_and_reap()
                 .await
         });
         counter(&mut receiver).await; // The real SDK/provider future has started.
-        let error = tokio::time::timeout(CALL_TIMEOUT, async {
+        let error = tokio::time::timeout(CONTROL_REAP_TIMEOUT, async {
             if close {
                 let (call, closed) = tokio::join!(task, plugin.close());
                 let error = call.unwrap().unwrap_err();
@@ -589,4 +589,325 @@ async fn legal_cross_channel_late_stages_do_not_replace_newer_snapshot() {
         host.close().await.unwrap();
         assert_reaped(&marker);
     }
+}
+
+#[tokio::test]
+async fn plugin_handle_exposes_health_quarantine_failure_and_monotonic_cache_stats() {
+    use weft_plugin_host::{CONTROL_TIMEOUT, ObservedCacheStats};
+
+    assert_eq!(CONTROL_TIMEOUT, Duration::from_secs(5));
+    let dir = tempfile::tempdir().unwrap();
+    let host = Host::new();
+
+    // 1. Default plugin never reports CacheStats -> cache_stats() MUST remain None.
+    let (plain, plain_marker) = start(&host, dir.path(), "", "plain").await;
+    assert!(!plain.is_stopped());
+    assert!(plain.failure().is_none());
+    assert!(plain.cache_stats().is_none());
+    plain
+        .describe(
+            &Attempt::new("plain-describe", 1).unwrap(),
+            DiscoverRequest {
+                target: "file-0".into(),
+                ..Default::default()
+            },
+            CALL_TIMEOUT,
+        )
+        .await
+        .unwrap();
+    assert!(!plain.is_stopped());
+    assert!(plain.failure().is_none());
+    assert!(plain.cache_stats().is_none());
+
+    // 2. Plugin implementing cache_stats() reports monotonic stats per instance_id.
+    let (cached, cached_marker) = start(&host, dir.path(), "cache-stats", "cached").await;
+    assert!(cached.cache_stats().is_none());
+    let mut r1 = cached
+        .read(
+            &Attempt::new("cache-miss", 1).unwrap(),
+            ReadRequest {
+                offset: 0,
+                length: Some(64),
+                ..read_request()
+            },
+            CALL_TIMEOUT,
+        )
+        .unwrap();
+    while r1.message().await.unwrap().is_some() {}
+    r1.cancel_and_wait().await.unwrap();
+    assert_eq!(
+        cached.cache_stats(),
+        Some(ObservedCacheStats {
+            instance_id: cached.manifest().instance_id.clone(),
+            cache_hits: 0,
+            cache_misses: 1,
+            cache_evictions: 0,
+            cold_rebuilds: 0,
+            cache_entries: 1,
+            cache_bytes: 64,
+        })
+    );
+    let mut r2 = cached
+        .read(
+            &Attempt::new("cache-hit", 1).unwrap(),
+            ReadRequest {
+                offset: 64,
+                length: Some(32),
+                ..read_request()
+            },
+            CALL_TIMEOUT,
+        )
+        .unwrap();
+    while r2.message().await.unwrap().is_some() {}
+    r2.cancel_and_wait().await.unwrap();
+    assert_eq!(
+        cached.cache_stats(),
+        Some(ObservedCacheStats {
+            instance_id: cached.manifest().instance_id.clone(),
+            cache_hits: 1,
+            cache_misses: 1,
+            cache_evictions: 0,
+            cold_rebuilds: 0,
+            cache_entries: 1,
+            cache_bytes: 64,
+        })
+    );
+    // Restarting under a new instance_id resets cache_stats() back to None until observed.
+    let old_instance = cached.manifest().instance_id.clone();
+    host.remove("cached").await.unwrap();
+    assert!(cached.is_stopped());
+    assert!(cached.failure().is_none());
+    let (restarted, restarted_marker) = start(&host, dir.path(), "cache-stats", "cached").await;
+    assert_ne!(restarted.manifest().instance_id, old_instance);
+    assert!(restarted.cache_stats().is_none());
+
+    // 3. Regressing cumulative counters for the same instance_id are ignored.
+    let (regressing, reg_marker) =
+        start(&host, dir.path(), "wire-cache-stats-regress", "regress").await;
+    regressing
+        .describe(
+            &Attempt::new("regress-describe", 1).unwrap(),
+            DiscoverRequest {
+                target: "file-0".into(),
+                ..Default::default()
+            },
+            CALL_TIMEOUT,
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        regressing.cache_stats(),
+        Some(ObservedCacheStats {
+            instance_id: regressing.manifest().instance_id.clone(),
+            cache_hits: 10,
+            cache_misses: 3,
+            cache_evictions: 2,
+            cold_rebuilds: 1,
+            cache_entries: 4,
+            cache_bytes: 4096,
+        })
+    );
+
+    // 4. Quarantined plugins expose is_stopped() == true and exact typed failure().
+    let (bad_proto, proto_marker) =
+        start(&host, dir.path(), "wire-progress-invalid", "bad-proto").await;
+    assert!(
+        bad_proto
+            .describe(
+                &Attempt::new("bad-proto", 1).unwrap(),
+                DiscoverRequest {
+                    target: "file-0".into(),
+                    ..Default::default()
+                },
+                CALL_TIMEOUT,
+            )
+            .await
+            .is_err()
+    );
+    assert!(bad_proto.is_stopped());
+    assert!(bad_proto.failure().is_some_and(|err| err.is_protocol()));
+    let _ = host.remove("bad-proto").await;
+
+    let (bad_cleanup, cleanup_marker) =
+        start(&host, dir.path(), "wire-cancel-error", "bad-cleanup").await;
+    assert!(
+        bad_cleanup
+            .describe(
+                &Attempt::new("bad-cleanup", 1).unwrap(),
+                DiscoverRequest {
+                    target: "file-0".into(),
+                    ..Default::default()
+                },
+                CALL_TIMEOUT,
+            )
+            .await
+            .is_err()
+    );
+    assert!(bad_cleanup.is_stopped());
+    let cleanup_failure = bad_cleanup.failure().expect("sticky cleanup failure");
+    assert!(cleanup_failure.has_cleanup());
+    assert!(!cleanup_failure.is_protocol());
+    let _ = host.remove("bad-cleanup").await;
+
+    host.close().await.unwrap();
+    for marker in [
+        plain_marker,
+        cached_marker,
+        restarted_marker,
+        reg_marker,
+        proto_marker,
+        cleanup_marker,
+    ] {
+        assert_reaped(&marker);
+    }
+}
+
+#[tokio::test]
+async fn continuation_priority_k4_yields_to_short_fresh_read_and_drains_prior_window() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let dir = tempfile::tempdir().unwrap();
+    let gate_path = dir.path().join("frame.gate");
+    let gate = tokio::net::UnixListener::bind(&gate_path).unwrap();
+    let host = Host::with_capacity(ProviderCapacity::new(1, 1).unwrap());
+    let marker = dir.path().join("slot-order.events");
+    let mut spec = registration("slot-order", &marker, "slot-order");
+    let Endpoint::Executable(exec) = &mut spec.endpoint else {
+        unreachable!()
+    };
+    exec.env
+        .insert("WEFT_FIXTURE_FRAME_GATE".into(), gate_path.into_os_string());
+    let plugin = host.register(spec).await.unwrap();
+
+    let range_req = |offset: u64| ReadRequest {
+        offset,
+        length: Some(1),
+        ..read_request()
+    };
+
+    // Hold the single plugin slot with an active read paused at the frame gate.
+    let mut holder = plugin
+        .read(
+            &Attempt::new("holder", 1).unwrap(),
+            range_req(0),
+            CALL_TIMEOUT,
+        )
+        .unwrap();
+    let (mut holder_gate, _) = tokio::time::timeout(CALL_TIMEOUT, gate.accept())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(holder_gate.read_u64().await.unwrap(), 1);
+
+    // Queue a regular fresh read, 5 continuation reads, and 2 waiters that will be cancelled.
+    let mut cancel_c = plugin
+        .read(
+            &Attempt::new("cancel-cont", 1).unwrap(),
+            range_req(50),
+            CALL_TIMEOUT,
+        )
+        .unwrap();
+    let mut cancel_r = plugin
+        .read(
+            &Attempt::new("cancel-reg", 1).unwrap(),
+            range_req(0),
+            CALL_TIMEOUT,
+        )
+        .unwrap();
+    let fresh = plugin
+        .read(
+            &Attempt::new("fresh-job", 1).unwrap(),
+            range_req(0),
+            CALL_TIMEOUT,
+        )
+        .unwrap();
+    let mut continuations = Vec::new();
+    for idx in 0..5u64 {
+        let offset = (idx + 1) * 100;
+        let stream = plugin
+            .read(
+                &Attempt::new(format!("cont-{idx}"), 1).unwrap(),
+                range_req(offset),
+                CALL_TIMEOUT,
+            )
+            .unwrap();
+        continuations.push((offset, format!("cont-{idx}"), stream));
+    }
+
+    // On current_thread Tokio, yielding lets every spawned worker park in SlotPool.
+    for _ in 0..32 {
+        tokio::task::yield_now().await;
+    }
+
+    // Cancel both queued waiters before releasing the holder.
+    cancel_c.cancel_and_wait().await.unwrap();
+    cancel_r.cancel_and_wait().await.unwrap();
+
+    // Release holder and wait for full cleanup drain.
+    holder_gate.write_u8(1).await.unwrap();
+    while holder.message().await.unwrap().is_some() {}
+    holder.cancel_and_wait().await.unwrap();
+
+    let mut streams: std::collections::HashMap<u64, (&'static str, weft_plugin_host::ReadStream)> =
+        std::collections::HashMap::new();
+    streams.insert(0, ("fresh-job", fresh));
+    let names = ["cont-0", "cont-1", "cont-2", "cont-3", "cont-4"];
+    for ((offset, _, stream), name) in continuations.into_iter().zip(names) {
+        streams.insert(offset, (name, stream));
+    }
+
+    let mut observed_order = Vec::new();
+    for _ in 0..6 {
+        let (mut conn, _) = tokio::time::timeout(CALL_TIMEOUT, gate.accept())
+            .await
+            .unwrap()
+            .unwrap();
+        let end_offset = conn.read_u64().await.unwrap();
+        let start_offset = end_offset - 1;
+        let (name, mut stream) = streams.remove(&start_offset).expect("matching stream");
+        observed_order.push(name);
+        conn.write_u8(1).await.unwrap();
+        while stream.message().await.unwrap().is_some() {}
+        stream.cancel_and_wait().await.unwrap();
+    }
+
+    // Exact K = 4 continuation priority, then yield to fresh-job, then cont-4.
+    assert_eq!(
+        observed_order,
+        vec!["cont-0", "cont-1", "cont-2", "cont-3", "fresh-job", "cont-4"]
+    );
+
+    // Verify cancelled waiters never executed and every prior window finished
+    // cleanup before the next window started.
+    let lines = events(&marker);
+    assert!(!lines.iter().any(|l| l.contains("cancel-cont")));
+    assert!(!lines.iter().any(|l| l.contains("cancel-reg")));
+    let full_order = [
+        "holder",
+        "cont-0",
+        "cont-1",
+        "cont-2",
+        "cont-3",
+        "fresh-job",
+        "cont-4",
+    ];
+    for pair in full_order.windows(2) {
+        let prev_finish = lines
+            .iter()
+            .position(|l| l == &format!("finish:{}", pair[0]))
+            .expect("prior window finish marker");
+        let next_start = lines
+            .iter()
+            .position(|l| l.starts_with(&format!("read-start:{}:", pair[1])))
+            .expect("next window start marker");
+        assert!(
+            prev_finish < next_start,
+            "{} must finish cleanup before {} starts: {lines:?}",
+            pair[0],
+            pair[1]
+        );
+    }
+
+    host.close().await.unwrap();
+    assert_reaped(&marker);
 }

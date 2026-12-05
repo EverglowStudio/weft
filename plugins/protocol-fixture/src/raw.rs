@@ -89,6 +89,40 @@ impl PluginService for Raw {
                 }
                 if mode == "progress-loss" { return; }
                 if mode == "progress-stall" { std::future::pending::<()>().await; }
+                if mode == "cache-stats-regress" {
+                    yield ProgressFrame {
+                        invocation: Some(invocation.clone()).into(),
+                        sequence: 1,
+                        progress: Some(progress(1, 1)).into(),
+                        cache_stats: Some(CacheStats {
+                            cache_hits: 10,
+                            cache_misses: 3,
+                            cache_evictions: 2,
+                            cold_rebuilds: 1,
+                            cache_entries: 4,
+                            cache_bytes: 4096,
+                            ..Default::default()
+                        }).into(),
+                        ..Default::default()
+                    };
+                    finished.cancelled().await;
+                    yield ProgressFrame {
+                        invocation: Some(invocation).into(),
+                        sequence: 2,
+                        finished: true,
+                        cache_stats: Some(CacheStats {
+                            cache_hits: 4,
+                            cache_misses: 3,
+                            cache_evictions: 2,
+                            cold_rebuilds: 1,
+                            cache_entries: 1,
+                            cache_bytes: 1024,
+                            ..Default::default()
+                        }).into(),
+                        ..Default::default()
+                    };
+                    return;
+                }
                 if mode.starts_with("progress-cancel-") {
                     yield ProgressFrame { invocation: Some(invocation.clone()).into(), sequence: 1,
                         progress: Some(progress(1, 1)).into(), ..Default::default() };
