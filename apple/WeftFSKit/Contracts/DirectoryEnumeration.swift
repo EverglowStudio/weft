@@ -70,24 +70,6 @@ struct DirectoryEnumerationContract {
         .supportsLimitedXAttrs, .inhibitKernelOffloadedIO,
     ]
 
-    private static func sameAttributes(_ actual: FSItem.Attributes, _ expected: FSItem.Attributes) {
-        // SDK 27 capability setters preserve their Boolean values but do not
-        // set isValid bits; check those getters below, separately from metadata.
-        for field in fields where field != .supportsLimitedXAttrs && field != .inhibitKernelOffloadedIO {
-            precondition(actual.isValid(field) && expected.isValid(field), "Invalid SDK attribute bit \(field.rawValue)")
-        }
-        precondition(actual.type == expected.type && actual.mode == expected.mode && actual.linkCount == expected.linkCount)
-        precondition(actual.uid == expected.uid && actual.gid == expected.gid && actual.flags == expected.flags)
-        precondition(actual.size == expected.size && actual.allocSize == expected.allocSize)
-        precondition(actual.fileID == expected.fileID && actual.parentID == expected.parentID)
-        precondition(actual.supportsLimitedXAttrs == expected.supportsLimitedXAttrs &&
-                     actual.inhibitKernelOffloadedIO == expected.inhibitKernelOffloadedIO)
-        precondition(!actual.supportsLimitedXAttrs && actual.inhibitKernelOffloadedIO)
-        let a = [actual.accessTime, actual.modifyTime, actual.changeTime, actual.birthTime, actual.backupTime, actual.addedTime]
-        let e = [expected.accessTime, expected.modifyTime, expected.changeTime, expected.birthTime, expected.backupTime, expected.addedTime]
-        for (a, e) in zip(a, e) { precondition(a.tv_sec == e.tv_sec && a.tv_nsec == e.tv_nsec) }
-    }
-
     private static func row(_ name: String, _ kind: EntryKind, _ id: UInt64, _ cookie: UInt64) -> NativeDirectoryEntry {
         let file = kind == .file ? ItemFile(hash: "fixture", size: 42, mediaType: "application/octet-stream") : nil
         let target = kind == .cycleLink ? ".." : (kind == .generationLink ? "generation" : nil)
@@ -141,15 +123,13 @@ struct DirectoryEnumerationContract {
             do {
                 _ = try await volume.enumerateDirectory(directory, startingAt: cookie, verifier: verifier,
                     attributes: request) { name, type, id, next, attributes in
+                    precondition(request == nil, "Bulk attribute requests must not pack entries")
                     precondition(count < attempts.count, "Unexpected packEntry")
                     let i = attempts[count]
                     precondition(name.data == Data(rows[i].snapshot.entry.name.utf8))
                     precondition(type == native[i].type && id == native[i].fileID && next.rawValue == rows[i].nextCookie)
-                    precondition(bridge.selects == (request == nil ? 0 : count + 1))
-                    if request != nil {
-                        guard let attributes else { preconditionFailure("Missing typed attributes") }
-                        sameAttributes(attributes, native[i])
-                    } else { precondition(attributes == nil) }
+                    precondition(bridge.selects == 0)
+                    precondition(attributes == nil)
                     count += 1
                     guard count <= space else { return false }
                     accepted = next
@@ -162,7 +142,7 @@ struct DirectoryEnumerationContract {
                 precondition(ns.domain == NSPOSIXErrorDomain && ns.code == expected, "Unexpected error: \(ns)")
             }
             precondition(count == attempts.count && bridge.steps.isEmpty, "Missing packEntry or bridge call")
-            precondition(bridge.selects == (request == nil ? 0 : count))
+            precondition(bridge.selects == 0)
             return accepted
         }
 
@@ -185,40 +165,19 @@ struct DirectoryEnumerationContract {
         try await run([.begin(17, v), .page(17, v, page([])), .end()], from: last, verifier: verifier)
 
         let all = fields.reduce(FSItem.Attribute(rawValue: 0)) { $0.union($1) }
-        precondition(WeftItems.supportedAttributes == all)
+        let unknown = FSItem.Attribute(rawValue: 1 << 18)
         func request(_ mask: FSItem.Attribute) -> FSItem.GetAttributesRequest {
             let request = FSItem.GetAttributesRequest()
             request.wantedAttributes = mask
             return request
         }
-        let typed = request(all)
-        // Every SDK field, their union, and an empty (but non-nil) request are supported.
-        for mask in [FSItem.Attribute(rawValue: 0), all] + fields {
-            try await run([.begin(0, 0), .page(0, 0, page(Array(rows[2...5])), dots: false)] +
-                          selections([2, 3, 4, 5]) + [.end()], request: request(mask), attempts: [2, 3, 4, 5])
-        }
-        let unknown = FSItem.Attribute(rawValue: 1 << 18)
-        for mask in [unknown, all.union(unknown)] {
+        // Every non-nil attribute request fails immediately with ENOTSUP and zero bridge calls
+        // (empty mask, single attributes, all attributes, and unknown attributes).
+        for mask in [FSItem.Attribute(rawValue: 0), all, unknown, all.union(unknown)] + fields {
             try await run([], request: request(mask), error: Int(ENOTSUP))
         }
-        let typedStart: [Step] = [.begin(0, 0), .page(0, 0, page(Array(rows[2...3]), more: true), dots: false)]
-        let typedNone = try await run(typedStart + selections([2]) + [.end()], request: typed, attempts: [2], space: 0)
-        precondition(typedNone == .initial)
-        let typedPartial = try await run(typedStart + selections([2, 3]) +
-            [.page(11, v, page(Array(rows[4...5])), dots: false)] + selections([4]) + [.end()],
-            request: typed, attempts: [2, 3, 4], space: 2)
-        let typedLast = try await run([.begin(11, v), .page(11, v, page(Array(rows[4...5])), dots: false)] +
-            selections([4, 5]) + [.end()], from: typedPartial, verifier: verifier, request: typed, attempts: [4, 5])
-        try await run([.begin(17, v), .page(17, v, page([]), dots: false), .end()],
-                      from: typedLast, verifier: verifier, request: typed)
+        try await run([], from: partial, verifier: verifier, request: request(all), error: Int(ENOTSUP))
 
-        // A names checkpoint may replay a dots-only page: skip both, advancing to cookie 2.
-        try await run([.begin(0, v), .page(0, v, page(Array(rows[0...1]), more: true), dots: false),
-                       .page(2, v, page(Array(rows[2...5])), dots: false)] + selections([2, 3, 4, 5]) + [.end()],
-                      from: none, verifier: verifier, request: typed, attempts: [2, 3, 4, 5])
-        // The reverse keeps the typed checkpoint's cookies and does not insert dots.
-        try await run([.begin(11, v), .page(11, v, page(Array(rows[4...5]))), .end()],
-                      from: typedPartial, verifier: verifier, attempts: [4, 5])
         try await run([.begin(11, v, .invalidDirectoryCookie)], from: partial, verifier: verifier,
                       error: FSError.Code.invalidDirectoryCookie.rawValue)
         // Lookup and remove forward ordinary POSIX errors, even if their
@@ -232,15 +191,10 @@ struct DirectoryEnumerationContract {
         // A failure after accepted rows remains the primary error even when releasing the lease fails.
         try await run(initial + [.page(7, v, .failure(.Failure(code: .capacity, message: "contract"))), .end(.io)],
                       attempts: [0, 1, 2], error: Int(EBUSY))
-        try await run(typedStart + selections([2, 3]) +
-                      [.page(11, v, .failure(.Failure(code: .capacity, message: "contract")), dots: false), .end(.io)],
-                      request: typed, attempts: [2, 3], error: Int(EBUSY))
 
         let stalled = NativeDirectoryEntry(snapshot: rows[0].snapshot, nextCookie: 0)
         for bad in [page([], more: true), page([], verifier: 0), page([stalled]), page(Array(repeating: rows[0], count: 129))] {
-            for request: FSItem.GetAttributesRequest? in [nil, typed] {
-                try await run([.begin(0, 0), .page(0, 0, bad, dots: request == nil), .end()], request: request, error: Int(EIO))
-            }
+            try await run([.begin(0, 0), .page(0, 0, bad), .end()], error: Int(EIO))
         }
         print("FSKit directory enumeration contracts passed")
     }

@@ -17,13 +17,6 @@ final class WeftItem: FSItem {
 /// The only Swift map contains native FSItem objects keyed by Rust native ID.
 /// Rust owns incarnation selection and alias sharing, never a Swift version map.
 final class WeftItems: @unchecked Sendable {
-    // Every field below is populated by nativeAttributesLocked from one selected snapshot.
-    static let supportedAttributes: FSItem.Attribute = [
-        .type, .mode, .linkCount, .uid, .gid, .flags, .size, .allocSize, .fileID, .parentID,
-        .accessTime, .modifyTime, .changeTime, .birthTime, .backupTime, .addedTime,
-        .supportsLimitedXAttrs, .inhibitKernelOffloadedIO,
-    ]
-
     private let lock = NSLock()
     private let bridge: MountBridge
     private var values: [UInt64: WeftItem] = [:]

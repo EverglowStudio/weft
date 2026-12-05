@@ -284,8 +284,9 @@ final class WeftVolume: FSVolume, FSVolume.Handler, FSVolume.ReadWriteHandler,
         do { lease = try callbacks.admit() }
         catch { throw directoryRejection(nativeError(error), stage: "enumerate.admit") }
         defer { lease.finish() }
-        // Reject unsupported fields before issuing a cookie or packing any entry.
-        if let request, !request.wantedAttributes.isSubset(of: WeftItems.supportedAttributes) {
+        // Darwin's getattrlistbulk selects the readdir + getattr fallback when
+        // native bulk attribute packing returns ENOTSUP before issuing a cookie.
+        if request != nil {
             throw fsError(ENOTSUP)
         }
         var stage: StaticString = "enumerate.operand"
@@ -296,7 +297,7 @@ final class WeftVolume: FSVolume, FSVolume.Handler, FSVolume.ReadWriteHandler,
                                                                   verifier: verifier.rawValue)
             do {
                 let result = try await enumeratePages(nativeID: nativeID, generationLease: generationLease,
-                    cookie: cookie, verifier: verifier, request: request, stage: &stage, packEntry: packEntry)
+                    cookie: cookie, verifier: verifier, stage: &stage, packEntry: packEntry)
                 stage = "enumerate.end"
                 try await bridge.endDirectory(leaseId: generationLease)
                 return result
@@ -312,39 +313,24 @@ final class WeftVolume: FSVolume, FSVolume.Handler, FSVolume.ReadWriteHandler,
     }
 
     private func enumeratePages(nativeID: UInt64, generationLease: String, cookie: FSDirectoryCookie,
-                                verifier: FSDirectoryVerifier, request: FSItem.GetAttributesRequest?,
-                                stage: inout StaticString,
+                                verifier: FSDirectoryVerifier, stage: inout StaticString,
                                 packEntry: PackEntry) async throws -> FSEnumerateDirectoryResult {
         var next = cookie.rawValue
         var current = verifier.rawValue
         while true {
             stage = "enumerate.page"
             let page = try await bridge.enumerateItem(nativeId: nativeID, leaseId: generationLease, cookie: next,
-                                                      verifier: current, includeDots: request == nil)
+                                                      verifier: current, includeDots: true)
             stage = "enumerate.pack"
             guard page.entries.count <= 128, page.verifier != 0 else { throw fsError(EIO) }
             current = page.verifier
             for entry in page.entries {
                 guard entry.nextCookie != next else { throw fsError(EIO) }
                 let row = entry.snapshot.entry
-                // A resumed names-only checkpoint retains its dot/cookie layout.
-                if request != nil && (row.name == "." || row.name == "..") {
-                    next = entry.nextCookie
-                    continue
-                }
-                let packed: Bool
-                if request != nil {
-                    packed = try items.synchronized {
-                        let attributes = try items.attributesLocked(entry.snapshot)
-                        return packEntry(FSFileName(string: row.name), attributes.type, attributes.fileID,
-                                         FSDirectoryCookie(entry.nextCookie), attributes)
-                    }
-                } else {
-                    // Names have no attribute delivery, native owner or high-water update.
-                    let itemID = try required(FSItem.Identifier(rawValue: row.fileId))
-                    packed = packEntry(FSFileName(string: row.name), row.kind.nativeItemType, itemID,
+                // Names have no attribute delivery, native owner or high-water update.
+                let itemID = try required(FSItem.Identifier(rawValue: row.fileId))
+                let packed = packEntry(FSFileName(string: row.name), row.kind.nativeItemType, itemID,
                                        FSDirectoryCookie(entry.nextCookie), nil)
-                }
                 if !packed { return try required(FSEnumerateDirectoryResult(verifier: current)) }
                 next = entry.nextCookie
             }

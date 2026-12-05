@@ -38,15 +38,17 @@ cross-generation cookies fail InvalidDirectoryCookie. This source requires newly
 generated bindings and a matching host.
 
 Directory enumeration uses names and IDs; attributes are supplied through the
-normal item-attribute handler. A request for native bulk attributes returns
-`ENOTSUP` before issuing a cookie or packing any entry, selecting Darwin's
-`getattrlistbulk` directory/getattr implementation. No partial attribute batch is
-reported as successful EOF. With macOS 27, the native FSKit bulk packer can accept
-71 entries after cookie 544 and still return `EINVAL` before delivering that
-batch. A 616-entry mixed file/directory mount reproduces it with Foundation's
-content-type and file-resource-ID keys; the supported directory/getattr path
-returns the full, identical set. Test both Foundation enumerators and array
-listings, short-buffer system calls, and Finder before enabling native bulk mode.
+normal item-attribute handler. Any non-nil attribute request returns `ENOTSUP`
+before acquiring a directory lease, issuing a cookie, or packing any entry,
+selecting Darwin's `readdir` + `getattr` fallback for `getattrlistbulk`. No
+partial attribute batch is reported as successful EOF. On macOS 27 (`26A428`),
+the native FSKit bulk attribute packer returns `EINVAL` on buffer-boundary
+splits of mixed directories (reproduced on a 616-entry directory across
+arbitrary `getattrlistbulk` buffer sizes, Foundation's content-type and
+file-resource-ID keys, and `FileManager.contentsOfDirectory` with
+`.skipsHiddenFiles`); returning `ENOTSUP` returns the full, identical set. Test
+Foundation enumerators and array listings, arbitrary `getattrlistbulk` buffer
+sizes, and Finder before enabling native bulk mode.
 
 `WeftItems` holds only native objects indexed by Rust-allocated native ID. Every
 item-returning delivery first calls `retainItem`; Rust deduplicates the exact
