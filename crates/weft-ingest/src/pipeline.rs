@@ -16,8 +16,20 @@ use weft_plugin_sdk::{
 use weft_storage::items::{ItemError, ItemFile};
 
 // Each Read keeps the existing per-call deadline, including provider work and
-// backpressure. Windowing bounds a call without limiting the whole-file duration.
-const READ_WINDOW_BYTES: u64 = 64 * 1024 * 1024;
+// backpressure. Windowing bounds a call without limiting the whole-file duration:
+// short local deadlines keep 64 MiB windows; long deadlines (>= 600s) use 256 MiB.
+pub const STANDARD_READ_WINDOW_BYTES: u64 = 64 * 1024 * 1024;
+pub const EXTENDED_READ_WINDOW_BYTES: u64 = 256 * 1024 * 1024;
+pub const EXTENDED_READ_WINDOW_MIN_TIMEOUT: std::time::Duration =
+    std::time::Duration::from_secs(600);
+
+pub(crate) fn read_window_bytes(call_timeout: std::time::Duration) -> u64 {
+    if call_timeout >= EXTENDED_READ_WINDOW_MIN_TIMEOUT {
+        EXTENDED_READ_WINDOW_BYTES
+    } else {
+        STANDARD_READ_WINDOW_BYTES
+    }
+}
 
 pub(crate) async fn run(
     inner: &Arc<Inner>,
@@ -97,8 +109,8 @@ pub(crate) async fn run(
     };
     while may_have_placements && let Some(placement) = sql(inner.jobs.next_placement(key)).await? {
         attempt.ensure_current()?;
-        progress.target(Some(&placement.target_key));
-        progress.phase(ProgressPhase::Publish, ProgressStageState::Running);
+        let scoped = progress.for_target(&placement.target_key);
+        scoped.phase(ProgressPhase::Publish, ProgressStageState::Running);
         file_io::phase(Phase::Publish, WaitReason::Database)
             .observe(crate::jobs::publish_job_placement(
                 &inner.store,
@@ -107,7 +119,7 @@ pub(crate) async fn run(
                 &placement.target_key,
             ))
             .await?;
-        progress.phase(ProgressPhase::Publish, ProgressStageState::Finished);
+        scoped.phase(ProgressPhase::Publish, ProgressStageState::Finished);
     }
     target_failure.map_or(Ok(()), Err)
 }
@@ -347,6 +359,7 @@ impl Pipeline<'_> {
     ) -> Result<Option<Error>> {
         use crate::error::FileFailure;
         let key = target.key.clone();
+        let _active_target = self.progress.begin_active_target(&key);
         let mut retried = false;
         loop {
             match self.prepare_target(target).await {
@@ -364,6 +377,7 @@ impl Pipeline<'_> {
                             _ = tokio::time::sleep(std::time::Duration::from_millis(200)) => {}
                         }
                         self.attempt.ensure_current()?;
+                        self.progress.for_target(&key).reset_active_target();
                         target = sql(self
                             .inner
                             .jobs
@@ -406,7 +420,6 @@ impl Pipeline<'_> {
         let scoped = progress.for_target(&target.key);
         let progress = &scoped;
         attempt.ensure_current()?;
-        progress.target(Some(&target.key));
         if target.item_id.is_some() || self.excluded(&target).await? {
             return Ok(None);
         }
@@ -656,14 +669,13 @@ async fn prepare_file(
             );
             let checkpoint_target: Arc<str> = Arc::from(target.key.as_str());
             let checkpoint_stage: Arc<str> = Arc::from(name.as_str());
+            let read_window = read_window_bytes(inner.config.call_timeout);
             let mut window_start = bytes;
             let (received, cleanup) = loop {
                 if let Err(error) = attempt.ensure_current() {
                     break (Err(error.into()), Ok(()));
                 }
-                let length = resolved
-                    .size
-                    .map(|size| (size - bytes).min(READ_WINDOW_BYTES));
+                let length = resolved.size.map(|size| (size - bytes).min(read_window));
                 let end = length.map(|length| bytes + length).or(size);
                 let final_window = end == size;
                 let (provider_attempt, receiver) = progress.provider_attempt(attempt);
@@ -709,7 +721,11 @@ async fn prepare_file(
                                 if end.is_some_and(|end| bytes > end) {
                                     return Err(Error::SourceChanged);
                                 }
-                                let credit = checkpoints.reserve(frame.data.len()).await?;
+                                let credit = tokio::select! {
+                                    biased;
+                                    _ = writer_stop.cancelled() => return Err(Error::Cancelled),
+                                    credit = checkpoints.reserve(frame.data.len()) => credit?,
+                                };
                                 writer.write(frame.data).await?;
                                 checkpoints
                                     .received(&checkpoint_target, &checkpoint_stage, bytes, credit)

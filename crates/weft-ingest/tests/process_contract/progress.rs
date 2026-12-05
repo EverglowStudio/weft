@@ -307,3 +307,117 @@ async fn five_files_with_an_unannounced_length_keep_byte_and_retry_totals() {
     );
     h.close(true).await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn interleaved_concurrent_targets_keep_active_targets_separate_and_remove_finished_targets() {
+    use tokio::io::AsyncWriteExt;
+
+    let h = Harness::open("progress-interleaved", WAIT, SIZE * 4).await;
+    let gate_a =
+        tokio::net::UnixListener::bind(h.marker.with_extension("interleaved-a")).unwrap();
+    let gate_b_start =
+        tokio::net::UnixListener::bind(h.marker.with_extension("interleaved-b-start")).unwrap();
+    let gate_b_done =
+        tokio::net::UnixListener::bind(h.marker.with_extension("interleaved-b-done")).unwrap();
+
+    let request = h.request("interleaved-root").await;
+    h.runtime.submit(request.clone()).await.unwrap();
+    let run = h
+        .runtime
+        .start(&request.key, h.plugin.clone(), Vec::new())
+        .await
+        .unwrap();
+    let mut stream = run.progress();
+
+    // Wait until Target A is in active_targets with completed == 20 (higher sequence),
+    // while Target B is blocked at gate_b_start.
+    let (mut conn_a, _) = tokio::time::timeout(WAIT, gate_a.accept())
+        .await
+        .unwrap()
+        .unwrap();
+    let (mut conn_b_start, _) = tokio::time::timeout(WAIT, gate_b_start.accept())
+        .await
+        .unwrap()
+        .unwrap();
+    let snap_a = observe(&mut stream, |s| {
+        s.active_targets.iter().any(|t| {
+            t.phase == ProgressPhase::SourceDownload && t.completed == 20
+        })
+    })
+    .await;
+    let key_a = snap_a
+        .active_targets
+        .iter()
+        .find(|t| t.phase == ProgressPhase::SourceDownload && t.completed == 20)
+        .unwrap()
+        .target_key
+        .clone();
+    assert_eq!(
+        snap_a
+            .discover_stage
+            .as_ref()
+            .map(|d| (d.phase, d.stage_state)),
+        Some((ProgressPhase::Discover, ProgressStageState::Finished))
+    );
+
+    // Unblock Target B to emit its sequence-1 Remux update while Target A is still active.
+    conn_b_start.write_u8(1).await.unwrap();
+    let (mut conn_b_done, _) = tokio::time::timeout(WAIT, gate_b_done.accept())
+        .await
+        .unwrap()
+        .unwrap();
+    let snap_both = observe(&mut stream, |s| {
+        s.active_targets.len() == 2
+            && s.active_targets
+                .iter()
+                .any(|t| t.target_key == key_a && t.phase == ProgressPhase::SourceDownload)
+            && s.active_targets
+                .iter()
+                .any(|t| t.target_key != key_a && t.phase == ProgressPhase::Remux && t.completed == 1)
+    })
+    .await;
+    let key_b = snap_both
+        .active_targets
+        .iter()
+        .find(|t| t.target_key != key_a)
+        .unwrap()
+        .target_key
+        .clone();
+
+    // Release Target A to finish & publish while Target B stays active.
+    conn_a.write_u8(1).await.unwrap();
+    let snap_after_a = observe(&mut stream, |s| {
+        s.targets_done >= 1
+            && s.active_targets.len() == 1
+            && s.active_targets[0].target_key == key_b
+            && s.active_targets[0].phase == ProgressPhase::Remux
+    })
+    .await;
+    assert!(!snap_after_a.active_targets.iter().any(|t| t.target_key == key_a));
+    assert_eq!(
+        snap_after_a
+            .publish_stage
+            .as_ref()
+            .map(|p| (p.phase, p.stage_state)),
+        Some((ProgressPhase::Publish, ProgressStageState::Finished))
+    );
+
+    // Release Target B and verify clean completion with empty active_targets.
+    conn_b_done.write_u8(1).await.unwrap();
+    let done = tokio::time::timeout(WAIT, run.wait())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(done.state, JobState::Completed);
+    assert_eq!(done.published_files, 2);
+    let final_snap = run.progress().latest();
+    assert!(final_snap.active_targets.is_empty());
+    assert_eq!(
+        final_snap
+            .cleanup_stage
+            .as_ref()
+            .map(|c| (c.phase, c.stage_state)),
+        Some((ProgressPhase::Cleanup, ProgressStageState::Finished))
+    );
+    h.close(false).await;
+}

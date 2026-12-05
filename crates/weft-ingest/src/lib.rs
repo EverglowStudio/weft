@@ -22,11 +22,18 @@ pub use jobs::{
     CompletedJobReceipt, FailureKind, IncrementalDiscovery, JobFailure, JobKey, JobRecord,
     JobSnapshot, JobState, JobStore, SubmitJob,
 };
-pub use progress::{ProgressOutcome, ProgressSnapshot, ProgressStream};
+pub use pipeline::{
+    EXTENDED_READ_WINDOW_BYTES, EXTENDED_READ_WINDOW_MIN_TIMEOUT, STANDARD_READ_WINDOW_BYTES,
+};
+pub use progress::{
+    ActiveTargetProgress, ProgressOutcome, ProgressSnapshot, ProgressStream, StageSummary,
+};
 pub use runtime::{
     CompletionObserver, Config, ContextPreparation, DownloadAdmission, IngestRuntime, RunHandle,
 };
-pub use weft_plugin_sdk::{ProgressTotalKind, ProviderCapacity};
+pub use weft_plugin_sdk::{
+    ProgressPhase, ProgressStageState, ProgressTotalKind, ProgressUnit, ProviderCapacity,
+};
 
 #[cfg(test)]
 mod publication_contracts;

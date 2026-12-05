@@ -834,3 +834,504 @@ async fn real_staging_failure_remains_primary_and_joins_without_another_read() {
     fs::rename(saved, staging).unwrap();
     h.close(true).await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn deadline_adaptive_read_window_selects_64_or_256_mib() {
+    use std::time::Duration;
+    use weft_ingest::{
+        EXTENDED_READ_WINDOW_BYTES, EXTENDED_READ_WINDOW_MIN_TIMEOUT, STANDARD_READ_WINDOW_BYTES,
+    };
+
+    assert_eq!(STANDARD_READ_WINDOW_BYTES, WINDOW_BYTES);
+    assert_eq!(EXTENDED_READ_WINDOW_BYTES, EXTENDED_WINDOW_BYTES);
+    assert_eq!(EXTENDED_READ_WINDOW_MIN_TIMEOUT, Duration::from_secs(600));
+
+    let short_cfg = Config {
+        lease_ms: 3_000,
+        call_timeout: Duration::from_secs(599),
+        provider_capacity: Default::default(),
+        max_staging_bytes: 2 * EXTENDED_WINDOW_BYTES,
+    };
+    let long_cfg = Config {
+        call_timeout: Duration::from_secs(600),
+        ..short_cfg.clone()
+    };
+    assert_eq!(short_cfg.read_window_bytes(), WINDOW_BYTES);
+    assert_eq!(long_cfg.read_window_bytes(), EXTENDED_WINDOW_BYTES);
+
+    // call_timeout = 599s (< 600s) keeps 64 MiB window -> 2 Read calls for 64 MiB + 17 B.
+    let h_short = Harness::database_config("window-normal", short_cfg, None).await;
+    let req_short = submit(&h_short, "window-tail").await;
+    let run_short = h_short
+        .runtime
+        .start(
+            &req_short.key,
+            h_short.plugin.clone(),
+            b"windowed-context".to_vec(),
+        )
+        .await
+        .unwrap();
+    tokio::time::timeout(WAIT * 2, run_short.wait())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_complete_bytes(&h_short, &req_short, WINDOW_BYTES + WINDOW_TAIL).await;
+    assert_ranges(&h_short, &[(0, WINDOW_BYTES), (WINDOW_BYTES, WINDOW_TAIL)], 2);
+    assert_drained(run_short.observation_run_id(), 2, true);
+    h_short.close(false).await;
+
+    // call_timeout = 600s (>= 600s) uses 256 MiB window -> 1 Read for 64 MiB + 17 B,
+    // and 2 Reads [(0, 256 MiB), (256 MiB, 17 B)] for 256 MiB + 17 B.
+    let h_long = Harness::database_config("window-normal", long_cfg, None).await;
+    let req_one = submit(&h_long, "window-tail").await;
+    let run_one = h_long
+        .runtime
+        .start(
+            &req_one.key,
+            h_long.plugin.clone(),
+            b"windowed-context".to_vec(),
+        )
+        .await
+        .unwrap();
+    tokio::time::timeout(WAIT * 2, run_one.wait())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_complete_bytes(&h_long, &req_one, WINDOW_BYTES + WINDOW_TAIL).await;
+    assert_ranges(&h_long, &[(0, WINDOW_BYTES + WINDOW_TAIL)], 2);
+    assert_drained(run_one.observation_run_id(), 1, true);
+
+    let mut req_ext = h_long.request("window-extended-tail").await;
+    req_ext.max_file_bytes = EXTENDED_WINDOW_BYTES + WINDOW_TAIL;
+    h_long.runtime.submit(req_ext.clone()).await.unwrap();
+    let run_ext = h_long
+        .runtime
+        .start(
+            &req_ext.key,
+            h_long.plugin.clone(),
+            b"windowed-context".to_vec(),
+        )
+        .await
+        .unwrap();
+    tokio::time::timeout(WAIT * 10, run_ext.wait())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_complete_bytes(&h_long, &req_ext, EXTENDED_WINDOW_BYTES + WINDOW_TAIL).await;
+    let calls = reads(&h_long);
+    assert_eq!(
+        calls
+            .iter()
+            .skip(1)
+            .map(|&(_, offset, length)| (offset, length))
+            .collect::<Vec<_>>(),
+        vec![(0, EXTENDED_WINDOW_BYTES), (EXTENDED_WINDOW_BYTES, WINDOW_TAIL)]
+    );
+    assert_drained(run_ext.observation_run_id(), 2, true);
+    h_long.close(false).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn extended_256_mib_window_respects_64_mib_sql_lag_mid_window() {
+    use std::time::Duration;
+
+    let h = Harness::database_config(
+        "window-extended-lag",
+        Config {
+            lease_ms: 10_000,
+            call_timeout: Duration::from_secs(600),
+            provider_capacity: Default::default(),
+            max_staging_bytes: 2 * EXTENDED_WINDOW_BYTES,
+        },
+        None,
+    )
+    .await;
+    let lag_gate = UnixListener::bind(h.marker.with_extension("lag-gate")).unwrap();
+    let mut request = h.request("window-extended-tail").await;
+    request.max_file_bytes = EXTENDED_WINDOW_BYTES + WINDOW_TAIL;
+    h.runtime.submit(request.clone()).await.unwrap();
+    let run = h
+        .runtime
+        .start(
+            &request.key,
+            h.plugin.clone(),
+            b"windowed-context".to_vec(),
+        )
+        .await
+        .unwrap();
+
+    // Gate 1 at 64 MiB + 256 KiB inside the single 256 MiB Read window:
+    // MAX_LAG = 64 MiB pressure must have forced a durable SQL commit already!
+    let (mut gate1, _) = tokio::time::timeout(WAIT * 2, lag_gate.accept())
+        .await
+        .unwrap()
+        .unwrap();
+    let mid1 = checkpoint(&h, &request, WINDOW_BYTES).await;
+    assert!(
+        mid1.staged_bytes >= WINDOW_BYTES,
+        "MAX_LAG pressure must commit >= 64 MiB mid-window, got {}",
+        mid1.staged_bytes
+    );
+    assert!(
+        (WINDOW_BYTES + MAX_CHUNK_BYTES as u64).saturating_sub(mid1.staged_bytes) <= WINDOW_BYTES
+    );
+    assert_unpublished(&h, &request).await;
+    assert_eq!(reads(&h).len(), 1);
+    gate1.write_u8(1).await.unwrap();
+
+    // Gate 2 at 128 MiB + 256 KiB inside the same 256 MiB Read window.
+    let (mut gate2, _) = tokio::time::timeout(WAIT * 2, lag_gate.accept())
+        .await
+        .unwrap()
+        .unwrap();
+    let mid2 = checkpoint(&h, &request, 2 * WINDOW_BYTES).await;
+    assert!(
+        mid2.staged_bytes >= 2 * WINDOW_BYTES,
+        "MAX_LAG pressure must commit >= 128 MiB mid-window, got {}",
+        mid2.staged_bytes
+    );
+    assert_unpublished(&h, &request).await;
+    assert_eq!(reads(&h).len(), 1);
+    gate2.write_u8(1).await.unwrap();
+
+    tokio::time::timeout(WAIT * 10, run.wait())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_complete_bytes(&h, &request, EXTENDED_WINDOW_BYTES + WINDOW_TAIL).await;
+    assert_ranges(
+        &h,
+        &[(0, EXTENDED_WINDOW_BYTES), (EXTENDED_WINDOW_BYTES, WINDOW_TAIL)],
+        2,
+    );
+    assert_drained(run.observation_run_id(), 2, true);
+    h.close(false).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn extended_256_mib_window_cancels_mid_window_and_crash_recovery_resumes_verified_prefix() {
+    use std::time::Duration;
+
+    let mut h = Harness::database_config(
+        "window-extended-cancel",
+        Config {
+            lease_ms: 10_000,
+            call_timeout: Duration::from_secs(600),
+            provider_capacity: Default::default(),
+            max_staging_bytes: 2 * EXTENDED_WINDOW_BYTES,
+        },
+        None,
+    )
+    .await;
+    let mut request = h.request("window-extended-tail").await;
+    request.max_file_bytes = EXTENDED_WINDOW_BYTES + WINDOW_TAIL;
+    h.runtime.submit(request.clone()).await.unwrap();
+    let run = h
+        .runtime
+        .start(
+            &request.key,
+            h.plugin.clone(),
+            b"windowed-context".to_vec(),
+        )
+        .await
+        .unwrap();
+
+    until_event(&h.marker, "window-extended-stalled").await;
+    let staged = checkpoint(&h, &request, WINDOW_BYTES).await;
+    assert!(staged.staged_bytes >= WINDOW_BYTES);
+    assert_unpublished(&h, &request).await;
+
+    // Cancel mid-window (only ~64 MiB of the 256 MiB window received) and verify clean drain.
+    let err = tokio::time::timeout(WAIT * 2, run.pause_and_wait())
+        .await
+        .unwrap()
+        .unwrap_err();
+    assert!(
+        matches!(
+            primary(&err),
+            Error::Cancelled | Error::Provider(HostError::Cancelled)
+        ),
+        "{err:?}"
+    );
+    assert_ranges(&h, &[(0, EXTENDED_WINDOW_BYTES)], 2);
+    assert_drained(run.observation_run_id(), 1, false);
+    assert_eq!(
+        h.runtime.jobs().query(&request.key).await.unwrap().state(),
+        JobState::Paused
+    );
+
+    // Reopen fresh IngestRuntime & healthy plugin to exercise crash-recovery prefix resume.
+    h.runtime.close().await.unwrap();
+    h.host.remove("ingest-fixture").await.unwrap();
+    h.marker = h.root.path().join("resumed-ext.events");
+    h.plugin = register(&h.host, "window-normal", &h.marker).await;
+    h.runtime = IngestRuntime::open(
+        h.store.clone(),
+        h.files.clone(),
+        h.root.path().join("staging"),
+        Config {
+            lease_ms: 10_000,
+            call_timeout: Duration::from_secs(600),
+            provider_capacity: Default::default(),
+            max_staging_bytes: 2 * EXTENDED_WINDOW_BYTES,
+        },
+    )
+    .await
+    .unwrap();
+
+    let resumed = h
+        .runtime
+        .start(
+            &request.key,
+            h.plugin.clone(),
+            b"windowed-context".to_vec(),
+        )
+        .await
+        .unwrap();
+    let complete = tokio::time::timeout(WAIT * 10, resumed.wait())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(complete.attempt, 2);
+    assert_complete_bytes(&h, &request, EXTENDED_WINDOW_BYTES + WINDOW_TAIL).await;
+    let resumed_calls = reads(&h);
+    assert_eq!(resumed_calls.len(), 1);
+    assert!(
+        resumed_calls[0].1 >= WINDOW_BYTES,
+        "crash recovery must resume from verified on-disk prefix >= 64 MiB, got {}",
+        resumed_calls[0].1
+    );
+    assert_eq!(
+        resumed_calls[0].1 + resumed_calls[0].2,
+        EXTENDED_WINDOW_BYTES + WINDOW_TAIL
+    );
+    let observed = file_io::snapshot()
+        .completed
+        .into_iter()
+        .find(|r| r.run_id == resumed.observation_run_id())
+        .unwrap();
+    assert!(observed.drained && observed.active.is_empty());
+    assert_eq!(observed.phases[Phase::RpcDrain as usize].started, 1);
+    assert_eq!(observed.phases[Phase::DiskDrain as usize].started, 1);
+    assert_eq!(
+        observed.count(Counter::ReceivedBytes),
+        EXTENDED_WINDOW_BYTES + WINDOW_TAIL - resumed_calls[0].1
+    );
+    h.close(false).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn extended_256_mib_window_trailing_data_loss_discards_window_and_rereads_from_window_start() {
+    use std::time::Duration;
+
+    let total = EXTENDED_WINDOW_BYTES + 2 * MAX_CHUNK_BYTES as u64;
+    let mut h = Harness::database_config(
+        "window-extended-corrupt-second",
+        Config {
+            lease_ms: 10_000,
+            call_timeout: Duration::from_secs(600),
+            provider_capacity: Default::default(),
+            max_staging_bytes: 2 * EXTENDED_WINDOW_BYTES,
+        },
+        None,
+    )
+    .await;
+    let mut request = h.request("window-extended-corrupt").await;
+    request.max_file_bytes = total;
+    h.runtime.submit(request.clone()).await.unwrap();
+    let context = b"windowed-context".to_vec();
+    let run = h
+        .runtime
+        .start(&request.key, h.plugin.clone(), context.clone())
+        .await
+        .unwrap();
+    let error = tokio::time::timeout(WAIT * 10, run.wait())
+        .await
+        .unwrap()
+        .unwrap_err();
+    assert!(
+        matches!(primary(&error), Error::Provider(provider)
+            if matches!(provider_cause(provider), HostError::Rpc(rpc) if rpc.code == ErrorCode::DataLoss)),
+        "{error:?}"
+    );
+    assert_drained(run.observation_run_id(), 2, false);
+    assert_unpublished(&h, &request).await;
+    assert_ranges(
+        &h,
+        &[
+            (0, EXTENDED_WINDOW_BYTES),
+            (EXTENDED_WINDOW_BYTES, 2 * MAX_CHUNK_BYTES as u64),
+        ],
+        2,
+    );
+    let failed = checkpoint(&h, &request, total).await;
+    let raw = h
+        .root
+        .path()
+        .join("staging")
+        .join(failed.stage_name.unwrap());
+    // Chunks log MUST be truncated strictly back to window_start = 256 MiB.
+    assert_eq!(
+        raw.with_extension("chunks").metadata().unwrap().len(),
+        (1 + EXTENDED_WINDOW_BYTES / CHUNK_SIZE as u64) * blake3::OUT_LEN as u64
+    );
+
+    let _ = h.host.remove("ingest-fixture").await;
+    h.marker = h.root.path().join("retry-ext.events");
+    h.plugin = register(&h.host, "window-normal", &h.marker).await;
+    let retry = h
+        .runtime
+        .start(&request.key, h.plugin.clone(), context)
+        .await
+        .unwrap();
+    assert_eq!(
+        tokio::time::timeout(WAIT * 10, retry.wait())
+            .await
+            .unwrap()
+            .unwrap()
+            .attempt,
+        2
+    );
+    assert_ranges(&h, &[(EXTENDED_WINDOW_BYTES, 2 * MAX_CHUNK_BYTES as u64)], 1);
+    assert_complete_bytes(&h, &request, total).await;
+    h.close(true).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn two_independent_jobs_long_continuation_vs_short_fresh_read_do_not_starve_short_job() {
+    let h = Harness::database_config(
+        "window-priority",
+        Config {
+            lease_ms: 10_000,
+            call_timeout: WAIT,
+            provider_capacity: weft_ingest::ProviderCapacity::new(2, 2).unwrap(),
+            max_staging_bytes: 8 * WINDOW_BYTES,
+        },
+        None,
+    )
+    .await;
+    let mut long_job = h.request("priority-long-root").await;
+    long_job.max_file_bytes = 3 * WINDOW_BYTES;
+    let short_job = h.request("a").await;
+    h.runtime.submit(long_job.clone()).await.unwrap();
+    h.runtime.submit(short_job.clone()).await.unwrap();
+
+    let long_run = h
+        .runtime
+        .start(&long_job.key, h.plugin.clone(), b"windowed-context".to_vec())
+        .await
+        .unwrap();
+    let short_run = h
+        .runtime
+        .start(&short_job.key, h.plugin.clone(), b"windowed-context".to_vec())
+        .await
+        .unwrap();
+
+    let (long_done, short_done) = tokio::time::timeout(
+        WAIT * 10,
+        async { tokio::join!(long_run.wait(), short_run.wait()) },
+    )
+    .await
+    .unwrap();
+    let long_done = long_done.unwrap();
+    let short_done = short_done.unwrap();
+    assert_eq!(long_done.state, JobState::Completed);
+    assert_eq!(long_done.published_files, 2);
+    assert_eq!(
+        long_done.published_bytes,
+        2 * (2 * WINDOW_BYTES + WINDOW_TAIL)
+    );
+    assert_eq!(short_done.state, JobState::Completed);
+    assert_eq!(short_done.published_files, 1);
+    assert_eq!(short_done.published_bytes, SIZE);
+
+    // Verify continuation windows (offset > 0) were issued for the long job.
+    let priority_events: Vec<_> = events(&h)
+        .into_iter()
+        .filter(|line| line.starts_with("priority-read "))
+        .collect();
+    assert!(priority_events.iter().any(|l| l.contains(&format!(" {WINDOW_BYTES} "))));
+    assert!(priority_events.iter().any(|l| l.contains(&format!(" {} ", 2 * WINDOW_BYTES))));
+    h.close(false).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn single_concurrent_job_plugin_serializes_three_jobs_with_zero_cache_thrashing() {
+    let h = Harness::database_config(
+        "single-job-lru",
+        Config {
+            lease_ms: 10_000,
+            call_timeout: WAIT,
+            provider_capacity: weft_ingest::ProviderCapacity::new(12, 4).unwrap(),
+            max_staging_bytes: 8 * WINDOW_BYTES,
+        },
+        None,
+    )
+    .await;
+    assert_eq!(h.plugin.manifest().max_concurrent_jobs, Some(1));
+    assert!(h.plugin.cache_stats().is_none());
+
+    let mut runs = Vec::new();
+    for idx in 0..3 {
+        let mut req = h.request(&format!("lru-root-{idx}")).await;
+        req.max_file_bytes = 2 * WINDOW_BYTES;
+        h.runtime.submit(req.clone()).await.unwrap();
+        let run = h
+            .runtime
+            .start(&req.key, h.plugin.clone(), Vec::new())
+            .await
+            .unwrap();
+        runs.push((req, run));
+    }
+
+    let results = tokio::time::timeout(
+        WAIT * 10,
+        futures::future::join_all(runs.iter().map(|(_, run)| run.wait())),
+    )
+    .await
+    .unwrap();
+    for done in results {
+        let done = done.unwrap();
+        assert_eq!(done.state, JobState::Completed);
+        assert_eq!(done.published_files, 4);
+        assert_eq!(done.published_bytes, 4 * (WINDOW_BYTES + WINDOW_TAIL));
+    }
+
+    // Verify strict serial execution across all 3 jobs: request_ids form at most 3
+    // contiguous runs (zero interleaving between jobs).
+    let job_sequence: Vec<String> = events(&h)
+        .into_iter()
+        .filter_map(|line| {
+            line.strip_prefix("job-read ")
+                .and_then(|rest| rest.split_whitespace().next())
+                .map(str::to_owned)
+        })
+        .collect();
+    assert_eq!(job_sequence.len(), 24, "3 jobs x 4 files x 2 windows = 24 reads");
+    let mut contiguous_runs = 0;
+    let mut prev: Option<&str> = None;
+    for req_id in &job_sequence {
+        if prev != Some(req_id.as_str()) {
+            contiguous_runs += 1;
+            prev = Some(req_id.as_str());
+        }
+    }
+    assert_eq!(
+        contiguous_runs, 3,
+        "max_concurrent_jobs=1 must serialize all 3 jobs without interleaving: {job_sequence:?}"
+    );
+
+    // Verify zero cache thrashing via host-observed CacheStats.
+    let stats = h
+        .plugin
+        .cache_stats()
+        .expect("plugin reported runtime cache stats");
+    assert_eq!(stats.instance_id, h.plugin.manifest().instance_id);
+    assert_eq!(stats.cache_misses, 12);
+    assert_eq!(stats.cache_hits, 12);
+    assert_eq!(stats.cold_rebuilds, 0);
+    assert_eq!(stats.cache_evictions, 8);
+    assert_eq!(stats.cache_entries, 4);
+
+    h.close(false).await;
+}

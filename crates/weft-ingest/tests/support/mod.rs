@@ -17,12 +17,51 @@ use weft_storage::{Store, items::ItemSpaceKey};
 
 pub const SIZE: u64 = MAX_CHUNK_BYTES as u64 * 10 + 17;
 pub const WINDOW_BYTES: u64 = 64 * 1024 * 1024;
+pub const EXTENDED_WINDOW_BYTES: u64 = 256 * 1024 * 1024;
 pub const WINDOW_TAIL: u64 = 17;
 pub const WAIT: Duration = Duration::from_secs(15);
 pub const FIXTURE_ACCOUNT: &str = "ba680d2a-4141-4aec-baac-000000000001";
 pub const OTHER_ACCOUNT: &str = "ba680d2a-4141-4aec-baac-000000000002";
 pub const FANOUT_BYTES: u64 = 32;
 static EVENTS: Mutex<()> = Mutex::new(());
+
+#[derive(Default)]
+struct FixtureLru {
+    order: std::collections::VecDeque<(String, u64)>,
+    stats: CacheStats,
+}
+
+impl FixtureLru {
+    const SLOTS: usize = 4;
+
+    fn touch(&mut self, id: &str, size: u64, offset: u64) {
+        if let Some(pos) = self.order.iter().position(|(key, _)| key == id) {
+            let entry = self.order.remove(pos).unwrap();
+            self.order.push_back(entry);
+            self.stats.cache_hits += 1;
+            return;
+        }
+        if offset > 0 {
+            self.stats.cold_rebuilds += 1;
+        }
+        self.stats.cache_misses += 1;
+        if self.order.len() == Self::SLOTS
+            && let Some((_, evicted_size)) = self.order.pop_front()
+        {
+            self.stats.cache_evictions += 1;
+            self.stats.cache_bytes = self.stats.cache_bytes.saturating_sub(evicted_size);
+        }
+        self.order.push_back((id.to_owned(), size));
+        self.stats.cache_entries = self.order.len() as u64;
+        self.stats.cache_bytes += size;
+    }
+}
+
+static LRU_CACHE: std::sync::OnceLock<Mutex<FixtureLru>> = std::sync::OnceLock::new();
+
+fn lru_cache() -> &'static Mutex<FixtureLru> {
+    LRU_CACHE.get_or_init(|| Mutex::new(FixtureLru::default()))
+}
 
 fn mark(path: &Path, value: &str) {
     let _writer = EVENTS.lock().unwrap();
@@ -85,11 +124,17 @@ impl Fixture {
         );
         assert_eq!(request.context, b"windowed-context");
         let length = request.length.expect("explicit bounded range");
-        assert!(length <= WINDOW_BYTES);
+        assert!(length <= EXTENDED_WINDOW_BYTES);
         self.mark(&format!(
             "window-read {} {} {}",
             call.invocation.lease_id, request.offset, length
         ));
+        if self.mode == "window-priority" {
+            self.mark(&format!(
+                "priority-read {} {} {}",
+                request.target.id, request.offset, length
+            ));
+        }
         let frame_progress = self.mode == "window-frame-gated";
         if !frame_progress {
             call.progress.begin(
@@ -102,9 +147,12 @@ impl Fixture {
         let mode = self.mode.clone();
         let marker = self.marker.clone();
         let checkpoint_gate = marker.with_extension("checkpoint");
+        let lag_gate = marker.with_extension("lag-gate");
         let split_window = request.offset == 0
             && matches!(mode.as_str(), "window-split-gated" | "window-frame-gated");
-        let corrupt_window = mode == "window-corrupt-complete" && request.offset == WINDOW_BYTES;
+        let corrupt_window = (mode == "window-corrupt-complete" && request.offset == WINDOW_BYTES)
+            || (mode == "window-extended-corrupt-second"
+                && request.offset == EXTENDED_WINDOW_BYTES);
         Ok(Box::pin(async_stream::try_stream! {
             let _reading = Reading(marker.clone());
             let end = request.offset + length;
@@ -123,6 +171,21 @@ impl Fixture {
                 sequence += 1;
                 if split_window && end - offset == MAX_CHUNK_BYTES as u64 {
                     wait_for_checkpoint(&checkpoint_gate).await;
+                }
+                if mode == "window-extended-lag"
+                    && request.offset == 0
+                    && (offset == WINDOW_BYTES + MAX_CHUNK_BYTES as u64
+                        || offset == 2 * WINDOW_BYTES + MAX_CHUNK_BYTES as u64)
+                {
+                    wait_for_checkpoint(&lag_gate).await;
+                }
+                if mode == "window-extended-cancel"
+                    && request.offset == 0
+                    && offset == WINDOW_BYTES + MAX_CHUNK_BYTES as u64
+                {
+                    mark(&marker, "window-extended-stalled");
+                    call.cancelled.cancelled().await;
+                    Err(ConnectError::canceled("controlled extended window cancellation"))?;
                 }
                 // One frame per invocation respects the SDK's 4 Hz ceiling.
                 if frame_progress && offset == end {
@@ -166,7 +229,10 @@ impl Drop for Reading {
 }
 
 fn target(id: &str) -> Target {
-    let directory = matches!(id, "root" | "sub");
+    let directory = matches!(
+        id,
+        "root" | "sub" | "interleaved-root" | "priority-long-root"
+    ) || id.starts_with("lru-root-");
     Target {
         id: id.into(),
         display_name: id.into(),
@@ -174,10 +240,14 @@ fn target(id: &str) -> Target {
         directory,
         size: (!directory && id != "unannounced").then_some(match id {
             small if small.starts_with("tiny-") => FANOUT_BYTES,
+            lru if lru.starts_with("lru-file-") => WINDOW_BYTES + WINDOW_TAIL,
+            long if long.starts_with("window-long-") => 2 * WINDOW_BYTES + WINDOW_TAIL,
             "window-empty" => 0,
             "window-exact" => WINDOW_BYTES,
             "window-tail" => WINDOW_BYTES + WINDOW_TAIL,
             "window-three" => 2 * WINDOW_BYTES + WINDOW_TAIL,
+            "window-extended-tail" => EXTENDED_WINDOW_BYTES + WINDOW_TAIL,
+            "window-extended-corrupt" => EXTENDED_WINDOW_BYTES + 2 * MAX_CHUNK_BYTES as u64,
             _ => SIZE,
         }),
         metadata: if id.starts_with("window-") {
@@ -195,10 +265,15 @@ impl Plugin for Fixture {
             protocol_version: PROTOCOL_VERSION,
             plugin_id: fixture_plugin_id(&self.mode).into(),
             artifact: "v1".into(),
-            max_concurrent_jobs: (self.mode == "single-job").then_some(1),
+            max_concurrent_jobs: matches!(self.mode.as_str(), "single-job" | "single-job-lru")
+                .then_some(1),
             capabilities: vec!["discover".into(), "read".into()],
             ..Default::default()
         }
+    }
+
+    fn cache_stats(&self) -> Option<CacheStats> {
+        (self.mode == "single-job-lru").then(|| lru_cache().lock().unwrap().stats.clone())
     }
 
     async fn discover_stream(
@@ -268,6 +343,28 @@ impl Plugin for Fixture {
             ("root", []) if mode == "mixed-sizes" => {
                 (vec!["a", "unannounced", "b", "c", "d"], Vec::new())
             }
+            ("interleaved-root", []) => (vec!["interleaved-a", "interleaved-b"], Vec::new()),
+            ("priority-long-root", []) => {
+                (vec!["window-long-0", "window-long-1"], Vec::new())
+            }
+            (lru_root, []) if lru_root.starts_with("lru-root-") => {
+                let suffix = lru_root.trim_start_matches("lru-root-");
+                let targets: Vec<Target> = (0..4)
+                    .map(|idx| target(&format!("lru-file-{suffix}-{idx}")))
+                    .collect();
+                mark(&marker, "page");
+                sequence += 1;
+                yield DiscoveryFrame {
+                    invocation: Some(call.invocation.clone()).into(),
+                    entry: Some(entry.clone()).into(),
+                    targets,
+                    cursor: Vec::new(),
+                    r#final: true,
+                    sequence,
+                    ..Default::default()
+                };
+                break;
+            }
             ("root", []) => (vec!["a", "sub"], vec![1]),
             ("root", [1]) if mode == "partial-failure" => (vec!["a", "b", "c"], Vec::new()),
             ("root", [1]) => (vec!["a", "b"], Vec::new()),
@@ -327,6 +424,101 @@ impl Plugin for Fixture {
         self.check_context(&call, &request.context)?;
         if request.target.id.starts_with("window-") {
             return self.read_window(call, request).await;
+        }
+        if self.mode == "single-job-lru" && request.target.id.starts_with("lru-file-") {
+            let size = request.target.size.expect("lru target size");
+            let length = request.length.unwrap_or(size - request.offset);
+            self.mark(&format!(
+                "job-read {} {} {}",
+                call.invocation.request_id, request.target.id, request.offset
+            ));
+            lru_cache()
+                .lock()
+                .unwrap()
+                .touch(&request.target.id, size, request.offset);
+            let end = request.offset + length;
+            let mut offset = request.offset;
+            return Ok(Box::pin(async_stream::try_stream! {
+                let mut sequence = 1;
+                while offset < end {
+                    let count = (end - offset).min(MAX_CHUNK_BYTES as u64) as usize;
+                    yield ReadFrame {
+                        invocation: Some(call.invocation.clone()).into(),
+                        sequence,
+                        offset,
+                        data: bytes(offset, count),
+                        ..Default::default()
+                    };
+                    offset += count as u64;
+                    sequence += 1;
+                }
+                yield ReadFrame {
+                    invocation: Some(call.invocation).into(),
+                    sequence,
+                    offset,
+                    complete: true,
+                    ..Default::default()
+                };
+            }));
+        }
+        if self.mode == "progress-interleaved" {
+            let marker = self.marker.clone();
+            let target_id = request.target.id.clone();
+            if target_id == "interleaved-a" {
+                call.progress.begin(
+                    ProgressPhase::SourceDownload,
+                    ProgressUnit::Bytes,
+                    Some(SIZE),
+                    ProgressTotalKind::Exact,
+                )?;
+                for step in 1..=20u64 {
+                    call.progress.report(Progress {
+                        completed: step,
+                        ..call.progress.latest().unwrap()
+                    })?;
+                }
+            }
+            return Ok(Box::pin(async_stream::try_stream! {
+                if target_id == "interleaved-a" {
+                    // Hold A at seq >= 20 until test confirms A and signals B, then release A first.
+                    wait_for_checkpoint(&marker.with_extension("interleaved-a")).await;
+                } else if target_id == "interleaved-b" {
+                    // Wait until test confirms A has reached seq >= 20 before B emits seq 1.
+                    wait_for_checkpoint(&marker.with_extension("interleaved-b-start")).await;
+                    call.progress.begin(
+                        ProgressPhase::Remux,
+                        ProgressUnit::Bytes,
+                        Some(SIZE),
+                        ProgressTotalKind::Exact,
+                    )?;
+                    call.progress.report(Progress {
+                        completed: 1,
+                        ..call.progress.latest().unwrap()
+                    })?;
+                    wait_for_checkpoint(&marker.with_extension("interleaved-b-done")).await;
+                }
+                let mut offset = request.offset;
+                let mut sequence = 1;
+                while offset < SIZE {
+                    let count = (SIZE - offset).min(MAX_CHUNK_BYTES as u64) as usize;
+                    yield ReadFrame {
+                        invocation: Some(call.invocation.clone()).into(),
+                        sequence,
+                        offset,
+                        data: bytes(offset, count),
+                        ..Default::default()
+                    };
+                    offset += count as u64;
+                    sequence += 1;
+                }
+                yield ReadFrame {
+                    invocation: Some(call.invocation).into(),
+                    sequence,
+                    offset,
+                    complete: true,
+                    ..Default::default()
+                };
+            }));
         }
         if self.mode == "account-quota" {
             if call.account_ref() == Some(FIXTURE_ACCOUNT) && request.target.id == "limited" {

@@ -376,11 +376,13 @@ impl Writer {
         }
         let observed = file_io::current();
         observed.waiting(WaitReason::WriterCapacity);
-        let result = self
-            .send
-            .send(bytes)
-            .await
-            .map_err(|_| Error::Invalid("staging worker ended"));
+        let result = tokio::select! {
+            biased;
+            _ = self.stop.cancelled() => Err(Error::Cancelled),
+            result = self.send.send(bytes) => {
+                result.map_err(|_| Error::Invalid("staging worker ended"))
+            }
+        };
         observed.waiting(WaitReason::Provider);
         result
     }
@@ -460,5 +462,45 @@ mod tests {
             .unwrap()
             .close();
         files.close().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn slow_writer_write_cancels_at_frame_boundary_and_drains_cleanly() {
+        let stop = CancellationToken::new();
+        let (send, mut receive) = mpsc::channel::<Vec<u8>>(1);
+        let (started_tx, started_rx) = tokio::sync::oneshot::channel();
+        let (release_tx, release_rx) = tokio::sync::oneshot::channel::<()>();
+        let worker_stop = stop.clone();
+        let done = tokio::task::spawn_blocking(move || {
+            let first = receive.blocking_recv().expect("first frame");
+            assert_eq!(first.len(), 16);
+            let _ = started_tx.send(());
+            let _ = release_rx.blocking_recv();
+            while receive.blocking_recv().is_some() {}
+            if worker_stop.is_cancelled() {
+                return Err(Error::Cancelled);
+            }
+            unreachable!("worker must observe cancellation after drain");
+        });
+        let writer = Writer {
+            send,
+            stop: stop.clone(),
+            done,
+        };
+        // Frame 1 enters the blocked worker; frame 2 fills the 1-slot channel.
+        writer.write(vec![1; 16]).await.unwrap();
+        started_rx.await.unwrap();
+        writer.write(vec![2; 16]).await.unwrap();
+
+        // Frame 3 blocks waiting for writer capacity; cancelling stop must wake it
+        // immediately without enqueueing frame 3.
+        let mut third = Box::pin(writer.write(vec![3; 16]));
+        assert!(futures::poll!(third.as_mut()).is_pending());
+        stop.cancel();
+        assert!(matches!(third.await, Err(Error::Cancelled)));
+
+        // Releasing the slow worker lets finish() join and drain cleanly.
+        let _ = release_tx.send(());
+        assert!(matches!(writer.finish().await, Err(Error::Cancelled)));
     }
 }

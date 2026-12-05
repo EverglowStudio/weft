@@ -111,6 +111,12 @@ pub struct Config {
 }
 
 impl Config {
+    /// Deadline-adaptive Read window size: 256 MiB when `call_timeout >= 600s`,
+    /// otherwise 64 MiB.
+    pub fn read_window_bytes(&self) -> u64 {
+        pipeline::read_window_bytes(self.call_timeout)
+    }
+
     fn max_active(&self) -> usize {
         self.provider_capacity.global() + MAX_QUEUED + PROCESSING_SLOTS + PROCESSING_QUEUE
     }
@@ -493,7 +499,12 @@ impl IngestRuntime {
         let inner = self.inner.clone();
         let task_key = key.clone();
         let task_stop = stop.clone();
-        let progress = ProgressState::new(key.clone(), self.inner.node.clone(), true);
+        let progress = ProgressState::with_capacity(
+            key.clone(),
+            self.inner.node.clone(),
+            true,
+            self.inner.config.provider_capacity.per_provider(),
+        );
         progress.queued(&snapshot, &transfer);
         progress.phase(
             weft_plugin_sdk::ProgressPhase::Queued,
@@ -712,7 +723,12 @@ impl IngestRuntime {
                 if !active.contains_key(key) && active.len() >= self.inner.config.max_active() {
                     return Err(Error::Capacity);
                 }
-                let progress = ProgressState::new(key.clone(), self.inner.node.clone(), true);
+                let progress = ProgressState::with_capacity(
+                    key.clone(),
+                    self.inner.node.clone(),
+                    true,
+                    self.inner.config.provider_capacity.per_provider(),
+                );
                 progress.draining();
                 let task_progress = progress.clone();
                 // Each previous compaction already joined the original worker.
@@ -977,15 +993,15 @@ impl Inner {
             }
             for target in &page {
                 if let Some(name) = &target.stage_name {
-                    progress.target(Some(&target.key));
-                    progress.phase(
+                    let scoped = progress.for_target(&target.key);
+                    scoped.phase(
                         weft_plugin_sdk::ProgressPhase::Cleanup,
                         weft_plugin_sdk::ProgressStageState::Running,
                     );
                     file_io::phase(Phase::Cleanup, WaitReason::BlockingIo)
                         .observe(self.staging.remove(name))
                         .await?;
-                    progress.phase(
+                    scoped.phase(
                         weft_plugin_sdk::ProgressPhase::Cleanup,
                         weft_plugin_sdk::ProgressStageState::Finished,
                     );

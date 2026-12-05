@@ -10,10 +10,12 @@ publish.workspace = true
 postgres = ["weft-storage/postgres", "weft-core/postgres"]
 
 [target.'cfg(unix)'.dependencies]
+buffa.workspace = true
 sea-orm = { version = "=2.0.2", default-features = false, features = ["macros", "sqlx-sqlite", "runtime-tokio", "sqlite-use-returning-for-3_35"] }
 sea-orm-macros = { version = "=2.0.2", default-features = false }
 serde.workspace = true
 serde_json = { version = "1", features = ["float_roundtrip"] }
+tracing.workspace = true
 weft-storage = { path = "../weft-storage" }
 weft-core = { path = "../weft-core" }
 weft-plugin-host = { path = "../weft-plugin-host" }
