@@ -82,26 +82,49 @@ impl<'a> Scope<'a> {
         Ok(budget)
     }
 
-    pub(super) fn plan(
+    pub(super) async fn plan(
         self,
         read: Snapshot<'_>,
         selector: Option<&ItemGroupSelector>,
     ) -> ItemResult<(plan::Plan, Option<ItemGroupSelector>)> {
-        self.plan_with(read, selector, true)
+        self.plan_with(read, selector, true).await
     }
 
-    fn plan_with(
+    async fn plan_with(
         self,
         read: Snapshot<'_>,
         selector: Option<&ItemGroupSelector>,
         materialize_group_units: bool,
     ) -> ItemResult<(plan::Plan, Option<ItemGroupSelector>)> {
-        let Snapshot { input, key, .. } = read;
+        let Snapshot { tx, input, key, .. } = read;
         let (plan, selector) = match self {
             Self::Units(scope) => {
                 let selector = selector.map(validate::selector).transpose()?;
                 let plan = if let Some(selector) = &selector {
-                    let mut plan = if materialize_group_units {
+                    let reverse_driver = if materialize_group_units
+                        && scope.groups.is_empty()
+                        && matches!(
+                            &scope.selection,
+                            ItemSelection::Query { query }
+                                if matches!(query.scope, ItemQueryScope::All)
+                                    && !graph_queries::predicates::has_ids(&query.predicate)
+                        )
+                        && let ItemGroupSelector::Property {
+                            source:
+                                DateSourceSelector::Related {
+                                    steps,
+                                    owner: DateSourceOwner::Target,
+                                },
+                            ..
+                        } = selector
+                    {
+                        plan::resolve_step_driver(tx, input, key, steps).await?
+                    } else {
+                        None
+                    };
+                    let mut plan = if let Some(driver) = reverse_driver {
+                        plan::Plan::for_groups_with_driver(input, key, scope, selector, driver)?
+                    } else if materialize_group_units {
                         plan::Plan::for_groups_materialized(input, key, scope, selector)?
                     } else {
                         plan::Plan::for_groups(input, key, scope, selector)?
@@ -114,7 +137,7 @@ impl<'a> Scope<'a> {
                 (plan, selector)
             }
             Self::Assertions(selection) => {
-                let plan = plan::Plan::assertions(input, key, selection, selector)?;
+                let plan = plan::Plan::assertions(tx, input, key, selection, selector).await?;
                 let selector = selector
                     .map(|s| validate::selector(&plan.unit_key.selector(s)?))
                     .transpose()?;
@@ -131,7 +154,7 @@ impl<'a> Scope<'a> {
         kind: &str,
         hash: &str,
     ) -> ItemResult<ItemGroupLookupResult> {
-        let (plan, selector) = self.plan_with(read, Some(selector), false)?;
+        let (plan, selector) = self.plan_with(read, Some(selector), false).await?;
         plan.admit(read.tx).await?;
         groups::lookup(
             read.tx,
@@ -148,7 +171,7 @@ impl<'a> Scope<'a> {
         read: Snapshot<'_>,
         request: &ItemSelectionDateGroupRequest,
     ) -> ItemResult<ItemSelectionDateGroupPage> {
-        let (plan, _) = self.plan(read, None)?;
+        let (plan, _) = self.plan(read, None).await?;
         plan.admit(read.tx).await?;
         let (binding, units) = match self {
             Self::Units(_) => (

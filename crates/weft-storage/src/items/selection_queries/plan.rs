@@ -11,6 +11,7 @@ pub(in crate::items) struct Plan {
     pub dynamic_groups: bool,
     pub unit_key: date_queries::UnitKey,
     pub assertion_identity: Option<String>,
+    pub reverse_group_driver: Option<SelectStatement>,
     date_binding: Option<String>,
     anchor_date: Option<date_queries::DateUnitPlan>,
     admission: Vec<ItemQuery>,
@@ -24,7 +25,7 @@ impl Plan {
         key: &ItemSpaceKey,
         scope: &ItemSelectionScope,
     ) -> ItemResult<Self> {
-        Self::build(input, key, scope, None, false)
+        Self::build(input, key, scope, None, false, None)
     }
 
     pub fn for_groups(
@@ -33,7 +34,7 @@ impl Plan {
         scope: &ItemSelectionScope,
         selector: &ItemGroupSelector,
     ) -> ItemResult<Self> {
-        Self::build(input, key, scope, Some(selector), false)
+        Self::build(input, key, scope, Some(selector), false, None)
     }
 
     pub fn for_groups_materialized(
@@ -42,7 +43,21 @@ impl Plan {
         scope: &ItemSelectionScope,
         selector: &ItemGroupSelector,
     ) -> ItemResult<Self> {
-        Self::build(input, key, scope, Some(selector), true)
+        Self::build(input, key, scope, Some(selector), true, None)
+    }
+
+    pub fn for_groups_with_driver(
+        input: &QuerySource,
+        key: &ItemSpaceKey,
+        scope: &ItemSelectionScope,
+        selector: &ItemGroupSelector,
+        reverse_group_driver: SelectStatement,
+    ) -> ItemResult<Self> {
+        // Leave `selection_units` unmaterialized when reverse-driving groups so
+        // the `missing` EXISTS (... LIMIT 1) probe exits on the first unit row.
+        let mut plan = Self::build(input, key, scope, Some(selector), false, None)?;
+        plan.reverse_group_driver = Some(reverse_group_driver);
+        Ok(plan)
     }
 
     fn build(
@@ -51,6 +66,7 @@ impl Plan {
         scope: &ItemSelectionScope,
         selector: Option<&ItemGroupSelector>,
         materialize_units: bool,
+        step_driver: Option<(&[DateRelationStep], SelectStatement)>,
     ) -> ItemResult<Self> {
         crdt::validate_key(key)?;
         let mut dynamic_groups = false;
@@ -84,6 +100,11 @@ impl Plan {
             (None, Some(matching)) => {
                 if let Some(driven) = target_driven_units(input, key, matching, &scope.groups)? {
                     driven
+                } else if let Some((steps, target_driver)) = step_driver
+                    && let Some(driven) =
+                        step_driven_units(input, key, matching, steps, target_driver)?
+                {
+                    driven
                 } else {
                     let ids = graph_queries::eligible_item_select(input, key, matching)?;
                     Query::select()
@@ -103,6 +124,7 @@ impl Plan {
             dynamic_groups,
             unit_key: date_queries::UnitKey::Item,
             assertion_identity: None,
+            reverse_group_driver: None,
             date_binding,
             anchor_date: None,
             admission: matching.into_iter().collect(),
@@ -134,14 +156,7 @@ impl Plan {
         self.graph(false)
             .item(units, "i", "item_id", col("u", "unit_id"));
         units.expr_as(col("i", "local_id"), "unit_key");
-        let trivial = match &self.scope.unit_predicate {
-            ItemPredicate::And { predicates } => predicates.is_empty(),
-            ItemPredicate::Filter { filter } => {
-                filter.types.is_empty() && filter.properties.is_empty()
-            }
-            _ => false,
-        };
-        if !trivial {
+        if !is_trivial_predicate(&self.scope.unit_predicate) {
             units.cond_where(
                 self.graph(false)
                     .predicate("i", &self.scope.unit_predicate)?,
@@ -190,14 +205,22 @@ impl Plan {
         Ok(Some(units))
     }
 
-    pub fn assertions(
+    pub async fn assertions(
+        tx: &DatabaseTransaction,
         input: &QuerySource,
         key: &ItemSpaceKey,
         selection: &ItemAssertionSelection,
         selector: Option<&ItemGroupSelector>,
     ) -> ItemResult<Self> {
-        let mut anchor = Self::build(input, key, &selection.scope, None, true)?;
         let steps = validate::steps(&selection.steps)?;
+        let step_driver = if matches!(selection.scope.selection, ItemSelection::Query { .. }) {
+            resolve_step_driver(tx, input, key, &steps)
+                .await?
+                .map(|driver| (steps.as_slice(), driver))
+        } else {
+            None
+        };
+        let mut anchor = Self::build(input, key, &selection.scope, None, true, step_driver)?;
         anchor.add_steps(&steps)?;
         let unit_key = date_queries::UnitKey::Assertion {
             steps: steps.clone(),
@@ -366,6 +389,218 @@ pub(super) fn units() -> SelectStatement {
     rows("selection_units", "u")
         .column(("u", "unit_id"))
         .to_owned()
+}
+
+pub(super) fn is_trivial_predicate(predicate: &ItemPredicate) -> bool {
+    match predicate {
+        ItemPredicate::And { predicates } => predicates.is_empty(),
+        ItemPredicate::Filter { filter } => filter.types.is_empty() && filter.properties.is_empty(),
+        _ => false,
+    }
+}
+
+enum TargetDriver<'a> {
+    Ids(&'a [String]),
+    Eq(&'a ItemPropertyFilter),
+    Range {
+        path: &'a [String],
+        bounds: Vec<&'a ItemPropertyFilter>,
+    },
+}
+
+fn collect_conjunctive_predicates<'a>(
+    predicate: &'a ItemPredicate,
+    ids: &mut Option<&'a [String]>,
+    filters: &mut Vec<&'a ItemPropertyFilter>,
+) {
+    match predicate {
+        ItemPredicate::And { predicates } => {
+            for child in predicates {
+                collect_conjunctive_predicates(child, ids, filters);
+            }
+        }
+        ItemPredicate::Ids { ids: list } if !list.is_empty() && ids.is_none() => {
+            *ids = Some(list.as_slice());
+        }
+        ItemPredicate::Filter { filter } => {
+            filters.extend(filter.properties.iter());
+        }
+        _ => {}
+    }
+}
+
+fn detect_target_driver(predicate: &ItemPredicate) -> Option<TargetDriver<'_>> {
+    let mut ids = None;
+    let mut filters = Vec::new();
+    collect_conjunctive_predicates(predicate, &mut ids, &mut filters);
+    if let Some(ids) = ids {
+        return Some(TargetDriver::Ids(ids));
+    }
+    if let Some(eq) = filters
+        .iter()
+        .copied()
+        .find(|p| p.operator == ItemPropertyOperator::Eq && !p.path.is_empty())
+    {
+        return Some(TargetDriver::Eq(eq));
+    }
+    // Look for a 1-segment property path with both a lower (Gt/Gte) and upper
+    // (Lt/Lte) bound on the same native EAV table.
+    let mut by_path: std::collections::BTreeMap<&[String], Vec<&ItemPropertyFilter>> =
+        std::collections::BTreeMap::new();
+    for prop in filters {
+        if prop.path.len() == 1
+            && matches!(
+                prop.operator,
+                ItemPropertyOperator::Gt
+                    | ItemPropertyOperator::Gte
+                    | ItemPropertyOperator::Lt
+                    | ItemPropertyOperator::Lte
+            )
+        {
+            by_path.entry(prop.path.as_slice()).or_default().push(prop);
+        }
+    }
+    for (path, bounds) in by_path {
+        let has_lower = bounds
+            .iter()
+            .any(|p| matches!(p.operator, ItemPropertyOperator::Gt | ItemPropertyOperator::Gte));
+        let has_upper = bounds
+            .iter()
+            .any(|p| matches!(p.operator, ItemPropertyOperator::Lt | ItemPropertyOperator::Lte));
+        if !has_lower || !has_upper {
+            continue;
+        }
+        let mut table = None;
+        let mut valid = true;
+        for prop in &bounds {
+            let Ok(val) = eav::Value::from_scalar(&prop.value) else {
+                valid = false;
+                break;
+            };
+            let t = val.table();
+            if table.is_some_and(|prev| prev != t) {
+                valid = false;
+                break;
+            }
+            table = Some(t);
+        }
+        if valid && table.is_some() {
+            return Some(TargetDriver::Range { path, bounds });
+        }
+    }
+    None
+}
+
+fn target_driver_select(
+    input: &QuerySource,
+    key: &ItemSpaceKey,
+    driver: &TargetDriver<'_>,
+) -> ItemResult<SelectStatement> {
+    let space = input.dictionary_space(key);
+    match driver {
+        TargetDriver::Ids(ids) => {
+            let bytes = ids
+                .iter()
+                .map(|id| physical_keys::uuid_bytes(id))
+                .collect::<ItemResult<Vec<_>>>()?;
+            Ok(Query::select()
+                .expr_as(col("dt", "local_id"), "local_id")
+                .from(input.table_as(QueryTable::Item, "dt"))
+                .and_where(col("dt", "space_id").eq(space))
+                .and_where(col("dt", "alive").eq(Expr::Constant(true.into())))
+                .and_where(col("dt", "item_id").is_in(bytes))
+                .to_owned())
+        }
+        TargetDriver::Eq(prop) => {
+            let value = eav::Value::from_scalar(&prop.value)?;
+            Ok(Query::select()
+                .expr_as(col("dt", "owner_key"), "local_id")
+                .from(input.table_as(value.table(), "dt"))
+                .and_where(col("dt", "space_id").eq(space.clone()))
+                .and_where(
+                    col("dt", "owner_kind")
+                        .eq(Expr::Constant(physical_keys::OwnerKind::Item.as_i64().into())),
+                )
+                .and_where(col("dt", "path_id").eq(physical_keys::path_expr(space, &prop.path)?))
+                .cond_where(value.condition("dt", ItemPropertyOperator::Eq)?)
+                .distinct()
+                .to_owned())
+        }
+        TargetDriver::Range { path, bounds } => {
+            let first = eav::Value::from_scalar(&bounds[0].value)?;
+            let mut q = Query::select();
+            q.expr_as(col("dt", "owner_key"), "local_id")
+                .from(input.table_as(first.table(), "dt"))
+                .and_where(col("dt", "space_id").eq(space.clone()))
+                .and_where(
+                    col("dt", "owner_kind")
+                        .eq(Expr::Constant(physical_keys::OwnerKind::Item.as_i64().into())),
+                )
+                .and_where(col("dt", "path_id").eq(physical_keys::path_expr(space, path)?));
+            for prop in bounds {
+                let value = eav::Value::from_scalar(&prop.value)?;
+                q.cond_where(value.condition("dt", prop.operator)?);
+            }
+            Ok(q.distinct().to_owned())
+        }
+    }
+}
+
+pub(super) async fn resolve_step_driver(
+    tx: &DatabaseTransaction,
+    input: &QuerySource,
+    key: &ItemSpaceKey,
+    steps: &[DateRelationStep],
+) -> ItemResult<Option<SelectStatement>> {
+    let Some(last) = steps.last() else {
+        return Ok(None);
+    };
+    let Some(driver) = detect_target_driver(&last.target_predicate) else {
+        return Ok(None);
+    };
+    if let TargetDriver::Range { path, .. } = &driver
+        && !graph_schema::is_clean_single_scalar_property(tx, key, input, &path[0]).await?
+    {
+        return Ok(None);
+    }
+    Ok(Some(target_driver_select(input, key, &driver)?))
+}
+
+fn step_driven_units(
+    input: &QuerySource,
+    key: &ItemSpaceKey,
+    matching: &ItemQuery,
+    steps: &[DateRelationStep],
+    target_driver: SelectStatement,
+) -> ItemResult<Option<SelectStatement>> {
+    if !matches!(matching.scope, ItemQueryScope::All)
+        || graph_queries::predicates::has_ids(&matching.predicate)
+        || steps.is_empty()
+    {
+        return Ok(None);
+    }
+    let mut driven = Query::select();
+    driven.from_subquery(target_driver, "step_target");
+    let graph = Graph::new(input, key, input.backend() == DbBackend::Sqlite);
+    let unit_key = graph.reverse_key(
+        &mut driven,
+        steps,
+        "step_rev",
+        query_dsl::ReverseFrom::Owner(DateSourceOwner::Target, col("step_target", "local_id")),
+    )?;
+    graph.item(&mut driven, "i", "local_id", unit_key);
+    driven
+        .cond_where(query_dsl::item_matches(input, key, matching, "i")?)
+        .expr_as(col("i", "item_id"), "unit_id")
+        .distinct();
+    if [DbBackend::Sqlite, DbBackend::Postgres]
+        .into_iter()
+        .all(|backend| graph_queries::require_bindings(backend, &driven).is_ok())
+    {
+        Ok(Some(driven))
+    } else {
+        Ok(None)
+    }
 }
 
 fn target_driven_units(

@@ -420,6 +420,53 @@ fn parse_rule(row: &RegisteredDefinition) -> Option<Rule> {
         None
     }
 }
+/// Returns true only when `name` is an active single-valued scalar property
+/// definition with zero active schema issues in this space. Under that invariant,
+/// no live Item holds multiple values at `name`, so conjunctive range bounds on
+/// `name` evaluate identically on a single EAV row.
+pub(super) async fn is_clean_single_scalar_property(
+    tx: &DatabaseTransaction,
+    key: &ItemSpaceKey,
+    input: &QuerySource,
+    name: &str,
+) -> ItemResult<bool> {
+    let reg = registry_at(tx, key, input).await?;
+    let Some(selected) = reg.properties.get(name) else {
+        return Ok(false);
+    };
+    if !selected.active {
+        return Ok(false);
+    }
+    let Some(Rule::Property(rule)) = &selected.rule else {
+        return Ok(false);
+    };
+    if rule.cardinality != ItemSchemaCardinality::One
+        || !matches!(
+            rule.value_type,
+            ItemSchemaValueType::String
+                | ItemSchemaValueType::Integer
+                | ItemSchemaValueType::Unsigned
+                | ItemSchemaValueType::Float
+                | ItemSchemaValueType::Bool
+        )
+    {
+        return Ok(false);
+    }
+    let issues = db!(issue::Entity::find()
+        .select_only()
+        .column(issue::Column::SpaceId)
+        .filter(
+            issue::Column::SpaceId
+                .into_expr()
+                .eq(input.dictionary_space(key))
+        )
+        .filter(issue::Column::SchemaId.eq(physical_keys::uuid_bytes(&selected.id)?))
+        .limit(1)
+        .into_tuple::<i64>()
+        .all(tx))?;
+    Ok(issues.is_empty())
+}
+
 async fn registry(tx: &impl ConnectionTrait, key: &ItemSpaceKey) -> ItemResult<Registry> {
     registry_at(tx, key, &QuerySource::current()).await
 }

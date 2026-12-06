@@ -79,7 +79,7 @@ impl Request<'_> {
             Operation::Groups(selector, _) => Some(selector),
             _ => None,
         };
-        let (mut plan, selector) = self.scope.plan(read, group)?;
+        let (mut plan, selector) = self.scope.plan(read, group).await?;
         let cursor = |plan: &plan::Plan, binding: String| {
             Cursor::new(
                 self.after,

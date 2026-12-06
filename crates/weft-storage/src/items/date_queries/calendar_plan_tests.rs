@@ -1783,6 +1783,278 @@ async fn target_relation_group_drives_date_seek_and_avoids_witness_subqueries() 
     store.close().await.unwrap();
 }
 
+#[tokio::test]
+async fn selective_step_targets_reverse_drive_groups_and_assertions() {
+    let rel_link = |parent: &str, relation: &str, child: &str| ItemMutation::Link {
+        temp_id: format!("{parent}-{relation}-{child}"),
+        parent: ItemRef::Temp(parent.into()),
+        child: ItemRef::Temp(child.into()),
+        relation: relation.into(),
+        types: vec![],
+        name: child.into(),
+        properties: Default::default(),
+        order: ItemOrderTarget::End,
+    };
+    let (store, key) = fixture().await;
+    let mut seed = vec![
+        create(
+            "provider-idx",
+            &[PROPERTY_SCHEMA_TYPE],
+            json!({SCHEMA_DEFINITION_PROPERTY: ItemPropertyDefinition {
+                name: "provider".into(),
+                value_index: true,
+                value_type: ItemSchemaValueType::String,
+                cardinality: ItemSchemaCardinality::One,
+                ref_types: vec![],
+            }}),
+        ),
+        create(
+            "parent-dir-idx",
+            &[PROPERTY_SCHEMA_TYPE],
+            json!({SCHEMA_DEFINITION_PROPERTY: ItemPropertyDefinition {
+                name: "parent_dir".into(),
+                value_index: true,
+                value_type: ItemSchemaValueType::String,
+                cardinality: ItemSchemaCardinality::One,
+                ref_types: vec![],
+            }}),
+        ),
+        create(
+            "tags-idx",
+            &[PROPERTY_SCHEMA_TYPE],
+            json!({SCHEMA_DEFINITION_PROPERTY: ItemPropertyDefinition {
+                name: "tags".into(),
+                value_index: true,
+                value_type: ItemSchemaValueType::String,
+                cardinality: ItemSchemaCardinality::Many,
+                ref_types: vec![],
+            }}),
+        ),
+    ];
+    for (idx, (prov, dir, tags)) in [
+        ("local", "a/b", json!(["a/a", "a/z"])),
+        ("local", "a/b/c", json!(["a/b/c"])),
+        ("local", "a/b/d", json!(["a/b/d"])),
+        ("local", "x/y", json!(["x/y"])),
+        ("other", "a/b/c", json!(["a/b/c"])),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let work = format!("w-{idx}");
+        let loc = format!("loc-{idx}");
+        seed.extend([
+            create(&work, &["work"], json!({"provider": prov})),
+            create(
+                &loc,
+                &["location"],
+                json!({"parent_dir": dir, "tags": tags}),
+            ),
+            rel_link(&work, "located", &loc),
+        ]);
+    }
+    let made = store
+        .item_mutate(&key, "reverse-step-driver", None, &seed)
+        .await
+        .unwrap();
+    let local_scope = ItemSelectionScope {
+        selection: ItemSelection::Query {
+            query: ItemQuery::matching(
+                ItemFilter {
+                    types: vec!["work".into()],
+                    properties: vec![ItemPropertyFilter {
+                        path: vec!["provider".into()],
+                        operator: ItemPropertyOperator::Eq,
+                        value: ItemScalar::String("local".into()),
+                    }],
+                }
+                .into(),
+            ),
+        },
+        groups: vec![],
+        unit_predicate: ItemPredicate::default(),
+        generation: "rev-step".into(),
+    };
+
+    // 1. Clean single-scalar bounded range reverse-drives Property groups (subdirs)
+    // and preserves exact Missing semantics without materializing selection_units.
+    let subdirs_req = ItemGroupRequest {
+        scope: local_scope.clone(),
+        selector: ItemGroupSelector::Property {
+            source: DateSourceSelector::Related {
+                steps: vec![DateRelationStep {
+                    relation: "located".into(),
+                    direction: ItemRelationDirection::Outgoing,
+                    edge_predicate: ItemEdgePredicate::default(),
+                    target_predicate: ItemFilter {
+                        types: vec!["location".into()],
+                        properties: vec![
+                            ItemPropertyFilter {
+                                path: vec!["parent_dir".into()],
+                                operator: ItemPropertyOperator::Gte,
+                                value: ItemScalar::String("a/b/".into()),
+                            },
+                            ItemPropertyFilter {
+                                path: vec!["parent_dir".into()],
+                                operator: ItemPropertyOperator::Lt,
+                                value: ItemScalar::String("a/b0".into()),
+                            },
+                        ],
+                    }
+                    .into(),
+                }],
+                owner: DateSourceOwner::Target,
+            },
+            path: vec!["parent_dir".into()],
+        },
+        direction: ItemSortDirection::Asc,
+        after: String::new(),
+        limit: 16,
+    };
+    let explained = store
+        .item_selection_explain(
+            &key,
+            &ItemSelectionExplainRequest::Groups {
+                request: subdirs_req.clone(),
+            },
+        )
+        .await
+        .unwrap();
+    assert!(
+        explained
+            .iter()
+            .any(|s| s.contains("SEARCH dt USING PRIMARY KEY")),
+        "{explained:#?}"
+    );
+    assert!(
+        !explained.iter().any(|s| s.contains("MATERIALIZE gp")),
+        "{explained:#?}"
+    );
+    assert!(
+        explained
+            .iter()
+            .any(|s| s.contains("weft_item_eav_str_owner")),
+        "{explained:#?}"
+    );
+    assert!(
+        !explained
+            .iter()
+            .any(|s| s.contains("MATERIALIZE selection_units")),
+        "{explained:#?}"
+    );
+    let page = store
+        .item_selection_groups(&key, &subdirs_req)
+        .await
+        .unwrap();
+    assert_eq!(
+        page.entries,
+        vec![
+            ItemGroupKey::Scalar {
+                value: ItemScalar::String("a/b/c".into()),
+            },
+            ItemGroupKey::Scalar {
+                value: ItemScalar::String("a/b/d".into()),
+            },
+            ItemGroupKey::Missing,
+        ]
+    );
+
+    // 2. Multi-value (Cardinality::Many) range must NOT collapse lower/upper bounds
+    // onto one EAV row, so `["a/a", "a/z"]` still matches EXISTS(>= "a/b/") AND EXISTS(< "a/b0").
+    let many_req = ItemGroupRequest {
+        scope: local_scope.clone(),
+        selector: ItemGroupSelector::Property {
+            source: DateSourceSelector::Related {
+                steps: vec![DateRelationStep {
+                    relation: "located".into(),
+                    direction: ItemRelationDirection::Outgoing,
+                    edge_predicate: ItemEdgePredicate::default(),
+                    target_predicate: ItemFilter {
+                        types: vec!["location".into()],
+                        properties: vec![
+                            ItemPropertyFilter {
+                                path: vec!["tags".into()],
+                                operator: ItemPropertyOperator::Gte,
+                                value: ItemScalar::String("a/b/".into()),
+                            },
+                            ItemPropertyFilter {
+                                path: vec!["tags".into()],
+                                operator: ItemPropertyOperator::Lt,
+                                value: ItemScalar::String("a/b0".into()),
+                            },
+                        ],
+                    }
+                    .into(),
+                }],
+                owner: DateSourceOwner::Target,
+            },
+            path: vec!["tags".into()],
+        },
+        direction: ItemSortDirection::Asc,
+        after: String::new(),
+        limit: 16,
+    };
+    let many_page = store.item_selection_groups(&key, &many_req).await.unwrap();
+    assert!(
+        many_page.entries.contains(&ItemGroupKey::Scalar {
+            value: ItemScalar::String("a/a".into()),
+        }),
+        "{:?}",
+        many_page.entries
+    );
+
+    // 3. Exact Eq on target_predicate reverse-drives ItemAssertionRequest (direct files).
+    let files_req = ItemAssertionRequest {
+        selection: ItemAssertionSelection {
+            scope: local_scope,
+            steps: vec![DateRelationStep {
+                relation: "located".into(),
+                direction: ItemRelationDirection::Outgoing,
+                edge_predicate: ItemEdgePredicate::default(),
+                target_predicate: ItemFilter {
+                    types: vec!["location".into()],
+                    properties: vec![ItemPropertyFilter {
+                        path: vec!["parent_dir".into()],
+                        operator: ItemPropertyOperator::Eq,
+                        value: ItemScalar::String("a/b".into()),
+                    }],
+                }
+                .into(),
+            }],
+            groups: vec![],
+            dates: None,
+            expected: ItemReadVersion::from(&made.state),
+        },
+        order: vec![],
+        identity: None,
+        after: String::new(),
+        limit: 16,
+    };
+    let file_explain = store
+        .item_selection_explain(
+            &key,
+            &ItemSelectionExplainRequest::Assertions {
+                request: files_req.clone(),
+            },
+        )
+        .await
+        .unwrap();
+    assert!(
+        file_explain
+            .iter()
+            .any(|s| s.contains("SEARCH dt USING PRIMARY KEY")),
+        "{file_explain:#?}"
+    );
+    let file_page = store
+        .item_selection_assertions(&key, &files_req)
+        .await
+        .unwrap();
+    assert_eq!(file_page.entries.len(), 1);
+    assert_eq!(file_page.entries[0].item.id, made.created_items["loc-0"]);
+
+    store.close().await.unwrap();
+}
+
 async fn related_fixture_at(url: &str) -> (Store, ItemSpaceKey) {
     let (store, key) = fixture_at(url).await;
     let mut seed = vec![create(

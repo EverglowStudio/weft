@@ -141,6 +141,100 @@ pub(super) fn path_constraints(
     apply_prefixes(input, q, groups, steps, &path, None, false)
 }
 
+fn reverse_property_candidates(
+    plan: &plan::Plan,
+    selector: &ItemGroupSelector,
+) -> ItemResult<Option<(SelectStatement, SelectStatement)>> {
+    let (input, key, unit_key) = (&plan.input, &plan.key, &plan.unit_key);
+    let Some(target_driver) = &plan.reverse_group_driver else {
+        return Ok(None);
+    };
+    if !matches!(unit_key, date_queries::UnitKey::Item) || !plan.scope.groups.is_empty() {
+        return Ok(None);
+    }
+    let ItemSelection::Query { query: matching } = &plan.scope.selection else {
+        return Ok(None);
+    };
+    let ItemGroupSelector::Property {
+        source:
+            DateSourceSelector::Related {
+                steps,
+                owner: DateSourceOwner::Target,
+            },
+        path,
+    } = selector
+    else {
+        return Ok(None);
+    };
+    if steps.is_empty() {
+        return Ok(None);
+    }
+    let mut owners = Query::select();
+    owners.from_subquery(target_driver.clone(), "step_target");
+    let graph = Graph::new(input, key, input.backend() == DbBackend::Sqlite);
+    let unit_key_expr = graph.reverse_key(
+        &mut owners,
+        steps,
+        "w",
+        query_dsl::ReverseFrom::Owner(DateSourceOwner::Target, col("step_target", "local_id")),
+    )?;
+    graph.item(&mut owners, "w_start", "local_id", unit_key_expr);
+    owners.cond_where(query_dsl::item_matches(input, key, matching, "w_start")?);
+    if !plan::is_trivial_predicate(&plan.scope.unit_predicate) {
+        owners.cond_where(graph.predicate("w_start", &plan.scope.unit_predicate)?);
+    }
+    let witness = BoundPath::new("w_start", "w", steps.len())
+        .owner(steps.len(), DateSourceOwner::Target)?;
+    let owner_ref = witness.owner();
+    owners
+        .expr_as(col("w_start", "item_id"), "unit_id")
+        .expr_as(owner_ref.space(), "owner_space")
+        .expr_as(owner_ref.key(), "owner_key")
+        .expr_as(owner_ref.uuid(), "owner_uuid")
+        .distinct();
+    // Drive the three physical EAV tables by owner index from the small
+    // materialized owner set so SQLite never materializes the entire path slice.
+    let path_id = physical_keys::path_expr(input.dictionary_space(key), path)?;
+    let mut union: Option<SelectStatement> = None;
+    for table in eav::TABLES {
+        let (kind, data, anchor) = query_dsl::tuple_data(input.backend(), table, "v");
+        let mut arm = Query::select();
+        arm.from_as("selection_group_owners", "o")
+            .cross_join(input.table_as(table, "v"))
+            .and_where(col("v", "space_id").eq(col("o", "owner_space")))
+            .and_where(
+                col("v", "owner_kind")
+                    .eq(Expr::Constant(physical_keys::OwnerKind::Item.as_i64().into())),
+            )
+            .and_where(col("v", "owner_key").eq(col("o", "owner_key")))
+            .and_where(col("v", "path_id").eq(path_id.clone()))
+            .column(("o", "unit_id"))
+            .expr_as(kind, "group_kind")
+            .expr_as(data, "group_data")
+            .expr_as(Expr::val(witness.name()), "anchor_kind")
+            .expr_as(col("o", "owner_uuid"), "anchor_owner")
+            .expr_as(anchor, "anchor_entry");
+        match &mut union {
+            Some(first) => {
+                first.union(UnionType::All, arm);
+            }
+            None => union = Some(arm),
+        }
+    }
+    let candidates = union.ok_or(ItemError::Schema)?;
+    if [DbBackend::Sqlite, DbBackend::Postgres]
+        .into_iter()
+        .all(|backend| {
+            graph_queries::require_bindings(backend, &owners).is_ok()
+                && graph_queries::require_bindings(backend, &candidates).is_ok()
+        })
+    {
+        Ok(Some((owners, candidates)))
+    } else {
+        Ok(None)
+    }
+}
+
 fn values(
     plan: &plan::Plan,
     selector: &ItemGroupSelector,
@@ -320,7 +414,12 @@ pub(super) fn select(
 ) -> ItemResult<SelectStatement> {
     let backend = plan.input.backend();
     let mut with = plan.with.clone();
-    with.materialize("selection_group_candidates", values(plan, selector, true)?);
+    if let Some((owners_cte, candidates)) = reverse_property_candidates(plan, selector)? {
+        with.materialize("selection_group_owners", owners_cte);
+        with.materialize("selection_group_candidates", candidates);
+    } else {
+        with.materialize("selection_group_candidates", values(plan, selector, true)?);
+    }
     with.define("selection_group_values", dated_values(plan, selector)?);
     let absent = Query::select()
         .expr(Expr::val(1))
