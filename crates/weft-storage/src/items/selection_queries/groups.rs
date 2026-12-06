@@ -28,7 +28,16 @@ fn owners(
             .take()
     };
     let (steps, owner) = source;
-    Graph::new(input, key, false).follow(&mut query, "w_start", steps, "w")?;
+    // Keep `w_start` ahead of `weft_item_edge` on SQLite for both correlated
+    // unit constraints (`!enumerate`) and `units_first` group enumeration so
+    // the planner seeks each selected unit's adjacency index instead of
+    // scanning all edges for the relation.
+    Graph::new(
+        input,
+        key,
+        (units_first || !enumerate) && input.backend() == DbBackend::Sqlite,
+    )
+    .follow(&mut query, "w_start", steps, "w")?;
     unit_key.pin(&mut query, steps, unit_alias, "w");
     Ok((
         query,
@@ -139,12 +148,11 @@ fn values(
 ) -> ItemResult<SelectStatement> {
     // Correlated witnesses become an ordinary join by making u visible in the
     // same SELECT. No lateral join or backend-specific JSON operation is needed.
-    // A kind/hash lookup must remain free to start from its selective index.
-    // Target enumeration and PostgreSQL retain their existing join plans.
+    // A kind/hash lookup (`units_first == false`) remains free to start from
+    // its selective index, while group enumeration drives from materialized
+    // `selection_units` on SQLite for both Property and Target selectors.
     let (input, key, unit_key) = (&plan.input, &plan.key, &plan.unit_key);
-    let units_first = units_first
-        && input.backend() == DbBackend::Sqlite
-        && matches!(selector, ItemGroupSelector::Property { .. });
+    let units_first = units_first && input.backend() == DbBackend::Sqlite;
     let selected_source = source(selector)?;
     let (mut query, witness) = owners(
         input,
@@ -312,23 +320,22 @@ pub(super) fn select(
 ) -> ItemResult<SelectStatement> {
     let backend = plan.input.backend();
     let mut with = plan.with.clone();
-    with.define("selection_group_candidates", values(plan, selector, true)?);
+    with.materialize("selection_group_candidates", values(plan, selector, true)?);
     with.define("selection_group_values", dated_values(plan, selector)?);
     let absent = Query::select()
         .expr(Expr::val(1))
         .from_as("selection_group_candidates", "known")
         .cond_where(plan.unit_key.equal("known", "missing_unit"))
         .to_owned();
-    let mut missing = Query::select()
-        .expr_as(Expr::val("missing"), "group_kind")
-        .expr_as(Expr::val(Vec::<u8>::new()), "group_data")
+    let mut missing_unit = Query::select();
+    missing_unit
+        .expr(Expr::val(1))
         .from_as("selection_units", "missing_unit")
         .and_where(Expr::exists(absent).not())
-        .distinct()
-        .to_owned();
+        .limit(1);
     if plan.dynamic_groups {
         let date = plan.date.as_ref().ok_or(ItemError::InvalidPage)?;
-        missing.and_where(Expr::exists(date.correlated_at(
+        missing_unit.and_where(Expr::exists(date.correlated_at(
             "missing_unit",
             &date_queries::GroupCorrelation {
                 selector: selector.clone(),
@@ -336,6 +343,11 @@ pub(super) fn select(
             },
         )?));
     }
+    let missing = Query::select()
+        .expr_as(Expr::val("missing"), "group_kind")
+        .expr_as(Expr::val(Vec::<u8>::new()), "group_data")
+        .and_where(Expr::exists(missing_unit))
+        .to_owned();
     let all = Query::select()
         .columns(["group_kind", "group_data"])
         .from("selection_group_values")
@@ -358,20 +370,43 @@ pub(super) fn select(
         )
         .order_by(("g", "group_data"), direction.sql_order())
         .limit(u64::from(limit) + 1);
-    // All three scalar subqueries pick the same deterministic witness. They
-    // read projection keys only and do not hydrate product labels or count groups.
-    for column in ["anchor_kind", "anchor_owner", "anchor_entry"] {
-        let witness = Query::select()
-            .expr(col("witness", column))
-            .from_as("selection_group_values", "witness")
-            .and_where(col("witness", "group_kind").eq(col("g", "group_kind")))
-            .and_where(col("witness", "group_data").eq(col("g", "group_data")))
-            .order_by(("witness", "anchor_kind"), Order::Asc)
-            .order_by(("witness", "anchor_owner"), Order::Asc)
-            .order_by(("witness", "anchor_entry"), Order::Asc)
-            .limit(1)
-            .to_owned();
-        select.expr_as(Expr::from(witness), Alias::new(column));
+    // Target groups already carry their exact anchor witness in `group_data`;
+    // property groups pick one deterministic witness without hydrating labels.
+    match selector {
+        ItemGroupSelector::Target { .. } => {
+            let missing_group = col("g", "group_kind").eq("missing");
+            select
+                .expr_as(
+                    Expr::case(missing_group.clone(), Expr::val(Option::<String>::None))
+                        .finally(Expr::val("target")),
+                    "anchor_kind",
+                )
+                .expr_as(
+                    Expr::case(missing_group.clone(), Expr::val(Option::<Vec<u8>>::None))
+                        .finally(col("g", "group_data")),
+                    "anchor_owner",
+                )
+                .expr_as(
+                    Expr::case(missing_group, Expr::val(Option::<Vec<u8>>::None))
+                        .finally(Expr::val(Vec::<u8>::new())),
+                    "anchor_entry",
+                );
+        }
+        ItemGroupSelector::Property { .. } => {
+            for column in ["anchor_kind", "anchor_owner", "anchor_entry"] {
+                let witness = Query::select()
+                    .expr(col("witness", column))
+                    .from_as("selection_group_values", "witness")
+                    .and_where(col("witness", "group_kind").eq(col("g", "group_kind")))
+                    .and_where(col("witness", "group_data").eq(col("g", "group_data")))
+                    .order_by(("witness", "anchor_kind"), Order::Asc)
+                    .order_by(("witness", "anchor_owner"), Order::Asc)
+                    .order_by(("witness", "anchor_entry"), Order::Asc)
+                    .limit(1)
+                    .to_owned();
+                select.expr_as(Expr::from(witness), Alias::new(column));
+            }
+        }
     }
     if let Some(after) = after {
         let (value, saved) = if after.kind == "float" {

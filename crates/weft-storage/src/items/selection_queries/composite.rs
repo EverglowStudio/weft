@@ -87,12 +87,25 @@ impl<'a> Scope<'a> {
         read: Snapshot<'_>,
         selector: Option<&ItemGroupSelector>,
     ) -> ItemResult<(plan::Plan, Option<ItemGroupSelector>)> {
+        self.plan_with(read, selector, true)
+    }
+
+    fn plan_with(
+        self,
+        read: Snapshot<'_>,
+        selector: Option<&ItemGroupSelector>,
+        materialize_group_units: bool,
+    ) -> ItemResult<(plan::Plan, Option<ItemGroupSelector>)> {
         let Snapshot { input, key, .. } = read;
         let (plan, selector) = match self {
             Self::Units(scope) => {
                 let selector = selector.map(validate::selector).transpose()?;
                 let plan = if let Some(selector) = &selector {
-                    let mut plan = plan::Plan::for_groups(input, key, scope, selector)?;
+                    let mut plan = if materialize_group_units {
+                        plan::Plan::for_groups_materialized(input, key, scope, selector)?
+                    } else {
+                        plan::Plan::for_groups(input, key, scope, selector)?
+                    };
                     plan.add_selector(selector)?;
                     plan
                 } else {
@@ -118,7 +131,7 @@ impl<'a> Scope<'a> {
         kind: &str,
         hash: &str,
     ) -> ItemResult<ItemGroupLookupResult> {
-        let (plan, selector) = self.plan(read, Some(selector))?;
+        let (plan, selector) = self.plan_with(read, Some(selector), false)?;
         plan.admit(read.tx).await?;
         groups::lookup(
             read.tx,

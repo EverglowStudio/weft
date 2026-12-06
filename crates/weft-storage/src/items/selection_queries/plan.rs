@@ -36,6 +36,15 @@ impl Plan {
         Self::build(input, key, scope, Some(selector), false)
     }
 
+    pub fn for_groups_materialized(
+        input: &QuerySource,
+        key: &ItemSpaceKey,
+        scope: &ItemSelectionScope,
+        selector: &ItemGroupSelector,
+    ) -> ItemResult<Self> {
+        Self::build(input, key, scope, Some(selector), true)
+    }
+
     fn build(
         input: &QuerySource,
         key: &ItemSpaceKey,
@@ -45,22 +54,17 @@ impl Plan {
     ) -> ItemResult<Self> {
         crdt::validate_key(key)?;
         let mut dynamic_groups = false;
-        let (base, date, date_binding, matching) = match &scope.selection {
+        let (date, date_binding, matching) = match &scope.selection {
             ItemSelection::Query { query } => {
                 let mut matching = query.normalized()?;
                 matching.order.clear();
-                let ids = graph_queries::eligible_item_select(input, key, &matching)?;
-                let base = Query::select()
-                    .expr_as(col("eligible", "item_id"), "unit_id")
-                    .from_subquery(ids, "eligible")
-                    .to_owned();
-                (Some(base), None, None, Some(matching))
+                (None, None, Some(matching))
             }
             ItemSelection::Dated { selection, filter } => {
-                let date = date_queries::DateUnitPlan::new(input, key, selection, filter)?;
+                let date = date_queries::DateUnitPlan::prepare(input, key, selection, filter)?;
                 dynamic_groups = selector.is_some_and(|selector| date.correlates(selector));
                 let binding = date.normalized_fingerprint().to_owned();
-                (None, Some(date), Some(binding), None)
+                (Some(date), Some(binding), None)
             }
         };
         // DateUnitPlan has now checked its raw recursive inputs too.
@@ -74,10 +78,21 @@ impl Plan {
             };
         }
         scope.groups = normalize_groups(&scope.groups)?;
-        let base = match &date {
-            Some(date) if dynamic_groups => date.candidate_units()?,
-            Some(date) => date.select_with_groups(&scope.groups)?,
-            None => base.ok_or(ItemError::Schema)?,
+        let base = match (&date, &matching) {
+            (Some(date), _) if dynamic_groups => date.candidate_units()?,
+            (Some(date), _) => date.select_with_groups(&scope.groups)?,
+            (None, Some(matching)) => {
+                if let Some(driven) = target_driven_units(input, key, matching, &scope.groups)? {
+                    driven
+                } else {
+                    let ids = graph_queries::eligible_item_select(input, key, matching)?;
+                    Query::select()
+                        .expr_as(col("eligible", "item_id"), "unit_id")
+                        .from_subquery(ids, "eligible")
+                        .to_owned()
+                }
+            }
+            (None, None) => return Err(ItemError::Schema),
         };
         let mut plan = Self {
             input: input.clone(),
@@ -158,7 +173,15 @@ impl Plan {
         {
             return Ok(None);
         }
-        let candidates = date.candidate_units()?;
+        let (matching, unit) = date.candidate_selection();
+        let candidates = if matches!(unit, DateUnitSelector::Identity)
+            && let Some(driven) =
+                target_driven_units(&self.input, &self.key, matching, &self.scope.groups)?
+        {
+            driven
+        } else {
+            date.candidate_units()?
+        };
         let mut units = Query::select();
         units
             .from_subquery(candidates, "u")
@@ -343,6 +366,40 @@ pub(super) fn units() -> SelectStatement {
     rows("selection_units", "u")
         .column(("u", "unit_id"))
         .to_owned()
+}
+
+fn target_driven_units(
+    input: &QuerySource,
+    key: &ItemSpaceKey,
+    matching: &ItemQuery,
+    groups: &[ItemGroupConstraint],
+) -> ItemResult<Option<SelectStatement>> {
+    if !matches!(matching.scope, ItemQueryScope::All)
+        || graph_queries::predicates::has_ids(&matching.predicate)
+    {
+        return Ok(None);
+    }
+    let Some(owners) = date_queries::target_group_owners(input, key, groups)? else {
+        return Ok(None);
+    };
+    let mut driven = Query::select();
+    driven
+        .expr_as(col("i", "item_id"), "unit_id")
+        .from_subquery(owners, "candidate")
+        .cross_join(input.table_as(QueryTable::Item, "i"))
+        .and_where(col("i", "space_id").eq(input.dictionary_space(key)))
+        .and_where(col("i", "local_id").eq(col("candidate", "unit_key")))
+        .and_where(col("i", "alive").eq(Expr::Constant(true.into())))
+        .cond_where(query_dsl::item_matches(input, key, matching, "i")?)
+        .distinct();
+    if [DbBackend::Sqlite, DbBackend::Postgres]
+        .into_iter()
+        .all(|backend| graph_queries::require_bindings(backend, &driven).is_ok())
+    {
+        Ok(Some(driven))
+    } else {
+        Ok(None)
+    }
 }
 
 fn normalize_groups(groups: &[ItemGroupConstraint]) -> ItemResult<Vec<ItemGroupConstraint>> {

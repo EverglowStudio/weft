@@ -220,7 +220,7 @@ impl Selection {
 
     pub(super) fn admitted_units(&self, units: Option<SelectStatement>) -> ItemResult<WithClause> {
         self.relations(None)
-            .admit(&self.value, &self.calendar, units)
+            .admit(&self.value, &self.calendar, units, false)
     }
 
     pub fn new(input: &QuerySource, key: &ItemSpaceKey, request: &DateQuery) -> ItemResult<Self> {
@@ -329,7 +329,7 @@ impl Selection {
             groups: &source_groups,
             correlation: None,
         }
-        .build(&value, &calendar, units)?;
+        .build(&value, &calendar, units, supplied_units)?;
         Ok(Self {
             value,
             calendar,
@@ -428,12 +428,20 @@ impl Selection {
         with
     }
 
+    pub fn is_supplied_units(&self) -> bool {
+        self.supplied_units && !self.correlated
+    }
+
+    pub fn with_materialized_selected(&self) -> WithClause {
+        let mut with = self.with.clone();
+        with.cte(self.selected.clone().materialized(true).to_owned());
+        with
+    }
+
     pub fn finish_extent(&self, mut select: SelectStatement) -> SelectStatement {
         // Only extent shares the completed dates between bounds and Unknown.
         // Other reads retain their existing CTE planning and correlation.
-        let mut with = self.with.clone();
-        with.cte(self.selected.clone().materialized(true).to_owned());
-        select.with_cte(with).to_owned()
+        select.with_cte(self.with_materialized_selected()).to_owned()
     }
 
     fn unit_field(&self) -> Option<&DateField> {
@@ -596,7 +604,9 @@ impl Selection {
         if self.correlated || self.supplied_units || self.has_required_ids() {
             return Ok(None);
         }
-        if let Some(units) = self.bounded_unit_candidates(filter)? {
+        if groups.is_empty()
+            && let Some(units) = self.bounded_unit_candidates(filter)?
+        {
             return Ok(Some(units));
         }
         seek::member_candidates(self, filter, groups)
@@ -650,9 +660,12 @@ impl Selection {
         } else {
             units
         };
-        (self.with, self.selected, self.admitted) =
-            self.relations(correlation)
-                .build(&self.value, &self.calendar, Some(units))?;
+        (self.with, self.selected, self.admitted) = self.relations(correlation).build(
+            &self.value,
+            &self.calendar,
+            Some(units),
+            correlation.is_none(),
+        )?;
         self.correlated = correlation.is_some();
         self.supplied_units = true;
         Ok(())
@@ -663,7 +676,7 @@ impl Selection {
         Ok(Query::select()
             .column("unit_id")
             .from("date_candidate_units")
-            .with_cte(unit_relations(input, key, &self.value, None)?)
+            .with_cte(unit_relations(input, key, &self.value, None, false)?)
             .to_owned())
     }
 }
@@ -682,10 +695,15 @@ fn unit_relations(
     key: &ItemSpaceKey,
     value: &DateQuery,
     selected_units: Option<SelectStatement>,
+    materialize_selected: bool,
 ) -> ItemResult<WithClause> {
     if let Some(selected) = selected_units {
         let mut with = WithClause::new();
-        with.define("date_candidate_units", selected);
+        if materialize_selected {
+            with.materialize("date_candidate_units", selected);
+        } else {
+            with.define("date_candidate_units", selected);
+        }
         return Ok(with);
     }
     let graph = Graph::new(input, key, false);
@@ -737,8 +755,9 @@ impl Relations<'_> {
         value: &DateQuery,
         calendar: &calendar::Calendar,
         selected_units: Option<SelectStatement>,
+        materialize_selected: bool,
     ) -> ItemResult<(WithClause, CommonTableExpression, WithClause)> {
-        let mut with = self.admit(value, calendar, selected_units)?;
+        let mut with = self.admit(value, calendar, selected_units, materialize_selected)?;
         let admitted = with.clone();
         let selected = self.dates(
             &mut with,
@@ -756,9 +775,10 @@ impl Relations<'_> {
         value: &DateQuery,
         calendar: &calendar::Calendar,
         selected_units: Option<SelectStatement>,
+        materialize_selected: bool,
     ) -> ItemResult<WithClause> {
         let (input, key, unit_key) = (self.input, self.key, self.unit_key);
-        let mut with = unit_relations(input, key, value, selected_units)?;
+        let mut with = unit_relations(input, key, value, selected_units, materialize_selected)?;
         let mut admitted = Query::select();
         unit_key.project_date(&mut admitted, "u", true);
         admitted.from_as("date_candidate_units", "u");
@@ -784,7 +804,12 @@ impl Relations<'_> {
         Ok(with)
     }
 
-    fn owners(&self, units: &str, source: &DateSourceSelector) -> ItemResult<SelectStatement> {
+    fn owners(
+        &self,
+        units: &str,
+        source: &DateSourceSelector,
+        local: bool,
+    ) -> ItemResult<SelectStatement> {
         let (input, key, unit_key) = (self.input, self.key, self.unit_key);
         let (correlation, groups) = (self.correlation, self.groups);
         unit_key.validate_source(source)?;
@@ -792,11 +817,22 @@ impl Relations<'_> {
         let mut owners = Query::select();
         owners.from_as(Alias::new(units), "du");
         unit_key.project_date(&mut owners, "du", false);
-        if units == LOCAL_UNIT {
-            // unit_membership admits only an outer live Item with a Unit
-            // field and no source groups. Re-reading eligible or Item is redundant.
+        if units == LOCAL_UNIT
+            || (local
+                && matches!(source, DateSourceSelector::Unit)
+                && matches!(unit_key, UnitKey::Item)
+                && groups.is_empty()
+                && correlation.is_none())
+        {
+            // Local date probes already start from one proven live outer Item.
+            // Unit fields with no source groups need not re-read `weft_item`.
+            let owner_kind = if local {
+                Expr::Constant(OwnerKind::Item.as_i64().into())
+            } else {
+                Expr::val(OwnerKind::Item.as_i64())
+            };
             owners
-                .expr_as(Expr::val(OwnerKind::Item.as_i64()), "owner_kind")
+                .expr_as(owner_kind, "owner_kind")
                 .expr_as(col("du", "unit_key"), "owner_key");
             return Ok(owners);
         }
@@ -851,8 +887,8 @@ impl Relations<'_> {
         };
         for source in source_paths(fields, space.clone())? {
             let name = format!("{prefix}_owners_{}", source.first_field);
-            let mut owners = self.owners(units, source.source)?;
-            if !single_unit_path {
+            let mut owners = self.owners(units, source.source, local)?;
+            if !single_unit_path && !(local && matches!(source.source, DateSourceSelector::Unit)) {
                 owners.distinct();
             }
             with.define(&name, owners);

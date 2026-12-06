@@ -342,7 +342,7 @@ fn ids(owner: &str, values: &[String]) -> ItemResult<Cond> {
 
 /// Only positive mandatory owner IDs can select the public-key Item driver.
 /// IDs below Or/Not/Exists stay in their original predicate or witness scope.
-pub(super) fn has_ids(value: &ItemPredicate) -> bool {
+pub(in crate::items) fn has_ids(value: &ItemPredicate) -> bool {
     match value {
         ItemPredicate::Ids { .. } => true,
         ItemPredicate::And { predicates } => predicates.iter().any(has_ids),

@@ -16,12 +16,27 @@ struct Identity<'a> {
     access: Option<&'a [u8]>,
 }
 
+fn hex_bytes(bytes: &[u8]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for &byte in bytes {
+        out.push(HEX[(byte >> 4) as usize] as char);
+        out.push(HEX[(byte & 0x0f) as usize] as char);
+    }
+    out
+}
+
 fn identity(value: &DerivedTarget) -> CatalogResult<Identity<'_>> {
     let mut access = None;
     let key = match value {
         DerivedTarget::Directory(key) => {
             key.validate()?;
-            encode_bounded(&("directory", &key.key), MAX_KEY_RECORD_BYTES)
+            match std::str::from_utf8(&key.key) {
+                Ok(text) => encode_bounded(&("directory-utf8", text), MAX_KEY_RECORD_BYTES),
+                Err(_) => {
+                    encode_bounded(&("directory-hex", hex_bytes(&key.key)), MAX_KEY_RECORD_BYTES)
+                }
+            }
         }
         DerivedTarget::File {
             canonical_item_id,
@@ -59,12 +74,13 @@ fn identity(value: &DerivedTarget) -> CatalogResult<Identity<'_>> {
 }
 
 /// Reserve stable file identities as a set. An exact key check prevents hash collisions from aliasing.
+/// Returns `(file_ids, existed_before)` so callers can skip version lookups for newly invented IDs.
 async fn identities(
     tx: &DatabaseTransaction,
     mount: &str,
     keys: &[Identity<'_>],
     first: i64,
-) -> CatalogResult<Vec<i64>> {
+) -> CatalogResult<(Vec<i64>, Vec<bool>)> {
     let hashes: Vec<_> = keys
         .iter()
         .map(|key| blake3::hash(key.key.as_bytes()).to_hex().to_string())
@@ -78,13 +94,16 @@ async fn identities(
         .map(|row| (row.key_hash, (row.key, row.access_key, row.file_id)))
         .collect();
     let mut fresh = Vec::new();
+    let mut fresh_hashes = BTreeSet::new();
     let mut ids = Vec::with_capacity(keys.len());
+    let mut existed = Vec::with_capacity(keys.len());
     for (offset, (hash, key)) in hashes.iter().zip(keys).enumerate() {
         if let Some((saved, access, id)) = known.get(hash) {
             if saved != &key.key || access.as_deref() != key.access {
                 return Err(CatalogError::Conflict);
             }
             ids.push(*id);
+            existed.push(!fresh_hashes.contains(hash));
         } else {
             let id = first + offset as i64;
             fresh.push(derived_identity::ActiveModel {
@@ -98,7 +117,9 @@ async fn identities(
                 hash.clone(),
                 (key.key.clone(), key.access.map(<[u8]>::to_vec), id),
             );
+            fresh_hashes.insert(hash.clone());
             ids.push(id);
+            existed.push(false);
         }
     }
     if !fresh.is_empty() {
@@ -106,7 +127,7 @@ async fn identities(
             .exec_without_returning(tx)
             .await?;
     }
-    Ok(ids)
+    Ok((ids, existed))
 }
 
 pub(super) async fn root(
@@ -118,7 +139,7 @@ pub(super) async fn root(
     let inode = sql::number(catalog::allocate(tx, mount).await?.0)?;
     let directory = DerivedTarget::Directory(request.plan.root.clone());
     let key = identity(&directory)?;
-    let file_id = identities(tx, mount, &[key], inode).await?[0];
+    let file_id = identities(tx, mount, &[key], inode).await?.0[0];
     let name = format!(".weft-publish-generation-{generation_id}");
     let row = entry::ActiveModel {
         mount_id: Set(mount.into()),
@@ -149,6 +170,7 @@ pub(super) async fn root(
     Ok(root)
 }
 
+#[derive(Clone)]
 struct DirectoryWork {
     directory: DerivedDirectory,
     inode: i64,
@@ -174,8 +196,9 @@ pub(super) struct CompileResult {
     pub shared_targets: BTreeSet<(i64, i64)>,
 }
 
-const MAX_BATCH_PAGES: usize = 64;
-const MAX_BATCH_ENTRIES: usize = 1024;
+const MAX_BATCH_PAGES: usize = 512;
+const MAX_BATCH_ENTRIES: usize = 16_384;
+const MAX_BATCH_BYTES: usize = 16 * 1024 * 1024;
 
 fn add_descendants(
     dir_parent: &BTreeMap<i64, i64>,
@@ -268,9 +291,14 @@ pub(super) async fn compile(
         let mut batch: Vec<(DirectoryWork, DerivedPage, Option<Vec<bool>>)> = Vec::new();
         let mut count = 0;
         let mut bytes = 0;
-        // Product pages may read through this same single-connection pool.
-        // Stop at a branch or cursor so its children still run before the next sibling.
-        while batch.len() < MAX_BATCH_PAGES && count + MAX_PAGE as usize <= MAX_BATCH_ENTRIES {
+        // Product pages may read through this same single-connection pool, so
+        // collect a large bounded batch before opening one write transaction.
+        // Keeping sibling directories and continuation pages in the same batch
+        // avoids per-directory fsyncs and WAL write amplification.
+        while batch.len() < MAX_BATCH_PAGES
+            && count + MAX_PAGE as usize <= MAX_BATCH_ENTRIES
+            && bytes < MAX_BATCH_BYTES
+        {
             check()?;
             let Some(work) = stack.pop() else { break };
             let (page, semantic_flags) = if work.directory == binding.plan.root
@@ -309,15 +337,13 @@ pub(super) async fn compile(
             }
             bytes += encode_bounded(&page, MAX_DERIVED_PAGE_BYTES)?.len();
             count += page.entries.len();
-            let branch = page.has_more
-                || page
-                    .entries
-                    .iter()
-                    .any(|entry| matches!(entry.target, DerivedTarget::Directory(_)));
-            batch.push((work, page, semantic_flags));
-            if branch || bytes >= MAX_DERIVED_PAGE_BYTES {
-                break;
+            if page.has_more {
+                let mut continuation = work.clone();
+                continuation.position += page.entries.len() as i64;
+                continuation.after = page.through.clone();
+                stack.push(continuation);
             }
+            batch.push((work, page, semantic_flags));
         }
         check()?;
         let mut children = Vec::new();
@@ -325,6 +351,22 @@ pub(super) async fn compile(
             let tx = catalog.begin().await?;
             let result = async {
                 check()?;
+                let active = derived::Entity::find_by_id((
+                    header.mount_id.clone(),
+                    header.generation_id.clone(),
+                ))
+                .select_only()
+                .column(derived::Column::Phase)
+                .into_tuple::<String>()
+                .one(&tx)
+                .await?;
+                if active.as_deref() != Some("preparing") {
+                    return Err(CatalogError::Conflict);
+                }
+                let mut next_inode =
+                    catalog::allocate_many(&tx, &header.mount_id, count as i64).await?;
+                let revision = sql::number(sql::revision(&tx).await?)?;
+                let at = crate::native::now_ns()?;
                 let mut batch_children = Vec::new();
                 let mut batch_shared_nodes = 0u64;
                 let mut batch_shared = SharedSlices::default();
@@ -332,12 +374,17 @@ pub(super) async fn compile(
                 let mut batch_deltas = Vec::new();
                 for (work, page, semantic_flags) in &batch {
                     if !page.entries.is_empty() {
+                        let first = next_inode;
+                        next_inode += page.entries.len() as i64;
                         let outcome = append_derived_vfs_entries(
                             &tx,
                             header,
                             work,
                             &page.entries,
                             semantic_flags.as_deref(),
+                            first,
+                            revision,
+                            at,
                             reuse,
                             version_source,
                             &shared_slices,
@@ -393,13 +440,6 @@ pub(super) async fn compile(
                 .map_err(|_| CatalogError::Capacity)?;
             total = total.checked_add(added).ok_or(CatalogError::Capacity)?;
             children = batch_children;
-        }
-        if let Some((mut work, page, _)) = batch.pop()
-            && page.has_more
-        {
-            work.position += page.entries.len() as i64;
-            work.after = page.through;
-            stack.push(work);
         }
         stack.extend(children.into_iter().rev());
     }
@@ -553,21 +593,15 @@ async fn append_derived_vfs_entries(
     work: &DirectoryWork,
     entries: &[DerivedEntry],
     semantic_flags: Option<&[bool]>,
+    first: i64,
+    revision: i64,
+    at: i64,
     reuse: Option<&Reuse<'_>>,
     version_source: Option<(i64, i64)>,
     committed_shared: &SharedSlices,
     batch_shared: &mut SharedSlices,
 ) -> CatalogResult<AppendOutcome> {
     let mount = &header.mount_id;
-    let active = derived::Entity::find_by_id((mount.clone(), header.generation_id.clone()))
-        .select_only()
-        .column(derived::Column::Phase)
-        .into_tuple::<String>()
-        .one(tx)
-        .await?;
-    if active.as_deref() != Some("preparing") {
-        return Err(CatalogError::Conflict);
-    }
     let mut names = BTreeSet::new();
     let mut bindings = BTreeSet::new();
     let mut keys = Vec::with_capacity(entries.len());
@@ -595,8 +629,7 @@ async fn append_derived_vfs_entries(
             canonical.push(sql::uuid_bytes(canonical_item_id)?);
         }
     }
-    let first = catalog::allocate_many(tx, mount, entries.len() as i64).await?;
-    let file_ids = identities(tx, mount, &keys, first).await?;
+    let (file_ids, existed_before) = identities(tx, mount, &keys, first).await?;
     let mut item_keys = BTreeMap::new();
     if !canonical.is_empty() {
         let space = ItemSpaceKey {
@@ -679,16 +712,17 @@ async fn append_derived_vfs_entries(
         }
     }
 
-    let file_entry_ids: Vec<i64> = entries
+    let existing_file_entry_ids: Vec<i64> = entries
         .iter()
         .zip(&file_ids)
-        .filter_map(|(entry, &fid)| {
-            (!matches!(entry.target, DerivedTarget::Directory(_))).then_some(fid)
+        .zip(&existed_before)
+        .filter_map(|((entry, &fid), &existed)| {
+            (existed && !matches!(entry.target, DerivedTarget::Directory(_))).then_some(fid)
         })
         .collect();
     let mut prior_files = BTreeMap::new();
     let mut current_files = BTreeMap::new();
-    if !file_entry_ids.is_empty() {
+    if !existing_file_entry_ids.is_empty() {
         // Fetch one representative per hard-linked file across the previous
         // generation (including full refreshes and clean subtrees on older slabs).
         if let Some((prev_gen, prev_root)) = version_source {
@@ -697,18 +731,17 @@ async fn append_derived_vfs_entries(
                 mount,
                 prev_gen,
                 prev_root,
-                &file_entry_ids,
+                &existing_file_entry_ids,
             )
             .await?;
             for (fid, info) in reachable {
                 prior_files.insert(fid, file_version_from_model(&info.representative)?);
             }
         }
-        current_files = load_own_file_versions(tx, mount, header.gen_seq, &file_entry_ids).await?;
+        current_files =
+            load_own_file_versions(tx, mount, header.gen_seq, &existing_file_entry_ids).await?;
     }
 
-    let revision = sql::number(sql::revision(tx).await?)?;
-    let at = crate::native::now_ns()?;
     let mut dirty_children = Vec::new();
     let mut rows = Vec::with_capacity(entries.len());
     let mut subtrees = Vec::new();

@@ -139,7 +139,9 @@ impl<'a> Seek<'a> {
             .cross_join(self.plan.input.table_as(QueryTable::Time, "seek_prior"))
             .and_where(col("pp", "source").eq(col("p", "source")))
             .and_where(col("pp", "priority").lt(col("p", "priority")))
-            .cond_where(self.plan.input.scope(&self.plan.key, "seek_prior"))
+            .and_where(
+                col("seek_prior", "space_id").eq(self.plan.input.dictionary_space(&self.plan.key)),
+            )
             .and_where(col("seek_prior", "owner_kind").eq(col("seek_time", "owner_kind")))
             .and_where(col("seek_prior", "owner_key").eq(col("seek_time", "owner_key")))
             .and_where(col("seek_prior", "path_id").eq(col("pp", "path_id")))
@@ -267,7 +269,14 @@ pub(super) fn member_candidates(
     let bounds = sql::calendar_bounds(&plan.calendar, filter)?;
     let mut ranges = None;
     for (family, lo, hi) in bounds.intervals() {
-        union(&mut ranges, sql::interval_row(constant(family), lo, hi));
+        union(
+            &mut ranges,
+            Query::select()
+                .expr_as(constant(family), "family")
+                .expr_as(Expr::Constant(lo.into()), "lo")
+                .expr_as(Expr::Constant(hi.into()), "hi")
+                .take(),
+        );
     }
     let mut candidates = None;
     if let Some(group) = group_owners(plan, groups)? {
@@ -295,7 +304,7 @@ pub(super) fn member_candidates(
         .column(("candidate", "unit_key"))
         .from_subquery(candidates.ok_or(ItemError::InvalidPage)?, "candidate")
         .cross_join(plan.input.table_as(QueryTable::Item, "i"))
-        .cond_where(plan.input.scope(&plan.key, "i"))
+        .and_where(col("i", "space_id").eq(plan.input.dictionary_space(&plan.key)))
         .and_where(col("i", "local_id").eq(col("candidate", "unit_key")))
         .and_where(col("i", "alive").eq(Expr::Constant(true.into())))
         .cond_where(seek.item_matching("i")?)
@@ -303,12 +312,81 @@ pub(super) fn member_candidates(
     Ok(bounded(units.with_cte(seek.with).to_owned()))
 }
 
-/// A positive property group on the Identity Item is a necessary condition
-/// already checked by the consumer. Related and missing groups cannot use it.
+/// A positive relation target group on the Identity Item is a necessary
+/// condition already checked by the consumer. Prefer the shortest positive
+/// traversal because a single work or creator target is far narrower than a
+/// whole-provider scan.
+pub(in crate::items) fn target_group_owners(
+    input: &QuerySource,
+    key: &ItemSpaceKey,
+    groups: &[ItemGroupConstraint],
+) -> ItemResult<Option<SelectStatement>> {
+    let Some((steps, id)) = groups
+        .iter()
+        .filter_map(|group| match (&group.selector, &group.key) {
+            (ItemGroupSelector::Target { steps }, ItemGroupKey::Target { id })
+                if !steps.is_empty() =>
+            {
+                Some((steps.as_slice(), id.as_str()))
+            }
+            _ => None,
+        })
+        .min_by_key(|(steps, _)| steps.len())
+    else {
+        return Ok(None);
+    };
+    let space = input.dictionary_space(key);
+    let mut query = Query::select();
+    query
+        .from(input.table_as(QueryTable::Item, "group_target"))
+        .and_where(col("group_target", "space_id").eq(space.clone()))
+        .and_where(col("group_target", "alive").eq(Expr::Constant(true.into())))
+        .and_where(col("group_target", "item_id").eq(physical_keys::uuid_bytes(id)?));
+    let mut current = "group_target".to_owned();
+    let mut unit_key = None;
+    for (i, step) in steps.iter().enumerate().rev() {
+        let edge = format!("group_rel_e{i}");
+        let (from, to) = step.endpoints();
+        query
+            .cross_join(input.table_as(QueryTable::Edge, &edge))
+            .and_where(col(&edge, "space_id").eq(space.clone()))
+            .and_where(col(&edge, "alive").eq(Expr::Constant(true.into())))
+            .and_where(
+                col(&edge, "relation_id")
+                    .eq(physical_keys::name_expr(space.clone(), &step.relation)),
+            )
+            .and_where(col(&edge, to).eq(col(&current, "local_id")));
+        let previous = col(&edge, from);
+        if i == 0 {
+            unit_key = Some(previous);
+        } else {
+            let mid = format!("group_rel_t{}", i - 1);
+            query
+                .cross_join(input.table_as(QueryTable::Item, &mid))
+                .and_where(col(&mid, "space_id").eq(space.clone()))
+                .and_where(col(&mid, "alive").eq(Expr::Constant(true.into())))
+                .and_where(col(&mid, "local_id").eq(previous));
+            current = mid;
+        }
+    }
+    query
+        .expr_as(unit_key.ok_or(ItemError::InvalidPage)?, "unit_key")
+        .distinct();
+    Ok(Some(query))
+}
+
+/// A positive relation target or unit property group on the Identity Item is a
+/// necessary condition already checked by the consumer. Missing groups cannot
+/// use it. Prefer the shortest positive relation traversal because a single
+/// work or creator target is narrower than a broad property bucket.
 fn group_owners(
     plan: &selection::Selection,
     groups: &[ItemGroupConstraint],
 ) -> ItemResult<Option<SelectStatement>> {
+    let (input, key) = (&plan.input, &plan.key);
+    if let Some(query) = target_group_owners(input, key, groups)? {
+        return Ok(Some(query));
+    }
     let Some((path, value)) = groups
         .iter()
         .find_map(|group| match (&group.selector, &group.key) {
@@ -325,7 +403,6 @@ fn group_owners(
         return Ok(None);
     };
     let value = eav::Value::from_scalar(value)?;
-    let (input, key) = (&plan.input, &plan.key);
     let alias = "group_prop";
     Ok(Some(
         Query::select()

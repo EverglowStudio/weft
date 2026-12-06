@@ -305,6 +305,16 @@ pub(super) fn extent(plan: &selection::Selection) -> SelectStatement {
     plan.finish_extent(select)
 }
 
+pub(super) fn has_more_units(plan: &selection::Selection, limit: u64) -> SelectStatement {
+    Query::select()
+        .expr(Expr::Constant(1.into()))
+        .from("date_units")
+        .limit(1)
+        .offset(limit)
+        .with_cte(plan.admitted.clone())
+        .take()
+}
+
 pub(super) fn groups(
     plan: &selection::Selection,
     buckets: &[calendar::Bucket],
@@ -320,6 +330,29 @@ pub(super) fn groups(
         .to_owned();
     calendar_membership(plan, &mut exists);
     group_page(plan.with(), buckets, direction, limit, exists)
+}
+
+pub(super) fn groups_materialized(
+    plan: &selection::Selection,
+    buckets: &[calendar::Bucket],
+    direction: ItemSortDirection,
+    limit: usize,
+) -> ItemResult<SelectStatement> {
+    let mut exists = Query::select()
+        .expr(Expr::val(1))
+        .from_as("date_selected", "u")
+        .and_where(col("u", "family").eq(col("r", "family")))
+        .and_where(col("u", "time_key").gte(col("r", "lo")))
+        .and_where(col("u", "time_key").lt(col("r", "hi")))
+        .to_owned();
+    calendar_membership(plan, &mut exists);
+    group_page(
+        plan.with_materialized_selected(),
+        buckets,
+        direction,
+        limit,
+        exists,
+    )
 }
 
 pub(super) fn group_page(

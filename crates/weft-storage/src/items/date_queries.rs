@@ -10,6 +10,7 @@ pub(in crate::items) use group_source::{GroupCorrelation, GroupValue};
 #[cfg(test)]
 mod plan_tests;
 mod seek;
+pub(in crate::items) use seek::target_group_owners;
 mod selection;
 mod sql;
 
@@ -61,29 +62,40 @@ fn fingerprint<T: Serialize>(
 /// snapshot for admission, cursor stamp checks and execution of its full SQL.
 pub(in crate::items) struct DateUnitPlan {
     plan: selection::Selection,
-    select: SelectStatement,
+    select: Option<SelectStatement>,
     fingerprint: String,
     filter: DateMemberFilter,
     candidates: Option<SelectStatement>,
 }
 
 impl DateUnitPlan {
-    pub(in crate::items) fn new(
+    pub(in crate::items) fn prepare(
         input: &QuerySource,
         key: &ItemSpaceKey,
         selection: &DateQuery,
         filter: &DateMemberFilter,
     ) -> ItemResult<Self> {
         let plan = selection::Selection::new(input, key, selection)?;
-        let select = sql::selection_members(&plan, filter, &[])?;
         let fingerprint = fingerprint(key, &plan, filter)?;
         Ok(Self {
             plan,
-            select,
+            select: None,
             fingerprint,
             filter: filter.clone(),
             candidates: None,
         })
+    }
+
+    #[cfg(test)]
+    pub(in crate::items) fn new(
+        input: &QuerySource,
+        key: &ItemSpaceKey,
+        selection: &DateQuery,
+        filter: &DateMemberFilter,
+    ) -> ItemResult<Self> {
+        let mut prepared = Self::prepare(input, key, selection, filter)?;
+        prepared.select = Some(sql::selection_members(&prepared.plan, filter, &[])?);
+        Ok(prepared)
     }
 
     pub(in crate::items) fn assertions(
@@ -110,7 +122,7 @@ impl DateUnitPlan {
         let fingerprint = fingerprint(key, &plan, &request.filter)?;
         Ok(Self {
             plan,
-            select,
+            select: Some(select),
             fingerprint,
             filter: request.filter.clone(),
             candidates: Some(candidates),
@@ -130,7 +142,9 @@ impl DateUnitPlan {
     /// Complete CTE-backed SELECT with the keys of the selected unit context.
     /// It has no order/limit/offset. Apply the 900-bind guard after composition.
     pub(in crate::items) fn select(&self) -> SelectStatement {
-        self.select.clone()
+        self.select
+            .clone()
+            .expect("DateUnitPlan::select requires a prebuilt statement")
     }
 
     /// An enclosing selection checks these exact unit groups after date
@@ -139,8 +153,10 @@ impl DateUnitPlan {
         &self,
         groups: &[ItemGroupConstraint],
     ) -> ItemResult<SelectStatement> {
-        if groups.is_empty() {
-            return Ok(self.select());
+        if groups.is_empty()
+            && let Some(select) = &self.select
+        {
+            return Ok(select.clone());
         }
         sql::selection_members(&self.plan, &self.filter, groups)
     }

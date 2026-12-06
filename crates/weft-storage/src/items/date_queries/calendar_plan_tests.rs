@@ -1401,6 +1401,388 @@ async fn scoped_date_assertions(url: &str) {
     store.close().await.unwrap();
 }
 
+#[tokio::test]
+async fn target_relation_group_drives_date_seek_and_avoids_witness_subqueries() {
+    let rel_link = |parent: &str, relation: &str, child: &str| ItemMutation::Link {
+        temp_id: format!("{parent}-{relation}-{child}"),
+        parent: ItemRef::Temp(parent.into()),
+        child: ItemRef::Temp(child.into()),
+        relation: relation.into(),
+        types: vec![],
+        name: child.into(),
+        properties: Default::default(),
+        order: ItemOrderTarget::End,
+    };
+    let (store, key) = fixture_at("sqlite::memory:").await;
+    let start = millis("2024-08-08T16:00Z");
+    let end = millis("2024-08-09T16:00Z");
+    let mut seed = vec![
+        create(
+            "index-provider",
+            &[PROPERTY_SCHEMA_TYPE],
+            json!({SCHEMA_DEFINITION_PROPERTY: ItemPropertyDefinition {
+                name: "provider".into(),
+                value_index: true,
+                value_type: ItemSchemaValueType::String,
+                cardinality: ItemSchemaCardinality::One,
+                ref_types: vec![],
+            }}),
+        ),
+        create("creator-a", &["author"], json!({})),
+        create("creator-b", &["author"], json!({})),
+        create("work-a1", &["work"], json!({})),
+        create("work-a2", &["work"], json!({})),
+        create("work-b1", &["work"], json!({})),
+        rel_link("creator-a", "authored", "work-a1"),
+        rel_link("creator-a", "authored", "work-a2"),
+        rel_link("creator-b", "authored", "work-b1"),
+    ];
+    for (name, work, ts) in [
+        ("art-a1-1", Some("work-a1"), start),
+        ("art-a1-2", Some("work-a1"), start + 10),
+        ("art-a1-next-day", Some("work-a1"), end),
+        ("art-a2-1", Some("work-a2"), start + 20),
+        ("art-b1-1", Some("work-b1"), start + 30),
+        ("art-orphan", None, start + 40),
+    ] {
+        let file = format!("{name}-file");
+        seed.extend([
+            create(
+                name,
+                &["dated-artifact"],
+                json!({"provider": "p1", "first_import": {"ms": ts}}),
+            ),
+            create(&file, &["file"], json!({})),
+            rel_link(name, "file", &file),
+        ]);
+        if let Some(work) = work {
+            seed.push(rel_link(work, "artifact", name));
+        }
+    }
+    let made = store
+        .item_mutate(&key, "target-group-seek", None, &seed)
+        .await
+        .unwrap();
+    let mut selection = query("dated-artifact");
+    selection.fields.truncate(2);
+    selection.group_tz = DateTimeZone::Named {
+        name: "Asia/Shanghai".into(),
+    };
+    let day_filter = DateMemberFilter::Group {
+        key: DateGroupKey::Day {
+            year: 2024,
+            month: 8,
+            day: 9,
+        },
+    };
+    let work_step = DateRelationStep {
+        relation: "artifact".into(),
+        direction: ItemRelationDirection::Incoming,
+        edge_predicate: ItemEdgePredicate::default(),
+        target_predicate: ItemFilter {
+            types: vec!["work".into()],
+            properties: vec![],
+        }
+        .into(),
+    };
+    let creator_step = DateRelationStep {
+        relation: "authored".into(),
+        direction: ItemRelationDirection::Incoming,
+        edge_predicate: ItemEdgePredicate::default(),
+        target_predicate: ItemPredicate::default(),
+    };
+    let work_a1_group = ItemGroupConstraint {
+        selector: ItemGroupSelector::Target {
+            steps: vec![work_step.clone()],
+        },
+        key: ItemGroupKey::Target {
+            id: made.created_items["work-a1"].clone(),
+        },
+    };
+    let creator_a_group = ItemGroupConstraint {
+        selector: ItemGroupSelector::Target {
+            steps: vec![work_step.clone(), creator_step],
+        },
+        key: ItemGroupKey::Target {
+            id: made.created_items["creator-a"].clone(),
+        },
+    };
+    let provider_group = ItemGroupConstraint {
+        selector: ItemGroupSelector::Property {
+            source: DateSourceSelector::Unit,
+            path: vec!["provider".into()],
+        },
+        key: ItemGroupKey::Scalar {
+            value: ItemScalar::String("p1".into()),
+        },
+    };
+    let missing_target_group = ItemGroupConstraint {
+        selector: ItemGroupSelector::Target {
+            steps: vec![work_step.clone()],
+        },
+        key: ItemGroupKey::Target {
+            id: "00000000-0000-4000-8000-000000000099".into(),
+        },
+    };
+
+    let make_assertions = |groups: Vec<ItemGroupConstraint>| ItemAssertionRequest {
+        selection: ItemAssertionSelection {
+            scope: ItemSelectionScope {
+                selection: ItemSelection::Dated {
+                    selection: selection.clone(),
+                    filter: day_filter.clone(),
+                },
+                groups,
+                unit_predicate: ItemPredicate::default(),
+                generation: "target-group-seek".into(),
+            },
+            steps: vec![DateRelationStep {
+                relation: "file".into(),
+                direction: ItemRelationDirection::Outgoing,
+                edge_predicate: ItemEdgePredicate::default(),
+                target_predicate: ItemPredicate::default(),
+            }],
+            groups: vec![],
+            dates: None,
+            expected: ItemReadVersion::from(&made.state),
+        },
+        order: vec![ItemAssertionOrder::Title {
+            direction: ItemSortDirection::Asc,
+        }],
+        identity: None,
+        after: String::new(),
+        limit: 16,
+    };
+
+    // 1-hop Target group drives via group_target + weft_item_children.
+    let one_hop = make_assertions(vec![work_a1_group.clone()]);
+    let explained = store
+        .item_selection_explain(
+            &key,
+            &ItemSelectionExplainRequest::Assertions {
+                request: one_hop.clone(),
+            },
+        )
+        .await
+        .unwrap();
+    assert!(
+        explained.iter().any(|step| step.contains("group_target")),
+        "{explained:#?}"
+    );
+    assert!(
+        explained.iter().any(|step| {
+            step.contains("group_rel_e0")
+                && (step.contains("weft_item_children")
+                    || step.contains("weft_item_relation_children"))
+                && step.contains("parent_key=?")
+        }),
+        "{explained:#?}"
+    );
+    assert!(
+        !explained.iter().any(|step| {
+            step.contains("w_e0")
+                && step.contains("weft_item_relation_children")
+                && !step.contains("parent_key=?")
+        }),
+        "correlated group constraint must seek unit adjacency, not scan all relation edges: {explained:#?}"
+    );
+    assert!(
+        !explained.iter().any(|step| step.contains("group_prop")),
+        "{explained:#?}"
+    );
+    let page = store.item_selection_assertions(&key, &one_hop).await.unwrap();
+    let titles: Vec<_> = page.entries.into_iter().map(|e| e.item.title).collect();
+    assert_eq!(titles, vec!["art-a1-1-file", "art-a1-2-file"]);
+
+    // 2-hop Target group drives via group_rel_e1 -> group_rel_t0 -> group_rel_e0.
+    let two_hop = make_assertions(vec![creator_a_group.clone()]);
+    let explained = store
+        .item_selection_explain(
+            &key,
+            &ItemSelectionExplainRequest::Assertions {
+                request: two_hop.clone(),
+            },
+        )
+        .await
+        .unwrap();
+    assert!(
+        explained.iter().any(|step| step.contains("group_rel_e1")),
+        "{explained:#?}"
+    );
+    let page = store.item_selection_assertions(&key, &two_hop).await.unwrap();
+    let titles: Vec<_> = page.entries.into_iter().map(|e| e.item.title).collect();
+    assert_eq!(
+        titles,
+        vec!["art-a1-1-file", "art-a1-2-file", "art-a2-1-file"]
+    );
+
+    // Combined [2-hop, 1-hop, unit property] prefers shortest 1-hop Target.
+    let combined = make_assertions(vec![creator_a_group.clone(), work_a1_group, provider_group]);
+    let explained = store
+        .item_selection_explain(
+            &key,
+            &ItemSelectionExplainRequest::Assertions {
+                request: combined.clone(),
+            },
+        )
+        .await
+        .unwrap();
+    assert!(
+        explained.iter().any(|step| step.contains("group_rel_e0")),
+        "{explained:#?}"
+    );
+    assert!(
+        !explained
+            .iter()
+            .any(|step| step.contains("group_rel_e1") || step.contains("group_prop")),
+        "{explained:#?}"
+    );
+    let page = store
+        .item_selection_assertions(&key, &combined)
+        .await
+        .unwrap();
+    let titles: Vec<_> = page.entries.into_iter().map(|e| e.item.title).collect();
+    assert_eq!(titles, vec!["art-a1-1-file", "art-a1-2-file"]);
+
+    // Non-existent target UUID returns empty cleanly.
+    let absent = make_assertions(vec![missing_target_group]);
+    let page = store.item_selection_assertions(&key, &absent).await.unwrap();
+    assert!(page.entries.is_empty());
+
+    // Target group listing paginates works + trailing Missing without witness subqueries.
+    let mut group_req = ItemGroupRequest {
+        scope: ItemSelectionScope {
+            selection: ItemSelection::Dated {
+                selection: selection.clone(),
+                filter: day_filter,
+            },
+            groups: vec![],
+            unit_predicate: ItemPredicate::default(),
+            generation: "target-group-list".into(),
+        },
+        selector: ItemGroupSelector::Target {
+            steps: vec![work_step],
+        },
+        direction: ItemSortDirection::Asc,
+        after: String::new(),
+        limit: 2,
+    };
+    let explained = store
+        .item_selection_explain(
+            &key,
+            &ItemSelectionExplainRequest::Groups {
+                request: group_req.clone(),
+            },
+        )
+        .await
+        .unwrap();
+    assert!(
+        !explained.iter().any(|step| step.contains("witness")),
+        "{explained:#?}"
+    );
+    let mut collected = Vec::new();
+    loop {
+        let page = store
+            .item_selection_groups(&key, &group_req)
+            .await
+            .unwrap();
+        collected.extend(page.entries);
+        if !page.has_more {
+            break;
+        }
+        group_req.after = page.through;
+    }
+    let mut expected_targets = vec![
+        made.created_items["work-a1"].clone(),
+        made.created_items["work-a2"].clone(),
+        made.created_items["work-b1"].clone(),
+    ];
+    expected_targets.sort();
+    let mut expected: Vec<_> = expected_targets
+        .into_iter()
+        .map(|id| ItemGroupKey::Target { id })
+        .collect();
+    expected.push(ItemGroupKey::Missing);
+    assert_eq!(collected, expected);
+
+    // Narrow Target-group ItemSelectionDateGroupRequest uses forward materialized
+    // date_selected instead of reverse-scanning global time paths.
+    let calendar_req = ItemSelectionDateGroupRequest {
+        scope: ItemSelectionScope {
+            selection: ItemSelection::Dated {
+                selection: selection.clone(),
+                filter: DateMemberFilter::All,
+            },
+            groups: vec![creator_a_group.clone()],
+            unit_predicate: ItemPredicate::default(),
+            generation: "target-calendar-forward".into(),
+        },
+        granularity: DateGranularity::Year,
+        parent: None,
+        direction: ItemSortDirection::Desc,
+        after: String::new(),
+        limit: 1,
+        expected: ItemReadVersion::from(&made.state),
+    };
+    let cal_page = store
+        .item_selection_date_groups(&key, &calendar_req)
+        .await
+        .unwrap();
+    assert_eq!(cal_page.entries, vec![DateGroupKey::Year { year: 2024 }]);
+    let tx = store.item_query_snapshot().await.unwrap();
+    let input = QuerySource::resolve(&tx, &key).await.unwrap();
+    let mut forward_plan = selection::Selection::new(&input, &key, &selection).unwrap();
+    let narrow_units = seek::target_group_owners(&input, &key, &[creator_a_group])
+        .unwrap()
+        .unwrap();
+    let narrow_units = Query::select()
+        .expr_as(col("i", "item_id"), "unit_id")
+        .expr_as(col("i", "local_id"), "unit_key")
+        .from_subquery(narrow_units, "t")
+        .cross_join(input.table_as(QueryTable::Item, "i"))
+        .cond_where(input.scope(&key, "i"))
+        .and_where(col("i", "alive").eq(true))
+        .and_where(col("i", "local_id").eq(col("t", "unit_key")))
+        .to_owned();
+    forward_plan.use_units(narrow_units, None).unwrap();
+    forward_plan.admit(&tx).await.unwrap();
+    let mut reads = Reads {
+        tx: &tx,
+        plans: Some(vec![]),
+    };
+    let direct_page = groups::page(
+        &mut reads,
+        &key,
+        &forward_plan,
+        &DateGroupRequest {
+            selection: selection.clone(),
+            granularity: DateGranularity::Year,
+            parent: None,
+            direction: ItemSortDirection::Desc,
+            after: String::new(),
+            limit: 1,
+        },
+        ItemReadVersion::from(&made.state),
+    )
+    .await
+    .unwrap();
+    let cal_explain = reads.plans.unwrap();
+    assert_eq!(direct_page.entries, cal_page.entries);
+    assert!(
+        cal_explain
+            .iter()
+            .any(|step| step.contains("MATERIALIZE date_selected")),
+        "{cal_explain:#?}"
+    );
+    assert!(
+        !cal_explain.iter().any(|step| step.contains("date_seek_paths")),
+        "{cal_explain:#?}"
+    );
+    tx.rollback().await.unwrap();
+
+    store.close().await.unwrap();
+}
+
 async fn related_fixture_at(url: &str) -> (Store, ItemSpaceKey) {
     let (store, key) = fixture_at(url).await;
     let mut seed = vec![create(

@@ -4,6 +4,10 @@ use super::*;
 // Unknown pending now means confirmed presence, not an outstanding SQL probe.
 // Member cursors keep their independent shared version.
 const GROUP_CURSOR_VERSION: u8 = 3;
+// Narrow supplied unit sets (such as a single creator or channel group) are far
+// faster to evaluate forward from `date_units` than by reverse-scanning the
+// global `weft_item_eav_date` time index across every fallback field.
+const FORWARD_UNIT_LIMIT: u64 = 16_384;
 
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -20,8 +24,13 @@ struct Cursor {
 async fn extent(
     reads: &mut Reads<'_>,
     plan: &selection::Selection,
+    prefer_forward: bool,
 ) -> ItemResult<(Option<(i64, i64)>, bool)> {
-    let select = seek::extent(plan)?.unwrap_or_else(|| sql::extent(plan));
+    let select = if prefer_forward {
+        sql::extent(plan)
+    } else {
+        seek::extent(plan)?.unwrap_or_else(|| sql::extent(plan))
+    };
     let rows = reads.all("date extent", &select).await?;
     let row = rows.first().ok_or(ItemError::Schema)?;
     let mut days = Vec::with_capacity(4);
@@ -99,10 +108,17 @@ pub(super) async fn page_bound(
     binding: String,
 ) -> ItemResult<DateGroupPage> {
     let parent = calendar::parent_bounds(request)?;
+    let prefer_forward = if plan.is_supplied_units() {
+        let probe = sql::has_more_units(plan, FORWARD_UNIT_LIMIT);
+        graph_queries::require_bindings(reads.tx.get_database_backend(), &probe).is_ok()
+            && db!(reads.tx.query_all(&probe))?.is_empty()
+    } else {
+        false
+    };
     let mut cursor = if request.after.is_empty() {
         let (extent, unknown_pending) = match parent {
             Some(value) => (Some(value), false),
-            None => extent(reads, plan).await?,
+            None => extent(reads, plan, prefer_forward).await?,
         };
         let first = extent.map(|(lo, hi)| {
             if request.direction == ItemSortDirection::Asc {
@@ -171,9 +187,13 @@ pub(super) async fn page_bound(
         // The final backend's exact bind count includes canonical predicates,
         // dates, source/units, and every repeated interval constant.
         let select = loop {
-            let select = match seek::groups(plan, &buckets, request.direction, remaining)? {
-                Some(select) => select,
-                None => sql::groups(plan, &buckets, request.direction, remaining)?,
+            let select = if prefer_forward {
+                sql::groups_materialized(plan, &buckets, request.direction, remaining)?
+            } else {
+                match seek::groups(plan, &buckets, request.direction, remaining)? {
+                    Some(select) => select,
+                    None => sql::groups(plan, &buckets, request.direction, remaining)?,
+                }
             };
             match graph_queries::require_bindings(reads.tx.get_database_backend(), &select) {
                 Ok(()) => break select,
