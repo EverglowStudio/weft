@@ -16,11 +16,15 @@ use sea_orm::{
     QueryOrder, QuerySelect, Set,
     sea_query::{Expr, OnConflict},
 };
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 
 pub(crate) const SHARED_OCCURRENCE_BIT: u64 = 1 << 61;
 pub(crate) const SHARED_INODE_BITS: u32 = 37;
 pub(crate) const SHARED_INODE_MASK: u64 = (1 << SHARED_INODE_BITS) - 1;
+/// First occurrence ID reserved for tagged shared occurrences and live directory
+/// aliases. Raw physical allocations must stay strictly below this bound so
+/// every physical inode fits in the 37-bit shared payload without colliding.
+pub(crate) const FIRST_RESERVED_OCCURRENCE: i64 = (SHARED_INODE_MASK as i64) + 1;
 pub(crate) const MAX_SHARED_ORDINAL: u64 = (1 << 24) - 1;
 
 /// Return the owning derived generation ordinal if `id` is a generation-scoped
@@ -206,9 +210,6 @@ pub(crate) async fn is_reachable_in(
         if let Some((owner_gen, owner_inode)) =
             subtree_owner_for_parent(db, mount, view_gen, cur_gen, cur_parent).await?
         {
-            if owner_gen == view_gen {
-                return Ok(true);
-            }
             let Some(owner) = vfs_entry::Entity::find_by_id((mount.to_owned(), owner_inode))
                 .select_only()
                 .columns([
@@ -221,6 +222,12 @@ pub(crate) async fn is_reachable_in(
             else {
                 return Ok(false);
             };
+            if owner.0 != owner_gen {
+                return Ok(false);
+            }
+            if owner_gen == view_gen {
+                return Ok(true);
+            }
             cur_gen = owner.0;
             cur_parent = owner.1;
             continue;
@@ -489,57 +496,89 @@ pub(crate) async fn is_subtree_referenced(
         .is_some())
 }
 
-/// Collect all `parent_inode`s in `gen_seq` that are NOT inside any subtree
-/// currently referenced by another generation via `weft_mount_vfs_subtree`.
-/// Strictly O(unshared directories in `gen_seq`).
-pub(crate) async fn unshared_parents(
+/// Return `(src_gen, src_parent)` and every non-root ancestor backing slice
+/// along `view_gen`'s CoW pointers. Used during partial compilation to reject
+/// overlapping ancestor/descendant backing slices inside the same view.
+pub(crate) async fn slice_ancestors(
+    db: &impl ConnectionTrait,
+    mount: &str,
+    view_gen: i64,
+    view_root: i64,
+    src_gen: i64,
+    src_parent: i64,
+) -> CatalogResult<Vec<(i64, i64)>> {
+    let mut ancestors = Vec::new();
+    let mut cur_gen = src_gen;
+    let mut cur_parent = src_parent;
+    for _ in 0..crate::MAX_DEPTH {
+        if cur_gen == view_gen && cur_parent == view_root {
+            break;
+        }
+        ancestors.push((cur_gen, cur_parent));
+        if cur_gen < view_gen
+            && let Some((owner_gen, owner_inode)) =
+                subtree_owner_for_parent(db, mount, view_gen, cur_gen, cur_parent).await?
+        {
+            let Some((entry_gen, parent_inode)) =
+                vfs_entry::Entity::find_by_id((mount.to_owned(), owner_inode))
+                    .select_only()
+                    .columns([
+                        vfs_entry::Column::GenerationSequence,
+                        vfs_entry::Column::ParentInode,
+                    ])
+                    .into_tuple::<(i64, i64)>()
+                    .one(db)
+                    .await?
+            else {
+                break;
+            };
+            if entry_gen != owner_gen {
+                break;
+            }
+            cur_gen = entry_gen;
+            cur_parent = parent_inode;
+            continue;
+        }
+        let Some((parent_gen, grandparent)) =
+            vfs_entry::Entity::find_by_id((mount.to_owned(), cur_parent))
+                .select_only()
+                .columns([
+                    vfs_entry::Column::GenerationSequence,
+                    vfs_entry::Column::ParentInode,
+                ])
+                .into_tuple::<(i64, i64)>()
+                .one(db)
+                .await?
+        else {
+            break;
+        };
+        if parent_gen != cur_gen {
+            break;
+        }
+        cur_parent = grandparent;
+    }
+    Ok(ancestors)
+}
+
+/// Return true if `(gen_seq, parent_inode)` cannot be reclaimed yet because it
+/// either has a direct incoming CoW reference in `weft_mount_vfs_subtree` OR
+/// its own physical directory row still lives in `weft_mount_vfs_entry` (i.e.,
+/// its owning parent slice in `gen_seq` is still alive or referenced).
+pub(crate) async fn is_slice_protected(
     db: &impl ConnectionTrait,
     mount: &str,
     gen_seq: i64,
-    root_inode: i64,
-) -> CatalogResult<BTreeSet<i64>> {
-    let referenced: BTreeSet<i64> = vfs_subtree::Entity::find()
-        .select_only()
-        .column(vfs_subtree::Column::SourceParentInode)
-        .filter(vfs_subtree::Column::MountId.eq(mount))
-        .filter(vfs_subtree::Column::SourceGen.eq(gen_seq))
-        .into_tuple::<i64>()
-        .all(db)
-        .await?
-        .into_iter()
-        .collect();
-    let mut result = BTreeSet::new();
-    let mut stack: Vec<i64> = vfs_reclaim::Entity::find()
-        .select_only()
-        .column(vfs_reclaim::Column::ParentInode)
-        .filter(vfs_reclaim::Column::MountId.eq(mount))
-        .filter(vfs_reclaim::Column::GenSeq.eq(gen_seq))
-        .into_tuple::<i64>()
-        .all(db)
-        .await?;
-    stack.push(root_inode);
-    while let Some(parent) = stack.pop() {
-        if referenced.contains(&parent) || !result.insert(parent) {
-            continue;
-        }
-        let child_dirs: Vec<(i64, i64)> = vfs_entry::Entity::find()
-            .select_only()
-            .columns([
-                vfs_entry::Column::ChildInode,
-                vfs_entry::Column::ChildrenGen,
-            ])
-            .filter(vfs_entry::Column::MountId.eq(mount))
-            .filter(vfs_entry::Column::GenerationSequence.eq(gen_seq))
-            .filter(vfs_entry::Column::ParentInode.eq(parent))
-            .filter(vfs_entry::Column::Kind.eq(1))
-            .into_tuple::<(i64, i64)>()
-            .all(db)
-            .await?;
-        for (child_inode, children_gen) in child_dirs {
-            if children_gen == gen_seq && !referenced.contains(&child_inode) {
-                stack.push(child_inode);
-            }
-        }
+    parent_inode: i64,
+) -> CatalogResult<bool> {
+    if is_subtree_referenced(db, mount, gen_seq, parent_inode).await? {
+        return Ok(true);
     }
-    Ok(result)
+    Ok(vfs_entry::Entity::find_by_id((mount.to_owned(), parent_inode))
+        .select_only()
+        .column(vfs_entry::Column::GenerationSequence)
+        .filter(vfs_entry::Column::GenerationSequence.eq(gen_seq))
+        .into_tuple::<i64>()
+        .one(db)
+        .await?
+        .is_some())
 }

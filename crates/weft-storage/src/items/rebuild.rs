@@ -30,10 +30,11 @@ const MAX_BATCH_ENCODED_BYTES: usize = 32 * 1024 * 1024;
 const ITEM_REGISTRY_PAGE_ROWS: u64 = 2048;
 const MANIFEST_QUERY_CHUNK: usize = 500;
 const MOUNT_VFS_PAGE_ROWS: u64 = 400;
-const MOUNT_VFS_TABLES: [&str; 3] = [
+const MOUNT_VFS_TABLES: [&str; 4] = [
     "weft_mount_metadata",
     "weft_mount_derived",
     "weft_mount_vfs_entry",
+    "weft_mount_vfs_slab",
 ];
 
 #[cfg(all(test, not(target_arch = "wasm32")))]
@@ -148,6 +149,16 @@ async fn reconcile_mount_vfs_item_keys(
     if tx.get_database_backend() != DbBackend::Sqlite {
         return Ok(());
     }
+    let any_mount = Query::select()
+        .column(Alias::new("name"))
+        .from(Alias::new("sqlite_schema"))
+        .and_where(Expr::col(Alias::new("type")).eq("table"))
+        .and_where(Expr::col(Alias::new("name")).like("weft_mount_%"))
+        .limit(1)
+        .to_owned();
+    if db!(tx.query_one(&any_mount))?.is_none() {
+        return Ok(());
+    }
     let present = Query::select()
         .column(Alias::new("name"))
         .from(Alias::new("sqlite_schema"))
@@ -155,7 +166,7 @@ async fn reconcile_mount_vfs_item_keys(
         .and_where(Expr::col(Alias::new("name")).is_in(MOUNT_VFS_TABLES))
         .to_owned();
     if db!(tx.query_all(&present))?.len() != MOUNT_VFS_TABLES.len() {
-        return Ok(());
+        return Err(ItemError::Schema);
     }
     let derived_query = Query::select()
         .columns([Alias::new("mount_id"), Alias::new("gen_seq")])
@@ -174,27 +185,19 @@ async fn reconcile_mount_vfs_item_keys(
             ))
         })
         .collect::<ItemResult<_>>()?;
-    let slab_table = Query::select()
-        .column(Alias::new("name"))
-        .from(Alias::new("sqlite_schema"))
-        .and_where(Expr::col(Alias::new("type")).eq("table"))
-        .and_where(Expr::col(Alias::new("name")).eq("weft_mount_vfs_slab"))
+    let slab_query = Query::select()
+        .columns([Alias::new("mount_id"), Alias::new("gen_seq")])
+        .from(Alias::new("weft_mount_vfs_slab"))
+        .and_where(Expr::col(Alias::new("app_id")).eq(&key.app_id))
+        .and_where(Expr::col(Alias::new("workspace_id")).eq(&key.workspace_id))
+        .order_by(Alias::new("mount_id"), Order::Asc)
+        .order_by(Alias::new("gen_seq"), Order::Asc)
         .to_owned();
-    if db!(tx.query_one(&slab_table))?.is_some() {
-        let slab_query = Query::select()
-            .columns([Alias::new("mount_id"), Alias::new("gen_seq")])
-            .from(Alias::new("weft_mount_vfs_slab"))
-            .and_where(Expr::col(Alias::new("app_id")).eq(&key.app_id))
-            .and_where(Expr::col(Alias::new("workspace_id")).eq(&key.workspace_id))
-            .order_by(Alias::new("mount_id"), Order::Asc)
-            .order_by(Alias::new("gen_seq"), Order::Asc)
-            .to_owned();
-        for row in db!(tx.query_all(&slab_query))? {
-            targets.insert((
-                row.try_get::<String>("", "mount_id")?,
-                row.try_get::<i64>("", "gen_seq")?,
-            ));
-        }
+    for row in db!(tx.query_all(&slab_query))? {
+        targets.insert((
+            row.try_get::<String>("", "mount_id")?,
+            row.try_get::<i64>("", "gen_seq")?,
+        ));
     }
     if targets.is_empty() {
         return Ok(());

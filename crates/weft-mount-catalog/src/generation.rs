@@ -91,9 +91,20 @@ pub struct GenerationStep {
     pub callback: PublicationCallback,
 }
 
+/// Durable fingerprint of the derived plan published by a generation switch,
+/// retained on the publication receipt even after the generation header is pruned.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DerivedPlanIdentity {
+    pub format: u32,
+    pub digest: String,
+    pub root: crate::DerivedDirectory,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct GenerationPublication {
     pub request: GenerationSwitch,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub derived_plan: Option<DerivedPlanIdentity>,
     pub previous: Option<Entry>,
     pub intent: PublicationIntent,
     pub phase: GenerationPublicationPhase,
@@ -284,7 +295,7 @@ pub(crate) async fn writable_native(
     {
         return writable(&row);
     }
-    if crate::derived::read::inode(tx, mount, value.occurrence_id)
+    if crate::derived::read::resolve_inode(tx, mount, value.occurrence_id)
         .await?
         .is_some()
     {
@@ -591,8 +602,13 @@ impl CatalogStore {
                     },
                 },
             };
+            let derived_plan = next_derived
+                .as_ref()
+                .map(crate::derived::plan_identity)
+                .transpose()?;
             let value = GenerationPublication {
                 request: request.clone(),
+                derived_plan,
                 previous,
                 intent,
                 phase: GenerationPublicationPhase::Prepared,
@@ -778,14 +794,11 @@ pub(crate) async fn directory_generation(
     mount: &str,
     id: OccurrenceId,
 ) -> CatalogResult<String> {
-    if let Some(row) = crate::derived::read::inode(tx, mount, id).await? {
+    if let Some((row, header)) = crate::derived::read::resolve_inode(tx, mount, id).await? {
         if row.native.entry.kind != 1 {
             return Err(CatalogError::NotDirectory);
         }
-        return crate::derived::read::header(tx, mount, row.generation_sequence)
-            .await?
-            .activation(tx, mount, None)
-            .await;
+        return header.activation(tx, mount, None).await;
     }
     if let Some(header) = crate::derived::read::public_header(tx, mount, id).await? {
         return header.activation(tx, mount, None).await;

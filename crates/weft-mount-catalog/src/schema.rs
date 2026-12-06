@@ -287,7 +287,7 @@ fn indexes() -> Vec<(&'static str, IndexCreateStatement)> {
         (
             "weft_mount_vfs_slab_space",
             "weft_mount_vfs_slab",
-            vec!["app_id", "workspace_id", "mount_id", "gen"],
+            vec!["app_id", "workspace_id", "mount_id", "gen_seq"],
             false,
         ),
         (

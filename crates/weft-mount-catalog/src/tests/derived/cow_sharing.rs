@@ -391,8 +391,11 @@ async fn partial_refresh_with_fifty_clean_subtrees_writes_o_dirty_rows() {
         .map(|row| row.try_get("", "detail").unwrap())
         .collect();
     assert!(
-        plan_lines.iter().all(|line| !line.contains("SCAN ")),
-        "shared page_native query plan must not SCAN: {plan_lines:?}"
+        plan_lines.iter().all(|line| {
+            !line.contains("SCAN ")
+                || matches!(line.as_str(), "SCAN CONSTANT ROW" | "SCAN r" | "SCAN reach")
+        }),
+        "shared page_native query plan must not SCAN persisted tables: {plan_lines:?}"
     );
     assert!(
         plan_lines.iter().all(|line| !line.contains("TEMP B-TREE")),
@@ -1232,5 +1235,863 @@ async fn live_directories_preserve_shared_subtrees_and_changes_across_cow_partia
         .await
         .unwrap();
     assert_eq!(added_clip.entry.file.as_ref(), Some(&f.new));
+    f.close().await;
+}
+
+#[tokio::test]
+async fn discarding_child_share_candidate_does_not_reclaim_descendants_of_referenced_ancestor() {
+    let mut f = Materialized::open().await;
+    let mount = f.config.mount_id.clone();
+    let request = f.request(&id(), false);
+
+    // G1: root -> A -> B -> file.bin (with old item later deleted from graph so catalog holds the only CAS pin).
+    let mut dirs = BTreeMap::new();
+    dirs.insert(
+        request.plan.root.key.clone(),
+        vec![dir_entry("A", b"A", Some(1_700_000_000_000_000_000))],
+    );
+    dirs.insert(
+        b"A".to_vec(),
+        vec![dir_entry("B", b"A/B", Some(1_700_000_000_000_000_001))],
+    );
+    dirs.insert(
+        b"A/B".to_vec(),
+        vec![file_entry_with(
+            "file.bin",
+            b"file.bin",
+            &f.items["old"],
+            &f.old,
+            Some(1_700_000_000_000_000_002),
+        )],
+    );
+    let (ns1, _) = MapNamespace::new(dirs.clone());
+    f.catalog = f.catalog.clone().with_derived_namespace(Some(Arc::new(ns1)));
+    let (gen1, root1) = f.prepare(&request).await;
+    f.install(root1).await;
+
+    // Delete canonical item from graph so G1's vfs_entry row is the sole CAS pin for f.old.hash.
+    f.mutate(&[ItemMutation::Delete {
+        item: reference(&f.items["old"]),
+    }])
+    .await;
+
+    // G2 shares G1's A (dirty root only); retire & prune G1 into a slab.
+    let (ns2, _) = MapNamespace::new(dirs.clone());
+    f.catalog = f.catalog.clone().with_derived_namespace(Some(Arc::new(ns2)));
+    let cand2 = f.catalog.begin_derived(&mount, &request).await.unwrap();
+    let dirty2 = BTreeSet::from([request.plan.root.key.clone()]);
+    let root2 = f
+        .catalog
+        .complete_derived_with_reuse(
+            &mount,
+            &cand2.binding,
+            &cand2.binding.plan,
+            Some((&gen1.binding, &dirty2)),
+        )
+        .await
+        .unwrap();
+    f.install(root2).await;
+    f.retire(&gen1.binding.generation_id).await;
+
+    // G3 candidate dirties root + A so it creates a direct CoW edge to (G1, B), then is discarded!
+    let gen2 = f
+        .catalog
+        .derived_generations(&mount)
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|g| g.phase == DerivedPhase::Current)
+        .unwrap();
+    let (ns3, _) = MapNamespace::new(dirs);
+    f.catalog = f.catalog.clone().with_derived_namespace(Some(Arc::new(ns3)));
+    let cand3 = f.catalog.begin_derived(&mount, &request).await.unwrap();
+    let dirty3 = BTreeSet::from([request.plan.root.key.clone(), b"A".to_vec()]);
+    let root3 = f
+        .catalog
+        .complete_derived_with_reuse(
+            &mount,
+            &cand3.binding,
+            &cand3.binding.plan,
+            Some((&gen2.binding, &dirty3)),
+        )
+        .await
+        .unwrap();
+    assert!(f.catalog.discard_derived_candidate(&root3).await.unwrap());
+    while f.catalog.prune_derived(&mount).await.unwrap() {}
+
+    // G2's A/B/file.bin and its CAS pin MUST remain completely intact!
+    let pub2 = f
+        .catalog
+        .lookup(&mount, request.parent, &request.name)
+        .await
+        .unwrap();
+    let dir_a = f.catalog.lookup(&mount, pub2.occurrence_id, "A").await.unwrap();
+    let dir_b = f.catalog.lookup(&mount, dir_a.occurrence_id, "B").await.unwrap();
+    let file = f
+        .catalog
+        .lookup(&mount, dir_b.occurrence_id, "file.bin")
+        .await
+        .unwrap();
+    assert_eq!(file.file.as_ref(), Some(&f.old));
+    let tx = f.catalog.begin().await.unwrap();
+    assert!(CatalogStore::derived_file_in_use(&tx, &f.old.hash).await.unwrap());
+    tx.commit().await.unwrap();
+
+    // Full empty rebuild replaces G2; retiring & pruning G2 reclaims G1's A/B/file.bin and releases CAS pin.
+    let mut empty = BTreeMap::new();
+    empty.insert(request.plan.root.key.clone(), Vec::new());
+    let (ns4, _) = MapNamespace::new(empty);
+    f.catalog = f.catalog.clone().with_derived_namespace(Some(Arc::new(ns4)));
+    let (_gen4, root4) = f.prepare(&request).await;
+    f.install(root4).await;
+    f.retire(&gen2.binding.generation_id).await;
+
+    assert_eq!(
+        vfs_entry::Entity::find()
+            .filter(vfs_entry::Column::MountId.eq(&mount))
+            .count(f.store.connection())
+            .await
+            .unwrap(),
+        0
+    );
+    assert_eq!(
+        vfs_slab::Entity::find()
+            .filter(vfs_slab::Column::MountId.eq(&mount))
+            .count(f.store.connection())
+            .await
+            .unwrap(),
+        0
+    );
+    let tx = f.catalog.begin().await.unwrap();
+    assert!(!CatalogStore::derived_file_in_use(&tx, &f.old.hash).await.unwrap());
+    tx.commit().await.unwrap();
+    f.close().await;
+}
+
+#[tokio::test]
+async fn shared_fast_reads_reject_cross_boundary_dropped_and_preparing_physical_rows() {
+    let mut f = Materialized::open().await;
+    let mount = f.config.mount_id.clone();
+
+    let mut req_b1 = f.request(&id(), false);
+    req_b1.name = "view-1".into();
+    req_b1.plan.root.key = b"root-b1".to_vec();
+    let mut req_b2 = f.request(&id(), false);
+    req_b2.name = "view-2".into();
+    req_b2.plan.root.key = b"root-b2".to_vec();
+
+    // B1 Gen 1 has kept/keep.bin and dropped/drop.bin.
+    let mut b1_g1_dirs = BTreeMap::new();
+    b1_g1_dirs.insert(
+        b"root-b1".to_vec(),
+        vec![
+            dir_entry("kept", b"kept", Some(1_700_000_000_000_000_000)),
+            dir_entry("dropped", b"dropped", Some(1_700_000_000_000_000_000)),
+        ],
+    );
+    b1_g1_dirs.insert(
+        b"kept".to_vec(),
+        vec![file_entry_with("keep.bin", b"keep", &f.items["old"], &f.old, None)],
+    );
+    b1_g1_dirs.insert(
+        b"dropped".to_vec(),
+        vec![file_entry_with("drop.bin", b"drop", &f.items["new"], &f.new, None)],
+    );
+    let (ns_b1_1, _) = MapNamespace::new(b1_g1_dirs);
+    f.catalog = f.catalog.clone().with_derived_namespace(Some(Arc::new(ns_b1_1)));
+    let (b1_gen1, b1_root1) = f.prepare(&req_b1).await;
+    super::generation::install_catalog(&f.catalog, &mount, b1_root1, None).await;
+    let pub_b1_1 = f.catalog.lookup(&mount, req_b1.parent, "view-1").await.unwrap();
+    let b1_dropped_dir = f
+        .catalog
+        .lookup(&mount, pub_b1_1.occurrence_id, "dropped")
+        .await
+        .unwrap();
+    let b1_dropped_file = f
+        .catalog
+        .lookup(&mount, b1_dropped_dir.occurrence_id, "drop.bin")
+        .await
+        .unwrap();
+
+    // B1 Gen 2 shares `kept` and DROPS `dropped` (leaving B1 Gen 1 retiring so its physical rows still exist).
+    let mut b1_g2_dirs = BTreeMap::new();
+    b1_g2_dirs.insert(
+        b"root-b1".to_vec(),
+        vec![dir_entry("kept", b"kept", Some(1_700_000_000_000_000_000))],
+    );
+    let (ns_b1_2, _) = MapNamespace::new(b1_g2_dirs);
+    f.catalog = f.catalog.clone().with_derived_namespace(Some(Arc::new(ns_b1_2)));
+    let cand_b1_2 = f.catalog.begin_derived(&mount, &req_b1).await.unwrap();
+    let dirty_b1_2 = BTreeSet::from([b"root-b1".to_vec()]);
+    let b1_root2 = f
+        .catalog
+        .complete_derived_with_reuse(
+            &mount,
+            &cand_b1_2.binding,
+            &cand_b1_2.binding.plan,
+            Some((&b1_gen1.binding, &dirty_b1_2)),
+        )
+        .await
+        .unwrap();
+    super::generation::install_catalog(&f.catalog, &mount, b1_root2, Some(pub_b1_1.stamp())).await;
+
+    // B2 Gen 1 has its own independent tree on a separate boundary (higher gen_seq than B1 Gen 1!).
+    let mut b2_dirs = BTreeMap::new();
+    b2_dirs.insert(
+        b"root-b2".to_vec(),
+        vec![dir_entry("other", b"b2-other", Some(1_700_000_000_000_000_000))],
+    );
+    b2_dirs.insert(
+        b"b2-other".to_vec(),
+        vec![file_entry_with("other.bin", b"b2-other-file", &f.items["old"], &f.old, None)],
+    );
+    let (ns_b2, _) = MapNamespace::new(b2_dirs);
+    f.catalog = f.catalog.clone().with_derived_namespace(Some(Arc::new(ns_b2)));
+    let (b2_gen1, b2_root1) = f.prepare(&req_b2).await;
+    super::generation::install_catalog(&f.catalog, &mount, b2_root1, None).await;
+
+    let b1_g2_ordinal = crate::entities::derived::Entity::find_by_id((
+        mount.clone(),
+        cand_b1_2.binding.generation_id.clone(),
+    ))
+    .one(f.store.connection())
+    .await
+    .unwrap()
+    .unwrap()
+    .gen_ordinal;
+    let b2_g1_ordinal = crate::entities::derived::Entity::find_by_id((
+        mount.clone(),
+        b2_gen1.binding.generation_id.clone(),
+    ))
+    .one(f.store.connection())
+    .await
+    .unwrap()
+    .unwrap()
+    .gen_ordinal;
+
+    // Forged shared OccurrenceIds:
+    // (a) B2 ordinal paired with B1 Gen 1's physical dropped dir & file (cross-boundary!)
+    // (b) B1 Gen 2 ordinal paired with B1 Gen 1's dropped dir & file (dropped slice!)
+    let forged_cases = [
+        (
+            crate::derived::shared::encode_shared_occurrence(
+                b2_g1_ordinal,
+                b1_dropped_dir.occurrence_id.0 as i64,
+            )
+            .unwrap(),
+            b1_dropped_dir.native_incarnation,
+        ),
+        (
+            crate::derived::shared::encode_shared_occurrence(
+                b2_g1_ordinal,
+                b1_dropped_file.occurrence_id.0 as i64,
+            )
+            .unwrap(),
+            b1_dropped_file.native_incarnation,
+        ),
+        (
+            crate::derived::shared::encode_shared_occurrence(
+                b1_g2_ordinal,
+                b1_dropped_dir.occurrence_id.0 as i64,
+            )
+            .unwrap(),
+            b1_dropped_dir.native_incarnation,
+        ),
+        (
+            crate::derived::shared::encode_shared_occurrence(
+                b1_g2_ordinal,
+                b1_dropped_file.occurrence_id.0 as i64,
+            )
+            .unwrap(),
+            b1_dropped_file.native_incarnation,
+        ),
+    ];
+
+    for (forged_id, native) in forged_cases {
+        assert!(matches!(
+            f.catalog.get(&mount, forged_id).await,
+            Err(CatalogError::NotFound)
+        ));
+        assert!(matches!(
+            f.catalog.attributes(&mount, forged_id).await,
+            Err(CatalogError::NotFound)
+        ));
+        assert!(matches!(
+            f.catalog.attributes_native(&mount, forged_id, native).await,
+            Err(CatalogError::NotFound)
+        ));
+        assert!(matches!(
+            f.catalog.lookup(&mount, forged_id, "drop.bin").await,
+            Err(CatalogError::NotFound)
+        ));
+        assert!(matches!(
+            f.catalog
+                .lookup_native(&mount, forged_id, native, "drop.bin", |_| Ok(true))
+                .await,
+            Err(CatalogError::NotFound)
+        ));
+        assert!(matches!(
+            f.catalog.page(&mount, forged_id, "", 32).await,
+            Err(CatalogError::NotFound)
+        ));
+        assert!(
+            f.catalog
+                .page_native(
+                    &mount,
+                    NativePageRequest {
+                        directory: forged_id,
+                        native_incarnation: native,
+                        after: "",
+                        limit: 32,
+                        has_lease: false,
+                    },
+                    |_| Ok(NativeDirectoryAccess::Held(true)),
+                )
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            f.catalog
+                .begin_directory_native(&mount, forged_id, native, |_| Ok(true))
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert!(matches!(
+            f.catalog
+                .get_xattr_native_admitted(&mount, forged_id, native, "user.any", |_| Ok(()))
+                .await,
+            Err(CatalogError::NotFound)
+        ));
+    }
+    f.close().await;
+}
+
+#[tokio::test]
+async fn overlapping_ancestor_and_descendant_slices_materialize_separately_with_exact_links() {
+    for ancestor_first in [true, false] {
+        let mut f = Materialized::open().await;
+        let mount = f.config.mount_id.clone();
+        let request = f.request(&id(), false);
+
+        // G1: root -> A -> B -> f.bin (link_count == 1).
+        let mut dirs1 = BTreeMap::new();
+        dirs1.insert(
+            request.plan.root.key.clone(),
+            vec![dir_entry("A", b"A", Some(1_700_000_000_000_000_000))],
+        );
+        dirs1.insert(
+            b"A".to_vec(),
+            vec![dir_entry("B", b"B", Some(1_700_000_000_000_000_001))],
+        );
+        dirs1.insert(
+            b"B".to_vec(),
+            vec![file_entry_with(
+                "f.bin",
+                b"f.bin",
+                &f.items["old"],
+                &f.old,
+                Some(1_700_000_000_000_000_002),
+            )],
+        );
+        let (ns1, _) = MapNamespace::new(dirs1.clone());
+        f.catalog = f.catalog.clone().with_derived_namespace(Some(Arc::new(ns1)));
+        let (gen1, root1) = f.prepare(&request).await;
+        f.install(root1).await;
+
+        // G2: partial refresh (only root dirty) exposes BOTH clean A (containing B/f.bin) AND clean B at root!
+        let mut dirs2 = dirs1;
+        let root_children = if ancestor_first {
+            vec![
+                dir_entry("A", b"A", Some(1_700_000_000_000_000_000)),
+                dir_entry("B", b"B", Some(1_700_000_000_000_000_001)),
+            ]
+        } else {
+            vec![
+                dir_entry("B", b"B", Some(1_700_000_000_000_000_001)),
+                dir_entry("A", b"A", Some(1_700_000_000_000_000_000)),
+            ]
+        };
+        dirs2.insert(request.plan.root.key.clone(), root_children);
+        let (ns2, _) = MapNamespace::new(dirs2);
+        f.catalog = f.catalog.clone().with_derived_namespace(Some(Arc::new(ns2)));
+        let cand2 = f.catalog.begin_derived(&mount, &request).await.unwrap();
+        let dirty = BTreeSet::from([request.plan.root.key.clone()]);
+        let root2 = f
+            .catalog
+            .complete_derived_with_reuse(
+                &mount,
+                &cand2.binding,
+                &cand2.binding.plan,
+                Some((&gen1.binding, &dirty)),
+            )
+            .await
+            .unwrap();
+        f.install(root2).await;
+
+        let pub2 = f
+            .catalog
+            .lookup(&mount, request.parent, &request.name)
+            .await
+            .unwrap();
+        let a_dir = f.catalog.lookup(&mount, pub2.occurrence_id, "A").await.unwrap();
+        let ab_dir = f.catalog.lookup(&mount, a_dir.occurrence_id, "B").await.unwrap();
+        let ab_f = f
+            .catalog
+            .lookup_native(
+                &mount,
+                ab_dir.occurrence_id,
+                ab_dir.native_incarnation,
+                "f.bin",
+                |_| Ok(false),
+            )
+            .await
+            .unwrap();
+        let root_b_dir = f.catalog.lookup(&mount, pub2.occurrence_id, "B").await.unwrap();
+        let b_f = f
+            .catalog
+            .lookup_native(
+                &mount,
+                root_b_dir.occurrence_id,
+                root_b_dir.native_incarnation,
+                "f.bin",
+                |_| Ok(false),
+            )
+            .await
+            .unwrap();
+
+        assert_ne!(
+            ab_f.entry.occurrence_id, b_f.entry.occurrence_id,
+            "ancestor_first={ancestor_first}: overlapping slices must expose distinct OccurrenceIds"
+        );
+        assert_eq!(ab_f.entry.file_id, b_f.entry.file_id);
+        assert_eq!(
+            ab_f.attributes.link_count, 2,
+            "ancestor_first={ancestor_first}: A/B/f.bin must report link_count == 2"
+        );
+        assert_eq!(
+            b_f.attributes.link_count, 2,
+            "ancestor_first={ancestor_first}: B/f.bin must report link_count == 2"
+        );
+        assert_eq!(
+            f.catalog
+                .attributes_native(&mount, ab_f.entry.occurrence_id, ab_f.entry.native_incarnation)
+                .await
+                .unwrap()
+                .attributes
+                .link_count,
+            2
+        );
+        assert_eq!(
+            f.catalog
+                .attributes_native(&mount, b_f.entry.occurrence_id, b_f.entry.native_incarnation)
+                .await
+                .unwrap()
+                .attributes
+                .link_count,
+            2
+        );
+
+        f.retire(&gen1.binding.generation_id).await;
+        // Both occurrences remain readable after G1 is archived into a slab.
+        assert_eq!(
+            f.catalog
+                .attributes_native(&mount, ab_f.entry.occurrence_id, ab_f.entry.native_incarnation)
+                .await
+                .unwrap()
+                .attributes
+                .link_count,
+            2
+        );
+        assert_eq!(
+            f.catalog
+                .attributes_native(&mount, b_f.entry.occurrence_id, b_f.entry.native_incarnation)
+                .await
+                .unwrap()
+                .attributes
+                .link_count,
+            2
+        );
+        f.close().await;
+    }
+}
+
+#[tokio::test]
+async fn directory_generation_uses_viewing_generation_for_nested_shared_directory() {
+    let mut f = Materialized::open().await;
+    let mount = f.config.mount_id.clone();
+    let request = f.request(&id(), false);
+
+    let mut dirs = BTreeMap::new();
+    dirs.insert(request.plan.root.key.clone(), vec![dir_entry("A", b"A", None)]);
+    dirs.insert(b"A".to_vec(), vec![dir_entry("B", b"A/B", None)]);
+    dirs.insert(
+        b"A/B".to_vec(),
+        vec![file_entry_with("leaf.bin", b"leaf", &f.items["old"], &f.old, None)],
+    );
+    let (ns1, _) = MapNamespace::new(dirs.clone());
+    f.catalog = f.catalog.clone().with_derived_namespace(Some(Arc::new(ns1)));
+    let (gen1, root1) = f.prepare(&request).await;
+    f.install(root1).await;
+
+    let (ns2, _) = MapNamespace::new(dirs);
+    f.catalog = f.catalog.clone().with_derived_namespace(Some(Arc::new(ns2)));
+    let cand2 = f.catalog.begin_derived(&mount, &request).await.unwrap();
+    let dirty = BTreeSet::from([request.plan.root.key.clone()]);
+    let root2 = f
+        .catalog
+        .complete_derived_with_reuse(
+            &mount,
+            &cand2.binding,
+            &cand2.binding.plan,
+            Some((&gen1.binding, &dirty)),
+        )
+        .await
+        .unwrap();
+    f.install(root2).await;
+
+    // Retire & prune G1 completely so G1's derived header is deleted into a slab!
+    f.retire(&gen1.binding.generation_id).await;
+
+    let pub2 = f
+        .catalog
+        .lookup(&mount, request.parent, &request.name)
+        .await
+        .unwrap();
+    let dir_a = f.catalog.lookup(&mount, pub2.occurrence_id, "A").await.unwrap();
+    let dir_b = f.catalog.lookup(&mount, dir_a.occurrence_id, "B").await.unwrap();
+    assert!(crate::shared_occurrence_ordinal(dir_b.occurrence_id).is_some());
+    let activation = f
+        .catalog
+        .directory_generation(&mount, dir_b.occurrence_id)
+        .await
+        .unwrap();
+    assert_eq!(activation, pub2.occurrence_id.0.to_string());
+    f.close().await;
+}
+
+#[tokio::test]
+async fn retirement_queries_stay_within_sqlite_bind_limit_above_33k_unshared_directories() {
+    use sea_orm::IntoActiveModel;
+
+    let mut f = Materialized::open().await;
+    let mount = f.config.mount_id.clone();
+    let request = f.request(&id(), false);
+
+    let mut dirs = BTreeMap::new();
+    dirs.insert(
+        request.plan.root.key.clone(),
+        vec![
+            dir_entry("keep", b"keep", None),
+            dir_entry("drop", b"drop", None),
+        ],
+    );
+    dirs.insert(
+        b"keep".to_vec(),
+        vec![file_entry_with("pinned.bin", b"pinned", &f.items["old"], &f.old, None)],
+    );
+    dirs.insert(b"drop".to_vec(), Vec::new());
+
+    let (ns1, _) = MapNamespace::new(dirs.clone());
+    f.catalog = f.catalog.clone().with_derived_namespace(Some(Arc::new(ns1)));
+    let (gen1, root1) = f.prepare(&request).await;
+    let gen1_seq = root1.root.occurrence_id.0 as i64;
+    let gen1_root = root1.root.occurrence_id.0 as i64;
+    f.install(root1).await;
+
+    // G2 shares `keep` (giving G1 an incoming vfs_subtree edge) and drops `drop`.
+    let mut dirs2 = BTreeMap::new();
+    dirs2.insert(
+        request.plan.root.key.clone(),
+        vec![dir_entry("keep", b"keep", None)],
+    );
+    let (ns2, _) = MapNamespace::new(dirs2);
+    f.catalog = f.catalog.clone().with_derived_namespace(Some(Arc::new(ns2)));
+    let cand2 = f.catalog.begin_derived(&mount, &request).await.unwrap();
+    let dirty = BTreeSet::from([request.plan.root.key.clone()]);
+    let root2 = f
+        .catalog
+        .complete_derived_with_reuse(
+            &mount,
+            &cand2.binding,
+            &cand2.binding.plan,
+            Some((&gen1.binding, &dirty)),
+        )
+        .await
+        .unwrap();
+    f.install(root2).await;
+
+    // Bulk-insert 33,000 unshared directory rows into retiring G1 (exceeding SQLite's 32,766 limit).
+    let tx = f.catalog.begin().await.unwrap();
+    let base_inode = 1_000_000_i64;
+    let extra_dirs = 33_000_i64;
+    for start in (0..extra_dirs).step_by(500) {
+        let end = std::cmp::min(start + 500, extra_dirs);
+        let batch: Vec<_> = (start..end)
+            .map(|i| {
+                let inode = base_inode + i;
+                vfs_entry::Model {
+                    mount_id: mount.clone(),
+                    child_inode: inode,
+                    generation_sequence: gen1_seq,
+                    product_key: format!("unshared-{i}").into_bytes(),
+                    parent_inode: gen1_root,
+                    parent_file_id: 2,
+                    sort_order: 100 + i,
+                    name: format!("u-{i}"),
+                    kind: 1,
+                    file_id: inode,
+                    native_incarnation: inode,
+                    entry_id: format!("e-{i}"),
+                    canonical_item_id: gen1.binding.generation_id.clone(),
+                    item_key: None,
+                    cas_hash: None,
+                    size: None,
+                    media_type: None,
+                    revision: 1,
+                    link_count: 1,
+                    mtime_ns: 1,
+                    semantic_mtime: false,
+                    children_gen: gen1_seq,
+                    children_parent_inode: inode,
+                    subtree_nodes: 0,
+                }
+                .into_active_model()
+            })
+            .collect();
+        vfs_entry::Entity::insert_many(batch)
+            .exec_without_returning(&tx)
+            .await
+            .unwrap();
+    }
+    crate::entities::mount::Entity::update_many()
+        .col_expr(
+            crate::entities::mount::Column::RealizedEntries,
+            sea_orm::sea_query::Expr::col(crate::entities::mount::Column::RealizedEntries)
+                .add(extra_dirs),
+        )
+        .filter(crate::entities::mount::Column::MountId.eq(&mount))
+        .exec(&tx)
+        .await
+        .unwrap();
+    tx.commit().await.unwrap();
+
+    // Enumerate & trim batches of retiring G1 without hitting SQLite's variable limit!
+    let mut cursor = OccurrenceId(0);
+    let mut total_seen = 0usize;
+    loop {
+        let batch = f
+            .catalog
+            .retiring_batch(&mount, &gen1.binding.generation_id, cursor)
+            .await
+            .unwrap();
+        if batch.is_empty() {
+            break;
+        }
+        cursor = *batch.last().unwrap();
+        total_seen += batch.len();
+        f.catalog
+            .trim_retiring_batch(&mount, &gen1.binding.generation_id, &batch)
+            .await
+            .unwrap();
+    }
+    assert!(total_seen >= 33_000);
+
+    // G2's shared `keep/pinned.bin` MUST remain untouched and readable!
+    let pub2 = f
+        .catalog
+        .lookup(&mount, request.parent, &request.name)
+        .await
+        .unwrap();
+    let keep = f.catalog.lookup(&mount, pub2.occurrence_id, "keep").await.unwrap();
+    let pinned = f
+        .catalog
+        .lookup(&mount, keep.occurrence_id, "pinned.bin")
+        .await
+        .unwrap();
+    assert_eq!(pinned.file.as_ref(), Some(&f.old));
+    f.close().await;
+}
+
+#[tokio::test]
+async fn schema_indexes_reference_real_columns_including_slab_gen_seq() {
+    let f = Materialized::open().await;
+    let index_rows = f
+        .store
+        .connection()
+        .query_all_raw(Statement::from_string(
+            DbBackend::Sqlite,
+            "SELECT name FROM sqlite_schema WHERE type = 'index' AND name LIKE 'weft_mount_%' ORDER BY name",
+        ))
+        .await
+        .unwrap();
+    assert!(!index_rows.is_empty());
+    let mut slab_cols = Vec::new();
+    for idx in index_rows {
+        let name: String = idx.try_get("", "name").unwrap();
+        let info = f
+            .store
+            .connection()
+            .query_all_raw(Statement::from_string(
+                DbBackend::Sqlite,
+                format!("PRAGMA index_info('{name}')"),
+            ))
+            .await
+            .unwrap();
+        assert!(!info.is_empty(), "index {name} has no columns");
+        for col in info {
+            let cid: i64 = col.try_get("", "cid").unwrap();
+            let col_name: Option<String> = col.try_get("", "name").unwrap();
+            assert!(
+                cid >= 0 && col_name.is_some(),
+                "index {name} contains expression/literal instead of a real table column (cid={cid}, name={col_name:?})"
+            );
+            if name == "weft_mount_vfs_slab_space" {
+                slab_cols.push(col_name.unwrap());
+            }
+        }
+    }
+    assert_eq!(slab_cols, vec!["app_id", "workspace_id", "mount_id", "gen_seq"]);
+    f.close().await;
+}
+
+#[tokio::test]
+async fn full_refresh_preserves_unchanged_file_versions_and_advances_changed_bytes() {
+    let mut f = Materialized::open().await;
+    let mount = f.config.mount_id.clone();
+    let request = f.request(&id(), false);
+    let keep_item = f.items["old"].clone();
+    let change_item = f.items["new"].clone();
+
+    let ts_keep = 1_700_010_000_000_000_000_i64;
+    let ts_change_1 = 1_700_020_000_000_000_000_i64;
+    let ts_change_2 = 1_700_030_000_000_000_000_i64;
+
+    let build = |keep_mtime: i64, change_file: &ItemFile, change_mtime: i64| {
+        let mut dirs = BTreeMap::new();
+        dirs.insert(
+            request.plan.root.key.clone(),
+            vec![
+                file_entry_with("keep.bin", b"keep", &keep_item, &f.old, Some(keep_mtime)),
+                file_entry_with("change.bin", b"change", &change_item, change_file, Some(change_mtime)),
+            ],
+        );
+        dirs
+    };
+
+    let (ns1, _) = MapNamespace::new(build(ts_keep, &f.old, ts_change_1));
+    f.catalog = f.catalog.clone().with_derived_namespace(Some(Arc::new(ns1)));
+    let (_gen1, root1) = f.prepare(&request).await;
+    f.install(root1).await;
+    let pub1 = f
+        .catalog
+        .lookup(&mount, request.parent, &request.name)
+        .await
+        .unwrap();
+    let keep1 = f
+        .catalog
+        .lookup_native(&mount, pub1.occurrence_id, pub1.native_incarnation, "keep.bin", |_| Ok(false))
+        .await
+        .unwrap();
+    let change1 = f
+        .catalog
+        .lookup_native(&mount, pub1.occurrence_id, pub1.native_incarnation, "change.bin", |_| Ok(false))
+        .await
+        .unwrap();
+
+    // Perform a FULL refresh (no reuse!) where keep.bin keeps the same bytes (with a different mtime supplied)
+    // and change.bin changes bytes (old -> new).
+    f.mutate(&[ItemMutation::SetFile {
+        item: ItemRef::Id(change_item.clone()),
+        file: f.new.clone(),
+    }])
+    .await;
+    let (ns2, _) = MapNamespace::new(build(ts_keep + 999, &f.new, ts_change_2));
+    f.catalog = f.catalog.clone().with_derived_namespace(Some(Arc::new(ns2)));
+    let (_gen2, root2) = f.prepare(&request).await;
+    f.install(root2).await;
+    let pub2 = f
+        .catalog
+        .lookup(&mount, request.parent, &request.name)
+        .await
+        .unwrap();
+    let keep2 = f
+        .catalog
+        .lookup_native(&mount, pub2.occurrence_id, pub2.native_incarnation, "keep.bin", |_| Ok(false))
+        .await
+        .unwrap();
+    let change2 = f
+        .catalog
+        .lookup_native(&mount, pub2.occurrence_id, pub2.native_incarnation, "change.bin", |_| Ok(false))
+        .await
+        .unwrap();
+
+    assert_eq!(keep2.entry.file_id, keep1.entry.file_id);
+    assert_eq!(keep2.entry.native_incarnation, keep1.entry.native_incarnation);
+    assert_eq!(keep2.revision, keep1.revision);
+    assert_eq!(keep2.attributes.modify_time_ns, ts_keep);
+
+    assert_eq!(change2.entry.file_id, change1.entry.file_id);
+    assert_ne!(change2.entry.native_incarnation, change1.entry.native_incarnation);
+    assert!(change2.revision > change1.revision);
+    assert_eq!(change2.attributes.modify_time_ns, ts_change_2);
+    f.close().await;
+}
+
+#[tokio::test]
+async fn raw_inode_allocation_stops_before_shared_occurrence_reserved_band() {
+    let f = Materialized::open().await;
+    let mount = f.config.mount_id.clone();
+    let limit = crate::derived::shared::FIRST_RESERVED_OCCURRENCE;
+
+    let tx = f.catalog.begin().await.unwrap();
+    crate::entities::mount::Entity::update_many()
+        .col_expr(
+            crate::entities::mount::Column::NextOccurrenceId,
+            sea_orm::sea_query::Expr::val(limit - 1),
+        )
+        .filter(crate::entities::mount::Column::MountId.eq(&mount))
+        .exec(&tx)
+        .await
+        .unwrap();
+    // Asking for 2 inodes would cross into the reserved band -> Capacity error.
+    assert!(matches!(
+        crate::catalog::allocate_many(&tx, &mount, 2).await,
+        Err(CatalogError::Capacity)
+    ));
+    // Asking for 1 inode allocates the highest valid 37-bit physical inode (SHARED_INODE_MASK).
+    let last_valid = crate::catalog::allocate_many(&tx, &mount, 1).await.unwrap();
+    assert_eq!(last_valid as u64, crate::derived::shared::SHARED_INODE_MASK);
+    let encoded = crate::derived::shared::encode_shared_occurrence(1, last_valid).unwrap();
+    assert_eq!(
+        crate::derived::shared::decode_shared_occurrence(encoded),
+        Some((1, last_valid))
+    );
+    // One more allocation hits FIRST_RESERVED_OCCURRENCE -> Capacity error.
+    assert!(matches!(
+        crate::catalog::allocate_many(&tx, &mount, 1).await,
+        Err(CatalogError::Capacity)
+    ));
+    tx.rollback().await.unwrap();
+    f.close().await;
+}
+
+#[tokio::test]
+async fn sqlite_item_rebuild_rejects_missing_vfs_slab_table_and_keeps_rebuild_required() {
+    let f = Materialized::open().await;
+    let space = f.config.space.clone();
+
+    // Corrupt mount catalog schema by dropping weft_mount_vfs_slab.
+    f.store
+        .connection()
+        .execute_unprepared("DROP TABLE weft_mount_vfs_slab")
+        .await
+        .unwrap();
+    let err = f.store.item_rebuild(&space).await.unwrap_err();
+    assert!(
+        matches!(err, weft_storage::items::ItemError::Schema),
+        "missing weft_mount_vfs_slab must fail closed with ItemError::Schema, got {err:?}"
+    );
     f.close().await;
 }

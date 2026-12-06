@@ -37,9 +37,9 @@ pub use derived::shared::shared_occurrence_ordinal;
 pub use derived_types::*;
 pub use error::{CallbackObsoleteReason, CatalogError, CatalogResult};
 pub use generation::{
-    FrozenGeneration, FrozenNode, FrozenNodeKind, GenerationExecution, GenerationPublication,
-    GenerationPublicationPhase, GenerationRootRef, GenerationStep, GenerationSwitch,
-    MAX_GENERATION_NODES, generation_target,
+    DerivedPlanIdentity, FrozenGeneration, FrozenNode, FrozenNodeKind, GenerationExecution,
+    GenerationPublication, GenerationPublicationPhase, GenerationRootRef, GenerationStep,
+    GenerationSwitch, MAX_GENERATION_NODES, generation_target,
 };
 pub use names::{normalize_name, temporary_name, temporary_operation};
 pub use native_types::*;

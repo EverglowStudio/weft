@@ -851,7 +851,7 @@ pub(crate) async fn allocate_many(
         || row
             .next_occurrence_id
             .checked_add(count)
-            .is_none_or(|end| end > crate::derived::live::FIRST_DIRECTORY_ALIAS)
+            .is_none_or(|end| end > crate::derived::shared::FIRST_RESERVED_OCCURRENCE)
     {
         return Err(CatalogError::Capacity);
     }

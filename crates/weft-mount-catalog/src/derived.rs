@@ -51,6 +51,16 @@ fn decode_bounded<T: serde::de::DeserializeOwned>(value: &str, max: usize) -> Ca
 /// Shared bound for current, prepared and still-retained immutable generations.
 pub const MAX_DERIVED_GENERATIONS: u64 = 64;
 
+pub(crate) fn plan_identity(row: &derived::Model) -> CatalogResult<crate::DerivedPlanIdentity> {
+    let plan: DerivedPlan = decode_bounded(&row.plan, MAX_PLAN_RECORD_BYTES)?;
+    plan.validate()?;
+    Ok(crate::DerivedPlanIdentity {
+        format: plan.format,
+        digest: plan.digest,
+        root: plan.root,
+    })
+}
+
 fn decode(row: &derived::Model) -> CatalogResult<DerivedGeneration> {
     let plan: DerivedPlan = decode_bounded(&row.plan, MAX_PLAN_RECORD_BYTES)?;
     plan.validate()?;
@@ -661,22 +671,38 @@ impl CatalogStore {
             plan: plan.clone(),
             ..binding.clone()
         };
-        let prior = if let Some(reuse) = &reuse {
+        let (prior, version_source) = if let Some(reuse) = &reuse {
             if !reuse.dirty_directories.contains(&plan.root.key)
                 || !reuse.dirty_subtrees.is_subset(reuse.dirty_directories)
             {
                 return Err(CatalogError::Invalid);
             }
             let src = checked_previous(&self.connection, &header, reuse.previous).await?;
-            Some(realize::Reuse {
-                generation: src.gen_seq,
-                root_inode: src.root_inode,
-                dirty_directories: reuse.dirty_directories,
-                dirty_subtrees: reuse.dirty_subtrees,
-                root_append: reuse.root_append,
-            })
+            let vs = (src.gen_seq, src.root_inode);
+            (
+                Some(realize::Reuse {
+                    generation: src.gen_seq,
+                    root_inode: src.root_inode,
+                    dirty_directories: reuse.dirty_directories,
+                    dirty_subtrees: reuse.dirty_subtrees,
+                    root_append: reuse.root_append,
+                }),
+                Some(vs),
+            )
         } else {
-            None
+            // Even on a full refresh or rule hot-swap without directory reuse,
+            // preserve unchanged file versions (incarnation/revision/mtime)
+            // against the boundary's active current generation.
+            let current: Option<(i64, i64)> = derived::Entity::find()
+                .select_only()
+                .columns([derived::Column::GenSeq, derived::Column::RootInode])
+                .filter(derived::Column::MountId.eq(mount))
+                .filter(derived::Column::BoundaryId.eq(&header.boundary_id))
+                .filter(derived::Column::Phase.eq("current"))
+                .into_tuple()
+                .one(&self.connection)
+                .await?;
+            (None, current)
         };
         let namespace = self
             .derived_namespace
@@ -695,8 +721,16 @@ impl CatalogStore {
             return Err(CatalogError::Invalid);
         }
         let reader = snapshot.map_or(namespace.as_ref(), |snapshot| snapshot.reader.as_ref());
-        let compiled =
-            realize::compile(self, &header, &prepared, prior.as_ref(), reader, check).await?;
+        let compiled = realize::compile(
+            self,
+            &header,
+            &prepared,
+            prior.as_ref(),
+            version_source,
+            reader,
+            check,
+        )
+        .await?;
         check()?;
         let tx = self.begin().await?;
         let result = async {
@@ -1223,7 +1257,7 @@ async fn prune_reclaim(tx: &DatabaseTransaction, mount: &str) -> CatalogResult<b
             break;
         };
         did_work = true;
-        if shared::is_subtree_referenced(tx, mount, gen_seq, parent_inode).await? {
+        if shared::is_slice_protected(tx, mount, gen_seq, parent_inode).await? {
             vfs_reclaim::Entity::delete_by_id((mount.to_owned(), gen_seq, parent_inode))
                 .exec(tx)
                 .await?;

@@ -198,11 +198,34 @@ fn add_descendants(
     Ok(())
 }
 
+#[derive(Default)]
+struct SharedSlices {
+    roots: BTreeSet<(i64, i64)>,
+    ancestors: BTreeSet<(i64, i64)>,
+}
+
+impl SharedSlices {
+    fn overlaps(&self, slice: (i64, i64), ancestors: &[(i64, i64)]) -> bool {
+        self.ancestors.contains(&slice) || ancestors.iter().any(|anc| self.roots.contains(anc))
+    }
+
+    fn record(&mut self, slice: (i64, i64), ancestors: Vec<(i64, i64)>) {
+        self.roots.insert(slice);
+        self.ancestors.extend(ancestors);
+    }
+
+    fn extend_from(&mut self, other: Self) {
+        self.roots.extend(other.roots);
+        self.ancestors.extend(other.ancestors);
+    }
+}
+
 pub(super) async fn compile(
     catalog: &CatalogStore,
     header: &derived::Model,
     binding: &DerivedBinding,
     reuse: Option<&Reuse<'_>>,
+    version_source: Option<(i64, i64)>,
     namespace: &dyn crate::DerivedNamespace,
     check: &(dyn Fn() -> CatalogResult<()> + Sync),
 ) -> CatalogResult<CompileResult> {
@@ -238,7 +261,7 @@ pub(super) async fn compile(
         _ => None,
     };
     let mut total = 0u32;
-    let mut shared_targets = BTreeSet::new();
+    let mut shared_slices = SharedSlices::default();
     let mut dir_parent = BTreeMap::new();
     let mut dir_subtree_nodes = BTreeMap::new();
     while !stack.is_empty() {
@@ -304,7 +327,7 @@ pub(super) async fn compile(
                 check()?;
                 let mut batch_children = Vec::new();
                 let mut batch_shared_nodes = 0u64;
-                let mut batch_shared_targets = Vec::new();
+                let mut batch_shared = SharedSlices::default();
                 let mut batch_dir_parents = Vec::new();
                 let mut batch_deltas = Vec::new();
                 for (work, page, semantic_flags) in &batch {
@@ -316,8 +339,9 @@ pub(super) async fn compile(
                             &page.entries,
                             semantic_flags.as_deref(),
                             reuse,
-                            &shared_targets,
-                            &mut batch_shared_targets,
+                            version_source,
+                            &shared_slices,
+                            &mut batch_shared,
                         )
                         .await?;
                         let work_delta = (page.entries.len() as i64)
@@ -339,7 +363,7 @@ pub(super) async fn compile(
                 Ok((
                     batch_children,
                     batch_shared_nodes,
-                    batch_shared_targets,
+                    batch_shared,
                     batch_dir_parents,
                     batch_deltas,
                 ))
@@ -348,11 +372,11 @@ pub(super) async fn compile(
             let (
                 batch_children,
                 batch_shared_nodes,
-                batch_shared_targets,
+                batch_shared,
                 batch_dir_parents,
                 batch_deltas,
             ) = sql::finish(tx, result).await?;
-            shared_targets.extend(batch_shared_targets);
+            shared_slices.extend_from(batch_shared);
             for (child_inode, parent_inode) in batch_dir_parents {
                 dir_parent.insert(child_inode, parent_inode);
             }
@@ -382,7 +406,7 @@ pub(super) async fn compile(
     Ok(CompileResult {
         total,
         dir_subtree_nodes,
-        shared_targets,
+        shared_targets: shared_slices.roots,
     })
 }
 
@@ -530,8 +554,9 @@ async fn append_derived_vfs_entries(
     entries: &[DerivedEntry],
     semantic_flags: Option<&[bool]>,
     reuse: Option<&Reuse<'_>>,
-    committed_shared: &BTreeSet<(i64, i64)>,
-    batch_shared: &mut Vec<(i64, i64)>,
+    version_source: Option<(i64, i64)>,
+    committed_shared: &SharedSlices,
+    batch_shared: &mut SharedSlices,
 ) -> CatalogResult<AppendOutcome> {
     let mount = &header.mount_id;
     let active = derived::Entity::find_by_id((mount.clone(), header.generation_id.clone()))
@@ -665,13 +690,13 @@ async fn append_derived_vfs_entries(
     let mut current_files = BTreeMap::new();
     if !file_entry_ids.is_empty() {
         // Fetch one representative per hard-linked file across the previous
-        // generation (including any clean subtrees shared from older slabs).
-        if let Some(reuse) = reuse {
+        // generation (including full refreshes and clean subtrees on older slabs).
+        if let Some((prev_gen, prev_root)) = version_source {
             let reachable = shared::find_reachable_files(
                 tx,
                 mount,
-                reuse.generation,
-                reuse.root_inode,
+                prev_gen,
+                prev_root,
                 &file_entry_ids,
             )
             .await?;
@@ -709,31 +734,46 @@ async fn append_derived_vfs_entries(
                 });
                 let prior = prior_dirs.get(&file_id).copied();
                 let mut shared = false;
-                if is_clean && let Some((src_gen, src_parent, src_nodes)) = prior {
+                if is_clean
+                    && let Some(old) = reuse
+                    && let Some((src_gen, src_parent, src_nodes)) = prior
+                {
                     if src_nodes == 0 {
                         children_gen = header.gen_seq;
                         children_parent_inode = inode;
                         subtree_nodes = 0;
                         shared = true;
-                    } else if !committed_shared.contains(&(src_gen, src_parent))
-                        && !batch_shared.contains(&(src_gen, src_parent))
-                    {
-                        children_gen = src_gen;
-                        children_parent_inode = src_parent;
-                        subtree_nodes = src_nodes;
-                        shared_nodes = shared_nodes
-                            .checked_add(src_nodes)
-                            .ok_or(CatalogError::Capacity)?;
-                        batch_shared.push((src_gen, src_parent));
-                        subtrees.push(vfs_subtree::Model {
-                            mount_id: mount.clone(),
-                            owner_gen: header.gen_seq,
-                            owner_inode: inode,
-                            source_gen: src_gen,
-                            source_parent_inode: src_parent,
-                            committed: false,
-                        });
-                        shared = true;
+                    } else {
+                        let slice = (src_gen, src_parent);
+                        let ancestors = shared::slice_ancestors(
+                            tx,
+                            mount,
+                            old.generation,
+                            old.root_inode,
+                            src_gen,
+                            src_parent,
+                        )
+                        .await?;
+                        if !committed_shared.overlaps(slice, &ancestors)
+                            && !batch_shared.overlaps(slice, &ancestors)
+                        {
+                            children_gen = src_gen;
+                            children_parent_inode = src_parent;
+                            subtree_nodes = src_nodes;
+                            shared_nodes = shared_nodes
+                                .checked_add(src_nodes)
+                                .ok_or(CatalogError::Capacity)?;
+                            batch_shared.record(slice, ancestors);
+                            subtrees.push(vfs_subtree::Model {
+                                mount_id: mount.clone(),
+                                owner_gen: header.gen_seq,
+                                owner_inode: inode,
+                                source_gen: src_gen,
+                                source_parent_inode: src_parent,
+                                committed: false,
+                            });
+                            shared = true;
+                        }
                     }
                 }
                 if !shared {

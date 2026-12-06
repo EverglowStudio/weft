@@ -138,6 +138,40 @@ fn pending_publication() -> Expr {
     )
 }
 
+fn shared_reachable_expr() -> Expr {
+    // Verify in the same SQLite read snapshot that the backing row `v` is
+    // actually reachable from the viewing generation `d` through committed
+    // CoW pointers (never an unrelated boundary, dropped slice, or preparation).
+    Expr::cust(format!(
+        r#"EXISTS (
+            WITH RECURSIVE reach(mount_id, view_gen, cur_gen, cur_parent, depth) AS (
+                SELECT "m"."mount_id", "d"."gen_seq", "v"."gen", "v"."parent_inode", 0
+                UNION ALL
+                SELECT "r"."mount_id", "r"."view_gen", "p"."gen", "p"."parent_inode", "r"."depth" + 1
+                FROM reach AS "r"
+                JOIN "weft_mount_vfs_entry" AS "p"
+                  ON "p"."mount_id" = "r"."mount_id"
+                 AND "p"."child_inode" = COALESCE(
+                    (SELECT "s"."owner_inode"
+                     FROM "weft_mount_vfs_subtree" AS "s"
+                     WHERE "s"."mount_id" = "r"."mount_id"
+                       AND "s"."source_gen" = "r"."cur_gen"
+                       AND "s"."source_parent_inode" = "r"."cur_parent"
+                       AND ("s"."owner_gen" = "r"."view_gen" OR ("s"."committed" = 1 AND "s"."owner_gen" < "r"."view_gen"))
+                     ORDER BY "s"."owner_gen" DESC
+                     LIMIT 1),
+                    "r"."cur_parent"
+                 )
+                WHERE "r"."cur_gen" < "r"."view_gen"
+                  AND "r"."depth" < {}
+                  AND ("p"."gen" > "r"."cur_gen" OR ("p"."gen" = "r"."cur_gen" AND "p"."child_inode" = "r"."cur_parent"))
+            )
+            SELECT 1 FROM reach WHERE "cur_gen" = "view_gen" LIMIT 1
+        )"#,
+        crate::MAX_DEPTH
+    ))
+}
+
 fn parent_override_expr() -> Expr {
     use derived::Column as D;
     use vfs_entry::Column as V;
@@ -336,7 +370,8 @@ pub(super) fn build(mount_id: &str, target: Target, read: Read<'_>) -> SelectSta
     let derived_on = match shared_ordinal {
         Some(ordinal) => owner_key("d")
             .and(col("d", D::GenOrdinal).eq(ordinal))
-            .and(col("v", V::GenerationSequence).lt(col("d", D::GenSeq))),
+            .and(col("v", V::GenerationSequence).lt(col("d", D::GenSeq)))
+            .and(shared_reachable_expr()),
         None => owner_key("d").and(col("d", D::GenSeq).eq(col("v", V::GenerationSequence))),
     };
 

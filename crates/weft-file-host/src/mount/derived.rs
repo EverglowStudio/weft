@@ -5,8 +5,8 @@ use futures::FutureExt;
 use std::collections::BTreeMap;
 use weft_mount_catalog::{
     CatalogCursor, CatalogError, DerivedBinding, DerivedGeneration, DerivedMount, DerivedPhase,
-    DerivedRefresh, DerivedReuse, EntryStamp, GenerationPublication, GenerationPublicationPhase,
-    GenerationRootRef, GenerationSwitch, MAX_DERIVED_GENERATIONS,
+    DerivedPlanIdentity, DerivedRefresh, DerivedReuse, EntryStamp, GenerationPublication,
+    GenerationPublicationPhase, GenerationRootRef, GenerationSwitch, MAX_DERIVED_GENERATIONS,
 };
 
 pub(super) enum DerivedRefreshStep {
@@ -98,29 +98,22 @@ impl MountHost {
                                 && existing.request.next.parent == request.parent
                                 && existing.request.next.name == request.name
                                 && existing.request.expected == expected;
-                            let saved = inner
-                                .catalog
-                                .derived_generations(&mount_id)
-                                .await?
-                                .into_iter()
-                                .find(|row| {
-                                    row.binding.generation_id
-                                        == existing.request.next.generation_id
-                                });
-                            let matches_plan = saved.as_ref().is_some_and(|row| {
-                                row.binding.plan.digest == request.plan.digest
-                                    && row.binding.plan.root == request.plan.root
-                                    && row.binding.plan.format == request.plan.format
-                            });
-                            if !matches_boundary || !matches_plan {
+                            let expected_plan = DerivedPlanIdentity {
+                                format: request.plan.format,
+                                digest: request.plan.digest.clone(),
+                                root: request.plan.root.clone(),
+                            };
+                            if !matches_boundary
+                                || existing.derived_plan.as_ref() != Some(&expected_plan)
+                            {
                                 return Err(Error::Catalog(CatalogError::Conflict));
                             }
-                            let published =
-                                if existing.phase == GenerationPublicationPhase::Settled {
-                                    existing
-                                } else {
-                                    inner.publish_derived_switch(existing.request).await?
-                                };
+                            // A settled replay must not clear blocked/failure state
+                            // recorded for a newer refresh head on this boundary.
+                            if existing.phase == GenerationPublicationPhase::Settled {
+                                return Ok(existing);
+                            }
+                            let published = inner.publish_derived_switch(existing.request).await?;
                             inner.catalog.register_live_derived(&mount_id).await?;
                             inner
                                 .derived_blocked
@@ -2052,6 +2045,859 @@ mod tests {
 
             mount.detach(info.session).await.unwrap();
         }
+        host.close().await.unwrap();
+    }
+
+    #[cfg(target_os = "macos")]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn retiring_generation_keeps_header_while_raw_file_inside_shared_subtree_is_retained() {
+        struct SharedDirNs {
+            item: (String, ItemFile),
+        }
+        impl DerivedNamespace for SharedDirNs {
+            fn prepare<'a>(
+                &'a self,
+                plan: &'a DerivedPlan,
+                _input: &'a DerivedInputVersion,
+            ) -> DerivedFuture<'a, DerivedPlan> {
+                Box::pin(async move { Ok(plan.clone()) })
+            }
+            fn page<'a>(
+                &'a self,
+                binding: &'a DerivedBinding,
+                directory: &'a DerivedDirectory,
+                _after: &'a str,
+                _limit: u32,
+            ) -> DerivedFuture<'a, DerivedPage> {
+                Box::pin(async move {
+                    let entries = if directory == &binding.plan.root {
+                        vec![DerivedEntry {
+                            identity: b"shared".to_vec(),
+                            name: "shared".into(),
+                            target: DerivedTarget::Directory(DerivedDirectory {
+                                key: b"shared".to_vec(),
+                            }),
+                            mtime_ns: Some(1_700_000_000_000_000_000),
+                        }]
+                    } else {
+                        vec![DerivedEntry {
+                            identity: b"leaf".to_vec(),
+                            name: "leaf.bin".into(),
+                            target: DerivedTarget::File {
+                                canonical_item_id: self.item.0.clone(),
+                                file: self.item.1.clone(),
+                            },
+                            mtime_ns: Some(1_700_000_000_000_000_000),
+                        }]
+                    };
+                    Ok(DerivedPage {
+                        entries,
+                        through: String::new(),
+                        has_more: false,
+                    })
+                })
+            }
+        }
+
+        let temporary = tempfile::tempdir().unwrap();
+        let host = FileHost::initialize(Config {
+            data_root: temporary.path().join("library"),
+            log_filter: "off".into(),
+            ingest: weft_ingest::Config {
+                lease_ms: 3000,
+                call_timeout: Duration::from_secs(30),
+                provider_capacity: Default::default(),
+                max_staging_bytes: 1024 * 1024,
+            },
+        })
+        .await
+        .unwrap();
+        let space = ItemSpaceKey {
+            app_id: "retire-raw-in-shared".into(),
+            workspace_id: id(),
+        };
+        let payload = b"raw file retained inside shared subtree";
+        let path = temporary.path().join("leaf.bin");
+        std::fs::write(&path, payload).unwrap();
+        let blob = host.files().import_file(&path).await.unwrap();
+        let file = ItemFile {
+            hash: blob.hash,
+            size: blob.size,
+            media_type: "application/octet-stream".into(),
+        };
+        let seeded = host
+            .platform()
+            .item_mutate(
+                &space,
+                &id(),
+                None,
+                &[
+                    ItemMutation::Create {
+                        types: vec![weft_storage::items::DIRECTORY_TYPE.into()],
+                        temp_id: "root".into(),
+                        kind: ItemContentKind::Metadata,
+                        title: "Root".into(),
+                        properties: Default::default(),
+                        file: None,
+                    },
+                    ItemMutation::Create {
+                        types: vec![],
+                        temp_id: "leaf".into(),
+                        kind: ItemContentKind::File,
+                        title: "leaf".into(),
+                        properties: Default::default(),
+                        file: Some(file.clone()),
+                    },
+                ],
+            )
+            .await
+            .unwrap();
+        let mount = host
+            .initialize_mount(MountOptions {
+                filesystem_type: wire::FileSystemType::parse("weftfs".into()).unwrap(),
+                derived_namespace: Some(Arc::new(SharedDirNs {
+                    item: (seeded.created_items["leaf"].clone(), file),
+                })),
+                catalog: MountConfig {
+                    mount_id: id(),
+                    space,
+                    root_item_id: seeded.created_items["root"].clone(),
+                    max_realized_entries: 1000,
+                },
+                cache: Default::default(),
+                writeback: weft_writeback::Limits {
+                    max_dirty_bytes: 4 * 1024 * 1024,
+                    max_sessions: 16,
+                    max_operations_per_session: 128,
+                },
+                uid: 501,
+                gid: 20,
+                volume_name: "Retire raw".into(),
+                remote: None,
+            })
+            .await
+            .unwrap();
+        let mount_id = mount.inner.options.catalog.mount_id.clone();
+        let req = DerivedMount {
+            boundary_id: id(),
+            parent: OccurrenceId::ROOT,
+            name: "view".into(),
+            plan: DerivedPlan {
+                format: 1,
+                bytes: b"shared-v1".to_vec(),
+                digest: "a".repeat(64),
+                root: DerivedDirectory {
+                    key: b"root".to_vec(),
+                },
+            },
+        };
+        let root1 = mount.prepare_derived(req.clone()).await.unwrap();
+        settle_switch(
+            mount.inner.catalog.clone(),
+            GenerationSwitch {
+                operation_id: id(),
+                next: root1.clone(),
+                expected: None,
+            },
+        )
+        .await
+        .unwrap();
+
+        let info = mount
+            .bootstrap(wire::BootstrapRequest {
+                mount_id: mount_id.clone(),
+                process: extension_process_identity(std::process::id(), id()).unwrap(),
+            })
+            .await
+            .unwrap();
+        let g1_view = mount
+            .lookup(wire::LookupRequest {
+                target: item_target(&info.session, &info.root),
+                name: "view".into(),
+            })
+            .await
+            .unwrap();
+        let g1_shared = mount
+            .lookup(wire::LookupRequest {
+                target: item_target(&info.session, &g1_view),
+                name: "shared".into(),
+            })
+            .await
+            .unwrap();
+        let g1_leaf = mount
+            .lookup(wire::LookupRequest {
+                target: item_target(&info.session, &g1_shared),
+                name: "leaf.bin".into(),
+            })
+            .await
+            .unwrap();
+        assert!(
+            weft_mount_catalog::shared_occurrence_ordinal(OccurrenceId(
+                g1_leaf.entry.occurrence_id
+            ))
+            .is_none()
+        );
+        // Drop both directory vnodes so ONLY the raw G1 leaf vnode is retained.
+        mount
+            .reclaim(wire::ReclaimRequest {
+                target: item_target(&info.session, &g1_shared),
+                retain_id: g1_shared.retain_id.unwrap(),
+            })
+            .await
+            .unwrap();
+        mount
+            .reclaim(wire::ReclaimRequest {
+                target: item_target(&info.session, &g1_view),
+                retain_id: g1_view.retain_id.unwrap(),
+            })
+            .await
+            .unwrap();
+
+        // Build G2 via partial refresh sharing G1's `shared` directory, then switch to G2!
+        let gen1 = mount
+            .inner
+            .catalog
+            .derived_generations(&mount_id)
+            .await
+            .unwrap()
+            .into_iter()
+            .find(|g| g.phase == DerivedPhase::Current)
+            .unwrap();
+        let cand2 = mount
+            .inner
+            .catalog
+            .begin_derived(&mount_id, &req)
+            .await
+            .unwrap();
+        let dirty = std::collections::BTreeSet::from([b"root".to_vec()]);
+        let root2 = mount
+            .inner
+            .catalog
+            .complete_derived_with_reuse(
+                &mount_id,
+                &cand2.binding,
+                &cand2.binding.plan,
+                Some((&gen1.binding, &dirty)),
+            )
+            .await
+            .unwrap();
+        let old_stamp = mount
+            .inner
+            .catalog
+            .applied_lookup(&mount_id, OccurrenceId::ROOT, "view")
+            .await
+            .unwrap()
+            .unwrap()
+            .stamp();
+        settle_switch(
+            mount.inner.catalog.clone(),
+            GenerationSwitch {
+                operation_id: id(),
+                next: root2.clone(),
+                expected: Some(old_stamp),
+            },
+        )
+        .await
+        .unwrap();
+
+        // Run retirement repeatedly while G1's raw leaf vnode is retained.
+        while mount.inner.retire_derived().await.unwrap() {}
+        let gens = mount
+            .inner
+            .catalog
+            .derived_generations(&mount_id)
+            .await
+            .unwrap();
+        assert!(
+            gens.iter().any(|g| {
+                g.binding.generation_id == root1.generation_id
+                    && g.phase == DerivedPhase::Retiring
+            }),
+            "G1 header must remain Retiring while its raw file inside a shared subtree is held"
+        );
+        // Opening and reading the retained raw G1 file MUST still succeed!
+        assert_eq!(
+            mount.get(item_target(&info.session, &g1_leaf)).await.unwrap().entry.occurrence_id,
+            g1_leaf.entry.occurrence_id
+        );
+        let opened = mount
+            .open(wire::OpenRequest {
+                target: item_target(&info.session, &g1_leaf),
+                handle_id: id(),
+                mode: wire::OpenMode::Read,
+            })
+            .await
+            .unwrap();
+        let handle = wire::HandleRequest {
+            session: info.session.clone(),
+            handle_id: opened.handle_id,
+        };
+        let bytes = mount
+            .read(wire::ReadRequest {
+                handle: handle.clone(),
+                offset: 0,
+                length: 128,
+            })
+            .await
+            .unwrap()
+            .data;
+        assert_eq!(bytes, payload);
+        MountService::close(mount.as_ref(), handle).await.unwrap();
+
+        // Reclaiming G1's raw leaf lets G1 retire cleanly into a slab while G2 keeps reading.
+        mount
+            .reclaim(wire::ReclaimRequest {
+                target: item_target(&info.session, &g1_leaf),
+                retain_id: g1_leaf.retain_id.unwrap(),
+            })
+            .await
+            .unwrap();
+        while mount.inner.retire_derived().await.unwrap() {}
+        let gens_after = mount
+            .inner
+            .catalog
+            .derived_generations(&mount_id)
+            .await
+            .unwrap();
+        assert_eq!(gens_after.len(), 1);
+        assert_eq!(gens_after[0].binding.generation_id, root2.generation_id);
+        mount.detach(info.session).await.unwrap();
+        host.close().await.unwrap();
+    }
+
+    #[cfg(target_os = "macos")]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn retiring_generation_keeps_backing_edges_while_tagged_shared_file_is_retained() {
+        struct DropSharedNs {
+            item: (String, ItemFile),
+            include_shared: AtomicBool,
+        }
+        impl DerivedNamespace for DropSharedNs {
+            fn prepare<'a>(
+                &'a self,
+                plan: &'a DerivedPlan,
+                _input: &'a DerivedInputVersion,
+            ) -> DerivedFuture<'a, DerivedPlan> {
+                Box::pin(async move { Ok(plan.clone()) })
+            }
+            fn page<'a>(
+                &'a self,
+                binding: &'a DerivedBinding,
+                directory: &'a DerivedDirectory,
+                _after: &'a str,
+                _limit: u32,
+            ) -> DerivedFuture<'a, DerivedPage> {
+                Box::pin(async move {
+                    let entries = if directory == &binding.plan.root {
+                        if self.include_shared.load(Ordering::SeqCst) {
+                            vec![DerivedEntry {
+                                identity: b"shared".to_vec(),
+                                name: "shared".into(),
+                                target: DerivedTarget::Directory(DerivedDirectory {
+                                    key: b"shared".to_vec(),
+                                }),
+                                mtime_ns: Some(1_700_000_000_000_000_000),
+                            }]
+                        } else {
+                            Vec::new()
+                        }
+                    } else {
+                        vec![DerivedEntry {
+                            identity: b"leaf".to_vec(),
+                            name: "leaf.bin".into(),
+                            target: DerivedTarget::File {
+                                canonical_item_id: self.item.0.clone(),
+                                file: self.item.1.clone(),
+                            },
+                            mtime_ns: Some(1_700_000_000_000_000_000),
+                        }]
+                    };
+                    Ok(DerivedPage {
+                        entries,
+                        through: String::new(),
+                        has_more: false,
+                    })
+                })
+            }
+        }
+
+        let temporary = tempfile::tempdir().unwrap();
+        let host = FileHost::initialize(Config {
+            data_root: temporary.path().join("library"),
+            log_filter: "off".into(),
+            ingest: weft_ingest::Config {
+                lease_ms: 3000,
+                call_timeout: Duration::from_secs(30),
+                provider_capacity: Default::default(),
+                max_staging_bytes: 1024 * 1024,
+            },
+        })
+        .await
+        .unwrap();
+        let space = ItemSpaceKey {
+            app_id: "retire-tagged-shared".into(),
+            workspace_id: id(),
+        };
+        let payload = b"tagged shared file pins backing slice";
+        let path = temporary.path().join("leaf.bin");
+        std::fs::write(&path, payload).unwrap();
+        let blob = host.files().import_file(&path).await.unwrap();
+        let file = ItemFile {
+            hash: blob.hash,
+            size: blob.size,
+            media_type: "application/octet-stream".into(),
+        };
+        let seeded = host
+            .platform()
+            .item_mutate(
+                &space,
+                &id(),
+                None,
+                &[
+                    ItemMutation::Create {
+                        types: vec![weft_storage::items::DIRECTORY_TYPE.into()],
+                        temp_id: "root".into(),
+                        kind: ItemContentKind::Metadata,
+                        title: "Root".into(),
+                        properties: Default::default(),
+                        file: None,
+                    },
+                    ItemMutation::Create {
+                        types: vec![],
+                        temp_id: "leaf".into(),
+                        kind: ItemContentKind::File,
+                        title: "leaf".into(),
+                        properties: Default::default(),
+                        file: Some(file.clone()),
+                    },
+                ],
+            )
+            .await
+            .unwrap();
+        let ns = Arc::new(DropSharedNs {
+            item: (seeded.created_items["leaf"].clone(), file),
+            include_shared: AtomicBool::new(true),
+        });
+        let mount = host
+            .initialize_mount(MountOptions {
+                filesystem_type: wire::FileSystemType::parse("weftfs".into()).unwrap(),
+                derived_namespace: Some(ns.clone()),
+                catalog: MountConfig {
+                    mount_id: id(),
+                    space,
+                    root_item_id: seeded.created_items["root"].clone(),
+                    max_realized_entries: 1000,
+                },
+                cache: Default::default(),
+                writeback: weft_writeback::Limits {
+                    max_dirty_bytes: 4 * 1024 * 1024,
+                    max_sessions: 16,
+                    max_operations_per_session: 128,
+                },
+                uid: 501,
+                gid: 20,
+                volume_name: "Retire tagged".into(),
+                remote: None,
+            })
+            .await
+            .unwrap();
+        let mount_id = mount.inner.options.catalog.mount_id.clone();
+        let req = DerivedMount {
+            boundary_id: id(),
+            parent: OccurrenceId::ROOT,
+            name: "view".into(),
+            plan: DerivedPlan {
+                format: 1,
+                bytes: b"shared-v1".to_vec(),
+                digest: "b".repeat(64),
+                root: DerivedDirectory {
+                    key: b"root".to_vec(),
+                },
+            },
+        };
+        // G1 -> G2 (partial refresh sharing `shared`), then retire & prune G1 into a slab.
+        let root1 = mount.prepare_derived(req.clone()).await.unwrap();
+        settle_switch(
+            mount.inner.catalog.clone(),
+            GenerationSwitch {
+                operation_id: id(),
+                next: root1,
+                expected: None,
+            },
+        )
+        .await
+        .unwrap();
+        let gen1 = mount
+            .inner
+            .catalog
+            .derived_generations(&mount_id)
+            .await
+            .unwrap()
+            .into_iter()
+            .find(|g| g.phase == DerivedPhase::Current)
+            .unwrap();
+        let cand2 = mount
+            .inner
+            .catalog
+            .begin_derived(&mount_id, &req)
+            .await
+            .unwrap();
+        let dirty = std::collections::BTreeSet::from([b"root".to_vec()]);
+        let root2 = mount
+            .inner
+            .catalog
+            .complete_derived_with_reuse(
+                &mount_id,
+                &cand2.binding,
+                &cand2.binding.plan,
+                Some((&gen1.binding, &dirty)),
+            )
+            .await
+            .unwrap();
+        let stamp1 = mount
+            .inner
+            .catalog
+            .applied_lookup(&mount_id, OccurrenceId::ROOT, "view")
+            .await
+            .unwrap()
+            .unwrap()
+            .stamp();
+        settle_switch(
+            mount.inner.catalog.clone(),
+            GenerationSwitch {
+                operation_id: id(),
+                next: root2.clone(),
+                expected: Some(stamp1),
+            },
+        )
+        .await
+        .unwrap();
+        while mount.inner.retire_derived().await.unwrap() {}
+
+        // Retain ONLY G2's tagged shared leaf.bin vnode (reclaim directories).
+        let info = mount
+            .bootstrap(wire::BootstrapRequest {
+                mount_id: mount_id.clone(),
+                process: extension_process_identity(std::process::id(), id()).unwrap(),
+            })
+            .await
+            .unwrap();
+        let g2_view = mount
+            .lookup(wire::LookupRequest {
+                target: item_target(&info.session, &info.root),
+                name: "view".into(),
+            })
+            .await
+            .unwrap();
+        let g2_shared = mount
+            .lookup(wire::LookupRequest {
+                target: item_target(&info.session, &g2_view),
+                name: "shared".into(),
+            })
+            .await
+            .unwrap();
+        let g2_leaf = mount
+            .lookup(wire::LookupRequest {
+                target: item_target(&info.session, &g2_shared),
+                name: "leaf.bin".into(),
+            })
+            .await
+            .unwrap();
+        assert!(
+            weft_mount_catalog::shared_occurrence_ordinal(OccurrenceId(
+                g2_leaf.entry.occurrence_id
+            ))
+            .is_some(),
+            "G2 leaf inside clean shared dir must be a tagged shared OccurrenceId"
+        );
+        mount
+            .reclaim(wire::ReclaimRequest {
+                target: item_target(&info.session, &g2_shared),
+                retain_id: g2_shared.retain_id.unwrap(),
+            })
+            .await
+            .unwrap();
+        mount
+            .reclaim(wire::ReclaimRequest {
+                target: item_target(&info.session, &g2_view),
+                retain_id: g2_view.retain_id.unwrap(),
+            })
+            .await
+            .unwrap();
+
+        // G3 drops `shared` completely! G2 becomes Retiring with ONLY g2_leaf held.
+        ns.include_shared.store(false, Ordering::SeqCst);
+        let root3 = mount.prepare_derived(req.clone()).await.unwrap();
+        let stamp2 = mount
+            .inner
+            .catalog
+            .applied_lookup(&mount_id, OccurrenceId::ROOT, "view")
+            .await
+            .unwrap()
+            .unwrap()
+            .stamp();
+        settle_switch(
+            mount.inner.catalog.clone(),
+            GenerationSwitch {
+                operation_id: id(),
+                next: root3.clone(),
+                expected: Some(stamp2),
+            },
+        )
+        .await
+        .unwrap();
+
+        // Repeated retirement passes MUST keep G2's directory edge + G1's backing row intact!
+        while mount.inner.retire_derived().await.unwrap() {}
+        assert_eq!(
+            mount.get(item_target(&info.session, &g2_leaf)).await.unwrap().entry.occurrence_id,
+            g2_leaf.entry.occurrence_id
+        );
+        let opened = mount
+            .open(wire::OpenRequest {
+                target: item_target(&info.session, &g2_leaf),
+                handle_id: id(),
+                mode: wire::OpenMode::Read,
+            })
+            .await
+            .unwrap();
+        let handle = wire::HandleRequest {
+            session: info.session.clone(),
+            handle_id: opened.handle_id,
+        };
+        let bytes = mount
+            .read(wire::ReadRequest {
+                handle: handle.clone(),
+                offset: 0,
+                length: 128,
+            })
+            .await
+            .unwrap()
+            .data;
+        assert_eq!(bytes, payload);
+        MountService::close(mount.as_ref(), handle).await.unwrap();
+
+        // Once the tagged shared file is reclaimed, G2 and G1's backing slab drain completely.
+        mount
+            .reclaim(wire::ReclaimRequest {
+                target: item_target(&info.session, &g2_leaf),
+                retain_id: g2_leaf.retain_id.unwrap(),
+            })
+            .await
+            .unwrap();
+        while mount.inner.retire_derived().await.unwrap() {}
+        let gens_final = mount
+            .inner
+            .catalog
+            .derived_generations(&mount_id)
+            .await
+            .unwrap();
+        assert_eq!(gens_final.len(), 1);
+        assert_eq!(gens_final[0].binding.generation_id, root3.generation_id);
+        mount.detach(info.session).await.unwrap();
+        host.close().await.unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn publish_derived_replays_pruned_settled_operation_without_clearing_later_refresh_failure()
+    {
+        struct ReplayFailureNs {
+            fail_refresh: AtomicBool,
+            plan_calls: AtomicUsize,
+        }
+        impl DerivedNamespace for ReplayFailureNs {
+            fn plan_refresh<'a>(
+                &'a self,
+                current: &'a DerivedBinding,
+                _target: &'a DerivedInputVersion,
+            ) -> DerivedFuture<'a, DerivedRefresh> {
+                self.plan_calls.fetch_add(1, Ordering::SeqCst);
+                let fail = self.fail_refresh.load(Ordering::SeqCst);
+                Box::pin(async move {
+                    if fail {
+                        return Err(CatalogError::Unsupported);
+                    }
+                    Ok(DerivedRefresh::Unchanged(current.plan.clone()))
+                })
+            }
+            fn prepare<'a>(
+                &'a self,
+                plan: &'a DerivedPlan,
+                _input: &'a DerivedInputVersion,
+            ) -> DerivedFuture<'a, DerivedPlan> {
+                Box::pin(async move { Ok(plan.clone()) })
+            }
+            fn page<'a>(
+                &'a self,
+                _binding: &'a DerivedBinding,
+                _directory: &'a DerivedDirectory,
+                _after: &'a str,
+                _limit: u32,
+            ) -> DerivedFuture<'a, DerivedPage> {
+                Box::pin(async move {
+                    Ok(DerivedPage {
+                        entries: Vec::new(),
+                        through: String::new(),
+                        has_more: false,
+                    })
+                })
+            }
+        }
+
+        let ns = Arc::new(ReplayFailureNs {
+            fail_refresh: AtomicBool::new(false),
+            plan_calls: AtomicUsize::new(0),
+        });
+        let (_temporary, host, mount) = open_derived_mount(ns.clone()).await;
+        *mount
+            .inner
+            .test_derived_switch
+            .lock()
+            .expect("test derived switch") = Some(Arc::new(|catalog, switch| {
+            settle_switch(catalog, switch).boxed()
+        }));
+        let mount_id = mount.inner.options.catalog.mount_id.clone();
+        let space = mount.inner.options.catalog.space.clone();
+        let root_item = mount.inner.options.catalog.root_item_id.clone();
+        let boundary_id = id();
+
+        let req_a = DerivedMount {
+            boundary_id: boundary_id.clone(),
+            parent: OccurrenceId::ROOT,
+            name: "replay-view".into(),
+            plan: DerivedPlan {
+                format: 1,
+                bytes: b"plan-a".to_vec(),
+                digest: "1".repeat(64),
+                root: DerivedDirectory {
+                    key: b"replay-root".to_vec(),
+                },
+            },
+        };
+        let op_a = id();
+        let pub_a = mount
+            .publish_derived(op_a.clone(), req_a.clone(), None)
+            .await
+            .unwrap();
+        assert_eq!(pub_a.phase, GenerationPublicationPhase::Settled);
+
+        // Supersede A with B and prune A's derived header completely.
+        let stamp_a = mount
+            .inner
+            .catalog
+            .applied_lookup(&mount_id, OccurrenceId::ROOT, "replay-view")
+            .await
+            .unwrap()
+            .unwrap()
+            .stamp();
+        let req_b = DerivedMount {
+            boundary_id: boundary_id.clone(),
+            parent: OccurrenceId::ROOT,
+            name: "replay-view".into(),
+            plan: DerivedPlan {
+                format: 1,
+                bytes: b"plan-b".to_vec(),
+                digest: "2".repeat(64),
+                root: DerivedDirectory {
+                    key: b"replay-root".to_vec(),
+                },
+            },
+        };
+        let pub_b = mount
+            .publish_derived(id(), req_b, Some(stamp_a))
+            .await
+            .unwrap();
+        assert_eq!(pub_b.phase, GenerationPublicationPhase::Settled);
+        while mount.inner.retire_derived().await.unwrap() {}
+        let gens = mount
+            .inner
+            .catalog
+            .derived_generations(&mount_id)
+            .await
+            .unwrap();
+        assert_eq!(gens.len(), 1);
+        assert_eq!(
+            gens[0].binding.generation_id,
+            pub_b.request.next.generation_id,
+            "A's derived header must be pruned before testing replay"
+        );
+
+        // Trigger a failing refresh on the newer head B so derived_blocked + derived_failure record it.
+        let mut failures = mount.derived_failure();
+        ns.fail_refresh.store(true, Ordering::SeqCst);
+        let space_w = space.clone();
+        let root_w = root_item.clone();
+        host.owner()
+            .storage_write(move |store| {
+                Box::pin(async move {
+                    store
+                        .item_mutate(
+                            &space_w,
+                            &id(),
+                            None,
+                            &[ItemMutation::SetTitle {
+                                item: ItemRef::Id(root_w),
+                                title: "Trigger failing refresh".into(),
+                            }],
+                        )
+                        .await
+                        .map_err(|error| weft_core::ConnectError::internal(error.to_string()))
+                })
+            })
+            .await
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(5), failures.changed())
+            .await
+            .expect("background refresh failure should surface")
+            .unwrap();
+        assert!(matches!(
+            failures.borrow().as_ref(),
+            Some(Error::Catalog(CatalogError::Unsupported))
+        ));
+        let calls_before_replay = ns.plan_calls.load(Ordering::SeqCst);
+
+        // Replaying pruned settled operation A succeeds with its original receipt
+        // AND does NOT clear the newer head's blocked/failure state!
+        let replayed_a = mount
+            .publish_derived(op_a.clone(), req_a.clone(), None)
+            .await
+            .unwrap();
+        assert_eq!(replayed_a, pub_a);
+        assert!(
+            matches!(
+                failures.borrow().as_ref(),
+                Some(Error::Catalog(CatalogError::Unsupported))
+            ),
+            "settled replay must not clear a later head's refresh failure"
+        );
+        assert!(
+            mount
+                .inner
+                .derived_blocked
+                .lock()
+                .expect("derived blocked")
+                .contains_key(&boundary_id),
+            "settled replay must not unblock a later failing refresh cursor"
+        );
+        let step = mount
+            .inner
+            .refresh_derived(RefreshLane::Background)
+            .await
+            .unwrap();
+        assert!(matches!(step, DerivedRefreshStep::Idle));
+        assert_eq!(
+            ns.plan_calls.load(Ordering::SeqCst),
+            calls_before_replay,
+            "scheduler must stay blocked without spinning after settled replay"
+        );
+
+        // Replaying pruned op_a with a mismatched digest still returns Conflict!
+        let mut wrong_a = req_a;
+        wrong_a.plan.digest = "9".repeat(64);
+        assert!(matches!(
+            mount.publish_derived(op_a, wrong_a, None).await,
+            Err(Error::Catalog(CatalogError::Conflict))
+        ));
         host.close().await.unwrap();
     }
 }

@@ -285,14 +285,6 @@ pub(crate) async fn resolve_inode(
     Ok(Some((row, header)))
 }
 
-pub(crate) async fn inode(
-    db: &impl ConnectionTrait,
-    mount: &str,
-    id: OccurrenceId,
-) -> CatalogResult<Option<StoredRow>> {
-    Ok(resolve_inode(db, mount, id).await?.map(|(row, _)| row))
-}
-
 /// Fields used to validate and return a namespace entry. Page queries also
 /// retrieve the cursor position and, for native pages, the two attribute fields.
 #[derive(Clone, FromQueryResult, serde::Deserialize)]
