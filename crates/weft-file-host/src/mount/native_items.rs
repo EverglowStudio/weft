@@ -126,6 +126,31 @@ impl NativeItems {
         self.holds(occurrence, false)
     }
 
+    pub(super) fn shared_files_for_ordinal(&self, ordinal: i64) -> Vec<OccurrenceId> {
+        let first = NativeIdentity {
+            directory: false,
+            occurrence: OccurrenceId(0),
+            file_id: 0,
+            incarnation: 0,
+        };
+        let end = NativeIdentity {
+            directory: true,
+            occurrence: OccurrenceId(0),
+            file_id: 0,
+            incarnation: 0,
+        };
+        let mut files: Vec<_> = self
+            .references
+            .range(first..end)
+            .filter_map(|(key, _)| {
+                (weft_mount_catalog::shared_occurrence_ordinal(key.occurrence) == Some(ordinal))
+                    .then_some(key.occurrence)
+            })
+            .collect();
+        files.dedup();
+        files
+    }
+
     pub(super) fn holds_directory(&self, occurrence: OccurrenceId) -> bool {
         self.holds(occurrence, true)
     }

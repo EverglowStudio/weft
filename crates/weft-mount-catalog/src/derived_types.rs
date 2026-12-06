@@ -77,6 +77,18 @@ pub struct DerivedEntry {
     pub identity: Vec<u8>,
     pub name: String,
     pub target: DerivedTarget,
+    /// Optional semantic timestamp in nanoseconds since the Unix epoch.
+    /// Directories prefer this value over compile time; files apply it when a
+    /// new content version is created and keep prior metadata when bytes match.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mtime_ns: Option<i64>,
+}
+
+impl DerivedEntry {
+    pub fn with_mtime_ns(mut self, mtime_ns: Option<i64>) -> Self {
+        self.mtime_ns = mtime_ns;
+        self
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

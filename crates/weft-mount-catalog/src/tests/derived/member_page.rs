@@ -115,6 +115,7 @@ impl DerivedNamespace for Aliases {
                         target: DerivedTarget::Directory(DerivedDirectory {
                             key: name.as_bytes().into(),
                         }),
+                        mtime_ns: None,
                     })
                     .to_vec()
             } else {
@@ -134,6 +135,7 @@ impl DerivedNamespace for Aliases {
                         canonical_item_id: self.canonical.clone(),
                         file,
                     },
+                    mtime_ns: None,
                 }]
             };
             Ok(DerivedPage {
@@ -430,6 +432,7 @@ impl DerivedNamespace for ManyAliases {
                             canonical_item_id: self.canonical.clone(),
                             file: self.file.clone(),
                         },
+                        mtime_ns: None,
                     })
                     .collect(),
                 through: end.to_string(),
@@ -668,6 +671,7 @@ async fn partial_refresh_updates_single_file_bytes_with_new_incarnation() {
                             canonical_item_id: self.canonical.clone(),
                             file: self.file.clone(),
                         },
+                        mtime_ns: None,
                     }],
                     through: String::new(),
                     has_more: false,
@@ -881,6 +885,7 @@ async fn partial_refresh_rejects_shared_file_byte_update_with_clean_sibling_in_b
                         target: DerivedTarget::Directory(DerivedDirectory {
                             key: name.as_bytes().into(),
                         }),
+                        mtime_ns: None,
                     })
                     .to_vec()
                 } else if directory.key == b"dirty_b" {
@@ -890,6 +895,7 @@ async fn partial_refresh_rejects_shared_file_byte_update_with_clean_sibling_in_b
                         target: DerivedTarget::Directory(DerivedDirectory {
                             key: b"clean_sub".to_vec(),
                         }),
+                        mtime_ns: None,
                     }]
                 } else {
                     let name = match directory.key.as_slice() {
@@ -903,6 +909,7 @@ async fn partial_refresh_rejects_shared_file_byte_update_with_clean_sibling_in_b
                             canonical_item_id: self.canonical.clone(),
                             file: self.file.clone(),
                         },
+                        mtime_ns: None,
                     }]
                 };
                 Ok(DerivedPage {
@@ -1191,6 +1198,50 @@ async fn sqlite_item_rebuild_reconciles_persisted_vfs_entry_item_keys_and_partia
         .lookup(&mount, request.parent, &request.name)
         .await
         .unwrap();
+    for (directory, name, shared) in [("first", "one.bin", false), ("second", "two.bin", true)] {
+        let dir = f
+            .catalog
+            .lookup(&mount, public1.occurrence_id, directory)
+            .await
+            .unwrap();
+        let entry = f
+            .catalog
+            .lookup(&mount, dir.occurrence_id, name)
+            .await
+            .unwrap();
+        let decoded = crate::derived::shared::decode_shared_occurrence(entry.occurrence_id);
+        assert_eq!(decoded.is_some(), shared);
+        let physical_inode = decoded.map_or(entry.occurrence_id.0 as i64, |(_, inode)| inode);
+        let row = vfs_entry::Entity::find_by_id((mount.clone(), physical_inode))
+            .one(f.store.connection())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(row.item_key, Some(local_id_after));
+    }
+    // Retire and prune the first generation into weft_mount_vfs_slab, then
+    // rebuild items again to verify slab-backed shared rows are still reconciled.
+    f.retire(&first.binding.generation_id).await;
+    let second_other = f
+        .store
+        .item_mutate(
+            &space_b,
+            &id(),
+            None,
+            &[create(
+                "other-file-2",
+                ItemContentKind::File,
+                Some(f.new.clone()),
+            )],
+        )
+        .await
+        .unwrap();
+    let second_other_local =
+        item_local_id(&f.store, &space_b, &second_other.created_items["other-file-2"]).await;
+    assert!(second_other_local > local_id_after);
+    f.store.item_rebuild(&space_a).await.unwrap();
+    let local_id_final = item_local_id(&f.store, &space_a, &canonical).await;
+    assert!(local_id_final > second_other_local);
     for (directory, name) in [("first", "one.bin"), ("second", "two.bin")] {
         let dir = f
             .catalog
@@ -1202,12 +1253,14 @@ async fn sqlite_item_rebuild_reconciles_persisted_vfs_entry_item_keys_and_partia
             .lookup(&mount, dir.occurrence_id, name)
             .await
             .unwrap();
-        let row = vfs_entry::Entity::find_by_id((mount.clone(), entry.occurrence_id.0 as i64))
+        let physical_inode = crate::derived::shared::decode_shared_occurrence(entry.occurrence_id)
+            .map_or(entry.occurrence_id.0 as i64, |(_, inode)| inode);
+        let row = vfs_entry::Entity::find_by_id((mount.clone(), physical_inode))
             .one(f.store.connection())
             .await
             .unwrap()
             .unwrap();
-        assert_eq!(row.item_key, Some(local_id_after));
+        assert_eq!(row.item_key, Some(local_id_final));
     }
     f.close().await;
 }

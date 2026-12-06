@@ -3,13 +3,13 @@ use super::*;
 use crate::{
     DerivedDirectory, DerivedEntry, DerivedPage, DerivedRootAppend, DerivedTarget, Entry,
     MAX_DERIVED_CURSOR_BYTES, MAX_DERIVED_PAGE_BYTES, MAX_PAGE, catalog,
-    entities::derived_identity,
+    entities::{derived_identity, vfs_link_override, vfs_subtree},
 };
 use sea_orm::{
-    ActiveModelTrait, EntityName,
+    ActiveModelTrait,
     sea_query::{Alias, Asterisk, Cond, IntoIden, TableRef},
 };
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet};
 
 struct Identity<'a> {
     key: String,
@@ -157,6 +157,7 @@ struct DirectoryWork {
     position: i64,
     after: String,
     compile_subtree: bool,
+    prior_children: Option<(i64, i64)>,
 }
 
 pub(super) struct Reuse<'a> {
@@ -167,17 +168,44 @@ pub(super) struct Reuse<'a> {
     pub root_append: Option<&'a DerivedRootAppend>,
 }
 
+pub(super) struct CompileResult {
+    pub total: u32,
+    pub dir_subtree_nodes: BTreeMap<i64, i64>,
+    pub shared_targets: BTreeSet<(i64, i64)>,
+}
+
 const MAX_BATCH_PAGES: usize = 64;
 const MAX_BATCH_ENTRIES: usize = 1024;
+
+fn add_descendants(
+    dir_parent: &BTreeMap<i64, i64>,
+    dir_subtree_nodes: &mut BTreeMap<i64, i64>,
+    root_inode: i64,
+    mut current_inode: i64,
+    delta: i64,
+) -> CatalogResult<()> {
+    if delta == 0 {
+        return Ok(());
+    }
+    while current_inode != root_inode {
+        let slot = dir_subtree_nodes.entry(current_inode).or_insert(0);
+        *slot = slot.checked_add(delta).ok_or(CatalogError::Capacity)?;
+        let Some(&parent) = dir_parent.get(&current_inode) else {
+            break;
+        };
+        current_inode = parent;
+    }
+    Ok(())
+}
 
 pub(super) async fn compile(
     catalog: &CatalogStore,
     header: &derived::Model,
     binding: &DerivedBinding,
-    reuse: Option<Reuse<'_>>,
+    reuse: Option<&Reuse<'_>>,
     namespace: &dyn crate::DerivedNamespace,
     check: &(dyn Fn() -> CatalogResult<()> + Sync),
-) -> CatalogResult<u32> {
+) -> CatalogResult<CompileResult> {
     let root = sql::entry(
         &catalog.connection,
         &header.mount_id,
@@ -199,19 +227,22 @@ pub(super) async fn compile(
         position: 0,
         after: String::new(),
         compile_subtree: reuse
-            .as_ref()
             .is_some_and(|old| old.dirty_subtrees.contains(&binding.plan.root.key)),
+        prior_children: reuse.map(|old| (old.generation, old.root_inode)),
     }];
     check()?;
-    let root_entries = match &reuse {
+    let root_entries = match reuse {
         Some(source) if source.root_append.is_some() => {
             Some(merge_root(catalog, &header.mount_id, source).await?)
         }
         _ => None,
     };
     let mut total = 0u32;
+    let mut shared_targets = BTreeSet::new();
+    let mut dir_parent = BTreeMap::new();
+    let mut dir_subtree_nodes = BTreeMap::new();
     while !stack.is_empty() {
-        let mut batch = Vec::new();
+        let mut batch: Vec<(DirectoryWork, DerivedPage, Option<Vec<bool>>)> = Vec::new();
         let mut count = 0;
         let mut bytes = 0;
         // Product pages may read through this same single-connection pool.
@@ -219,23 +250,33 @@ pub(super) async fn compile(
         while batch.len() < MAX_BATCH_PAGES && count + MAX_PAGE as usize <= MAX_BATCH_ENTRIES {
             check()?;
             let Some(work) = stack.pop() else { break };
-            let page = if work.directory == binding.plan.root
+            let (page, semantic_flags) = if work.directory == binding.plan.root
                 && let Some(entries) = &root_entries
             {
                 let start = usize::try_from(work.position).map_err(|_| CatalogError::Capacity)?;
                 let end = (start + MAX_PAGE as usize).min(entries.len());
-                DerivedPage {
-                    entries: entries
-                        .get(start..end)
-                        .ok_or(CatalogError::Invalid)?
-                        .to_vec(),
-                    through: end.to_string(),
-                    has_more: end < entries.len(),
+                let slice = entries.get(start..end).ok_or(CatalogError::Invalid)?;
+                let mut page_entries = Vec::with_capacity(slice.len());
+                let mut flags = Vec::with_capacity(slice.len());
+                for (entry, semantic) in slice {
+                    page_entries.push(entry.clone());
+                    flags.push(*semantic);
                 }
+                (
+                    DerivedPage {
+                        entries: page_entries,
+                        through: end.to_string(),
+                        has_more: end < entries.len(),
+                    },
+                    Some(flags),
+                )
             } else {
-                namespace
-                    .page(binding, &work.directory, &work.after, MAX_PAGE)
-                    .await?
+                (
+                    namespace
+                        .page(binding, &work.directory, &work.after, MAX_PAGE)
+                        .await?,
+                    None,
+                )
             };
             if page.entries.len() > MAX_PAGE as usize
                 || page.through.len() > MAX_DERIVED_CURSOR_BYTES
@@ -250,7 +291,7 @@ pub(super) async fn compile(
                     .entries
                     .iter()
                     .any(|entry| matches!(entry.target, DerivedTarget::Directory(_)));
-            batch.push((work, page));
+            batch.push((work, page, semantic_flags));
             if branch || bytes >= MAX_DERIVED_PAGE_BYTES {
                 break;
             }
@@ -261,103 +302,153 @@ pub(super) async fn compile(
             let tx = catalog.begin().await?;
             let result = async {
                 check()?;
-                for (work, page) in &batch {
+                let mut batch_children = Vec::new();
+                let mut batch_shared_nodes = 0u64;
+                let mut batch_shared_targets = Vec::new();
+                let mut batch_dir_parents = Vec::new();
+                let mut batch_deltas = Vec::new();
+                for (work, page, semantic_flags) in &batch {
                     if !page.entries.is_empty() {
-                        let mut discovered = append_derived_vfs_entries(
+                        let outcome = append_derived_vfs_entries(
                             &tx,
                             header,
                             work,
                             &page.entries,
-                            reuse.as_ref().map(|v| v.generation),
+                            semantic_flags.as_deref(),
+                            reuse,
+                            &shared_targets,
+                            &mut batch_shared_targets,
                         )
                         .await?;
-                        if let Some(reuse) = &reuse {
-                            for child in &mut discovered {
-                                child.compile_subtree = work.compile_subtree
-                                    || reuse.dirty_subtrees.contains(&child.directory.key);
-                            }
+                        let work_delta = (page.entries.len() as i64)
+                            .checked_add(outcome.shared_nodes)
+                            .ok_or(CatalogError::Capacity)?;
+                        batch_deltas.push((work.inode, work_delta));
+                        batch_shared_nodes = batch_shared_nodes
+                            .checked_add(
+                                u64::try_from(outcome.shared_nodes)
+                                    .map_err(|_| CatalogError::Capacity)?,
+                            )
+                            .ok_or(CatalogError::Capacity)?;
+                        for child in &outcome.dirty_children {
+                            batch_dir_parents.push((child.inode, work.inode));
                         }
-                        children.extend(discovered);
+                        batch_children.extend(outcome.dirty_children);
                     }
                 }
-                Ok(())
+                Ok((
+                    batch_children,
+                    batch_shared_nodes,
+                    batch_shared_targets,
+                    batch_dir_parents,
+                    batch_deltas,
+                ))
             }
             .await;
-            sql::finish(tx, result).await?;
-            total = total
-                .checked_add(count as u32)
-                .ok_or(CatalogError::Capacity)?;
+            let (
+                batch_children,
+                batch_shared_nodes,
+                batch_shared_targets,
+                batch_dir_parents,
+                batch_deltas,
+            ) = sql::finish(tx, result).await?;
+            shared_targets.extend(batch_shared_targets);
+            for (child_inode, parent_inode) in batch_dir_parents {
+                dir_parent.insert(child_inode, parent_inode);
+            }
+            for (parent_inode, delta) in batch_deltas {
+                add_descendants(
+                    &dir_parent,
+                    &mut dir_subtree_nodes,
+                    header.root_inode,
+                    parent_inode,
+                    delta,
+                )?;
+            }
+            let added = u32::try_from(count as u64 + batch_shared_nodes)
+                .map_err(|_| CatalogError::Capacity)?;
+            total = total.checked_add(added).ok_or(CatalogError::Capacity)?;
+            children = batch_children;
         }
-        if let Some((mut work, page)) = batch.pop()
+        if let Some((mut work, page, _)) = batch.pop()
             && page.has_more
         {
             work.position += page.entries.len() as i64;
             work.after = page.through;
             stack.push(work);
         }
-        if let Some(reuse) = &reuse {
-            let copied = clone_clean_subtrees(catalog, header, reuse, &mut children, check).await?;
-            total = total.checked_add(copied).ok_or(CatalogError::Capacity)?;
-        }
         stack.extend(children.into_iter().rev());
     }
-    Ok(total)
+    Ok(CompileResult {
+        total,
+        dir_subtree_nodes,
+        shared_targets,
+    })
 }
 
 async fn merge_root(
     catalog: &CatalogStore,
     mount: &str,
     source: &Reuse<'_>,
-) -> CatalogResult<Vec<DerivedEntry>> {
+) -> CatalogResult<Vec<(DerivedEntry, bool)>> {
     let append = source.root_append.ok_or(CatalogError::Invalid)?;
     let rows = vfs_entry::Entity::find()
         .select_only()
         .column(vfs_entry::Column::Kind)
         .column(vfs_entry::Column::Name)
         .column(vfs_entry::Column::ProductKey)
+        .column(vfs_entry::Column::MtimeNs)
+        .column(vfs_entry::Column::SemanticMtime)
         .filter(vfs_entry::Column::MountId.eq(mount))
         .filter(vfs_entry::Column::GenerationSequence.eq(source.generation))
         .filter(vfs_entry::Column::ParentInode.eq(source.root_inode))
-        .into_tuple::<(i32, String, Vec<u8>)>()
+        .into_tuple::<(i32, String, Vec<u8>, i64, bool)>()
         .all(&catalog.connection)
         .await?;
     let mut children = BTreeMap::new();
-    for (kind, name, key) in rows {
+    for (kind, name, key, mtime_ns, semantic_mtime) in rows {
         if kind != 1 {
             return Err(CatalogError::Invalid);
         }
         children.insert(
             name.clone(),
-            DerivedEntry {
-                identity: key.clone(),
-                name,
-                target: DerivedTarget::Directory(DerivedDirectory { key }),
-            },
+            (
+                DerivedEntry {
+                    identity: key.clone(),
+                    name,
+                    target: DerivedTarget::Directory(DerivedDirectory { key }),
+                    mtime_ns: Some(mtime_ns),
+                },
+                semantic_mtime,
+            ),
         );
     }
     for entry in &append.entries {
+        if entry.mtime_ns.is_some_and(|ns| ns < 0) {
+            return Err(CatalogError::Invalid);
+        }
         let DerivedTarget::Directory(directory) = &entry.target else {
             return Err(CatalogError::Invalid);
         };
         if !source.dirty_directories.contains(&directory.key)
             || children
                 .get(&entry.name)
-                .is_some_and(|old| old.target != entry.target)
+                .is_some_and(|(old, _)| old.target != entry.target)
         {
             return Err(CatalogError::Invalid);
         }
-        children.insert(entry.name.clone(), entry.clone());
+        children.insert(entry.name.clone(), (entry.clone(), entry.mtime_ns.is_some()));
     }
     let mut keys = BTreeSet::new();
     let mut entries = Vec::with_capacity(children.len());
-    for child in children.into_values() {
+    for (child, semantic) in children.into_values() {
         let DerivedTarget::Directory(directory) = &child.target else {
             return Err(CatalogError::Invalid);
         };
         if !keys.insert(directory.key.clone()) {
             return Err(CatalogError::Conflict);
         }
-        entries.push(child);
+        entries.push((child, semantic));
     }
     if append.direction == weft_storage::items::ItemSortDirection::Desc {
         entries.reverse();
@@ -365,217 +456,46 @@ async fn merge_root(
     Ok(entries)
 }
 
-/// Copy bounded batches through the old generation's readdir index. Publish the
-/// traversal cursor and new parent mappings only after their inodes commit.
-async fn clone_clean_subtrees(
-    catalog: &CatalogStore,
-    header: &derived::Model,
-    reuse: &Reuse<'_>,
-    children: &mut Vec<DirectoryWork>,
-    check: &(dyn Fn() -> CatalogResult<()> + Sync),
-) -> CatalogResult<u32> {
-    check()?;
-    let mount = &header.mount_id;
-    let clean_ids: Vec<_> = children
-        .iter()
-        .filter(|child| {
-            !child.compile_subtree && !reuse.dirty_directories.contains(&child.directory.key)
-        })
-        .map(|child| child.file_id)
-        .collect();
-    if clean_ids.is_empty() {
-        return Ok(0);
-    }
-    let previous = reuse.generation;
-    let roots: BTreeMap<_, _> = vfs_entry::Entity::find()
-        .select_only()
-        .column(vfs_entry::Column::FileId)
-        .column_as(vfs_entry::Column::ChildInode.min(), "old_root")
-        .filter(vfs_entry::Column::MountId.eq(mount))
-        .filter(vfs_entry::Column::GenerationSequence.eq(previous))
-        .filter(vfs_entry::Column::FileId.is_in(clean_ids))
-        .filter(vfs_entry::Column::Kind.eq(1))
-        .group_by(vfs_entry::Column::FileId)
-        .into_tuple::<(i64, i64)>()
-        .all(&catalog.connection)
-        .await?
-        .into_iter()
-        .collect();
-    let mut pending = VecDeque::new();
-    children.retain(|child| {
-        if let Some(&root) = roots.get(&child.file_id)
-            && !child.compile_subtree
-            && !reuse.dirty_directories.contains(&child.directory.key)
-        {
-            pending.push_front((root, child.inode));
-            false
-        } else {
-            true
-        }
-    });
-    let mut after = -1;
-    let mut total = 0u32;
-    while !pending.is_empty() {
-        check()?;
-        let tx = catalog.begin().await?;
-        let result = async {
-            check()?;
-            let active = load(&tx, mount, &header.generation_id).await?;
-            if active.phase != "preparing" {
-                return Err(CatalogError::Conflict);
-            }
-            let first = sql::mount(&tx, mount).await?.next_occurrence_id;
-            let mut copied = Vec::new();
-            let mut completed = 0;
-            let mut cursor = after;
-            let mut children = Vec::new();
-            for _ in 0..MAX_BATCH_PAGES {
-                let Some(&(old_parent, new_parent)) = pending.get(completed) else {
-                    break;
-                };
-                let limit = (MAX_BATCH_ENTRIES - copied.len()).min(MAX_PAGE as usize);
-                let rows = vfs_entry::Entity::find()
-                    .filter(vfs_entry::Column::MountId.eq(mount))
-                    .filter(vfs_entry::Column::GenerationSequence.eq(previous))
-                    .filter(vfs_entry::Column::ParentInode.eq(old_parent))
-                    .filter(vfs_entry::Column::SortOrder.gt(cursor))
-                    .order_by_asc(vfs_entry::Column::SortOrder)
-                    .limit(limit as u64)
-                    .select_only()
-                    .column(vfs_entry::Column::ChildInode)
-                    .column(vfs_entry::Column::SortOrder)
-                    .column(vfs_entry::Column::Kind)
-                    .into_tuple::<(i64, i64, i32)>()
-                    .all(&tx)
-                    .await?;
-                if rows.len() < limit {
-                    completed += 1;
-                    cursor = -1;
-                } else if let Some(&(_, order, _)) = rows.last() {
-                    cursor = order;
-                }
-                for (old_inode, _, kind) in rows {
-                    let inode = first
-                        .checked_add(copied.len() as i64)
-                        .ok_or(CatalogError::Capacity)?;
-                    if kind == 1 {
-                        children.push((old_inode, inode));
-                    }
-                    copied.push((old_inode, inode, new_parent));
-                }
-                if copied.len() == MAX_BATCH_ENTRIES {
-                    break;
-                }
-            }
-            if !copied.is_empty() {
-                let reserved = catalog::allocate_many(&tx, mount, copied.len() as i64).await?;
-                if reserved != first {
-                    return Err(CatalogError::Conflict);
-                }
-                copy_derived_rows(&tx, mount, previous, header.gen_seq, &copied).await?;
-            }
-            Ok((copied.len(), completed, cursor, children))
-        }
-        .await;
-        let (count, completed, cursor, children) = sql::finish(tx, result).await?;
-        pending.drain(..completed);
-        pending.extend(children);
-        after = cursor;
-        total = total
-            .checked_add(count as u32)
-            .ok_or(CatalogError::Capacity)?;
-    }
-    Ok(total)
-}
-
-async fn copy_derived_rows(
-    tx: &DatabaseTransaction,
-    mount: &str,
-    previous: i64,
-    generation: i64,
-    inodes: &[(i64, i64, i64)],
-) -> CatalogResult<()> {
-    use vfs_entry::Column as V;
-    let old = "old";
-    let mapping = "inodes";
-    // Each tuple binds only the old inode, new inode and new parent. Leave the
-    // other columns in SQLite instead of decoding and rebinding every old row.
-    let metadata = [
-        V::ProductKey,
-        V::ParentFileId,
-        V::SortOrder,
-        V::Name,
-        V::FileId,
-        V::NativeIncarnation,
-        V::Kind,
-        V::ItemKey,
-        V::CanonicalItemId,
-        V::EntryId,
-        V::CasHash,
-        V::Size,
-        V::MediaType,
-        V::MtimeNs,
-        V::Revision,
-    ];
-    for batch in inodes.chunks(256) {
-        let mut source = Query::select();
-        source.exprs([
-            Expr::val(mount),
-            sql::col(mapping, "column2"),
-            Expr::val(generation),
-            sql::col(mapping, "column3"),
-            Expr::val(1_i64),
-        ]);
-        for column in metadata {
-            source.expr(Expr::col((Alias::new(old), column)));
-        }
-        // SQLite must drive this bounded copy from the inode values. With an
-        // ordinary join it can scan the entire old generation once per batch.
-        source
-            .from_values(batch.iter().copied(), mapping)
-            .cross_join(vfs_entry::Entity.table_ref().alias(old))
-            .and_where(Expr::col((Alias::new(old), V::MountId)).eq(mount))
-            .and_where(Expr::col((Alias::new(old), V::GenerationSequence)).eq(previous))
-            .and_where(
-                Expr::col((Alias::new(old), V::ChildInode)).eq(sql::col(mapping, "column1")),
-            );
-        let query = Query::insert()
-            .into_table(vfs_entry::Entity)
-            .columns(
-                [
-                    V::MountId,
-                    V::ChildInode,
-                    V::GenerationSequence,
-                    V::ParentInode,
-                    V::LinkCount,
-                ]
-                .into_iter()
-                .chain(metadata),
-            )
-            .select_from(source)
-            .map_err(|_| CatalogError::Schema)?
-            .to_owned();
-        if tx.execute(&query).await?.rows_affected() != batch.len() as u64 {
-            return Err(CatalogError::Conflict);
-        }
-    }
-    Ok(())
-}
-
 #[derive(Clone)]
 struct FileVersion {
     incarnation: i64,
     bytes: weft_storage::items::ItemFile,
     mtime_ns: i64,
+    semantic_mtime: bool,
     revision: i64,
 }
 
-async fn load_file_versions(
+fn file_version_from_model(row: &vfs_entry::Model) -> CatalogResult<FileVersion> {
+    let (Some(hash), Some(size), Some(media_type)) =
+        (&row.cas_hash, row.size, &row.media_type)
+    else {
+        return Err(CatalogError::Schema);
+    };
+    if size < 0 {
+        return Err(CatalogError::Schema);
+    }
+    Ok(FileVersion {
+        incarnation: row.native_incarnation,
+        bytes: weft_storage::items::ItemFile {
+            hash: hash.clone(),
+            size: size as u64,
+            media_type: media_type.clone(),
+        },
+        mtime_ns: row.mtime_ns,
+        semantic_mtime: row.semantic_mtime,
+        revision: row.revision,
+    })
+}
+
+async fn load_own_file_versions(
     tx: &DatabaseTransaction,
     mount: &str,
     sequence: i64,
     file_ids: &[i64],
 ) -> CatalogResult<BTreeMap<i64, FileVersion>> {
+    if file_ids.is_empty() {
+        return Ok(BTreeMap::new());
+    }
     let representatives = Query::select()
         .expr(Expr::col(vfs_entry::Column::ChildInode).min())
         .from(vfs_entry::Entity)
@@ -589,33 +509,30 @@ async fn load_file_versions(
     for row in vfs_entry::Entity::find()
         .filter(vfs_entry::Column::MountId.eq(mount))
         .filter(Expr::col(vfs_entry::Column::ChildInode).in_subquery(representatives))
-        .into_model::<super::read::NativeRow>()
         .all(tx)
         .await?
     {
-        let revision = row.entry.revision;
-        versions.insert(
-            row.entry.file_id,
-            FileVersion {
-                incarnation: row.entry.native_incarnation,
-                bytes: super::read::snapshot(row.entry)?
-                    .file
-                    .ok_or(CatalogError::Schema)?,
-                mtime_ns: row.mtime_ns,
-                revision,
-            },
-        );
+        versions.insert(row.file_id, file_version_from_model(&row)?);
     }
     Ok(versions)
 }
 
+struct AppendOutcome {
+    dirty_children: Vec<DirectoryWork>,
+    shared_nodes: i64,
+}
+
+#[allow(clippy::too_many_arguments)]
 async fn append_derived_vfs_entries(
     tx: &DatabaseTransaction,
     header: &derived::Model,
     work: &DirectoryWork,
     entries: &[DerivedEntry],
-    previous: Option<i64>,
-) -> CatalogResult<Vec<DirectoryWork>> {
+    semantic_flags: Option<&[bool]>,
+    reuse: Option<&Reuse<'_>>,
+    committed_shared: &BTreeSet<(i64, i64)>,
+    batch_shared: &mut Vec<(i64, i64)>,
+) -> CatalogResult<AppendOutcome> {
     let mount = &header.mount_id;
     let active = derived::Entity::find_by_id((mount.clone(), header.generation_id.clone()))
         .select_only()
@@ -633,6 +550,7 @@ async fn append_derived_vfs_entries(
     for entry in entries {
         if entry.identity.is_empty()
             || entry.identity.len() > crate::MAX_DERIVED_KEY_BYTES
+            || entry.mtime_ns.is_some_and(|ns| ns < 0)
             || names::component(&entry.name)? != entry.name
             || names::reserved(&entry.name)
         {
@@ -655,8 +573,6 @@ async fn append_derived_vfs_entries(
     let first = catalog::allocate_many(tx, mount, entries.len() as i64).await?;
     let file_ids = identities(tx, mount, &keys, first).await?;
     let mut item_keys = BTreeMap::new();
-    let mut prior_files = BTreeMap::new();
-    let mut current_files = BTreeMap::new();
     if !canonical.is_empty() {
         let space = ItemSpaceKey {
             app_id: header.app_id.clone(),
@@ -675,39 +591,166 @@ async fn append_derived_vfs_entries(
             );
         }
     }
-    if entries
-        .iter()
-        .any(|entry| !matches!(entry.target, DerivedTarget::Directory(_)))
-    {
-        // Fetch one representative per hard-linked file. Clones retain their content
-        // incarnation even when the first occurrence in the previous generation retired.
-        if let Some(sequence) = previous {
-            prior_files = load_file_versions(tx, mount, sequence, &file_ids).await?;
+
+    // Look up prior directory backing slices for CoW sharing and recursive dirty tracking.
+    let mut prior_dirs: BTreeMap<i64, (i64, i64, i64)> = BTreeMap::new();
+    if let Some(reuse) = reuse {
+        let dir_file_ids: Vec<i64> = entries
+            .iter()
+            .zip(&file_ids)
+            .filter_map(|(entry, &fid)| {
+                matches!(entry.target, DerivedTarget::Directory(_)).then_some(fid)
+            })
+            .collect();
+        if !dir_file_ids.is_empty() {
+            if let Some((prev_gen, prev_parent)) = work.prior_children {
+                for chunk in dir_file_ids.chunks(400) {
+                    for (fid, cgen, cparent, nodes) in vfs_entry::Entity::find()
+                        .select_only()
+                        .columns([
+                            vfs_entry::Column::FileId,
+                            vfs_entry::Column::ChildrenGen,
+                            vfs_entry::Column::ChildrenParentInode,
+                            vfs_entry::Column::SubtreeNodes,
+                        ])
+                        .filter(vfs_entry::Column::MountId.eq(mount))
+                        .filter(vfs_entry::Column::GenerationSequence.eq(prev_gen))
+                        .filter(vfs_entry::Column::ParentInode.eq(prev_parent))
+                        .filter(vfs_entry::Column::Kind.eq(1))
+                        .filter(vfs_entry::Column::FileId.is_in(chunk.iter().copied()))
+                        .order_by_asc(vfs_entry::Column::ChildInode)
+                        .into_tuple::<(i64, i64, i64, i64)>()
+                        .all(tx)
+                        .await?
+                    {
+                        prior_dirs.entry(fid).or_insert((cgen, cparent, nodes));
+                    }
+                }
+            }
+            // Fallback for directories that moved parents since `reuse.generation`.
+            for &fid in &dir_file_ids {
+                if !prior_dirs.contains_key(&fid)
+                    && let Some(old) = shared::find_reachable_dirs_by_file_id(
+                        tx,
+                        mount,
+                        reuse.generation,
+                        reuse.root_inode,
+                        fid,
+                    )
+                    .await?
+                    .into_iter()
+                    .next()
+                {
+                    prior_dirs.insert(
+                        fid,
+                        (
+                            old.children_gen,
+                            old.children_parent_inode,
+                            old.subtree_nodes,
+                        ),
+                    );
+                }
+            }
         }
-        current_files = load_file_versions(tx, mount, header.gen_seq, &file_ids).await?;
     }
+
+    let file_entry_ids: Vec<i64> = entries
+        .iter()
+        .zip(&file_ids)
+        .filter_map(|(entry, &fid)| {
+            (!matches!(entry.target, DerivedTarget::Directory(_))).then_some(fid)
+        })
+        .collect();
+    let mut prior_files = BTreeMap::new();
+    let mut current_files = BTreeMap::new();
+    if !file_entry_ids.is_empty() {
+        // Fetch one representative per hard-linked file across the previous
+        // generation (including any clean subtrees shared from older slabs).
+        if let Some(reuse) = reuse {
+            let reachable = shared::find_reachable_files(
+                tx,
+                mount,
+                reuse.generation,
+                reuse.root_inode,
+                &file_entry_ids,
+            )
+            .await?;
+            for (fid, info) in reachable {
+                prior_files.insert(fid, file_version_from_model(&info.representative)?);
+            }
+        }
+        current_files = load_own_file_versions(tx, mount, header.gen_seq, &file_entry_ids).await?;
+    }
+
     let revision = sql::number(sql::revision(tx).await?)?;
     let at = crate::native::now_ns()?;
-    let mut children = Vec::new();
+    let mut dirty_children = Vec::new();
     let mut rows = Vec::with_capacity(entries.len());
+    let mut subtrees = Vec::new();
+    let mut shared_nodes = 0i64;
     for (offset, (entry, file_id)) in entries.iter().zip(file_ids).enumerate() {
         let inode = first + offset as i64;
         let mut entry_revision = revision;
-        let mut mtime_ns = at;
+        let mtime_ns;
+        let mut semantic_mtime = semantic_flags.map_or(entry.mtime_ns.is_some(), |f| f[offset]);
+        let mut children_gen = 0i64;
+        let mut children_parent_inode = 0i64;
+        let mut subtree_nodes = 0i64;
         let (kind, canonical_id, native_incarnation, hash, size, media) = match &entry.target {
             DerivedTarget::Directory(directory) => {
                 if work.depth + 1 >= crate::MAX_DEPTH {
                     return Err(CatalogError::Capacity);
                 }
-                children.push(DirectoryWork {
-                    directory: directory.clone(),
-                    inode,
-                    file_id,
-                    depth: work.depth + 1,
-                    position: 0,
-                    after: String::new(),
-                    compile_subtree: false,
+                mtime_ns = entry.mtime_ns.unwrap_or(at);
+                let is_clean = reuse.is_some_and(|old| {
+                    !work.compile_subtree
+                        && !old.dirty_directories.contains(&directory.key)
+                        && !old.dirty_subtrees.contains(&directory.key)
                 });
+                let prior = prior_dirs.get(&file_id).copied();
+                let mut shared = false;
+                if is_clean && let Some((src_gen, src_parent, src_nodes)) = prior {
+                    if src_nodes == 0 {
+                        children_gen = header.gen_seq;
+                        children_parent_inode = inode;
+                        subtree_nodes = 0;
+                        shared = true;
+                    } else if !committed_shared.contains(&(src_gen, src_parent))
+                        && !batch_shared.contains(&(src_gen, src_parent))
+                    {
+                        children_gen = src_gen;
+                        children_parent_inode = src_parent;
+                        subtree_nodes = src_nodes;
+                        shared_nodes = shared_nodes
+                            .checked_add(src_nodes)
+                            .ok_or(CatalogError::Capacity)?;
+                        batch_shared.push((src_gen, src_parent));
+                        subtrees.push(vfs_subtree::Model {
+                            mount_id: mount.clone(),
+                            owner_gen: header.gen_seq,
+                            owner_inode: inode,
+                            source_gen: src_gen,
+                            source_parent_inode: src_parent,
+                            committed: false,
+                        });
+                        shared = true;
+                    }
+                }
+                if !shared {
+                    children_gen = header.gen_seq;
+                    children_parent_inode = inode;
+                    dirty_children.push(DirectoryWork {
+                        directory: directory.clone(),
+                        inode,
+                        file_id,
+                        depth: work.depth + 1,
+                        position: 0,
+                        after: String::new(),
+                        compile_subtree: work.compile_subtree
+                            || reuse.is_some_and(|old| old.dirty_subtrees.contains(&directory.key)),
+                        prior_children: prior.map(|(g, p, _)| (g, p)),
+                    });
+                }
                 (1, &header.generation_id, inode, None, None, None)
             }
             DerivedTarget::File {
@@ -735,7 +778,8 @@ async fn append_derived_vfs_entries(
                         _ => FileVersion {
                             incarnation: inode,
                             bytes: file.clone(),
-                            mtime_ns: at,
+                            mtime_ns: entry.mtime_ns.unwrap_or(at),
+                            semantic_mtime: entry.mtime_ns.is_some(),
                             revision,
                         },
                     };
@@ -743,6 +787,7 @@ async fn append_derived_vfs_entries(
                     resolved
                 };
                 mtime_ns = version.mtime_ns;
+                semantic_mtime = version.semantic_mtime;
                 entry_revision = version.revision;
                 (
                     2,
@@ -778,16 +823,24 @@ async fn append_derived_vfs_entries(
             size,
             media_type: media,
             mtime_ns,
+            semantic_mtime,
             revision: entry_revision,
             link_count: 1,
+            children_gen,
+            children_parent_inode,
+            subtree_nodes,
         });
     }
     insert_entries(tx, &rows).await?;
-    Ok(children)
+    insert_subtrees(tx, &subtrees).await?;
+    Ok(AppendOutcome {
+        dirty_children,
+        shared_nodes,
+    })
 }
 
 async fn insert_entries(tx: &DatabaseTransaction, rows: &[vfs_entry::Model]) -> CatalogResult<()> {
-    // Forty rows of twenty bound columns fit the portable 999-variable SQLite ceiling.
+    // Forty rows of twenty-four bound columns fit the portable 999-variable SQLite ceiling.
     for chunk in rows.chunks(40) {
         vfs_entry::Entity::insert_many(
             chunk
@@ -805,7 +858,62 @@ async fn insert_entries(tx: &DatabaseTransaction, rows: &[vfs_entry::Model]) -> 
     Ok(())
 }
 
-pub(super) async fn finalize_links(
+async fn insert_subtrees(
+    tx: &DatabaseTransaction,
+    rows: &[vfs_subtree::Model],
+) -> CatalogResult<()> {
+    for chunk in rows.chunks(120) {
+        vfs_subtree::Entity::insert_many(
+            chunk
+                .iter()
+                .cloned()
+                .map(IntoActiveModel::into_active_model),
+        )
+        .exec_without_returning(tx)
+        .await
+        .map_err(|error| match error.sql_err() {
+            Some(sea_orm::SqlErr::UniqueConstraintViolation(_)) => CatalogError::Conflict,
+            _ => error.into(),
+        })?;
+    }
+    Ok(())
+}
+
+pub(super) async fn persist_subtree_nodes(
+    tx: &DatabaseTransaction,
+    mount: &str,
+    counts: &BTreeMap<i64, i64>,
+) -> CatalogResult<()> {
+    let updates: Vec<(i64, i64)> = counts
+        .iter()
+        .filter_map(|(&inode, &nodes)| (nodes > 0).then_some((inode, nodes)))
+        .collect();
+    for chunk in updates.chunks(256) {
+        let query = Query::update()
+            .table(vfs_entry::Entity)
+            .value(vfs_entry::Column::SubtreeNodes, sql::col("counts", "column2"))
+            .from(TableRef::ValuesList(
+                chunk
+                    .iter()
+                    .map(|&(inode, nodes)| {
+                        sea_orm::sea_query::ValueTuple::Two(inode.into(), nodes.into())
+                    })
+                    .collect(),
+                Alias::new("counts").into_iden(),
+            ))
+            .and_where(vfs_entry::Column::MountId.eq(mount))
+            .and_where(
+                sql::col("weft_mount_vfs_entry", "child_inode").eq(sql::col("counts", "column1")),
+            )
+            .to_owned();
+        if tx.execute(&query).await?.rows_affected() != chunk.len() as u64 {
+            return Err(CatalogError::Schema);
+        }
+    }
+    Ok(())
+}
+
+async fn check_own_link_conflicts(
     tx: &DatabaseTransaction,
     mount: &str,
     sequence: i64,
@@ -846,28 +954,234 @@ pub(super) async fn finalize_links(
     if tx.query_one(&conflicts).await?.is_some() {
         return Err(CatalogError::Conflict);
     }
-    let groups = Query::select()
-        .column(vfs_entry::Column::FileId)
-        .expr_as(Expr::col(Asterisk).count(), Alias::new("links"))
-        .from(vfs_entry::Entity)
-        .and_where(vfs_entry::Column::MountId.eq(mount))
-        .and_where(vfs_entry::Column::GenerationSequence.eq(sequence))
-        .and_where(vfs_entry::Column::Kind.eq(2))
-        .group_by_col(vfs_entry::Column::FileId)
-        .and_having(Expr::col(Asterisk).count().gt(1))
-        .to_owned();
-    tx.execute(
-        Query::update()
+    Ok(())
+}
+
+async fn collect_dirty_old_files(
+    tx: &DatabaseTransaction,
+    mount: &str,
+    previous_gen: i64,
+    previous_root: i64,
+    shared_targets: &BTreeSet<(i64, i64)>,
+) -> CatalogResult<BTreeMap<i64, i64>> {
+    let mut counts = BTreeMap::new();
+    let mut stack = vec![(previous_gen, previous_root)];
+    while let Some((cur_gen, cur_parent)) = stack.pop() {
+        if shared_targets.contains(&(cur_gen, cur_parent)) {
+            continue;
+        }
+        let rows: Vec<(i32, i64, i64, i64, i64)> = vfs_entry::Entity::find()
+            .select_only()
+            .columns([
+                vfs_entry::Column::Kind,
+                vfs_entry::Column::FileId,
+                vfs_entry::Column::ChildrenGen,
+                vfs_entry::Column::ChildrenParentInode,
+                vfs_entry::Column::SubtreeNodes,
+            ])
+            .filter(vfs_entry::Column::MountId.eq(mount))
+            .filter(vfs_entry::Column::GenerationSequence.eq(cur_gen))
+            .filter(vfs_entry::Column::ParentInode.eq(cur_parent))
+            .into_tuple()
+            .all(tx)
+            .await?;
+        for (kind, file_id, children_gen, children_parent, subtree_nodes) in rows {
+            if kind == 2 {
+                *counts.entry(file_id).or_insert(0) += 1;
+            } else if kind == 1
+                && subtree_nodes > 0
+                && !shared_targets.contains(&(children_gen, children_parent))
+            {
+                stack.push((children_gen, children_parent));
+            }
+        }
+    }
+    Ok(counts)
+}
+
+pub(super) async fn finalize_links(
+    tx: &DatabaseTransaction,
+    mount: &str,
+    sequence: i64,
+    reuse: Option<(i64, i64)>,
+    shared_targets: &BTreeSet<(i64, i64)>,
+) -> CatalogResult<()> {
+    check_own_link_conflicts(tx, mount, sequence).await?;
+    let Some((previous_gen, previous_root)) = reuse else {
+        let groups = Query::select()
+            .column(vfs_entry::Column::FileId)
+            .expr_as(Expr::col(Asterisk).count(), Alias::new("links"))
+            .from(vfs_entry::Entity)
+            .and_where(vfs_entry::Column::MountId.eq(mount))
+            .and_where(vfs_entry::Column::GenerationSequence.eq(sequence))
+            .and_where(vfs_entry::Column::Kind.eq(2))
+            .group_by_col(vfs_entry::Column::FileId)
+            .and_having(Expr::col(Asterisk).count().gt(1))
+            .to_owned();
+        tx.execute(
+            Query::update()
+                .table(vfs_entry::Entity)
+                .value(vfs_entry::Column::LinkCount, sql::col("g", "links"))
+                .from(TableRef::SubQuery(
+                    Box::new(groups),
+                    Alias::new("g").into_iden(),
+                ))
+                .and_where(vfs_entry::Column::MountId.eq(mount))
+                .and_where(vfs_entry::Column::GenerationSequence.eq(sequence))
+                .and_where(
+                    sql::col("weft_mount_vfs_entry", "file_id").eq(sql::col("g", "file_id")),
+                ),
+        )
+        .await?;
+        return Ok(());
+    };
+
+    // Partial refresh: validate and reconcile only file_ids touched in dirty subtrees.
+    struct FileLinkEntry {
+        count: i64,
+        hash: Option<String>,
+        size: Option<i64>,
+        media_type: Option<String>,
+        incarnation: i64,
+    }
+    type RawFileLinkRow = (i64, Option<String>, Option<i64>, Option<String>, i64);
+
+    let new_rows: Vec<RawFileLinkRow> = vfs_entry::Entity::find()
+        .select_only()
+        .columns([
+            vfs_entry::Column::FileId,
+            vfs_entry::Column::CasHash,
+            vfs_entry::Column::Size,
+            vfs_entry::Column::MediaType,
+            vfs_entry::Column::NativeIncarnation,
+        ])
+        .filter(vfs_entry::Column::MountId.eq(mount))
+        .filter(vfs_entry::Column::GenerationSequence.eq(sequence))
+        .filter(vfs_entry::Column::Kind.eq(2))
+        .into_tuple()
+        .all(tx)
+        .await?;
+    let mut new_files: BTreeMap<i64, FileLinkEntry> = BTreeMap::new();
+    for (file_id, hash, size, media_type, incarnation) in new_rows {
+        let entry = new_files.entry(file_id).or_insert_with(|| FileLinkEntry {
+            count: 0,
+            hash,
+            size,
+            media_type,
+            incarnation,
+        });
+        entry.count += 1;
+    }
+
+    let dirty_old_counts =
+        collect_dirty_old_files(tx, mount, previous_gen, previous_root, shared_targets).await?;
+    let affected: BTreeSet<i64> = new_files
+        .keys()
+        .copied()
+        .chain(dirty_old_counts.keys().copied())
+        .collect();
+
+    // Carry forward link overrides from `previous_gen` for untouched files in clean subtrees.
+    let mut next_overrides = Vec::new();
+    for (file_id, link_count) in vfs_link_override::Entity::find()
+        .select_only()
+        .columns([
+            vfs_link_override::Column::FileId,
+            vfs_link_override::Column::LinkCount,
+        ])
+        .filter(vfs_link_override::Column::MountId.eq(mount))
+        .filter(vfs_link_override::Column::GenSeq.eq(previous_gen))
+        .into_tuple::<(i64, i64)>()
+        .all(tx)
+        .await?
+    {
+        if !affected.contains(&file_id) {
+            next_overrides.push(vfs_link_override::Model {
+                mount_id: mount.to_owned(),
+                gen_seq: sequence,
+                file_id,
+                link_count,
+            });
+        }
+    }
+
+    let mut own_link_updates = Vec::new();
+    if !affected.is_empty() {
+        let affected_vec: Vec<i64> = affected.iter().copied().collect();
+        let prev_info =
+            shared::find_reachable_files(tx, mount, previous_gen, previous_root, &affected_vec)
+                .await?;
+        for file_id in affected_vec {
+            let old_dirty = dirty_old_counts.get(&file_id).copied().unwrap_or(0);
+            let prev = prev_info.get(&file_id);
+            let prev_total = prev.map_or(0, |info| info.count);
+            let clean_count = prev_total
+                .checked_sub(old_dirty)
+                .ok_or(CatalogError::Schema)?;
+            let new_entry = new_files.get(&file_id);
+            if clean_count > 0
+                && let Some(entry) = new_entry
+            {
+                let rep = &prev.ok_or(CatalogError::Schema)?.representative;
+                if rep.cas_hash != entry.hash
+                    || rep.size != entry.size
+                    || rep.media_type != entry.media_type
+                    || rep.native_incarnation != entry.incarnation
+                {
+                    return Err(CatalogError::Conflict);
+                }
+            }
+            let new_count = new_entry.map_or(0, |entry| entry.count);
+            let total_next = clean_count + new_count;
+            if new_count > 0 && total_next > 1 {
+                own_link_updates.push((file_id, total_next));
+            }
+            if clean_count > 0 {
+                let info = prev.ok_or(CatalogError::Schema)?;
+                if info.uniform_stored_link_count != Some(total_next) {
+                    next_overrides.push(vfs_link_override::Model {
+                        mount_id: mount.to_owned(),
+                        gen_seq: sequence,
+                        file_id,
+                        link_count: total_next,
+                    });
+                }
+            }
+        }
+    }
+
+    for chunk in own_link_updates.chunks(256) {
+        let query = Query::update()
             .table(vfs_entry::Entity)
-            .value(vfs_entry::Column::LinkCount, sql::col("g", "links"))
-            .from(TableRef::SubQuery(
-                Box::new(groups),
-                Alias::new("g").into_iden(),
+            .value(vfs_entry::Column::LinkCount, sql::col("links", "column2"))
+            .from(TableRef::ValuesList(
+                chunk
+                    .iter()
+                    .map(|&(file_id, count)| {
+                        sea_orm::sea_query::ValueTuple::Two(file_id.into(), count.into())
+                    })
+                    .collect(),
+                Alias::new("links").into_iden(),
             ))
             .and_where(vfs_entry::Column::MountId.eq(mount))
             .and_where(vfs_entry::Column::GenerationSequence.eq(sequence))
-            .and_where(sql::col("weft_mount_vfs_entry", "file_id").eq(sql::col("g", "file_id"))),
-    )
-    .await?;
+            .and_where(vfs_entry::Column::Kind.eq(2))
+            .and_where(
+                sql::col("weft_mount_vfs_entry", "file_id").eq(sql::col("links", "column1")),
+            )
+            .to_owned();
+        tx.execute(&query).await?;
+    }
+
+    for chunk in next_overrides.chunks(200) {
+        vfs_link_override::Entity::insert_many(
+            chunk
+                .iter()
+                .cloned()
+                .map(IntoActiveModel::into_active_model),
+        )
+        .exec_without_returning(tx)
+        .await?;
+    }
     Ok(())
 }

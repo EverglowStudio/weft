@@ -4,7 +4,7 @@ use sea_orm::{
     sea_query::{Alias, Expr, ExprTrait, Index, IndexCreateStatement, Query, SqliteQueryBuilder},
 };
 
-pub(crate) const VERSION: i32 = 11;
+pub(crate) const VERSION: i32 = 12;
 
 pub(crate) async fn validate(db: &impl ConnectionTrait) -> CatalogResult<()> {
     let row = metadata::Entity::find_by_id(1)
@@ -108,6 +108,26 @@ pub(crate) async fn validate(db: &impl ConnectionTrait) -> CatalogResult<()> {
         .all(db)
         .await
         .map_err(|_| CatalogError::Schema)?;
+    vfs_subtree::Entity::find()
+        .limit(1)
+        .all(db)
+        .await
+        .map_err(|_| CatalogError::Schema)?;
+    vfs_slab::Entity::find()
+        .limit(1)
+        .all(db)
+        .await
+        .map_err(|_| CatalogError::Schema)?;
+    vfs_reclaim::Entity::find()
+        .limit(1)
+        .all(db)
+        .await
+        .map_err(|_| CatalogError::Schema)?;
+    vfs_link_override::Entity::find()
+        .limit(1)
+        .all(db)
+        .await
+        .map_err(|_| CatalogError::Schema)?;
     derived_identity::Entity::find()
         .limit(1)
         .all(db)
@@ -163,6 +183,10 @@ pub(crate) async fn initialize(tx: &DatabaseTransaction) -> CatalogResult<()> {
         schema.create_table_from_entity(generation_publication::Entity),
         schema.create_table_from_entity(derived::Entity),
         schema.create_table_from_entity(vfs_entry::Entity),
+        schema.create_table_from_entity(vfs_subtree::Entity),
+        schema.create_table_from_entity(vfs_slab::Entity),
+        schema.create_table_from_entity(vfs_reclaim::Entity),
+        schema.create_table_from_entity(vfs_link_override::Entity),
         schema.create_table_from_entity(derived_identity::Entity),
     ] {
         tx.execute(&table).await?;
@@ -207,6 +231,12 @@ fn indexes() -> Vec<(&'static str, IndexCreateStatement)> {
             true,
         ),
         (
+            "weft_mount_derived_ordinal",
+            "weft_mount_derived",
+            vec!["mount_id", "gen_ordinal"],
+            true,
+        ),
+        (
             "weft_mount_vfs_lookup",
             "weft_mount_vfs_entry",
             vec!["mount_id", "gen", "parent_inode", "name"],
@@ -237,9 +267,27 @@ fn indexes() -> Vec<(&'static str, IndexCreateStatement)> {
             false,
         ),
         (
+            "weft_mount_vfs_file_id",
+            "weft_mount_vfs_entry",
+            vec!["mount_id", "file_id", "kind", "gen", "child_inode"],
+            false,
+        ),
+        (
             "weft_mount_vfs_cas",
             "weft_mount_vfs_entry",
             vec!["cas_hash"],
+            false,
+        ),
+        (
+            "weft_mount_vfs_subtree_source",
+            "weft_mount_vfs_subtree",
+            vec!["mount_id", "source_gen", "source_parent_inode", "owner_gen"],
+            false,
+        ),
+        (
+            "weft_mount_vfs_slab_space",
+            "weft_mount_vfs_slab",
+            vec!["app_id", "workspace_id", "mount_id", "gen"],
             false,
         ),
         (

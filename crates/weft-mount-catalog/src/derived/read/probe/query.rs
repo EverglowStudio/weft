@@ -1,7 +1,7 @@
 //! A mount primary-key lookup anchors the outer loop. Every join preceding the
 //! child range is unique, so SQLite can walk the readdir index in cursor order.
 use super::super::*;
-use crate::entities::{entry, mount, xattr};
+use crate::entities::{entry, mount, vfs_link_override, vfs_subtree, xattr};
 use sea_orm::{
     IdenStatic, Iterable,
     sea_query::{
@@ -9,6 +9,12 @@ use sea_orm::{
     },
 };
 use std::sync::LazyLock;
+
+#[derive(Clone, Copy)]
+pub(super) enum Target {
+    Raw(i64),
+    Shared { ordinal: i64, physical: i64 },
+}
 
 #[derive(Clone, Copy)]
 pub(super) enum Read<'a> {
@@ -78,11 +84,34 @@ fn entry_fields() -> [vfs_entry::Column; 13] {
     ]
 }
 
-fn entry_columns(query: &mut SelectStatement, table: &'static str, prefix: &str, native: bool) {
+fn entry_col_expr(
+    table: &'static str,
+    override_table: Option<&'static str>,
+    column: vfs_entry::Column,
+) -> Expr {
+    if matches!(column, vfs_entry::Column::LinkCount)
+        && let Some(lo) = override_table
+    {
+        return Func::coalesce([
+            col(lo, vfs_link_override::Column::LinkCount),
+            col(table, column),
+        ])
+        .into();
+    }
+    col(table, column)
+}
+
+fn entry_columns(
+    query: &mut SelectStatement,
+    table: &'static str,
+    override_table: Option<&'static str>,
+    prefix: &str,
+    native: bool,
+) {
     use vfs_entry::Column as V;
     for column in entry_fields() {
         query.expr_as(
-            col(table, column),
+            entry_col_expr(table, override_table, column),
             Alias::new(format!("{prefix}{}", column.as_str())),
         );
     }
@@ -109,22 +138,62 @@ fn pending_publication() -> Expr {
     )
 }
 
+fn parent_override_expr() -> Expr {
+    use derived::Column as D;
+    use vfs_entry::Column as V;
+    use vfs_subtree::Column as S;
+    let sub = Query::select()
+        .expr(
+            Expr::case(
+                col("s", S::OwnerGen).eq(col("d", D::GenSeq)),
+                col("s", S::OwnerInode),
+            )
+            .finally(Expr::val(0_i64).sub(col("s", S::OwnerInode))),
+        )
+        .from_as(vfs_subtree::Entity, Alias::new("s"))
+        .and_where(owner_key("s"))
+        .and_where(col("s", S::SourceGen).eq(col("v", V::GenerationSequence)))
+        .and_where(col("s", S::SourceParentInode).eq(col("v", V::ParentInode)))
+        .and_where(
+            col("s", S::OwnerGen).eq(col("d", D::GenSeq)).or(col("s", S::Committed)
+                .eq(true)
+                .and(col("s", S::OwnerGen).lt(col("d", D::GenSeq)))),
+        )
+        .order_by((Alias::new("s"), S::OwnerGen), Order::Desc)
+        .limit(1)
+        .take();
+    Expr::from(sub)
+}
+
+fn children_gen_expr() -> Expr {
+    Func::coalesce([
+        col("v", vfs_entry::Column::ChildrenGen),
+        col("a", derived::Column::GenSeq),
+    ])
+    .into()
+}
+
+fn children_parent_expr() -> Expr {
+    Func::coalesce([
+        col("v", vfs_entry::Column::ChildrenParentInode),
+        col("a", derived::Column::RootInode),
+    ])
+    .into()
+}
+
 /// Match the same bounded, ordered directory range for the end key and the page.
 fn page_range(table: &'static str, position: i64) -> Expr {
     use vfs_entry::Column as V;
     owner_key(table)
-        .and(col(table, V::GenerationSequence).eq(generation(derived::Column::GenSeq)))
-        .and(col(table, V::ParentInode).eq(Func::coalesce([
-            col("v", V::ChildInode),
-            col("a", derived::Column::RootInode),
-        ])))
+        .and(col(table, V::GenerationSequence).eq(children_gen_expr()))
+        .and(col(table, V::ParentInode).eq(children_parent_expr()))
         .and(col(table, V::SortOrder).gt(position))
 }
 
 fn page_record_sql(native: bool) -> String {
     use vfs_entry::Column as V;
     let array = || Func::cust(Alias::new("json_array"));
-    let entry = array().args(entry_fields().map(|column| col("c", column)));
+    let entry = array().args(entry_fields().map(|column| entry_col_expr("c", Some("clo"), column)));
     let payload = if native {
         array()
             .arg(entry)
@@ -138,12 +207,16 @@ fn page_record_sql(native: bool) -> String {
     let native_fields = [V::ParentFileId, V::MtimeNs];
     let storage_types = entry_fields()
         .into_iter()
-        .chain(native_fields.into_iter().filter(|_| native))
         .map(|column| {
+            Func::cust(Alias::new("typeof"))
+                .arg(entry_col_expr("c", Some("clo"), column))
+                .into()
+        })
+        .chain(native_fields.into_iter().filter(|_| native).map(|column| {
             Func::cust(Alias::new("typeof"))
                 .arg(col("c", column))
                 .into()
-        });
+        }));
     // "blob" sorts before every other SQLite storage class.
     let has_blob = Func::cust(Alias::new("min")).args(storage_types).eq("blob");
     let bad_position = Func::cust(Alias::new("typeof"))
@@ -166,6 +239,7 @@ fn page_record_sql(native: bool) -> String {
 
 fn page_children(query: &mut SelectStatement, position: i64, limit: u32, native: bool) {
     use vfs_entry::Column as V;
+    use vfs_link_override::Column as LO;
     let limit = u64::from(std::cmp::min(limit, MAX_PAGE));
     // The first excluded key bounds the aggregate's index range even if the
     // directory has sparse positions or several entries share one position.
@@ -217,31 +291,54 @@ fn page_children(query: &mut SelectStatement, position: i64, limit: u32, native:
             Alias::new("c"),
             page_range("c", position).and(order.lte(upper)),
         )
+        .join_as(
+            JoinType::LeftJoin,
+            vfs_link_override::Entity,
+            Alias::new("clo"),
+            owner_key("clo")
+                .and(col("clo", LO::GenSeq).eq(generation(derived::Column::GenSeq)))
+                .and(col("clo", LO::FileId).eq(col("c", V::FileId))),
+        )
+        .expr_as(children_gen_expr(), "children_gen")
         .expr_as(Expr::from(records).cast_as("blob"), "page_entries")
         .expr_as(end.is_not_null(), "has_more");
 }
 
-pub(super) fn build(mount_id: &str, id: i64, read: Read<'_>) -> SelectStatement {
+pub(super) fn build(mount_id: &str, target: Target, read: Read<'_>) -> SelectStatement {
     use derived::Column as D;
     use entry::Column as E;
     use vfs_entry::Column as V;
+    use vfs_link_override::Column as LO;
     use xattr::Column as X;
+
+    let (physical_id, shared_ordinal) = match target {
+        Target::Raw(id) => (id, None),
+        Target::Shared { ordinal, physical } => (physical, Some(ordinal)),
+    };
+    let shared = shared_ordinal.is_some();
 
     let native = match read {
         Read::Item { native } | Read::Lookup { native, .. } | Read::Page { native, .. } => native,
         _ => true,
     };
     let page = matches!(read, Read::Page { .. });
-    let anchor_entry = matches!(
-        read,
-        Read::Page { native: true, .. } | Read::Xattr { .. } | Read::HasXattrs | Read::Begin
-    );
+    let anchor_entry = !shared
+        && matches!(
+            read,
+            Read::Page { native: true, .. } | Read::Xattr { .. } | Read::HasXattrs | Read::Begin
+        );
     let mut anchor_on = owner_key("a")
-        .and(col("a", D::PublicInode).eq(id))
+        .and(col("a", D::PublicInode).eq(if shared { -1_i64 } else { physical_id }))
         .and(col("v", V::ChildInode).is_null());
-    if native || matches!(read, Read::Item { .. }) {
+    if !shared && (native || matches!(read, Read::Item { .. })) {
         anchor_on = anchor_on.and(col("a", D::PublicSnapshot).is_not_null());
     }
+    let derived_on = match shared_ordinal {
+        Some(ordinal) => owner_key("d")
+            .and(col("d", D::GenOrdinal).eq(ordinal))
+            .and(col("v", V::GenerationSequence).lt(col("d", D::GenSeq))),
+        None => owner_key("d").and(col("d", D::GenSeq).eq(col("v", V::GenerationSequence))),
+    };
 
     let mut query = Query::select();
     query
@@ -250,31 +347,38 @@ pub(super) fn build(mount_id: &str, id: i64, read: Read<'_>) -> SelectStatement 
             JoinType::LeftJoin,
             vfs_entry::Entity,
             Alias::new("v"),
-            owner_key("v").and(col("v", V::ChildInode).eq(id)),
+            owner_key("v").and(col("v", V::ChildInode).eq(physical_id)),
         )
-        .join_as(
-            JoinType::LeftJoin,
-            derived::Entity,
-            Alias::new("d"),
-            owner_key("d").and(col("d", D::GenSeq).eq(col("v", V::GenerationSequence))),
-        )
-        .join_as(
-            JoinType::LeftJoin,
-            derived::Entity,
-            Alias::new("a"),
-            anchor_on,
-        )
+        .join_as(JoinType::LeftJoin, derived::Entity, Alias::new("d"), derived_on)
+        .join_as(JoinType::LeftJoin, derived::Entity, Alias::new("a"), anchor_on)
         .and_where(col("m", mount::Column::MountId).eq(mount_id))
         .expr_as(col("v", V::ChildInode), "member")
         .expr_as(col("v", V::Kind), "member_kind");
-    for column in [D::GenSeq, D::RootInode, D::PublicInode, D::Phase] {
+    for column in [D::GenSeq, D::GenOrdinal, D::RootInode, D::PublicInode, D::Phase] {
         query.expr_as(generation(column), column.as_str());
     }
     if matches!(read, Read::Begin) {
         query.expr_as(generation(D::GenerationId), "generation_id");
     }
     if !page && (native || matches!(read, Read::Item { .. })) {
-        entry_columns(&mut query, "v", "v_", native);
+        if shared {
+            query.join_as(
+                JoinType::LeftJoin,
+                vfs_link_override::Entity,
+                Alias::new("lo"),
+                owner_key("lo")
+                    .and(col("lo", LO::GenSeq).eq(col("d", D::GenSeq)))
+                    .and(col("lo", LO::FileId).eq(col("v", V::FileId))),
+            );
+            query.expr_as(parent_override_expr(), "parent_override");
+        }
+        entry_columns(
+            &mut query,
+            "v",
+            shared.then_some("lo"),
+            "v_",
+            native,
+        );
         query.expr_as(col("a", D::PublicSnapshot), "anchor_snapshot");
     }
     if anchor_entry {
@@ -302,7 +406,7 @@ pub(super) fn build(mount_id: &str, id: i64, read: Read<'_>) -> SelectStatement 
                 "member_directory_valid",
             );
     }
-    if page && native || matches!(read, Read::Begin) {
+    if !shared && (page && native || matches!(read, Read::Begin)) {
         query
             .expr_as(col("ae", E::NativeIncarnation), "anchor_native")
             .expr_as(col("ae", E::Kind), "anchor_kind")
@@ -330,23 +434,31 @@ pub(super) fn build(mount_id: &str, id: i64, read: Read<'_>) -> SelectStatement 
             position, limit, ..
         } => page_children(&mut query, position, limit, native),
         Read::Lookup { name, .. } => {
-            let contents = Func::coalesce([col("v", V::ChildInode), col("a", D::RootInode)]);
             let predicate =
                 name.map_or_else(|| Expr::val(false), |name| col("c", V::Name).eq(name));
             let child_on = owner_key("c")
-                .and(col("c", V::GenerationSequence).eq(generation(D::GenSeq)))
-                .and(col("c", V::ParentInode).eq(contents))
+                .and(col("c", V::GenerationSequence).eq(children_gen_expr()))
+                .and(col("c", V::ParentInode).eq(children_parent_expr()))
                 .and(predicate);
-            query.join_as(
-                JoinType::LeftJoin,
-                vfs_entry::Entity,
-                Alias::new("c"),
-                child_on,
-            );
-            entry_columns(&mut query, "c", "", native);
+            query
+                .join_as(JoinType::LeftJoin, vfs_entry::Entity, Alias::new("c"), child_on)
+                .join_as(
+                    JoinType::LeftJoin,
+                    vfs_link_override::Entity,
+                    Alias::new("clo"),
+                    owner_key("clo")
+                        .and(col("clo", LO::GenSeq).eq(generation(D::GenSeq)))
+                        .and(col("clo", LO::FileId).eq(col("c", V::FileId))),
+                )
+                .expr_as(children_gen_expr(), "children_gen");
+            entry_columns(&mut query, "c", Some("clo"), "", native);
         }
         Read::Xattr { .. } | Read::HasXattrs => {
-            let file = Func::coalesce([col("v", V::FileId), col("ae", E::FileId)]);
+            let file = if shared {
+                col("v", V::FileId)
+            } else {
+                Func::coalesce([col("v", V::FileId), col("ae", E::FileId)]).into()
+            };
             let xattr_on = owner_key("x").and(col("x", X::FileId).eq(file));
             if let Read::Xattr { name } = read {
                 let key = name.map_or_else(|| Expr::val(false), |name| col("x", X::Name).eq(name));

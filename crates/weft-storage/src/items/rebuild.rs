@@ -165,17 +165,45 @@ async fn reconcile_mount_vfs_item_keys(
         .order_by(Alias::new("mount_id"), Order::Asc)
         .order_by(Alias::new("gen_seq"), Order::Asc)
         .to_owned();
-    let generations = db!(tx.query_all(&derived_query))?;
-    if generations.is_empty() {
+    let mut targets: std::collections::BTreeSet<(String, i64)> = db!(tx.query_all(&derived_query))?
+        .into_iter()
+        .map(|row| {
+            Ok((
+                row.try_get::<String>("", "mount_id")?,
+                row.try_get::<i64>("", "gen_seq")?,
+            ))
+        })
+        .collect::<ItemResult<_>>()?;
+    let slab_table = Query::select()
+        .column(Alias::new("name"))
+        .from(Alias::new("sqlite_schema"))
+        .and_where(Expr::col(Alias::new("type")).eq("table"))
+        .and_where(Expr::col(Alias::new("name")).eq("weft_mount_vfs_slab"))
+        .to_owned();
+    if db!(tx.query_one(&slab_table))?.is_some() {
+        let slab_query = Query::select()
+            .columns([Alias::new("mount_id"), Alias::new("gen_seq")])
+            .from(Alias::new("weft_mount_vfs_slab"))
+            .and_where(Expr::col(Alias::new("app_id")).eq(&key.app_id))
+            .and_where(Expr::col(Alias::new("workspace_id")).eq(&key.workspace_id))
+            .order_by(Alias::new("mount_id"), Order::Asc)
+            .order_by(Alias::new("gen_seq"), Order::Asc)
+            .to_owned();
+        for row in db!(tx.query_all(&slab_query))? {
+            targets.insert((
+                row.try_get::<String>("", "mount_id")?,
+                row.try_get::<i64>("", "gen_seq")?,
+            ));
+        }
+    }
+    if targets.is_empty() {
         return Ok(());
     }
     let space_id = match space_id {
         Some(id) => Some(id),
         None => physical_keys::find_space(tx, key).await?,
     };
-    for generation in generations {
-        let mount_id: String = generation.try_get("", "mount_id")?;
-        let gen_seq: i64 = generation.try_get("", "gen_seq")?;
+    for (mount_id, gen_seq) in targets {
         let mut after_inode: Option<i64> = None;
         loop {
             let mut page_query = Query::select();

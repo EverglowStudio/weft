@@ -135,6 +135,7 @@ impl CatalogStore {
                 workspace_id: Set(config.space.workspace_id.clone()),
                 root_item_id: Set(config.root_item_id.clone()),
                 next_occurrence_id: Set(3),
+                next_derived_ordinal: Set(1),
                 realized_entries: Set(1),
                 max_realized_entries: Set(maximum),
                 epoch: Set(epoch),
@@ -252,7 +253,9 @@ impl CatalogStore {
         let parent = match view {
             Ok(Directory::Materialized {
                 sequence,
-                contents,
+                ordinal,
+                children_gen,
+                children_parent,
                 public_inode,
                 ..
             }) => {
@@ -262,7 +265,9 @@ impl CatalogStore {
                     public_parent,
                     name,
                     sequence,
-                    contents,
+                    ordinal,
+                    children_gen,
+                    children_parent,
                     public_inode,
                 )
                 .await;
@@ -341,10 +346,24 @@ impl CatalogStore {
         let view = read::directory(&tx, mount, public_parent, lease_generation).await;
         let parent = match view {
             Ok(Directory::Materialized {
-                sequence, contents, ..
+                sequence,
+                ordinal,
+                children_gen,
+                children_parent,
+                ..
             }) => {
-                let result =
-                    read::page(&tx, mount, public_parent, sequence, contents, after, limit).await;
+                let result = read::page(
+                    &tx,
+                    mount,
+                    public_parent,
+                    sequence,
+                    ordinal,
+                    children_gen,
+                    children_parent,
+                    after,
+                    limit,
+                )
+                .await;
                 return sql::finish(tx, result).await;
             }
             Ok(Directory::Current(parent)) => sql::finish(tx, Ok(parent)).await?,

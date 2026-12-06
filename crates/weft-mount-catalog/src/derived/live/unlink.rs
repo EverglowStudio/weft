@@ -92,15 +92,33 @@ impl CatalogStore {
         let tx = self.begin().await?;
         let result = async {
             let selected = &selection.entry;
-            let row = vfs_entry::Entity::find_by_id((
-                mount.to_owned(),
-                sql::number(selected.occurrence_id.0)?,
-            ))
-            .one(&tx)
-            .await?
-            .ok_or(CatalogError::Conflict)?;
+            let decoded = shared::decode_shared_occurrence(selected.occurrence_id);
+            let physical_inode = match decoded {
+                Some((_, physical)) => physical,
+                None => sql::number(selected.occurrence_id.0)?,
+            };
+            let row = vfs_entry::Entity::find_by_id((mount.to_owned(), physical_inode))
+                .one(&tx)
+                .await?
+                .ok_or(CatalogError::Conflict)?;
             let generation = load(&tx, mount, &selection.binding.generation_id).await?;
-            if row.generation_sequence != generation.gen_seq
+            let belongs = match decoded {
+                Some((ordinal, _)) => {
+                    generation.gen_ordinal == ordinal
+                        && row.generation_sequence < generation.gen_seq
+                        && shared::is_reachable_in(
+                            &tx,
+                            mount,
+                            generation.gen_seq,
+                            generation.root_inode,
+                            row.generation_sequence,
+                            row.parent_inode,
+                        )
+                        .await?
+                }
+                None => row.generation_sequence == generation.gen_seq,
+            };
+            if !belongs
                 || row.file_id != sql::number(selected.file_id.0)?
                 || row.native_incarnation != sql::number(selected.native_incarnation)?
                 || row.name != selected.name
@@ -108,7 +126,9 @@ impl CatalogStore {
             {
                 return Err(CatalogError::Conflict);
             }
-            let parent = if row.parent_inode == generation.root_inode {
+            let at_root = row.generation_sequence == generation.gen_seq
+                && row.parent_inode == generation.root_inode;
+            let parent = if at_root {
                 let encoded = generation
                     .public_snapshot
                     .as_ref()

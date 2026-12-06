@@ -54,6 +54,7 @@ async fn compiling_and_copying_a_clean_tree_batch_sibling_pages() {
                         target: DerivedTarget::Directory(DerivedDirectory {
                             key: b"groups".into(),
                         }),
+                        mtime_ns: None,
                     }],
                     has_more: false,
                     through: String::new(),
@@ -118,35 +119,52 @@ async fn compiling_and_copying_a_clean_tree_batch_sibling_pages() {
     assert_eq!(fixture.product_pages.load(Ordering::SeqCst), product_pages);
     assert_eq!(new_root.nodes, old_root.nodes);
 
+    // Clean subtrees are shared via CoW pointers rather than physically copied.
+    let copied_rows = vfs_entry::Entity::find()
+        .filter(vfs_entry::Column::MountId.eq(&mount))
+        .filter(vfs_entry::Column::GenerationSequence.eq(new_root.root.occurrence_id.0 as i64))
+        .all(fixture.store.connection())
+        .await
+        .unwrap();
+    assert_eq!(
+        copied_rows.len(),
+        1,
+        "only the root 'groups' directory pointer row is written"
+    );
+
     let mut trees = Vec::new();
     for root in [&old_root, &new_root] {
-        let rows = vfs_entry::Entity::find()
-            .filter(vfs_entry::Column::MountId.eq(&mount))
-            .filter(vfs_entry::Column::GenerationSequence.eq(root.root.occurrence_id.0 as i64))
-            .all(fixture.store.connection())
-            .await
-            .unwrap();
-        let mut directories =
-            BTreeMap::from([(root.root.occurrence_id.0 as i64, root.root.file_id.0 as i64)]);
-        directories.extend(
-            rows.iter()
-                .filter(|row| row.kind == 1)
-                .map(|row| (row.child_inode, row.file_id)),
-        );
+        let mut queue = std::collections::VecDeque::from([(
+            root.root.occurrence_id.0 as i64,
+            root.root.occurrence_id.0 as i64,
+            root.root.file_id.0 as i64,
+        )]);
         let mut tree = BTreeMap::new();
-        for row in rows {
-            assert_eq!(directories[&row.parent_inode], row.parent_file_id);
-            let child = (
-                row.sort_order,
-                row.kind,
-                row.file_id,
-                row.cas_hash,
-                row.size,
-                row.item_key,
-                row.link_count,
-                (row.name != "groups").then_some(row.native_incarnation),
-            );
-            assert!(tree.insert((row.parent_file_id, row.name), child).is_none());
+        while let Some((gen_seq, parent_inode, parent_file_id)) = queue.pop_front() {
+            let rows = vfs_entry::Entity::find()
+                .filter(vfs_entry::Column::MountId.eq(&mount))
+                .filter(vfs_entry::Column::GenerationSequence.eq(gen_seq))
+                .filter(vfs_entry::Column::ParentInode.eq(parent_inode))
+                .all(fixture.store.connection())
+                .await
+                .unwrap();
+            for row in rows {
+                assert_eq!(parent_file_id, row.parent_file_id);
+                if row.kind == 1 {
+                    queue.push_back((row.children_gen, row.children_parent_inode, row.file_id));
+                }
+                let child = (
+                    row.sort_order,
+                    row.kind,
+                    row.file_id,
+                    row.cas_hash,
+                    row.size,
+                    row.item_key,
+                    row.link_count,
+                    (row.name != "groups").then_some(row.native_incarnation),
+                );
+                assert!(tree.insert((row.parent_file_id, row.name), child).is_none());
+            }
         }
         assert_eq!(tree.len(), 2341);
         trees.push(tree);
@@ -155,7 +173,7 @@ async fn compiling_and_copying_a_clean_tree_batch_sibling_pages() {
     fixture.retire(&next.binding.generation_id).await;
 
     // If the groups directory itself changed, its unchanged children are now
-    // 130 separate copy roots. They still share bounded write transactions.
+    // 130 separate CoW share roots. Only root -> groups + 130 pointers are written.
     let candidate = fixture
         .catalog
         .begin_derived(&mount, &request)
@@ -174,16 +192,23 @@ async fn compiling_and_copying_a_clean_tree_batch_sibling_pages() {
         .await
         .unwrap();
     let sibling_transactions = counts.lock().unwrap().1;
+    let sibling_rows = vfs_entry::Entity::find()
+        .filter(vfs_entry::Column::MountId.eq(&mount))
+        .filter(vfs_entry::Column::GenerationSequence.eq(siblings.root.occurrence_id.0 as i64))
+        .all(fixture.store.connection())
+        .await
+        .unwrap();
+    assert_eq!(sibling_rows.len(), 131);
     assert_eq!(siblings.nodes, old_root.nodes);
     assert_eq!(
         fixture.product_pages.load(Ordering::SeqCst),
         product_pages + 2
     );
     assert!(
-        sibling_transactions <= 12,
+        sibling_transactions <= 4,
         "{sibling_transactions} transactions for 130 clean siblings"
     );
-    eprintln!("130 clean copy roots: {sibling_transactions} transactions");
+    eprintln!("130 clean CoW roots: {sibling_transactions} transactions");
     fixture.close().await;
 }
 

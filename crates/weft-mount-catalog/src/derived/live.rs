@@ -49,6 +49,7 @@ struct DeferredDirectory {
 #[derive(Default)]
 struct Aliases {
     directories: BTreeMap<(String, i64), Directory>,
+    active_roots: BTreeMap<(String, String), i64>,
     occurrences: BTreeMap<(String, i64, i64), i64>,
     deferred: BTreeMap<(String, OccurrenceId), DeferredDirectory>,
     next: i64,
@@ -95,19 +96,19 @@ impl Boundaries {
         let anchor = row.public_inode.ok_or(CatalogError::Schema)?;
         let encoded = row.public_snapshot.as_ref().ok_or(CatalogError::Schema)?;
         let snapshot: AttributeSnapshot = sql::decode(encoded)?;
-        self.0
-            .lock()
-            .expect("live directory aliases")
-            .directories
-            .insert(
-                (row.mount_id.clone(), anchor),
-                Directory {
-                    boundary: row.boundary_id.clone(),
-                    anchor,
-                    anchor_file: snapshot.entry.file_id,
-                    file: None,
-                },
-            );
+        let mut aliases = self.0.lock().expect("live directory aliases");
+        aliases
+            .active_roots
+            .insert((row.mount_id.clone(), row.boundary_id.clone()), anchor);
+        aliases.directories.insert(
+            (row.mount_id.clone(), anchor),
+            Directory {
+                boundary: row.boundary_id.clone(),
+                anchor,
+                anchor_file: snapshot.entry.file_id,
+                file: None,
+            },
+        );
         Ok(())
     }
 
@@ -148,11 +149,34 @@ impl Boundaries {
     }
 }
 
+fn model_to_native_row(model: &vfs_entry::Model) -> read::NativeRow {
+    read::NativeRow {
+        entry: read::EntryRow {
+            child_inode: model.child_inode,
+            parent_inode: model.parent_inode,
+            file_id: model.file_id,
+            native_incarnation: model.native_incarnation,
+            kind: model.kind,
+            name: model.name.clone(),
+            entry_id: model.entry_id.clone(),
+            canonical_item_id: model.canonical_item_id.clone(),
+            cas_hash: model.cas_hash.clone(),
+            size: model.size,
+            media_type: model.media_type.clone(),
+            revision: model.revision,
+            link_count: model.link_count,
+        },
+        parent_file_id: model.parent_file_id,
+        mtime_ns: model.mtime_ns,
+    }
+}
+
 struct Snapshot {
     directory: Directory,
     generation: derived::Model,
-    inode: i64,
-    row: Option<read::StoredRow>,
+    children_gen: i64,
+    children_parent: i64,
+    row: Option<vfs_entry::Model>,
 }
 
 impl Snapshot {
@@ -175,15 +199,14 @@ impl Snapshot {
         };
         let generation = select.one(tx).await?.ok_or(CatalogError::StaleDirectory)?;
         let row = if let Some(file) = directory.file {
-            let mut rows = vfs_entry::Entity::find()
-                .filter(vfs_entry::Column::MountId.eq(mount))
-                .filter(vfs_entry::Column::GenerationSequence.eq(generation.gen_seq))
-                .filter(vfs_entry::Column::FileId.eq(file))
-                .filter(vfs_entry::Column::Kind.eq(1))
-                .limit(2)
-                .into_model::<read::StoredRow>()
-                .all(tx)
-                .await?;
+            let mut rows = shared::find_reachable_dirs_by_file_id(
+                tx,
+                mount,
+                generation.gen_seq,
+                generation.root_inode,
+                file,
+            )
+            .await?;
             if rows.len() > 1 {
                 return Err(CatalogError::Conflict);
             }
@@ -191,13 +214,15 @@ impl Snapshot {
         } else {
             None
         };
-        let inode = row
-            .as_ref()
-            .map_or(generation.root_inode, |row| row.native.entry.child_inode);
+        let (children_gen, children_parent) = row.as_ref().map_or(
+            (generation.gen_seq, generation.root_inode),
+            |row| (row.children_gen, row.children_parent_inode),
+        );
         Ok(Self {
             directory,
             generation,
-            inode,
+            children_gen,
+            children_parent,
             row,
         })
     }
@@ -210,7 +235,13 @@ impl Snapshot {
         let mount = &self.generation.mount_id;
         if let Some(row) = &self.row {
             let owner = crate::native::config(tx, mount).await?;
-            self.child(catalog, row.native.clone(), &owner)
+            self.child(
+                catalog,
+                row.generation_sequence,
+                model_to_native_row(row),
+                &owner,
+                None,
+            )
         } else {
             let encoded = self
                 .generation
@@ -228,12 +259,21 @@ impl Snapshot {
     fn child(
         &self,
         catalog: &CatalogStore,
-        row: read::NativeRow,
+        row_gen: i64,
+        mut row: read::NativeRow,
         owner: &native_mount::Model,
+        link_override: Option<i64>,
     ) -> CatalogResult<AttributeSnapshot> {
         let mount = &self.generation.mount_id;
+        if row.entry.kind == 2
+            && let Some(links) = link_override
+        {
+            row.entry.link_count = links;
+        }
         let file = row.entry.file_id;
-        let at_root = row.entry.parent_inode == self.generation.root_inode;
+        let physical_inode = row.entry.child_inode;
+        let at_root = row_gen == self.generation.gen_seq
+            && row.entry.parent_inode == self.generation.root_inode;
         let parent = if at_root {
             OccurrenceId(self.directory.anchor as u64)
         } else {
@@ -254,6 +294,13 @@ impl Snapshot {
                 .occurrence(mount, &self.directory, file)?;
             value.entry.occurrence_id = occurrence;
             value.entry.native_incarnation = occurrence.0;
+        } else {
+            value.entry.occurrence_id = shared::expose_occurrence(
+                self.generation.gen_seq,
+                self.generation.gen_ordinal,
+                row_gen,
+                physical_inode,
+            )?;
         }
         Ok(value)
     }
@@ -265,16 +312,26 @@ impl Snapshot {
     ) -> CatalogResult<AttributeSnapshot> {
         let mount = &self.generation.mount_id;
         match &self.row {
-            Some(row) if row.native.entry.parent_inode != self.generation.root_inode => {
-                let parent = read::inode(
+            Some(row)
+                if !(row.generation_sequence == self.generation.gen_seq
+                    && row.parent_inode == self.generation.root_inode) =>
+            {
+                let parent = shared::resolve_parent_row(
                     tx,
                     mount,
-                    OccurrenceId(row.native.entry.parent_inode as u64),
+                    self.generation.gen_seq,
+                    row.generation_sequence,
+                    row.parent_inode,
                 )
-                .await?
-                .ok_or(CatalogError::Schema)?;
+                .await?;
                 let owner = crate::native::config(tx, mount).await?;
-                self.child(catalog, parent.native, &owner)
+                self.child(
+                    catalog,
+                    parent.generation_sequence,
+                    model_to_native_row(&parent),
+                    &owner,
+                    None,
+                )
             }
             Some(_) => sql::decode(
                 self.generation
@@ -322,14 +379,18 @@ impl CatalogStore {
     }
 
     pub fn live_derived_roots(&self, mount: &str) -> Vec<u64> {
-        self.live_derived
+        let mut roots: Vec<u64> = self
+            .live_derived
             .0
             .lock()
             .expect("live directory aliases")
-            .directories
-            .range((mount.into(), 0)..(mount.into(), FIRST_DIRECTORY_ALIAS))
-            .map(|((_, id), _)| *id as u64)
-            .collect()
+            .active_roots
+            .iter()
+            .filter_map(|((m, _), &anchor)| (m == mount).then_some(anchor as u64))
+            .collect();
+        roots.sort_unstable();
+        roots.dedup();
+        roots
     }
 
     /// Select the changed names in each affected native directory.
@@ -360,36 +421,32 @@ impl CatalogStore {
                     Err(CatalogError::NotFound | CatalogError::StaleDirectory) => continue,
                     Err(error) => return Err(error),
                 };
-                let (new_parent, copied) = if let Some(file) = directory.file {
-                    let Some((new_parent, entry_id)) = vfs_entry::Entity::find()
-                        .filter(vfs_entry::Column::MountId.eq(mount))
-                        .filter(vfs_entry::Column::GenerationSequence.eq(next.gen_seq))
-                        .filter(vfs_entry::Column::FileId.eq(file))
-                        .filter(vfs_entry::Column::Kind.eq(1))
-                        .select_only()
-                        .column(vfs_entry::Column::ChildInode)
-                        .column(vfs_entry::Column::EntryId)
-                        .into_tuple::<(i64, String)>()
-                        .one(&tx)
-                        .await?
-                    else {
+                let (after, copied) = if let Some(file) = directory.file {
+                    let mut rows = shared::find_reachable_dirs_by_file_id(
+                        &tx,
+                        mount,
+                        next.gen_seq,
+                        next.root_inode,
+                        file,
+                    )
+                    .await?;
+                    if rows.len() > 1 {
+                        return Err(CatalogError::Conflict);
+                    }
+                    let Some(next_row) = rows.pop() else {
                         continue;
                     };
-                    let copied = old
-                        .row
-                        .as_ref()
-                        .is_some_and(|row| row.native.entry.entry_id == entry_id);
-                    (new_parent, copied)
+                    let after = (next_row.children_gen, next_row.children_parent_inode);
+                    let copied = (old.children_gen, old.children_parent) == after;
+                    (after, copied)
                 } else {
-                    (next.root_inode, false)
+                    ((next.gen_seq, next.root_inode), false)
                 };
                 if copied && !has_unlinks {
-                    // A copied directory row belongs to an unchanged
-                    // subtree. Compiling a directory assigns a new UUID.
+                    // Identical backing subtree pointers prove unchanged children.
                     continue;
                 }
-                let before = (old.generation.gen_seq, old.inode);
-                let after = (next.gen_seq, new_parent);
+                let before = (old.children_gen, old.children_parent);
                 let parent_file_id = directory
                     .file
                     .map_or(directory.anchor_file, |file| FileId(file as u64));
@@ -457,7 +514,8 @@ impl CatalogStore {
                 let upcoming = Snapshot {
                     directory,
                     generation,
-                    inode: new_parent,
+                    children_gen: after.0,
+                    children_parent: after.1,
                     row: None,
                 };
                 let owner = crate::native::config(&tx, mount).await?;
@@ -466,8 +524,34 @@ impl CatalogStore {
                     (LiveChangeKind::Addition, &upcoming, additions),
                     (LiveChangeKind::Removal, &old, removals),
                 ] {
+                    let shared_file_ids: Vec<i64> = entries
+                        .iter()
+                        .filter(|row| {
+                            row.native.entry.kind == 2
+                                && row.generation_sequence != scope.generation.gen_seq
+                        })
+                        .map(|row| row.native.entry.file_id)
+                        .collect();
+                    let overrides = if shared_file_ids.is_empty() {
+                        BTreeMap::new()
+                    } else {
+                        shared::link_overrides(
+                            &tx,
+                            mount,
+                            scope.generation.gen_seq,
+                            &shared_file_ids,
+                        )
+                        .await?
+                    };
                     for row in entries {
-                        let mut member = scope.child(self, row.native, &owner)?;
+                        let link_override = overrides.get(&row.native.entry.file_id).copied();
+                        let mut member = scope.child(
+                            self,
+                            row.generation_sequence,
+                            row.native,
+                            &owner,
+                            link_override,
+                        )?;
                         member.parent_file_id = parent_file_id;
                         changes.push(LiveChange {
                             kind,
@@ -641,11 +725,13 @@ impl CatalogStore {
             old.phase = Set("retiring".into());
             old.public_inode = Set(None);
             old.update(&tx).await?;
+            let next_gen_seq = next.gen_seq;
             let mut row = next.into_active_model();
             row.phase = Set("current".into());
             row.public_inode = Set(Some(anchor.occurrence_id));
             let generation = row.generation_id.as_ref().clone();
             row.update(&tx).await?;
+            shared::commit_subtrees(&tx, mount, next_gen_seq).await?;
             let mut anchor = anchor.into_active_model();
             anchor.canonical_item_id = Set(generation.clone());
             anchor.generation_id = Set(Some(generation));
@@ -716,8 +802,8 @@ impl CatalogStore {
                     let row = read::named_child(
                         &tx,
                         mount,
-                        snapshot.generation.gen_seq,
-                        snapshot.inode,
+                        snapshot.children_gen,
+                        snapshot.children_parent,
                         name,
                     )
                     .await?;
@@ -734,8 +820,27 @@ impl CatalogStore {
                     {
                         return Err(CatalogError::NotFound);
                     }
+                    let link_override = if row.native.entry.kind == 2
+                        && row.generation_sequence != snapshot.generation.gen_seq
+                    {
+                        shared::link_override_one(
+                            &tx,
+                            mount,
+                            snapshot.generation.gen_seq,
+                            row.native.entry.file_id,
+                        )
+                        .await?
+                    } else {
+                        None
+                    };
                     let owner = crate::native::config(&tx, mount).await?;
-                    snapshot.child(self, row.native, &owner)?
+                    snapshot.child(
+                        self,
+                        row.generation_sequence,
+                        row.native,
+                        &owner,
+                        link_override,
+                    )?
                 }
             };
             Ok(Some(child))
@@ -802,7 +907,8 @@ impl CatalogStore {
                 mount,
                 request.directory,
                 snapshot.generation.gen_seq,
-                snapshot.inode,
+                snapshot.children_gen,
+                snapshot.children_parent,
                 request.after,
                 request.limit,
             )
@@ -810,6 +916,21 @@ impl CatalogStore {
             let removals = snapshot
                 .acknowledged_removals(&tx, current.entry.file_id, None)
                 .await?;
+            let overrides = if snapshot.children_gen != snapshot.generation.gen_seq {
+                let file_ids: Vec<i64> = rows
+                    .iter()
+                    .filter(|row| row.native.entry.kind == 2)
+                    .map(|row| row.native.entry.file_id)
+                    .collect();
+                if file_ids.is_empty() {
+                    BTreeMap::new()
+                } else {
+                    shared::link_overrides(&tx, mount, snapshot.generation.gen_seq, &file_ids)
+                        .await?
+                }
+            } else {
+                BTreeMap::new()
+            };
             let entries = rows
                 .into_iter()
                 .filter(|row| {
@@ -817,7 +938,16 @@ impl CatalogStore {
                         .iter()
                         .any(|removal| removal.hides(&snapshot.generation, row))
                 })
-                .map(|row| snapshot.child(self, row.native, &owner))
+                .map(|row| {
+                    let link_override = overrides.get(&row.native.entry.file_id).copied();
+                    snapshot.child(
+                        self,
+                        row.generation_sequence,
+                        row.native,
+                        &owner,
+                        link_override,
+                    )
+                })
                 .collect::<CatalogResult<_>>()?;
             let dots = if include_dots {
                 Some((current, snapshot.parent(&tx, self).await?))

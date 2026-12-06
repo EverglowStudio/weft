@@ -113,38 +113,63 @@ impl Inner {
 
     async fn trim_retired(&self, id: &str, progress: Option<Progress>) -> Result<Option<Progress>> {
         let mount = &self.options.catalog.mount_id;
+        let initial = !matches!(
+            progress,
+            Some(Progress::Trimming { .. } | Progress::Files(_))
+        );
         let (after, mut survivors) = match progress {
             Some(Progress::Trimming { after, survivors }) => (Some(after), survivors),
             Some(Progress::Files(count)) => (None, count),
             _ => (Some(OccurrenceId(0)), 0),
+        };
+        let ordinal = if initial {
+            self.catalog.retiring_generation_ordinal(mount, id).await?
+        } else {
+            None
         };
         let mut batch = match after {
             Some(cursor) => self.catalog.retiring_batch(mount, id, cursor).await?,
             None => self.items.lock().expect("native items").changed_files(id),
         };
         let next = after.and_then(|_| batch.last().copied());
-        if !batch.is_empty() {
+        if !batch.is_empty() || ordinal.is_some() {
             let _order = self.snapshots.write().await;
             let handles: BTreeSet<_> = self.held_handle_occurrences().into_iter().collect();
             let mut items = self.items.lock().expect("native items");
             let generation = Arc::from(id);
-            let count = batch.len();
-            batch.retain(|&inode| {
-                if items.holds_file(inode) || handles.contains(&inode) {
-                    items.watch_file(inode, &generation);
-                    false
-                } else {
-                    true
+            if let Some(ordinal) = ordinal {
+                let mut held_shared: BTreeSet<OccurrenceId> =
+                    items.shared_files_for_ordinal(ordinal).into_iter().collect();
+                for &inode in &handles {
+                    if weft_mount_catalog::shared_occurrence_ordinal(inode) == Some(ordinal) {
+                        held_shared.insert(inode);
+                    }
                 }
-            });
-            if after.is_some() {
-                survivors += count - batch.len();
-            } else {
-                survivors = survivors
-                    .checked_sub(batch.len())
-                    .ok_or(crate::Error::Conflict)?;
+                for inode in held_shared {
+                    items.watch_file(inode, &generation);
+                    survivors += 1;
+                }
+            }
+            if !batch.is_empty() {
+                let count = batch.len();
+                batch.retain(|&inode| {
+                    if items.holds_file(inode) || handles.contains(&inode) {
+                        items.watch_file(inode, &generation);
+                        false
+                    } else {
+                        true
+                    }
+                });
+                if after.is_some() {
+                    survivors += count - batch.len();
+                } else {
+                    survivors = survivors
+                        .checked_sub(batch.len())
+                        .ok_or(crate::Error::Conflict)?;
+                }
             }
         }
+        batch.retain(|&inode| weft_mount_catalog::shared_occurrence_ordinal(inode).is_none());
         self.catalog.trim_retiring_batch(mount, id, &batch).await?;
         Ok(match next {
             Some(after) => Some(Progress::Trimming { after, survivors }),

@@ -24,6 +24,7 @@ pub(crate) mod mount {
         pub workspace_id: String,
         pub root_item_id: String,
         pub next_occurrence_id: i64,
+        pub next_derived_ordinal: i64,
         pub realized_entries: i64,
         pub max_realized_entries: i64,
         pub epoch: String,
@@ -332,6 +333,7 @@ pub(crate) mod derived {
         pub name: String,
         pub phase: String,
         pub gen_seq: i64,
+        pub gen_ordinal: i64,
         pub root_inode: i64,
         pub public_inode: Option<i64>,
         #[sea_orm(column_type = "Text", nullable)]
@@ -379,7 +381,99 @@ pub(crate) mod vfs_entry {
         pub size: Option<i64>,
         pub media_type: Option<String>,
         pub mtime_ns: i64,
+        pub semantic_mtime: bool,
         pub revision: i64,
+        pub link_count: i64,
+        /// Backing generation and parent inode holding this directory's children.
+        /// Equals `(gen, child_inode)` for freshly compiled directories and points
+        /// directly to an immutable backing subtree when shared across generations.
+        pub children_gen: i64,
+        pub children_parent_inode: i64,
+        /// Total logical descendant rows strictly below this directory (0 for files).
+        pub subtree_nodes: i64,
+    }
+    #[derive(Copy, Clone, Debug, EnumIter, DeriveRelation)]
+    pub enum Relation {}
+    impl ActiveModelBehavior for ActiveModel {}
+}
+
+/// Directed copy-on-write subtree reference from a directory row in `owner_gen`
+/// to an immutable child directory slice `(source_gen, source_parent_inode)`.
+pub(crate) mod vfs_subtree {
+    use sea_orm::entity::prelude::*;
+    #[derive(Clone, Debug, PartialEq, Eq, DeriveEntityModel)]
+    #[sea_orm(table_name = "weft_mount_vfs_subtree")]
+    pub struct Model {
+        #[sea_orm(primary_key, auto_increment = false)]
+        pub mount_id: String,
+        #[sea_orm(primary_key, auto_increment = false)]
+        pub owner_gen: i64,
+        #[sea_orm(primary_key, auto_increment = false)]
+        pub owner_inode: i64,
+        pub source_gen: i64,
+        pub source_parent_inode: i64,
+        /// Set when `owner_gen` becomes current so abandoned preparations never
+        /// shadow committed lineage during ancestor/parent resolution.
+        pub committed: bool,
+    }
+    #[derive(Copy, Clone, Debug, EnumIter, DeriveRelation)]
+    pub enum Relation {}
+    impl ActiveModelBehavior for ActiveModel {}
+}
+
+/// Released backing generation whose `weft_mount_derived` header has been
+/// reclaimed while some shared or pending-reclaim `weft_mount_vfs_entry` rows
+/// still live under `gen_seq`. Preserves `(app_id, workspace_id)` for item rebuilds.
+pub(crate) mod vfs_slab {
+    use sea_orm::entity::prelude::*;
+    #[derive(Clone, Debug, PartialEq, Eq, DeriveEntityModel)]
+    #[sea_orm(table_name = "weft_mount_vfs_slab")]
+    pub struct Model {
+        #[sea_orm(primary_key, auto_increment = false)]
+        pub mount_id: String,
+        #[sea_orm(primary_key, auto_increment = false)]
+        pub gen_seq: i64,
+        pub app_id: String,
+        pub workspace_id: String,
+    }
+    #[derive(Copy, Clone, Debug, EnumIter, DeriveRelation)]
+    pub enum Relation {}
+    impl ActiveModelBehavior for ActiveModel {}
+}
+
+/// Bounded top-down reclamation queue for unreferenced `(gen_seq, parent_inode)`
+/// slices once their owning generation has been released.
+pub(crate) mod vfs_reclaim {
+    use sea_orm::entity::prelude::*;
+    #[derive(Clone, Debug, PartialEq, Eq, DeriveEntityModel)]
+    #[sea_orm(table_name = "weft_mount_vfs_reclaim")]
+    pub struct Model {
+        #[sea_orm(primary_key, auto_increment = false)]
+        pub mount_id: String,
+        #[sea_orm(primary_key, auto_increment = false)]
+        pub gen_seq: i64,
+        #[sea_orm(primary_key, auto_increment = false)]
+        pub parent_inode: i64,
+    }
+    #[derive(Copy, Clone, Debug, EnumIter, DeriveRelation)]
+    pub enum Relation {}
+    impl ActiveModelBehavior for ActiveModel {}
+}
+
+/// Per-generation hard-link count override for files inside shared subtrees
+/// whose link count in `gen_seq` differs from the immutable count stored on the
+/// backing `weft_mount_vfs_entry` row.
+pub(crate) mod vfs_link_override {
+    use sea_orm::entity::prelude::*;
+    #[derive(Clone, Debug, PartialEq, Eq, DeriveEntityModel)]
+    #[sea_orm(table_name = "weft_mount_vfs_link_override")]
+    pub struct Model {
+        #[sea_orm(primary_key, auto_increment = false)]
+        pub mount_id: String,
+        #[sea_orm(primary_key, auto_increment = false)]
+        pub gen_seq: i64,
+        #[sea_orm(primary_key, auto_increment = false)]
+        pub file_id: i64,
         pub link_count: i64,
     }
     #[derive(Copy, Clone, Debug, EnumIter, DeriveRelation)]

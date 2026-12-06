@@ -5,8 +5,8 @@ use futures::FutureExt;
 use std::collections::BTreeMap;
 use weft_mount_catalog::{
     CatalogCursor, CatalogError, DerivedBinding, DerivedGeneration, DerivedMount, DerivedPhase,
-    DerivedRefresh, DerivedReuse, EntryStamp, GenerationPublication, GenerationRootRef,
-    GenerationSwitch, MAX_DERIVED_GENERATIONS,
+    DerivedRefresh, DerivedReuse, EntryStamp, GenerationPublication, GenerationPublicationPhase,
+    GenerationRootRef, GenerationSwitch, MAX_DERIVED_GENERATIONS,
 };
 
 pub(super) enum DerivedRefreshStep {
@@ -82,7 +82,59 @@ impl MountHost {
                         .lock_owned()
                         .await;
                     let _use = inner.acquire_writeback_use().await?;
+                    let mount_id = inner.options.catalog.mount_id.clone();
                     let boundary_id = request.boundary_id.clone();
+                    // Idempotent replay: reuse an existing durable publication for this
+                    // exact operation_id instead of compiling a duplicate candidate.
+                    match inner
+                        .catalog
+                        .generation_publication(&mount_id, &operation_id)
+                        .await
+                    {
+                        Ok(existing) => {
+                            request.plan.validate()?;
+                            let matches_boundary = existing.request.next.boundary_id
+                                == request.boundary_id
+                                && existing.request.next.parent == request.parent
+                                && existing.request.next.name == request.name
+                                && existing.request.expected == expected;
+                            let saved = inner
+                                .catalog
+                                .derived_generations(&mount_id)
+                                .await?
+                                .into_iter()
+                                .find(|row| {
+                                    row.binding.generation_id
+                                        == existing.request.next.generation_id
+                                });
+                            let matches_plan = saved.as_ref().is_some_and(|row| {
+                                row.binding.plan.digest == request.plan.digest
+                                    && row.binding.plan.root == request.plan.root
+                                    && row.binding.plan.format == request.plan.format
+                            });
+                            if !matches_boundary || !matches_plan {
+                                return Err(Error::Catalog(CatalogError::Conflict));
+                            }
+                            let published =
+                                if existing.phase == GenerationPublicationPhase::Settled {
+                                    existing
+                                } else {
+                                    inner.publish_derived_switch(existing.request).await?
+                                };
+                            inner.catalog.register_live_derived(&mount_id).await?;
+                            inner
+                                .derived_blocked
+                                .lock()
+                                .expect("derived blocked")
+                                .remove(&boundary_id);
+                            inner.clear_derived_failure_if_unblocked();
+                            inner.retire_derived().await?;
+                            inner.wake.notify_one();
+                            return Ok(published);
+                        }
+                        Err(CatalogError::NotFound) => {}
+                        Err(error) => return Err(error.into()),
+                    }
                     let next = inner.prepare_derived(request).await?;
                     let result = inner
                         .publish_derived_switch(GenerationSwitch {
@@ -910,6 +962,7 @@ mod tests {
                             canonical_item_id: item_id.clone(),
                             file: file.clone(),
                         },
+                        mtime_ns: None,
                     }],
                     through: String::new(),
                     has_more: false,
@@ -1413,6 +1466,7 @@ mod tests {
                                 identity: key.clone(),
                                 name: name.into(),
                                 target: DerivedTarget::Directory(DerivedDirectory { key }),
+                                mtime_ns: None,
                             }],
                             through: through.into(),
                             has_more: true,
@@ -1540,5 +1594,464 @@ mod tests {
     #[tokio::test]
     async fn preparing_unmount_skips_retry_of_a_stale_derived_candidate() {
         pause_preparation_at_unmount(true).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn publish_derived_rule_hotswap_switches_atomically_is_idempotent_and_preserves_open_old_handle() {
+        struct RuleHotSwapNamespace {
+            v1_item: (String, ItemFile),
+            v2_item: (String, ItemFile),
+            compile_calls: AtomicUsize,
+        }
+
+        impl DerivedNamespace for RuleHotSwapNamespace {
+            fn prepare<'a>(
+                &'a self,
+                plan: &'a DerivedPlan,
+                _input: &'a DerivedInputVersion,
+            ) -> DerivedFuture<'a, DerivedPlan> {
+                self.compile_calls.fetch_add(1, Ordering::SeqCst);
+                Box::pin(async move { Ok(plan.clone()) })
+            }
+
+            fn page<'a>(
+                &'a self,
+                binding: &'a DerivedBinding,
+                directory: &'a DerivedDirectory,
+                _after: &'a str,
+                _limit: u32,
+            ) -> DerivedFuture<'a, DerivedPage> {
+                Box::pin(async move {
+                    assert_eq!(directory, &binding.plan.root);
+                    let entries = match binding.plan.bytes.as_slice() {
+                        b"rule-v1" => vec![DerivedEntry {
+                            identity: b"v1-alpha".to_vec(),
+                            name: "v1-alpha.bin".into(),
+                            target: DerivedTarget::File {
+                                canonical_item_id: self.v1_item.0.clone(),
+                                file: self.v1_item.1.clone(),
+                            },
+                            mtime_ns: Some(1_700_000_001_000_000_000),
+                        }],
+                        b"rule-v2" => vec![
+                            DerivedEntry {
+                                identity: b"v2-renamed".to_vec(),
+                                name: "v2-renamed.bin".into(),
+                                target: DerivedTarget::File {
+                                    canonical_item_id: self.v2_item.0.clone(),
+                                    file: self.v2_item.1.clone(),
+                                },
+                                mtime_ns: Some(1_700_000_002_000_000_000),
+                            },
+                            DerivedEntry {
+                                identity: b"v2-extra".to_vec(),
+                                name: "v2-extra.bin".into(),
+                                target: DerivedTarget::File {
+                                    canonical_item_id: self.v1_item.0.clone(),
+                                    file: self.v1_item.1.clone(),
+                                },
+                                mtime_ns: Some(1_700_000_003_000_000_000),
+                            },
+                        ],
+                        _ => Vec::new(),
+                    };
+                    Ok(DerivedPage {
+                        entries,
+                        through: String::new(),
+                        has_more: false,
+                    })
+                })
+            }
+        }
+
+        // Open a temporary library and seed two distinct CAS-backed items.
+        let temporary = tempfile::tempdir().unwrap();
+        let host = FileHost::initialize(Config {
+            data_root: temporary.path().join("library"),
+            log_filter: "off".into(),
+            ingest: weft_ingest::Config {
+                lease_ms: 3000,
+                call_timeout: Duration::from_secs(30),
+                provider_capacity: Default::default(),
+                max_staging_bytes: 1024 * 1024,
+            },
+        })
+        .await
+        .unwrap();
+        let space = ItemSpaceKey {
+            app_id: "rule-hotswap-test".into(),
+            workspace_id: id(),
+        };
+        let payload_v1 = b"rule v1 immutable snapshot payload";
+        let payload_v2 = b"rule v2 hot-swapped payload";
+        let p1 = temporary.path().join("v1.bin");
+        let p2 = temporary.path().join("v2.bin");
+        std::fs::write(&p1, payload_v1).unwrap();
+        std::fs::write(&p2, payload_v2).unwrap();
+        let b1 = host.files().import_file(&p1).await.unwrap();
+        let b2 = host.files().import_file(&p2).await.unwrap();
+        let f1 = ItemFile {
+            hash: b1.hash,
+            size: b1.size,
+            media_type: "application/octet-stream".into(),
+        };
+        let f2 = ItemFile {
+            hash: b2.hash,
+            size: b2.size,
+            media_type: "application/octet-stream".into(),
+        };
+        let seeded = host
+            .platform()
+            .item_mutate(
+                &space,
+                &id(),
+                None,
+                &[
+                    ItemMutation::Create {
+                        types: vec![weft_storage::items::DIRECTORY_TYPE.into()],
+                        temp_id: "root".into(),
+                        kind: ItemContentKind::Metadata,
+                        title: "Root".into(),
+                        properties: Default::default(),
+                        file: None,
+                    },
+                    ItemMutation::Create {
+                        types: vec![],
+                        temp_id: "v1".into(),
+                        kind: ItemContentKind::File,
+                        title: "v1".into(),
+                        properties: Default::default(),
+                        file: Some(f1.clone()),
+                    },
+                    ItemMutation::Create {
+                        types: vec![],
+                        temp_id: "v2".into(),
+                        kind: ItemContentKind::File,
+                        title: "v2".into(),
+                        properties: Default::default(),
+                        file: Some(f2.clone()),
+                    },
+                ],
+            )
+            .await
+            .unwrap();
+        let namespace = Arc::new(RuleHotSwapNamespace {
+            v1_item: (seeded.created_items["v1"].clone(), f1),
+            v2_item: (seeded.created_items["v2"].clone(), f2),
+            compile_calls: AtomicUsize::new(0),
+        });
+        let mount = host
+            .initialize_mount(MountOptions {
+                filesystem_type: wire::FileSystemType::parse("weftfs".into()).unwrap(),
+                derived_namespace: Some(namespace.clone()),
+                catalog: MountConfig {
+                    mount_id: id(),
+                    space,
+                    root_item_id: seeded.created_items["root"].clone(),
+                    max_realized_entries: 1000,
+                },
+                cache: Default::default(),
+                writeback: weft_writeback::Limits {
+                    max_dirty_bytes: 4 * 1024 * 1024,
+                    max_sessions: 16,
+                    max_operations_per_session: 128,
+                },
+                uid: 501,
+                gid: 20,
+                volume_name: "Rule hotswap".into(),
+                remote: None,
+            })
+            .await
+            .unwrap();
+        *mount
+            .inner
+            .test_derived_switch
+            .lock()
+            .expect("test derived switch") = Some(Arc::new(|catalog, switch| {
+            settle_switch(catalog, switch).boxed()
+        }));
+        let mount_id = mount.inner.options.catalog.mount_id.clone();
+        let boundary_id = id();
+        let req_v1 = DerivedMount {
+            boundary_id: boundary_id.clone(),
+            parent: OccurrenceId::ROOT,
+            name: "rules-view".into(),
+            plan: DerivedPlan {
+                format: 1,
+                bytes: b"rule-v1".to_vec(),
+                digest: "1".repeat(64),
+                root: DerivedDirectory {
+                    key: b"rules-root".to_vec(),
+                },
+            },
+        };
+        let pub_v1 = mount
+            .publish_derived(id(), req_v1.clone(), None)
+            .await
+            .unwrap();
+        assert_eq!(pub_v1.phase, GenerationPublicationPhase::Settled);
+        let gen1_id = pub_v1.request.next.generation_id.clone();
+
+        // Open an active read handle on v1-alpha.bin BEFORE hot-swapping the rule.
+        #[cfg(target_os = "macos")]
+        let (info, old_view, old_file, old_handle) = {
+            let info = mount
+                .bootstrap(wire::BootstrapRequest {
+                    mount_id: mount_id.clone(),
+                    process: extension_process_identity(std::process::id(), id()).unwrap(),
+                })
+                .await
+                .unwrap();
+            let root = item_target(&info.session, &info.root);
+            let old_view = mount
+                .lookup(wire::LookupRequest {
+                    target: root,
+                    name: "rules-view".into(),
+                })
+                .await
+                .unwrap();
+            let old_file = mount
+                .lookup(wire::LookupRequest {
+                    target: item_target(&info.session, &old_view),
+                    name: "v1-alpha.bin".into(),
+                })
+                .await
+                .unwrap();
+            let opened = mount
+                .open(wire::OpenRequest {
+                    target: item_target(&info.session, &old_file),
+                    handle_id: id(),
+                    mode: wire::OpenMode::Read,
+                })
+                .await
+                .unwrap();
+            let old_handle = wire::HandleRequest {
+                session: info.session.clone(),
+                handle_id: opened.handle_id,
+            };
+            let initial_bytes = mount
+                .read(wire::ReadRequest {
+                    handle: old_handle.clone(),
+                    offset: 0,
+                    length: 128,
+                })
+                .await
+                .unwrap()
+                .data;
+            assert_eq!(initial_bytes, payload_v1);
+            (info, old_view, old_file, old_handle)
+        };
+
+        // Hot-swap rule: same boundary_id, parent, name, plan.root, plan.format, NEW plan.digest.
+        let old_stamp = mount
+            .inner
+            .catalog
+            .applied_lookup(&mount_id, OccurrenceId::ROOT, "rules-view")
+            .await
+            .unwrap()
+            .unwrap()
+            .stamp();
+        let req_v2 = DerivedMount {
+            boundary_id: boundary_id.clone(),
+            parent: OccurrenceId::ROOT,
+            name: "rules-view".into(),
+            plan: DerivedPlan {
+                format: 1,
+                bytes: b"rule-v2".to_vec(),
+                digest: "2".repeat(64),
+                root: DerivedDirectory {
+                    key: b"rules-root".to_vec(),
+                },
+            },
+        };
+        let swap_op_id = id();
+        let pub_v2 = mount
+            .publish_derived(swap_op_id.clone(), req_v2.clone(), Some(old_stamp))
+            .await
+            .unwrap();
+        assert_eq!(pub_v2.phase, GenerationPublicationPhase::Settled);
+        assert_ne!(pub_v2.request.next.generation_id, gen1_id);
+        let compiles_after_swap = namespace.compile_calls.load(Ordering::SeqCst);
+
+        // Idempotent replay with the same operation_id returns the exact settled receipt without compiling.
+        let replayed = mount
+            .publish_derived(swap_op_id.clone(), req_v2.clone(), Some(old_stamp))
+            .await
+            .unwrap();
+        assert_eq!(replayed, pub_v2);
+        assert_eq!(namespace.compile_calls.load(Ordering::SeqCst), compiles_after_swap);
+
+        // Reusing operation_id with a different plan digest MUST conflict.
+        let mut conflicting = req_v2.clone();
+        conflicting.plan.digest = "3".repeat(64);
+        assert!(matches!(
+            mount
+                .publish_derived(swap_op_id, conflicting, Some(old_stamp))
+                .await,
+            Err(Error::Catalog(CatalogError::Conflict))
+        ));
+
+        // Fresh catalog lookup/readdir sees only v2 names.
+        let public_v2 = mount
+            .inner
+            .catalog
+            .lookup(&mount_id, OccurrenceId::ROOT, "rules-view")
+            .await
+            .unwrap();
+        let v2_names: Vec<String> = mount
+            .inner
+            .catalog
+            .page(&mount_id, public_v2.occurrence_id, "", 32)
+            .await
+            .unwrap()
+            .entries
+            .into_iter()
+            .map(|e| e.name)
+            .collect();
+        assert_eq!(v2_names, vec!["v2-renamed.bin", "v2-extra.bin"]);
+        assert!(matches!(
+            mount
+                .inner
+                .catalog
+                .lookup(&mount_id, public_v2.occurrence_id, "v1-alpha.bin")
+                .await,
+            Err(CatalogError::NotFound)
+        ));
+
+        #[cfg(target_os = "macos")]
+        {
+            // Fresh MountService lookup/readdir/open exposes the new v2 names & bytes.
+            let root = item_target(&info.session, &info.root);
+            let new_view = mount
+                .lookup(wire::LookupRequest {
+                    target: root,
+                    name: "rules-view".into(),
+                })
+                .await
+                .unwrap();
+            let page = mount
+                .page(wire::PageRequest {
+                    target: item_target(&info.session, &new_view),
+                    through: String::new(),
+                    limit: 32,
+                    lease_id: None,
+                    include_dots: false,
+                })
+                .await
+                .unwrap();
+            let names: Vec<_> = page.entries.iter().map(|e| e.entry.name.as_str()).collect();
+            assert_eq!(names, vec!["v2-renamed.bin", "v2-extra.bin"]);
+            assert!(
+                mount
+                    .lookup(wire::LookupRequest {
+                        target: item_target(&info.session, &new_view),
+                        name: "v1-alpha.bin".into(),
+                    })
+                    .await
+                    .is_err()
+            );
+            let new_file = mount
+                .lookup(wire::LookupRequest {
+                    target: item_target(&info.session, &new_view),
+                    name: "v2-renamed.bin".into(),
+                })
+                .await
+                .unwrap();
+            let new_open = mount
+                .open(wire::OpenRequest {
+                    target: item_target(&info.session, &new_file),
+                    handle_id: id(),
+                    mode: wire::OpenMode::Read,
+                })
+                .await
+                .unwrap();
+            let new_handle = wire::HandleRequest {
+                session: info.session.clone(),
+                handle_id: new_open.handle_id,
+            };
+            let new_bytes = mount
+                .read(wire::ReadRequest {
+                    handle: new_handle.clone(),
+                    offset: 0,
+                    length: 128,
+                })
+                .await
+                .unwrap()
+                .data;
+            assert_eq!(new_bytes, payload_v2);
+            MountService::close(mount.as_ref(), new_handle)
+                .await
+                .unwrap();
+            mount
+                .reclaim(wire::ReclaimRequest {
+                    target: item_target(&info.session, &new_file),
+                    retain_id: new_file.retain_id.unwrap(),
+                })
+                .await
+                .unwrap();
+            mount
+                .reclaim(wire::ReclaimRequest {
+                    target: item_target(&info.session, &new_view),
+                    retain_id: new_view.retain_id.unwrap(),
+                })
+                .await
+                .unwrap();
+
+            // Already-open handle on v1-alpha.bin STILL reads its old generation snapshot cleanly!
+            let old_bytes_after_swap = mount
+                .read(wire::ReadRequest {
+                    handle: old_handle.clone(),
+                    offset: 0,
+                    length: 128,
+                })
+                .await
+                .unwrap()
+                .data;
+            assert_eq!(old_bytes_after_swap, payload_v1);
+            let gens_while_held = mount
+                .inner
+                .catalog
+                .derived_generations(&mount_id)
+                .await
+                .unwrap();
+            assert!(gens_while_held.iter().any(|g| {
+                g.binding.generation_id == gen1_id && g.phase == DerivedPhase::Retiring
+            }));
+
+            // Close old handle, reclaim old vnodes, and verify Gen 1 retires & prunes cleanly!
+            MountService::close(mount.as_ref(), old_handle)
+                .await
+                .unwrap();
+            mount
+                .reclaim(wire::ReclaimRequest {
+                    target: item_target(&info.session, &old_file),
+                    retain_id: old_file.retain_id.unwrap(),
+                })
+                .await
+                .unwrap();
+            mount
+                .reclaim(wire::ReclaimRequest {
+                    target: item_target(&info.session, &old_view),
+                    retain_id: old_view.retain_id.unwrap(),
+                })
+                .await
+                .unwrap();
+            mount.inner.retire_derived().await.unwrap();
+            let gens_after_close = mount
+                .inner
+                .catalog
+                .derived_generations(&mount_id)
+                .await
+                .unwrap();
+            assert_eq!(gens_after_close.len(), 1);
+            assert_eq!(
+                gens_after_close[0].binding.generation_id,
+                pub_v2.request.next.generation_id
+            );
+            assert_eq!(gens_after_close[0].phase, DerivedPhase::Current);
+
+            mount.detach(info.session).await.unwrap();
+        }
+        host.close().await.unwrap();
     }
 }

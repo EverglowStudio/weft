@@ -51,6 +51,7 @@ impl catalog::DerivedNamespace for Views {
                         canonical_item_id: item.clone(),
                         file: file.clone(),
                     },
+                    mtime_ns: None,
                 }
             } else {
                 let mut key = directory.key.clone();
@@ -59,6 +60,7 @@ impl catalog::DerivedNamespace for Views {
                     identity: key.clone(),
                     name: "folder".into(),
                     target: catalog::DerivedTarget::Directory(catalog::DerivedDirectory { key }),
+                    mtime_ns: None,
                 }
             };
             let mut entries = vec![value];

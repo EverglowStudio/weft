@@ -420,8 +420,11 @@ pub(crate) async fn validate_admitted(
     generation: u64,
     admit: impl FnOnce(&Entry) -> CatalogResult<()>,
 ) -> CatalogResult<AttributeSnapshot> {
-    if let Some(row) = crate::derived::read::inode(tx, mount, occurrence).await? {
-        let value = crate::derived::read::native_attributes(tx, mount, row, generation).await?;
+    if let Some((row, header)) = crate::derived::read::resolve_inode(tx, mount, occurrence).await? {
+        let value = crate::derived::read::native_attributes(
+            tx, mount, occurrence, row, header, generation,
+        )
+        .await?;
         admit(&value.entry)?;
         return Ok(value);
     }

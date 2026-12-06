@@ -6,22 +6,23 @@ use crate::{
     AttributeSnapshot, DirectoryPage, Entry, EntryKind, FileId, MAX_PAGE, entities::native_mount,
 };
 use sea_orm::FromQueryResult;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use weft_storage::items::ItemFile;
 
 #[derive(Clone, FromQueryResult)]
 pub(crate) struct Header {
     #[sea_orm(nested)]
-    state: GenerationState,
+    pub(super) state: GenerationState,
     pub(super) generation_id: String,
     boundary_id: String,
 }
 
 #[derive(Clone, FromQueryResult)]
 pub(crate) struct GenerationState {
-    gen_seq: i64,
-    root_inode: i64,
-    public_inode: Option<i64>,
+    pub(super) gen_seq: i64,
+    pub(super) gen_ordinal: i64,
+    pub(super) root_inode: i64,
+    pub(super) public_inode: Option<i64>,
     phase: String,
 }
 
@@ -29,6 +30,7 @@ impl From<&derived::Model> for GenerationState {
     fn from(row: &derived::Model) -> Self {
         Self {
             gen_seq: row.gen_seq,
+            gen_ordinal: row.gen_ordinal,
             root_inode: row.root_inode,
             public_inode: row.public_inode,
             phase: row.phase.clone(),
@@ -40,6 +42,7 @@ fn headers() -> sea_orm::Select<derived::Entity> {
     use derived::Column as C;
     derived::Entity::find().select_only().columns([
         C::GenSeq,
+        C::GenOrdinal,
         C::RootInode,
         C::PublicInode,
         C::GenerationId,
@@ -119,11 +122,28 @@ pub(crate) async fn header(
         .ok_or(CatalogError::StaleDirectory)
 }
 
+pub(crate) async fn header_by_ordinal(
+    db: &impl ConnectionTrait,
+    mount: &str,
+    ordinal: i64,
+) -> CatalogResult<Header> {
+    headers()
+        .filter(derived::Column::MountId.eq(mount))
+        .filter(derived::Column::GenOrdinal.eq(ordinal))
+        .into_model()
+        .one(db)
+        .await?
+        .ok_or(CatalogError::StaleDirectory)
+}
+
 pub(crate) async fn public_header(
     db: &impl ConnectionTrait,
     mount: &str,
     id: OccurrenceId,
 ) -> CatalogResult<Option<Header>> {
+    if shared::decode_shared_occurrence(id).is_some() {
+        return Ok(None);
+    }
     Ok(headers()
         .filter(derived::Column::MountId.eq(mount))
         .filter(derived::Column::PublicInode.eq(sql::number(id.0)?))
@@ -216,17 +236,61 @@ pub(crate) fn exact_anchor(
     Ok(snapshot.clone())
 }
 
+/// Resolve a direct or generation-scoped shared VFS row along with its viewing header.
+pub(crate) async fn resolve_inode(
+    db: &impl ConnectionTrait,
+    mount: &str,
+    id: OccurrenceId,
+) -> CatalogResult<Option<(StoredRow, Header)>> {
+    if let Some((ordinal, physical)) = shared::decode_shared_occurrence(id) {
+        let Some(row) = vfs_entry::Entity::find_by_id((mount.to_owned(), physical))
+            .into_model::<StoredRow>()
+            .one(db)
+            .await?
+        else {
+            return Ok(None);
+        };
+        let header = match header_by_ordinal(db, mount, ordinal).await {
+            Ok(header) => header,
+            Err(CatalogError::StaleDirectory) => return Ok(None),
+            Err(error) => return Err(error),
+        };
+        if row.generation_sequence >= header.state.gen_seq
+            || !shared::is_reachable_in(
+                db,
+                mount,
+                header.state.gen_seq,
+                header.state.root_inode,
+                row.generation_sequence,
+                row.native.entry.parent_inode,
+            )
+            .await?
+        {
+            return Ok(None);
+        }
+        return Ok(Some((row, header)));
+    }
+    let Some(row) = vfs_entry::Entity::find_by_id((mount.to_owned(), sql::number(id.0)?))
+        .into_model::<StoredRow>()
+        .one(db)
+        .await?
+    else {
+        return Ok(None);
+    };
+    let header = match header(db, mount, row.generation_sequence).await {
+        Ok(header) => header,
+        Err(CatalogError::StaleDirectory) => return Ok(None),
+        Err(error) => return Err(error),
+    };
+    Ok(Some((row, header)))
+}
+
 pub(crate) async fn inode(
     db: &impl ConnectionTrait,
     mount: &str,
     id: OccurrenceId,
 ) -> CatalogResult<Option<StoredRow>> {
-    Ok(
-        vfs_entry::Entity::find_by_id((mount.to_owned(), sql::number(id.0)?))
-            .into_model()
-            .one(db)
-            .await?,
-    )
+    Ok(resolve_inode(db, mount, id).await?.map(|(row, _)| row))
 }
 
 /// Fields used to validate and return a namespace entry. Page queries also
@@ -240,12 +304,12 @@ pub(crate) struct EntryRow {
     pub(crate) kind: i32,
     pub(super) name: String,
     pub(super) entry_id: String,
-    canonical_item_id: String,
-    cas_hash: Option<String>,
-    size: Option<i64>,
-    media_type: Option<String>,
+    pub(super) canonical_item_id: String,
+    pub(super) cas_hash: Option<String>,
+    pub(super) size: Option<i64>,
+    pub(super) media_type: Option<String>,
     pub(crate) revision: i64,
-    link_count: i64,
+    pub(crate) link_count: i64,
 }
 
 #[derive(Clone, FromQueryResult, serde::Deserialize)]
@@ -264,6 +328,8 @@ pub(crate) struct StoredRow {
     pub(crate) generation_sequence: i64,
     pub(super) product_key: Vec<u8>,
     sort_order: i64,
+    pub(crate) children_gen: i64,
+    pub(crate) children_parent_inode: i64,
 }
 
 pub(crate) fn snapshot(row: EntryRow) -> CatalogResult<Entry> {
@@ -325,7 +391,9 @@ pub(crate) enum Directory {
     Materialized {
         generation_id: String,
         sequence: i64,
-        contents: i64,
+        ordinal: i64,
+        children_gen: i64,
+        children_parent: i64,
         public_inode: i64,
     },
 }
@@ -352,50 +420,50 @@ pub(crate) async fn directory_with_access(
     access: DirectoryAccess<'_>,
 ) -> CatalogResult<Directory> {
     let activation;
-    let (contents, header) = if let Some(row) = inode(tx, mount, id).await? {
-        if row.native.entry.kind != 1 {
-            return Err(CatalogError::NotDirectory);
-        }
-        (
-            row.native.entry.child_inode,
-            header(tx, mount, row.generation_sequence).await?,
-        )
-    } else if let Some(header) = public_header(tx, mount, id).await? {
-        (header.state.root_inode, header)
-    } else {
-        let row = sql::entry(tx, mount, id).await?;
-        let lease = match access {
-            DirectoryAccess::Lease(lease) => lease,
-            DirectoryAccess::Native { held } => {
-                activation = match crate::generation::row_generation(tx, mount, &row).await {
-                    Err(CatalogError::StaleDirectory) if held => {
-                        crate::generation::installed_activation(tx, mount, &row)
-                            .await?
-                            .ok_or(CatalogError::StaleDirectory)?
-                    }
-                    result => result?,
-                };
-                Some(activation.as_str())
+    let (children_gen, children_parent, header) =
+        if let Some((row, header)) = resolve_inode(tx, mount, id).await? {
+            if row.native.entry.kind != 1 {
+                return Err(CatalogError::NotDirectory);
             }
+            (row.children_gen, row.children_parent_inode, header)
+        } else if let Some(header) = public_header(tx, mount, id).await? {
+            (header.state.gen_seq, header.state.root_inode, header)
+        } else {
+            let row = sql::entry(tx, mount, id).await?;
+            let lease = match access {
+                DirectoryAccess::Lease(lease) => lease,
+                DirectoryAccess::Native { held } => {
+                    activation = match crate::generation::row_generation(tx, mount, &row).await {
+                        Err(CatalogError::StaleDirectory) if held => {
+                            crate::generation::installed_activation(tx, mount, &row)
+                                .await?
+                                .ok_or(CatalogError::StaleDirectory)?
+                        }
+                        result => result?,
+                    };
+                    Some(activation.as_str())
+                }
+            };
+            let contents = crate::generation::contents(tx, mount, &row, lease).await?;
+            // An explicit GenerationRootRef names the private root. Frozen trees
+            // and native staging directories continue to use their own contents.
+            if row.kind != "directory"
+                || row.generation_id.as_deref() != Some(&row.canonical_item_id)
+            {
+                return Ok(Directory::Current(contents));
+            }
+            let Some(header) = headers()
+                .filter(derived::Column::MountId.eq(mount))
+                .filter(derived::Column::GenSeq.eq(row.occurrence_id))
+                .into_model::<Header>()
+                .one(tx)
+                .await?
+            else {
+                return Ok(Directory::Current(contents));
+            };
+            header.activation(tx, mount, lease).await?;
+            return materialized(header.state.gen_seq, header.state.root_inode, header);
         };
-        let contents = crate::generation::contents(tx, mount, &row, lease).await?;
-        // An explicit GenerationRootRef names the private root. Frozen trees
-        // and native staging directories continue to use their own contents.
-        if row.kind != "directory" || row.generation_id.as_deref() != Some(&row.canonical_item_id) {
-            return Ok(Directory::Current(contents));
-        }
-        let Some(header) = headers()
-            .filter(derived::Column::MountId.eq(mount))
-            .filter(derived::Column::GenSeq.eq(row.occurrence_id))
-            .into_model::<Header>()
-            .one(tx)
-            .await?
-        else {
-            return Ok(Directory::Current(contents));
-        };
-        header.activation(tx, mount, lease).await?;
-        return materialized(header.state.root_inode, header);
-    };
     match access {
         DirectoryAccess::Lease(lease) => {
             header.activation(tx, mount, lease).await?;
@@ -411,14 +479,16 @@ pub(crate) async fn directory_with_access(
             }
         },
     }
-    materialized(contents, header)
+    materialized(children_gen, children_parent, header)
 }
 
-fn materialized(contents: i64, header: Header) -> CatalogResult<Directory> {
+fn materialized(children_gen: i64, children_parent: i64, header: Header) -> CatalogResult<Directory> {
     Ok(Directory::Materialized {
         generation_id: header.generation_id,
         sequence: header.state.gen_seq,
-        contents,
+        ordinal: header.state.gen_ordinal,
+        children_gen,
+        children_parent,
         public_inode: header.state.public_inode.ok_or(CatalogError::Schema)?,
     })
 }
@@ -437,15 +507,15 @@ pub(crate) fn scoped_children(
 pub(crate) async fn named_child(
     tx: &DatabaseTransaction,
     mount: &str,
-    sequence: i64,
-    contents: i64,
+    children_gen: i64,
+    children_parent: i64,
     name: &str,
 ) -> CatalogResult<StoredRow> {
     let name = names::component(name)?;
     if names::reserved(&name) {
         return Err(CatalogError::NotFound);
     }
-    scoped_children(mount, sequence, contents)
+    scoped_children(mount, children_gen, children_parent)
         .filter(vfs_entry::Column::Name.eq(name))
         .into_model()
         .one(tx)
@@ -453,13 +523,16 @@ pub(crate) async fn named_child(
         .ok_or(CatalogError::NotFound)
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn lookup(
     tx: &DatabaseTransaction,
     mount: &str,
     parent: OccurrenceId,
     name: &str,
     sequence: i64,
-    contents: i64,
+    ordinal: i64,
+    children_gen: i64,
+    children_parent: i64,
     public_inode: i64,
 ) -> CatalogResult<Entry> {
     if name == "." || name == ".." {
@@ -473,26 +546,46 @@ pub(crate) async fn lookup(
             get(tx, mount, current.parent).await
         };
     }
-    let row = named_child(tx, mount, sequence, contents, name).await?;
+    let row = named_child(tx, mount, children_gen, children_parent, name).await?;
     let mut entry = snapshot(row.native.entry)?;
+    entry.occurrence_id =
+        shared::expose_occurrence(sequence, ordinal, row.generation_sequence, entry.occurrence_id.0 as i64)?;
     entry.parent = parent;
     Ok(entry)
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn page(
     tx: &DatabaseTransaction,
     mount: &str,
     parent: OccurrenceId,
     sequence: i64,
-    contents: i64,
+    ordinal: i64,
+    children_gen: i64,
+    children_parent: i64,
     after: &str,
     limit: u32,
 ) -> CatalogResult<DirectoryPage> {
-    let (rows, through, has_more) =
-        page_rows(tx, mount, parent, sequence, contents, after, limit).await?;
+    let (rows, through, has_more) = page_rows(
+        tx,
+        mount,
+        parent,
+        sequence,
+        children_gen,
+        children_parent,
+        after,
+        limit,
+    )
+    .await?;
     let mut entries = Vec::with_capacity(rows.len());
     for row in rows {
         let mut entry = snapshot(row.native.entry)?;
+        entry.occurrence_id = shared::expose_occurrence(
+            sequence,
+            ordinal,
+            row.generation_sequence,
+            entry.occurrence_id.0 as i64,
+        )?;
         entry.parent = parent;
         entries.push(entry);
     }
@@ -503,12 +596,14 @@ pub(crate) async fn page(
     })
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn page_rows(
     tx: &DatabaseTransaction,
     mount: &str,
     parent: OccurrenceId,
     sequence: i64,
-    contents: i64,
+    children_gen: i64,
+    children_parent: i64,
     after: &str,
     limit: u32,
 ) -> CatalogResult<(Vec<StoredRow>, String, bool)> {
@@ -534,7 +629,7 @@ pub(crate) async fn page_rows(
         }
         position = saved_position;
     }
-    let mut rows = scoped_children(mount, sequence, contents)
+    let mut rows = scoped_children(mount, children_gen, children_parent)
         .filter(vfs_entry::Column::SortOrder.gt(position))
         .order_by_asc(vfs_entry::Column::SortOrder)
         .order_by_asc(vfs_entry::Column::ChildInode)
@@ -580,63 +675,285 @@ pub(crate) fn attributes(
     ))
 }
 
-pub(crate) async fn native_attributes(
+pub(crate) async fn native_child_attributes(
     tx: &DatabaseTransaction,
     mount: &str,
-    row: StoredRow,
+    sequence: i64,
+    parent: OccurrenceId,
+    mut row: StoredRow,
     native: u64,
 ) -> CatalogResult<AttributeSnapshot> {
-    let header = header(tx, mount, row.generation_sequence).await?;
+    let header = header(tx, mount, sequence).await?;
     let owner = crate::native::config(tx, mount).await?;
-    attributes(row.native, &header.state, &owner, native)
+    if row.generation_sequence != sequence
+        && row.native.entry.kind == 2
+        && let Some(override_links) =
+            shared::link_override_one(tx, mount, sequence, row.native.entry.file_id).await?
+    {
+        row.native.entry.link_count = override_links;
+    }
+    let physical_inode = row.native.entry.child_inode;
+    let row_gen = row.generation_sequence;
+    let mut value = attributes(row.native, &header.state, &owner, native)?;
+    value.entry.occurrence_id =
+        shared::expose_occurrence(sequence, header.state.gen_ordinal, row_gen, physical_inode)?;
+    value.entry.parent = parent;
+    Ok(value)
+}
+
+pub(crate) struct ResolvedPageRow {
+    row: StoredRow,
+    header: Header,
+    occurrence: OccurrenceId,
+    parent_override: Option<OccurrenceId>,
 }
 
 pub(crate) async fn native_page(
     tx: &DatabaseTransaction,
     mount: &str,
     requested: &[(OccurrenceId, u64)],
-) -> CatalogResult<BTreeMap<OccurrenceId, (StoredRow, Header)>> {
-    let ids = requested
-        .iter()
-        .filter_map(|(id, _)| i64::try_from(id.0).ok());
-    let rows = vfs_entry::Entity::find()
-        .filter(vfs_entry::Column::MountId.eq(mount))
-        .filter(vfs_entry::Column::ChildInode.is_in(ids))
-        .into_model::<StoredRow>()
-        .all(tx)
-        .await?;
-    if rows.is_empty() {
+) -> CatalogResult<BTreeMap<OccurrenceId, ResolvedPageRow>> {
+    let mut raw_physical = Vec::new();
+    let mut shared_requests = Vec::new();
+    let mut all_physical = BTreeSet::new();
+    for &(id, _) in requested {
+        if let Some((ordinal, physical)) = shared::decode_shared_occurrence(id) {
+            shared_requests.push((id, ordinal, physical));
+            all_physical.insert(physical);
+        } else if let Ok(physical) = i64::try_from(id.0) {
+            raw_physical.push((id, physical));
+            all_physical.insert(physical);
+        }
+    }
+    if all_physical.is_empty() {
         return Ok(BTreeMap::new());
     }
-    let gens: std::collections::BTreeSet<_> =
-        rows.iter().map(|row| row.generation_sequence).collect();
-    let headers: BTreeMap<_, _> = headers()
-        .filter(derived::Column::MountId.eq(mount))
-        .filter(derived::Column::GenSeq.is_in(gens))
-        .into_model::<Header>()
+    let rows: BTreeMap<i64, StoredRow> = vfs_entry::Entity::find()
+        .filter(vfs_entry::Column::MountId.eq(mount))
+        .filter(vfs_entry::Column::ChildInode.is_in(all_physical))
+        .into_model::<StoredRow>()
         .all(tx)
         .await?
         .into_iter()
-        .map(|header| (header.state.gen_seq, header))
+        .map(|row| (row.native.entry.child_inode, row))
         .collect();
-    rows.into_iter()
-        .map(|row| {
-            let header = headers
-                .get(&row.generation_sequence)
-                .ok_or(CatalogError::Schema)?
-                .clone();
-            Ok((
-                OccurrenceId(row.native.entry.child_inode as u64),
-                (row, header),
-            ))
-        })
-        .collect()
+    if rows.is_empty() {
+        return Ok(BTreeMap::new());
+    }
+    let mut gen_seqs = BTreeSet::new();
+    for &(_, physical) in &raw_physical {
+        if let Some(row) = rows.get(&physical) {
+            gen_seqs.insert(row.generation_sequence);
+        }
+    }
+    let headers_by_seq: BTreeMap<i64, Header> = if gen_seqs.is_empty() {
+        BTreeMap::new()
+    } else {
+        headers()
+            .filter(derived::Column::MountId.eq(mount))
+            .filter(derived::Column::GenSeq.is_in(gen_seqs))
+            .into_model::<Header>()
+            .all(tx)
+            .await?
+            .into_iter()
+            .map(|h| (h.state.gen_seq, h))
+            .collect()
+    };
+    let ordinals: BTreeSet<i64> = shared_requests.iter().map(|&(_, ord, _)| ord).collect();
+    let headers_by_ord: BTreeMap<i64, Header> = if ordinals.is_empty() {
+        BTreeMap::new()
+    } else {
+        headers()
+            .filter(derived::Column::MountId.eq(mount))
+            .filter(derived::Column::GenOrdinal.is_in(ordinals))
+            .into_model::<Header>()
+            .all(tx)
+            .await?
+            .into_iter()
+            .map(|h| (h.state.gen_ordinal, h))
+            .collect()
+    };
+
+    let mut result = BTreeMap::new();
+    for (id, physical) in raw_physical {
+        let Some(row) = rows.get(&physical) else {
+            continue;
+        };
+        let Some(header) = headers_by_seq.get(&row.generation_sequence) else {
+            continue;
+        };
+        result.insert(
+            id,
+            ResolvedPageRow {
+                row: StoredRow {
+                    native: row.native.clone(),
+                    generation_sequence: row.generation_sequence,
+                    product_key: row.product_key.clone(),
+                    sort_order: row.sort_order,
+                    children_gen: row.children_gen,
+                    children_parent_inode: row.children_parent_inode,
+                },
+                header: header.clone(),
+                occurrence: id,
+                parent_override: None,
+            },
+        );
+    }
+
+    if !shared_requests.is_empty() {
+        let mut by_view_gen: BTreeMap<i64, Vec<i64>> = BTreeMap::new();
+        for &(_, ordinal, physical) in &shared_requests {
+            if let (Some(row), Some(header)) = (rows.get(&physical), headers_by_ord.get(&ordinal))
+                && row.generation_sequence < header.state.gen_seq
+                && row.native.entry.kind == 2
+            {
+                by_view_gen
+                    .entry(header.state.gen_seq)
+                    .or_default()
+                    .push(row.native.entry.file_id);
+            }
+        }
+        let mut overrides_by_gen: BTreeMap<i64, BTreeMap<i64, i64>> = BTreeMap::new();
+        for (view_gen, file_ids) in by_view_gen {
+            let map = shared::link_overrides(tx, mount, view_gen, &file_ids).await?;
+            if !map.is_empty() {
+                overrides_by_gen.insert(view_gen, map);
+            }
+        }
+        let mut reach_cache: BTreeMap<(i64, i64, i64), bool> = BTreeMap::new();
+        let mut parent_cache: BTreeMap<(i64, i64, i64), OccurrenceId> = BTreeMap::new();
+        for (id, ordinal, physical) in shared_requests {
+            let Some(row) = rows.get(&physical) else {
+                continue;
+            };
+            let Some(header) = headers_by_ord.get(&ordinal) else {
+                continue;
+            };
+            if row.generation_sequence >= header.state.gen_seq {
+                continue;
+            }
+            let rkey = (
+                header.state.gen_seq,
+                row.generation_sequence,
+                row.native.entry.parent_inode,
+            );
+            let reachable = match reach_cache.get(&rkey) {
+                Some(&ok) => ok,
+                None => {
+                    let ok = shared::is_reachable_in(
+                        tx,
+                        mount,
+                        header.state.gen_seq,
+                        header.state.root_inode,
+                        row.generation_sequence,
+                        row.native.entry.parent_inode,
+                    )
+                    .await?;
+                    reach_cache.insert(rkey, ok);
+                    ok
+                }
+            };
+            if !reachable {
+                continue;
+            }
+            let parent = match parent_cache.get(&rkey) {
+                Some(&p) => p,
+                None => {
+                    let p = shared::resolve_parent_occurrence(
+                        tx,
+                        mount,
+                        shared::ViewContext {
+                            gen_seq: header.state.gen_seq,
+                            gen_ordinal: header.state.gen_ordinal,
+                            root_inode: header.state.root_inode,
+                            public_inode: header.state.public_inode,
+                        },
+                        row.generation_sequence,
+                        row.native.entry.parent_inode,
+                    )
+                    .await?;
+                    parent_cache.insert(rkey, p);
+                    p
+                }
+            };
+            let mut native = row.native.clone();
+            if native.entry.kind == 2
+                && let Some(&links) = overrides_by_gen
+                    .get(&header.state.gen_seq)
+                    .and_then(|map| map.get(&native.entry.file_id))
+            {
+                native.entry.link_count = links;
+            }
+            result.insert(
+                id,
+                ResolvedPageRow {
+                    row: StoredRow {
+                        native,
+                        generation_sequence: row.generation_sequence,
+                        product_key: row.product_key.clone(),
+                        sort_order: row.sort_order,
+                        children_gen: row.children_gen,
+                        children_parent_inode: row.children_parent_inode,
+                    },
+                    header: header.clone(),
+                    occurrence: id,
+                    parent_override: Some(parent),
+                },
+            );
+        }
+    }
+    Ok(result)
+}
+
+pub(crate) async fn native_attributes(
+    tx: &DatabaseTransaction,
+    mount: &str,
+    occurrence: OccurrenceId,
+    mut row: StoredRow,
+    header: Header,
+    native: u64,
+) -> CatalogResult<AttributeSnapshot> {
+    let owner = crate::native::config(tx, mount).await?;
+    let is_shared = shared::decode_shared_occurrence(occurrence).is_some();
+    if is_shared
+        && row.native.entry.kind == 2
+        && let Some(links) =
+            shared::link_override_one(tx, mount, header.state.gen_seq, row.native.entry.file_id)
+                .await?
+    {
+        row.native.entry.link_count = links;
+    }
+    let raw_parent = row.native.entry.parent_inode;
+    let source_gen = row.generation_sequence;
+    let mut value = attributes(row.native, &header.state, &owner, native)?;
+    if is_shared {
+        value.entry.occurrence_id = occurrence;
+        value.entry.parent = shared::resolve_parent_occurrence(
+            tx,
+            mount,
+            shared::ViewContext {
+                gen_seq: header.state.gen_seq,
+                gen_ordinal: header.state.gen_ordinal,
+                root_inode: header.state.root_inode,
+                public_inode: header.state.public_inode,
+            },
+            source_gen,
+            raw_parent,
+        )
+        .await?;
+    }
+    Ok(value)
 }
 
 pub(crate) fn page_attributes(
-    row: &(StoredRow, Header),
+    resolved: &ResolvedPageRow,
     owner: &native_mount::Model,
     native: u64,
 ) -> CatalogResult<AttributeSnapshot> {
-    attributes(row.0.native.clone(), &row.1.state, owner, native)
+    let mut value = attributes(resolved.row.native.clone(), &resolved.header.state, owner, native)?;
+    value.entry.occurrence_id = resolved.occurrence;
+    if let Some(parent) = resolved.parent_override {
+        value.entry.parent = parent;
+    }
+    Ok(value)
 }

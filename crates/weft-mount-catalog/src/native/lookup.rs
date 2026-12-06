@@ -80,11 +80,15 @@ async fn lookup_in(
             .await?
             {
                 read::Directory::Materialized {
-                    sequence, contents, ..
+                    sequence,
+                    children_gen,
+                    children_parent,
+                    ..
                 } => {
-                    let row = read::named_child(tx, mount, sequence, contents, name).await?;
+                    let row =
+                        read::named_child(tx, mount, children_gen, children_parent, name).await?;
                     let native = read::snapshot(row.native.entry.clone())?.native_incarnation;
-                    return read::native_attributes(tx, mount, row, native)
+                    return read::native_child_attributes(tx, mount, sequence, parent, row, native)
                         .await
                         .map(Some);
                 }

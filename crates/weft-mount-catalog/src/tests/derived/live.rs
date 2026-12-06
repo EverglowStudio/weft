@@ -40,6 +40,7 @@ impl DerivedNamespace for LiveFiles {
                             target: DerivedTarget::Directory(DerivedDirectory {
                                 key: name.as_bytes().to_vec(),
                             }),
+                            mtime_ns: None,
                         })
                         .collect(),
                     through: String::new(),
@@ -56,6 +57,7 @@ impl DerivedNamespace for LiveFiles {
                         identity: key.clone(),
                         name: "video".into(),
                         target: DerivedTarget::Directory(DerivedDirectory { key }),
+                        mtime_ns: None,
                     }],
                     through: String::new(),
                     has_more: false,

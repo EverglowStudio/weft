@@ -7,9 +7,11 @@ use std::sync::{
 };
 
 mod attribute_page;
+mod cow_sharing;
 mod equivalent;
 mod live;
 mod member_page;
+mod mtime;
 mod point_reads;
 mod read_reuse;
 
@@ -26,6 +28,7 @@ fn file_entry(item: ItemSummary) -> CatalogResult<DerivedEntry> {
             canonical_item_id: item.id,
             file: item.file.ok_or(CatalogError::NotFile)?,
         },
+        mtime_ns: None,
     })
 }
 
@@ -88,6 +91,7 @@ impl DerivedNamespace for Files {
                                 target: DerivedTarget::Directory(DerivedDirectory {
                                     key: key.into_bytes(),
                                 }),
+                                mtime_ns: None,
                             }
                         })
                         .collect(),

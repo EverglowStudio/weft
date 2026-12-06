@@ -33,6 +33,7 @@ pub use active::{ActiveEntries, EntryLease, OpenFile};
 pub use catalog::CatalogStore;
 pub use derived::MAX_DERIVED_GENERATIONS;
 pub use derived::live::{DeferredLiveChanges, FIRST_DIRECTORY_ALIAS, LiveChange, LiveChangeKind};
+pub use derived::shared::shared_occurrence_ordinal;
 pub use derived_types::*;
 pub use error::{CallbackObsoleteReason, CatalogError, CatalogResult};
 pub use generation::{

@@ -5,30 +5,33 @@ use sea_orm::{DbErr, QueryResult};
 use serde::de::DeserializeOwned;
 
 mod query;
-use query::Read;
+use query::{Read, Target};
 
-struct Hit(QueryResult);
+struct Hit {
+    row: QueryResult,
+    shared: bool,
+}
 
 impl Hit {
     fn member(&self) -> CatalogResult<bool> {
-        Ok(self.0.try_get::<Option<i64>>("", "member")?.is_some())
+        Ok(self.row.try_get::<Option<i64>>("", "member")?.is_some())
     }
 
     fn header(&self) -> CatalogResult<GenerationState> {
-        if self.0.try_get::<Option<i64>>("", "gen_seq")?.is_none() {
+        if self.row.try_get::<Option<i64>>("", "gen_seq")?.is_none() {
             return Err(CatalogError::StaleDirectory);
         }
-        Ok(GenerationState::from_query_result(&self.0, "")?)
+        Ok(GenerationState::from_query_result(&self.row, "")?)
     }
 
     fn owner(&self) -> CatalogResult<native_mount::Model> {
-        let owner = native_mount::Model::from_query_result_optional(&self.0, "n_")?
+        let owner = native_mount::Model::from_query_result_optional(&self.row, "n_")?
             .ok_or(CatalogError::Invalid)?;
         crate::native::config_row(owner)
     }
 
     fn anchor(&self, id: OccurrenceId) -> CatalogResult<AttributeSnapshot> {
-        let encoded: String = self.0.try_get("", "anchor_snapshot")?;
+        let encoded: String = self.row.try_get("", "anchor_snapshot")?;
         let snapshot: AttributeSnapshot = sql::decode(&encoded)?;
         if snapshot.entry.occurrence_id != id || snapshot.entry.kind != EntryKind::Directory {
             return Err(CatalogError::Schema);
@@ -38,11 +41,22 @@ impl Hit {
 
     fn native(&self, id: OccurrenceId, native: Option<u64>) -> CatalogResult<AttributeSnapshot> {
         if self.member()? {
-            let row = NativeRow::from_query_result(&self.0, "v_")?;
+            let row = NativeRow::from_query_result(&self.row, "v_")?;
             let header = self.header()?;
             let owner = self.owner()?;
+            let raw_parent = row.entry.parent_inode;
             let native = native.unwrap_or(row.entry.native_incarnation as u64);
-            return attributes(row, &header, &owner, native);
+            let mut value = attributes(row, &header, &owner, native)?;
+            if self.shared {
+                let parent_override: Option<i64> = self.row.try_get("", "parent_override")?;
+                value.entry.occurrence_id = id;
+                value.entry.parent = shared::decode_parent_override(
+                    parent_override,
+                    header.gen_ordinal,
+                    raw_parent,
+                )?;
+            }
+            return Ok(value);
         }
         let anchor = self.anchor(id)?;
         match native {
@@ -52,13 +66,16 @@ impl Hit {
     }
 
     fn live_anchor(&self, native: u64) -> CatalogResult<bool> {
-        let kind: Option<String> = self.0.try_get("", "anchor_kind")?;
+        if self.shared {
+            return Ok(false);
+        }
+        let kind: Option<String> = self.row.try_get("", "anchor_kind")?;
         Ok(matches!(
             kind.as_deref(),
             Some(crate::generation::DIRECTORY | "directory")
-        ) && self.0.try_get::<Option<bool>>("", "anchor_reserved")? == Some(false)
-            && self.0.try_get::<bool>("", "anchor_linked")?
-            && self.0.try_get::<Option<i64>>("", "anchor_native")? == Some(sql::number(native)?))
+        ) && self.row.try_get::<Option<bool>>("", "anchor_reserved")? == Some(false)
+            && self.row.try_get::<bool>("", "anchor_linked")?
+            && self.row.try_get::<Option<i64>>("", "anchor_native")? == Some(sql::number(native)?))
     }
 
     fn activation(
@@ -74,7 +91,7 @@ impl Hit {
         let admitted = match access {
             DirectoryAccess::Lease(Some(lease)) => lease == activation,
             DirectoryAccess::Native { held: true } => true,
-            _ => header.phase == "current" && !self.0.try_get::<bool>("", "in_flight")?,
+            _ => header.phase == "current" && !self.row.try_get::<bool>("", "in_flight")?,
         };
         if !admitted {
             return Err(CatalogError::StaleDirectory);
@@ -84,7 +101,7 @@ impl Hit {
 
     fn directory_header(&self) -> CatalogResult<GenerationState> {
         if self
-            .0
+            .row
             .try_get::<Option<i32>>("", "member_kind")?
             .is_some_and(|kind| kind != 1)
         {
@@ -93,18 +110,21 @@ impl Hit {
         self.header()
     }
 
+    fn children_gen(&self) -> CatalogResult<i64> {
+        Ok(self.row.try_get("", "children_gen")?)
+    }
+
     fn child<T: FromQueryResult>(&self, name: &str) -> CatalogResult<T> {
         let name = names::component(name)?;
-        if names::reserved(&name) || self.0.try_get::<Option<i64>>("", "child_inode")?.is_none() {
+        if names::reserved(&name) || self.row.try_get::<Option<i64>>("", "child_inode")?.is_none() {
             return Err(CatalogError::NotFound);
         }
-        Ok(T::from_query_result(&self.0, "")?)
+        Ok(T::from_query_result(&self.row, "")?)
     }
 }
 
 fn is_hit(row: &QueryResult) -> CatalogResult<bool> {
-    Ok(row.try_get::<Option<i64>>("", "member")?.is_some()
-        || row.try_get::<Option<i64>>("", "gen_seq")?.is_some())
+    Ok(row.try_get::<Option<i64>>("", "gen_seq")?.is_some())
 }
 
 async fn one(
@@ -113,9 +133,13 @@ async fn one(
     id: OccurrenceId,
     read: Read<'_>,
 ) -> CatalogResult<Option<Hit>> {
-    let query = query::build(mount, sql::number(id.0)?, read);
+    let (target, shared) = match shared::decode_shared_occurrence(id) {
+        Some((ordinal, physical)) => (Target::Shared { ordinal, physical }, true),
+        None => (Target::Raw(sql::number(id.0)?), false),
+    };
+    let query = query::build(mount, target, read);
     match db.query_one(&query).await? {
-        Some(row) if is_hit(&row)? => Ok(Some(Hit(row))),
+        Some(row) if is_hit(&row)? => Ok(Some(Hit { row, shared })),
         _ => Ok(None),
     }
 }
@@ -129,8 +153,18 @@ pub(crate) async fn get(
         return Ok(None);
     };
     if hit.member()? {
-        hit.header()?.readable()?;
-        Ok(Some(snapshot(EntryRow::from_query_result(&hit.0, "v_")?)?))
+        let header = hit.header()?;
+        header.readable()?;
+        let raw = EntryRow::from_query_result(&hit.row, "v_")?;
+        let raw_parent = raw.parent_inode;
+        let mut entry = snapshot(raw)?;
+        if hit.shared {
+            let parent_override: Option<i64> = hit.row.try_get("", "parent_override")?;
+            entry.occurrence_id = id;
+            entry.parent =
+                shared::decode_parent_override(parent_override, header.gen_ordinal, raw_parent)?;
+        }
+        Ok(Some(entry))
     } else {
         Ok(Some(hit.anchor(id)?.entry))
     }
@@ -199,7 +233,14 @@ pub(crate) async fn lookup(
     };
     let header = hit.directory_header()?;
     hit.activation(&header, DirectoryAccess::Lease(lease))?;
+    let children_gen = hit.children_gen()?;
     let mut entry = snapshot(hit.child(name)?)?;
+    entry.occurrence_id = shared::expose_occurrence(
+        header.gen_seq,
+        header.gen_ordinal,
+        children_gen,
+        entry.occurrence_id.0 as i64,
+    )?;
     entry.parent = parent;
     Ok(Some(entry))
 }
@@ -223,9 +264,19 @@ pub(crate) async fn lookup_native(
     }
     let header = hit.header()?;
     hit.activation(&header, DirectoryAccess::Native { held })?;
+    let children_gen = hit.children_gen()?;
     let row: NativeRow = hit.child(name)?;
+    let child_physical = row.entry.child_inode;
     let native = row.entry.native_incarnation as u64;
-    Ok(Some(attributes(row, &header, &hit.owner()?, native)?))
+    let mut snapshot = attributes(row, &header, &hit.owner()?, native)?;
+    snapshot.entry.occurrence_id = shared::expose_occurrence(
+        header.gen_seq,
+        header.gen_ordinal,
+        children_gen,
+        child_physical,
+    )?;
+    snapshot.entry.parent = parent;
+    Ok(Some(snapshot))
 }
 
 pub(crate) enum XattrRead<'a> {
@@ -259,13 +310,13 @@ pub(crate) async fn xattr(
     }
     let entry = hit.native(id, Some(native))?.entry;
     if !hit.member()?
-        && hit.0.try_get::<Option<i64>>("", "anchor_file")? != Some(sql::number(entry.file_id.0)?)
+        && hit.row.try_get::<Option<i64>>("", "anchor_file")? != Some(sql::number(entry.file_id.0)?)
     {
         return Ok(None);
     }
     let value = match key {
-        XattrRead::Get(_) => XattrValue::Value(hit.0.try_get("", "xattr")?),
-        XattrRead::List if !hit.0.try_get::<bool>("", "has_xattrs")? => XattrValue::Empty,
+        XattrRead::Get(_) => XattrValue::Value(hit.row.try_get("", "xattr")?),
+        XattrRead::List if !hit.row.try_get::<bool>("", "has_xattrs")? => XattrValue::Empty,
         XattrRead::List => return Ok(None),
     };
     Ok(Some((entry, value)))
@@ -386,8 +437,15 @@ pub(crate) async fn page(
     };
     let header = hit.directory_header()?;
     hit.activation(&header, DirectoryAccess::Lease(lease))?;
-    let (entries, through, has_more) = page.collect(&hit.0, header.gen_seq, |row| {
+    let children_gen = hit.children_gen()?;
+    let (entries, through, has_more) = page.collect(&hit.row, header.gen_seq, |row| {
         let mut entry = snapshot(decode_record(row)?)?;
+        entry.occurrence_id = shared::expose_occurrence(
+            header.gen_seq,
+            header.gen_ordinal,
+            children_gen,
+            entry.occurrence_id.0 as i64,
+        )?;
         entry.parent = parent;
         Ok(entry)
     })?;
@@ -421,25 +479,25 @@ impl CatalogStore {
             // A file, or a malformed directory, needs the original full snapshot
             // for its admission and error order. Only current directory identity
             // fields are needed on the successful path.
-            if hit.0.try_get::<i32>("", "member_kind")? != 1
-                || !hit.0.try_get::<bool>("", "member_directory_valid")?
+            if hit.row.try_get::<i32>("", "member_kind")? != 1
+                || !hit.row.try_get::<bool>("", "member_directory_valid")?
             {
                 return Ok(None);
             }
             let header = hit.header()?;
             owner = Some(hit.owner()?);
-            if hit.0.try_get::<i64>("", "member_native")?
+            if hit.row.try_get::<i64>("", "member_native")?
                 != sql::number(request.native_incarnation)?
             {
                 return Err(CatalogError::NotFound);
             }
             header.readable()?;
-            file = hit.0.try_get("", "member_file")?;
+            file = hit.row.try_get("", "member_file")?;
             if file < 2 || request.directory.0 < 3 {
                 return Err(CatalogError::Schema);
             }
         } else if hit.live_anchor(request.native_incarnation)? {
-            file = hit.0.try_get("", "anchor_file")?;
+            file = hit.row.try_get("", "anchor_file")?;
         } else {
             return Ok(None);
         }
@@ -455,14 +513,24 @@ impl CatalogStore {
         };
         let header = hit.header()?;
         hit.activation(&header, access)?;
-        let (entries, through, has_more) = page.collect(&hit.0, header.gen_seq, |row| {
+        let children_gen = hit.children_gen()?;
+        let (entries, through, has_more) = page.collect(&hit.row, header.gen_seq, |row| {
             let owner = match &mut owner {
                 Some(owner) => owner,
                 slot @ None => slot.insert(hit.owner()?),
             };
             let row: NativeRow = decode_record(row)?;
+            let child_physical = row.entry.child_inode;
             let native = row.entry.native_incarnation as u64;
-            attributes(row, &header, owner, native)
+            let mut snapshot = attributes(row, &header, owner, native)?;
+            snapshot.entry.occurrence_id = shared::expose_occurrence(
+                header.gen_seq,
+                header.gen_ordinal,
+                children_gen,
+                child_physical,
+            )?;
+            snapshot.entry.parent = request.directory;
+            Ok(snapshot)
         })?;
         Ok(Some(NativeDirectoryPage {
             entries,
@@ -503,7 +571,7 @@ impl CatalogStore {
         Ok(Some((
             directory,
             activation,
-            hit.0.try_get("", "generation_id")?,
+            hit.row.try_get("", "generation_id")?,
         )))
     }
 }

@@ -938,13 +938,12 @@ impl CatalogStore {
     ) -> CatalogResult<Option<String>> {
         let tx = self.attribute_read_snapshot().await?;
         let result = async {
-            if let Some(row) = crate::derived::read::inode(&tx, mount, id).await? {
+            if let Some((row, header)) = crate::derived::read::resolve_inode(&tx, mount, id).await?
+            {
                 if row.native.entry.kind != 1 {
                     return Err(CatalogError::NotDirectory);
                 }
-                return crate::derived::read::header(&tx, mount, row.generation_sequence)
-                    .await?
-                    .held_activation();
+                return header.held_activation();
             }
             if let Some(header) = crate::derived::read::public_header(&tx, mount, id).await? {
                 return header.held_activation();
@@ -983,16 +982,40 @@ impl CatalogStore {
 
         let mut generations = BTreeMap::new();
         for chunk in ids.chunks(crate::MAX_PAGE as usize) {
-            let ids = chunk
-                .iter()
-                .map(|id| sql::number(id.0))
-                .collect::<CatalogResult<Vec<_>>>()?;
+            let mut raw_ids = Vec::new();
+            let mut shared_by_ordinal: BTreeMap<i64, OccurrenceId> = BTreeMap::new();
+            for &id in chunk {
+                if let Some((ordinal, _)) = crate::derived::shared::decode_shared_occurrence(id) {
+                    shared_by_ordinal.insert(ordinal, id);
+                } else {
+                    raw_ids.push(sql::number(id.0)?);
+                }
+            }
+            if !shared_by_ordinal.is_empty() {
+                let ordinals: Vec<i64> = shared_by_ordinal.keys().copied().collect();
+                let rows: Vec<(String, i64)> = derived::Entity::find()
+                    .select_only()
+                    .columns([D::GenerationId, D::GenOrdinal])
+                    .filter(D::MountId.eq(mount))
+                    .filter(D::GenOrdinal.is_in(ordinals))
+                    .into_tuple()
+                    .all(&self.connection)
+                    .await?;
+                for (gen_id, ordinal) in rows {
+                    if let Some(&witness) = shared_by_ordinal.get(&ordinal) {
+                        generations.insert(gen_id, witness);
+                    }
+                }
+            }
+            if raw_ids.is_empty() {
+                continue;
+            }
             // Drive SQLite from the bounded inode list, through the mount/inode
             // primary key, then resolve the matching generation exactly once.
             let query = Query::select()
                 .column(D::GenerationId.as_column_ref())
                 .column(V::ChildInode.as_column_ref())
-                .from_values(ids.iter().copied(), "held")
+                .from_values(raw_ids.iter().copied(), "held")
                 .cross_join(vfs_entry::Entity)
                 .cross_join(derived::Entity)
                 .and_where(Expr::col(V::MountId.as_column_ref()).eq(mount))
@@ -1011,7 +1034,7 @@ impl CatalogStore {
                 .select_only()
                 .columns([entry::Column::GenerationId, entry::Column::OccurrenceId])
                 .filter(entry::Column::MountId.eq(mount))
-                .filter(entry::Column::OccurrenceId.is_in(ids))
+                .filter(entry::Column::OccurrenceId.is_in(raw_ids))
                 .filter(entry::Column::Kind.is_in(["directory", DIRECTORY, frozen::DIRECTORY]))
                 .filter(entry::Column::GenerationId.is_not_null())
                 .into_tuple()
