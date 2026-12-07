@@ -663,9 +663,10 @@ async fn append_derived_vfs_entries(
         if !dir_file_ids.is_empty() {
             if let Some((prev_gen, prev_parent)) = work.prior_children {
                 for chunk in dir_file_ids.chunks(400) {
-                    for (fid, cgen, cparent, nodes) in vfs_entry::Entity::find()
+                    let mut rows: Vec<(i64, i64, i64, i64, i64)> = vfs_entry::Entity::find()
                         .select_only()
                         .columns([
+                            vfs_entry::Column::ChildInode,
                             vfs_entry::Column::FileId,
                             vfs_entry::Column::ChildrenGen,
                             vfs_entry::Column::ChildrenParentInode,
@@ -676,11 +677,11 @@ async fn append_derived_vfs_entries(
                         .filter(vfs_entry::Column::ParentInode.eq(prev_parent))
                         .filter(vfs_entry::Column::Kind.eq(1))
                         .filter(vfs_entry::Column::FileId.is_in(chunk.iter().copied()))
-                        .order_by_asc(vfs_entry::Column::ChildInode)
-                        .into_tuple::<(i64, i64, i64, i64)>()
+                        .into_tuple()
                         .all(tx)
-                        .await?
-                    {
+                        .await?;
+                    rows.sort_unstable_by_key(|row| row.0);
+                    for (_, fid, cgen, cparent, nodes) in rows {
                         prior_dirs.entry(fid).or_insert((cgen, cparent, nodes));
                     }
                 }

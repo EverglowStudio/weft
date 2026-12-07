@@ -260,15 +260,21 @@ pub(crate) async fn find_reachable_dirs_by_file_id(
     view_root_inode: i64,
     file_id: i64,
 ) -> CatalogResult<Vec<vfs_entry::Model>> {
-    let candidates = vfs_entry::Entity::find()
+    // Sort in Rust rather than SQL `ORDER BY gen DESC, child_inode ASC`, which
+    // otherwise causes SQLite to scan `weft_mount_vfs_gen` across the whole mount
+    // instead of seeking `weft_mount_vfs_file_id (mount_id, file_id, kind, gen)`.
+    let mut candidates = vfs_entry::Entity::find()
         .filter(vfs_entry::Column::MountId.eq(mount))
         .filter(vfs_entry::Column::FileId.eq(file_id))
         .filter(vfs_entry::Column::Kind.eq(1))
         .filter(vfs_entry::Column::GenerationSequence.lte(view_gen))
-        .order_by_desc(vfs_entry::Column::GenerationSequence)
-        .order_by_asc(vfs_entry::Column::ChildInode)
         .all(db)
         .await?;
+    candidates.sort_unstable_by(|a, b| {
+        b.generation_sequence
+            .cmp(&a.generation_sequence)
+            .then_with(|| a.child_inode.cmp(&b.child_inode))
+    });
     let mut reachable = Vec::new();
     for row in candidates {
         if is_reachable_in(
@@ -307,15 +313,20 @@ pub(crate) async fn find_reachable_files(
     let mut result: BTreeMap<i64, ReachableFileInfo> = BTreeMap::new();
     let mut reach_cache: BTreeMap<(i64, i64), bool> = BTreeMap::new();
     for chunk in unique.chunks(400) {
-        let rows = vfs_entry::Entity::find()
+        // Omit SQL `ORDER BY gen DESC, child_inode ASC` so SQLite seeks
+        // `weft_mount_vfs_file_id` instead of scanning all rows of `weft_mount_vfs_gen`.
+        let mut rows = vfs_entry::Entity::find()
             .filter(vfs_entry::Column::MountId.eq(mount))
             .filter(vfs_entry::Column::FileId.is_in(chunk.iter().copied()))
             .filter(vfs_entry::Column::Kind.eq(2))
             .filter(vfs_entry::Column::GenerationSequence.lte(view_gen))
-            .order_by_desc(vfs_entry::Column::GenerationSequence)
-            .order_by_asc(vfs_entry::Column::ChildInode)
             .all(db)
             .await?;
+        rows.sort_unstable_by(|a, b| {
+            b.generation_sequence
+                .cmp(&a.generation_sequence)
+                .then_with(|| a.child_inode.cmp(&b.child_inode))
+        });
         for row in rows {
             let key = (row.generation_sequence, row.parent_inode);
             let reachable = match reach_cache.get(&key) {
