@@ -17,8 +17,12 @@ resolve to the same clean UniFFI fork checkout at Weft's committed gitlink.
 
 Run both stages serially through the main agent's central queue. Each stage
 requires at least 30 GiB of free space on the target volume before it starts.
-The explicit `--target-dir` sets `CARGO_TARGET_DIR`; Swift uses
-`CARGO_TARGET_DIR/fskit-module-cache`, created on demand, for its rebuildable
+The explicit `--target-dir` is scoped per Cargo manifest workspace so `tools/weft-bindgen`
+and `crates/weft-mount-bridge` never share cross-workspace Cargo targets or build
+directories: workspace-owned `--target-dir` values isolate outputs under
+`<target-dir>/fskit-<role>`, while cross-workspace targets fall back to each manifest's
+own `<workspace-root>/target/fskit-<role>`. Swift uses
+`<bridge-target>/fskit-module-cache`, created on demand, for its rebuildable
 module cache. Generated bindings, the App, compiled module objects and receipts
 remain in the fixed `.artifacts` output directories, separate from this cache.
 Existing caches are not moved. The main agent may retire the module cache once
