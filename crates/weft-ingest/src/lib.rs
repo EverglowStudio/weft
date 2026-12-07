@@ -20,7 +20,8 @@ mod runtime;
 pub use error::{Error, Result, provider_file_failure, target_failure_kind};
 pub use jobs::{
     CompletedJobReceipt, FailureKind, IncrementalDiscovery, JobFailure, JobKey, JobRecord,
-    JobSnapshot, JobState, JobStore, SubmitJob,
+    JobSnapshot, JobState, JobStore, MAX_OFFLINE_VERSION_PIN_BATCH, OfflineVersionPinEntry,
+    OfflineVersionPinOutcome, OfflineVersionPinReport, OfflineVersionPinScope, SubmitJob,
 };
 pub use pipeline::{
     EXTENDED_READ_WINDOW_BYTES, EXTENDED_READ_WINDOW_MIN_TIMEOUT, STANDARD_READ_WINDOW_BYTES,

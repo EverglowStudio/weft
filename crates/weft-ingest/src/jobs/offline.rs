@@ -100,7 +100,7 @@ async fn inspect(connection: &impl ConnectionTrait, recovery_node: Option<&str>)
             if matches!(
                 row.details.as_str(),
                 super::compact::ARCHIVED | super::compact::SETTLED_FULL
-            ) && !value.source.directory
+            ) && value.source.is_projectable()
                 && value.publication.is_some()
                 && !value.projected
             {

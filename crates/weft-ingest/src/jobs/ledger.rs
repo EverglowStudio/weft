@@ -1,16 +1,25 @@
 use super::{
     entities::{object, publication_placement, scope, target},
+    publication::FIRST_PUBLISHED_AT_MS,
     records::{self, PublicationBase},
     store::{changed, finish},
     types::{decode, encode},
     *,
 };
 use sea_orm::{
-    ColumnTrait, ConnectionTrait, DatabaseTransaction, DbBackend, EntityTrait, QueryFilter,
-    QuerySelect, Set,
+    ActiveModelTrait, ColumnTrait, ConnectionTrait, DatabaseTransaction, DbBackend, EntityTrait,
+    QueryFilter, QuerySelect, Set,
     sea_query::{Expr, OnConflict},
 };
-use weft_storage::items::ItemContentKind;
+use std::collections::{BTreeMap, BTreeSet};
+use weft_core::files::{FileError, FileStore};
+use weft_storage::{
+    Store,
+    items::{
+        DIRECTORY_TYPE, ItemContentKind, LocalFileStatus,
+        publication::{publication_item, validate_publication_file},
+    },
+};
 
 pub(super) fn reference(request: &SubmitJob, key: &str) -> PublicationRef {
     PublicationRef {
@@ -22,15 +31,31 @@ pub(super) fn reference(request: &SubmitJob, key: &str) -> PublicationRef {
 /// The scope row also serializes absent-object/placement insertion on PostgreSQL.
 /// No code takes an Item space lock before acquiring this row.
 pub(super) async fn lock_scope(tx: &DatabaseTransaction, request: &SubmitJob) -> JobResult<()> {
-    let mut query = scope::Entity::find_by_id((
-        request.key.namespace.clone(),
-        request.publication_scope.clone(),
-    ));
+    lock_scope_fields(
+        tx,
+        &request.key.namespace,
+        &request.publication_scope,
+        &request.plugin_id,
+        &request.target_node,
+        &request.space,
+    )
+    .await
+}
+
+async fn lock_scope_fields(
+    tx: &DatabaseTransaction,
+    namespace: &str,
+    publication_scope: &str,
+    plugin_id: &str,
+    target_node: &str,
+    space: &weft_storage::items::ItemSpaceKey,
+) -> JobResult<()> {
+    let mut query = scope::Entity::find_by_id((namespace.to_owned(), publication_scope.to_owned()));
     if tx.get_database_backend() == DbBackend::Postgres {
         query = query.lock_exclusive();
     }
     let row = query.one(tx).await?.ok_or(JobError::Schema)?;
-    validate_scope(&row, request)
+    validate_scope_fields(&row, plugin_id, target_node, space)
 }
 
 /// Admission creates the scope before any worker can claim the job. Competing
@@ -72,15 +97,6 @@ pub(super) async fn ensure_publication_scope(
     .exec_with_returning(tx)
     .await?;
     validate_scope_fields(&row, plugin_id, target_node, space)
-}
-
-fn validate_scope(row: &scope::Model, request: &SubmitJob) -> JobResult<()> {
-    validate_scope_fields(
-        row,
-        &request.plugin_id,
-        &request.target_node,
-        &request.space,
-    )
 }
 
 pub(super) fn validate_scope_fields(
@@ -253,4 +269,288 @@ impl JobStore {
         .await?;
         Ok(ready.then_some(file))
     }
+
+    /// Register offline version pins into the publication ledger under this store's
+    /// reference fence. Enforces exact scope binding, alive `ItemContentKind::File`
+    /// identity, and a verified local `Ready` fact for every inserted entry.
+    pub async fn register_offline_version_pins(
+        &self,
+        entries: &[OfflineVersionPinEntry],
+    ) -> JobResult<OfflineVersionPinReport> {
+        if entries.is_empty() {
+            return Ok(OfflineVersionPinReport::default());
+        }
+        let tx = self.begin_reference_write().await?;
+        let result = Self::register_offline_version_pins_in_transaction(&tx, entries).await;
+        finish(tx, result).await
+    }
+
+    /// Register offline version pins while holding shared CAS use and verifying
+    /// each candidate blob's physical CAS manifest on disk before committing SQL.
+    pub async fn register_offline_version_pins_verified(
+        &self,
+        files: &FileStore,
+        entries: &[OfflineVersionPinEntry],
+    ) -> JobResult<OfflineVersionPinReport> {
+        if entries.is_empty() {
+            return Ok(OfflineVersionPinReport::default());
+        }
+        if entries.len() > MAX_OFFLINE_VERSION_PIN_BATCH {
+            return Err(JobError::Invalid("offline version pin batch exceeds limit"));
+        }
+        let validated = validate_offline_pin_batch(entries)?;
+        let cas_store = files.clone();
+        let file_use = files
+            .acquire_use()
+            .map_err(|_| JobError::Invalid("CAS store unavailable for offline version pins"))?;
+        let unique_blobs: Vec<(String, u64)> = validated
+            .iter()
+            .map(|(entry, _)| (entry.file_hash.clone(), entry.file_size))
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect();
+        let cas_checks = tokio::task::spawn_blocking(move || {
+            let mut results = BTreeMap::new();
+            for (hash, size) in unique_blobs {
+                let status = match cas_store.open_reader(&hash) {
+                    Ok(reader) => {
+                        let ok = reader.manifest().hash == hash && reader.manifest().size == size;
+                        drop(reader);
+                        if ok {
+                            CasPinCheck::Ready
+                        } else {
+                            CasPinCheck::Conflict
+                        }
+                    }
+                    Err(FileError::Io(error)) if error.kind() == std::io::ErrorKind::NotFound => {
+                        CasPinCheck::NotReady
+                    }
+                    Err(_) => return Err(JobError::Invalid("CAS verification failed")),
+                };
+                results.insert((hash, size), status);
+            }
+            Ok::<_, JobError>(results)
+        })
+        .await
+        .map_err(|_| JobError::Invalid("CAS verification task stopped"))??;
+        let tx = self.begin_reference_write().await?;
+        let result = register_offline_version_pins_inner(&tx, &validated, Some(&cas_checks)).await;
+        let report = finish(tx, result).await;
+        drop(file_use);
+        report
+    }
+
+    /// Register offline version pins inside a caller-owned transaction that already
+    /// holds the file-lifecycle fence.
+    pub async fn register_offline_version_pins_in_transaction(
+        tx: &DatabaseTransaction,
+        entries: &[OfflineVersionPinEntry],
+    ) -> JobResult<OfflineVersionPinReport> {
+        if entries.is_empty() {
+            return Ok(OfflineVersionPinReport::default());
+        }
+        if entries.len() > MAX_OFFLINE_VERSION_PIN_BATCH {
+            return Err(JobError::Invalid("offline version pin batch exceeds limit"));
+        }
+        let validated = validate_offline_pin_batch(entries)?;
+        register_offline_version_pins_inner(tx, &validated, None).await
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CasPinCheck {
+    Ready,
+    NotReady,
+    Conflict,
+}
+
+fn validate_offline_pin_batch(
+    entries: &[OfflineVersionPinEntry],
+) -> JobResult<Vec<(&OfflineVersionPinEntry, String)>> {
+    let mut validated = Vec::with_capacity(entries.len());
+    let mut batch_scopes: BTreeMap<(&str, &str), &OfflineVersionPinScope> = BTreeMap::new();
+    for entry in entries {
+        let target_key = entry.validate()?;
+        let scope_key = (
+            entry.scope.namespace.as_str(),
+            entry.scope.publication_scope.as_str(),
+        );
+        if let Some(previous) = batch_scopes.insert(scope_key, &entry.scope)
+            && previous != &entry.scope
+        {
+            return Err(JobError::Conflict);
+        }
+        validated.push((entry, target_key));
+    }
+    Ok(validated)
+}
+
+fn classify_existing_pin(
+    existing_row: &object::Model,
+    entry: &OfflineVersionPinEntry,
+) -> JobResult<OfflineVersionPinOutcome> {
+    let (existing, _) = records::object(existing_row)?;
+    let matches = existing_row.canonical_id == entry.canonical_id
+        && existing.item_id == entry.item_id
+        && existing.source_version == entry.version_pin
+        && existing.kind == ItemContentKind::File
+        && existing
+            .file
+            .as_ref()
+            .is_some_and(|file| file.hash == entry.file_hash && file.size == entry.file_size);
+    Ok(if matches {
+        OfflineVersionPinOutcome::AlreadyPresent
+    } else {
+        OfflineVersionPinOutcome::ConflictDifferentHash
+    })
+}
+
+async fn register_offline_version_pins_inner(
+    tx: &DatabaseTransaction,
+    entries: &[(&OfflineVersionPinEntry, String)],
+    cas_checks: Option<&BTreeMap<(String, u64), CasPinCheck>>,
+) -> JobResult<OfflineVersionPinReport> {
+    let local_node = Store::identity_in(tx).await.map_err(|_| JobError::Schema)?;
+    let mut checked_scopes: BTreeSet<(&str, &str)> = BTreeSet::new();
+    for (entry, _) in entries {
+        if entry.scope.target_node != local_node {
+            return Err(JobError::Conflict);
+        }
+        let scope_key = (
+            entry.scope.namespace.as_str(),
+            entry.scope.publication_scope.as_str(),
+        );
+        if checked_scopes.insert(scope_key)
+            && let Some(existing) = scope::Entity::find_by_id((
+                entry.scope.namespace.clone(),
+                entry.scope.publication_scope.clone(),
+            ))
+            .one(tx)
+            .await?
+        {
+            validate_scope_fields(
+                &existing,
+                &entry.scope.plugin_id,
+                &entry.scope.target_node,
+                &entry.scope.space,
+            )?;
+        }
+    }
+
+    let mut locked_scopes: BTreeSet<(&str, &str)> = BTreeSet::new();
+    let mut report = OfflineVersionPinReport {
+        outcomes: Vec::with_capacity(entries.len()),
+        ..Default::default()
+    };
+
+    for &(entry, ref target_key) in entries {
+        let reference = PublicationRef {
+            namespace: entry.scope.namespace.clone(),
+            publication_scope: entry.scope.publication_scope.clone(),
+            target_key: target_key.clone(),
+        };
+        if let Some(existing_row) = object_row(tx, &reference).await? {
+            report.record(classify_existing_pin(&existing_row, entry)?);
+            continue;
+        }
+        if let Some(checks) = cas_checks {
+            match checks
+                .get(&(entry.file_hash.clone(), entry.file_size))
+                .copied()
+            {
+                Some(CasPinCheck::Ready) => {}
+                Some(CasPinCheck::NotReady) | None => {
+                    report.record(OfflineVersionPinOutcome::SkippedNotReady);
+                    continue;
+                }
+                Some(CasPinCheck::Conflict) => {
+                    report.record(OfflineVersionPinOutcome::ConflictDifferentHash);
+                    continue;
+                }
+            }
+        }
+        let Some(mut item) = publication_item(tx, &entry.scope.space, &entry.item_id).await? else {
+            report.record(OfflineVersionPinOutcome::SkippedNotReady);
+            continue;
+        };
+        if !item.summary.alive
+            || item.summary.kind != ItemContentKind::File
+            || item.summary.types.iter().any(|t| t == DIRECTORY_TYPE)
+        {
+            report.record(OfflineVersionPinOutcome::SkippedNotReady);
+            continue;
+        }
+        let Some(item_file) = item.summary.file.clone() else {
+            report.record(OfflineVersionPinOutcome::SkippedNotReady);
+            continue;
+        };
+        if item_file.hash != entry.file_hash || item_file.size != entry.file_size {
+            report.record(OfflineVersionPinOutcome::ConflictDifferentHash);
+            continue;
+        }
+        validate_publication_file(&item_file)?;
+        let Some(local) = Store::item_local_file_in(tx, &entry.scope.space, &entry.item_id).await?
+        else {
+            report.record(OfflineVersionPinOutcome::SkippedNotReady);
+            continue;
+        };
+        if local.status != LocalFileStatus::Ready
+            || local.hash != entry.file_hash
+            || local.verified_bytes != entry.file_size
+        {
+            report.record(OfflineVersionPinOutcome::SkippedNotReady);
+            continue;
+        }
+
+        let scope_key = (
+            entry.scope.namespace.as_str(),
+            entry.scope.publication_scope.as_str(),
+        );
+        if locked_scopes.insert(scope_key) {
+            ensure_publication_scope(
+                tx,
+                &entry.scope.namespace,
+                &entry.scope.publication_scope,
+                &entry.scope.plugin_id,
+                &entry.scope.target_node,
+                &entry.scope.space,
+            )
+            .await?;
+            lock_scope_fields(
+                tx,
+                &entry.scope.namespace,
+                &entry.scope.publication_scope,
+                &entry.scope.plugin_id,
+                &entry.scope.target_node,
+                &entry.scope.space,
+            )
+            .await?;
+        }
+        // Re-check under the exclusive PostgreSQL scope lock in case a concurrent
+        // writer inserted this target before our lock was acquired.
+        if let Some(existing_row) = object_row(tx, &reference).await? {
+            report.record(classify_existing_pin(&existing_row, entry)?);
+            continue;
+        }
+
+        item.properties
+            .retain(|key, _| key == FIRST_PUBLISHED_AT_MS);
+        let model = object::ActiveModel {
+            namespace: Set(reference.namespace),
+            publication_scope: Set(reference.publication_scope),
+            target_key: Set(reference.target_key),
+            canonical_id: Set(entry.canonical_id.clone()),
+            item_id: Set(entry.item_id.clone()),
+            revision: Set(1),
+            source_version: Set(entry.version_pin.clone()),
+            kind: Set("file".into()),
+            file: Set(Some(encode(&item_file)?)),
+            file_hash: Set(Some(item_file.hash)),
+            baseline: Set(encode(&item)?),
+        };
+        model.insert(tx).await?;
+        report.record(OfflineVersionPinOutcome::Inserted);
+    }
+
+    Ok(report)
 }

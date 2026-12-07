@@ -660,6 +660,23 @@ async fn replay_large_control_frame(metadata_sizes: &[usize], candidate_bytes: u
     }
     let completed = jobs.complete(&claim).await.unwrap();
     assert_eq!(completed.candidate_checkpoint.as_ref(), Some(&candidate));
+    if !children.is_empty() {
+        let pending = jobs
+            .pending_projections(&request.key, "", MAX_PAGE)
+            .await
+            .unwrap();
+        assert_eq!(pending.len(), children.len());
+        for child in &pending {
+            assert!(child.source.directory && !child.source.public_metadata.is_empty());
+            jobs.mark_projected(&request.key, &child.key).await.unwrap();
+        }
+        assert!(
+            jobs.pending_projections(&request.key, "", MAX_PAGE)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+    }
     let receipt = jobs.compact_completed(&request.key).await.unwrap();
     assert_eq!(receipt.candidate_checkpoint.as_ref(), Some(&candidate));
     assert_eq!(receipt.confirmed_skips, 7);
@@ -1249,9 +1266,9 @@ async fn job_schema_requires_current_version() {
         .unwrap()
         .try_get("", "schema_version")
         .unwrap();
-    assert_eq!(version, 11);
+    assert_eq!(version, 12);
 
-    for old_version in [3, 4, 5, 6, 7, 8, 9, 10, 12] {
+    for old_version in [3, 4, 5, 6, 7, 8, 9, 10, 11, 13] {
         conn.execute(
             Query::update()
                 .table(Alias::new("weft_ingest_quota"))

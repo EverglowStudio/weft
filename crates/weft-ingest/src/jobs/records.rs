@@ -287,7 +287,7 @@ fn target_checked(row: target::Model) -> JobResult<TargetSnapshot> {
     let checkpoint_before = match (row.checkpoint_position, row.checkpoint_before) {
         (None, None) => None,
         (Some(position), Some(checkpoint))
-            if !source.directory
+            if source.is_projectable()
                 && !checkpoint.is_empty()
                 && checkpoint.len() <= MAX_CONTROL_BYTES =>
         {
@@ -307,6 +307,7 @@ fn target_checked(row: target::Model) -> JobResult<TargetSnapshot> {
     validate_name(&row.name)?;
     if source.key() != row.target_key
         || source.directory != row.directory
+        || source.is_projectable() != row.projectable
         || row.staged_bytes < 0
         || row.high_water_bytes < row.staged_bytes
         || row.cursor.len() > MAX_CONTROL_BYTES
@@ -394,7 +395,7 @@ fn target_checked(row: target::Model) -> JobResult<TargetSnapshot> {
     if (row.excluded
         && (source.directory || publication.is_some() || intent.is_some() || failure.is_some()))
         || publication.is_some() != row.item_id.is_some()
-        || (row.projected && (source.directory || publication.is_none()))
+        || (row.projected && (!source.is_projectable() || publication.is_none()))
         || (publication.is_some() && intent.is_none())
         || (row.edge_id.is_some() && row.parent_item_id.is_none())
         || (publication.is_some() && row.parent_item_id.is_some() != row.edge_id.is_some())

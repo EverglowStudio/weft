@@ -17,7 +17,7 @@ use weft_storage::{
     items::{publication::*, *},
 };
 
-const FIRST_PUBLISHED_AT_MS: &str = "weft:publication:first_published_at_ms";
+pub(super) const FIRST_PUBLISHED_AT_MS: &str = "weft:publication:first_published_at_ms";
 pub(super) const SOURCE_MEMBER_PROPERTY: &str = "weft:publication:source_member";
 
 pub(super) fn source_member_digest(key: &str) -> String {

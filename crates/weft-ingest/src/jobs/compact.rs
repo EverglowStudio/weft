@@ -72,7 +72,7 @@ impl JobStore {
             RETAINED => {}
             _ => return Err(JobError::Conflict),
         }
-        if Self::unprojected_files(tx, key).await? {
+        if Self::unprojected_targets(tx, key).await? {
             return Err(JobError::Conflict);
         }
         let snapshot = records::record(row)?.into_full()?;

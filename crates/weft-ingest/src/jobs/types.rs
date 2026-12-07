@@ -414,6 +414,13 @@ impl SourceTarget {
         blake3::hash(self.id.as_bytes()).to_hex().to_string()
     }
 
+    /// True when this target carries durable projection responsibility:
+    /// every File target (`!directory`) and every zero-media pure-work metadata
+    /// target (`directory && !public_metadata.is_empty()`).
+    pub fn is_projectable(&self) -> bool {
+        !self.directory || !self.public_metadata.is_empty()
+    }
+
     pub fn validate(&self) -> JobResult<()> {
         validate_text(&self.id, 4096)?;
         validate_name(&self.name)?;
@@ -741,4 +748,119 @@ pub struct OfflineJobRecoveryPage {
     pub jobs: Vec<JobKey>,
     pub through: Option<JobKey>,
     pub exhausted: bool,
+}
+
+/// Maximum number of offline version-pin entries accepted per registration batch.
+pub const MAX_OFFLINE_VERSION_PIN_BATCH: usize = 1024;
+
+/// Explicit scope binding for offline version-pin ledger registration.
+/// Matches the exact publication scope fields enforced on live `SubmitJob` admissions.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct OfflineVersionPinScope {
+    pub namespace: String,
+    pub publication_scope: String,
+    pub plugin_id: String,
+    pub target_node: String,
+    pub space: ItemSpaceKey,
+}
+
+impl OfflineVersionPinScope {
+    pub fn validate(&self) -> JobResult<()> {
+        validate_text(&self.namespace, 128)?;
+        validate_text(&self.publication_scope, 128)?;
+        for value in [
+            &self.plugin_id,
+            &self.target_node,
+            &self.space.app_id,
+            &self.space.workspace_id,
+        ] {
+            validate_text(value, 256)?;
+        }
+        Ok(())
+    }
+}
+
+/// One offline version-pin entry binding a provider's canonical target identity and
+/// immutable version pin to an existing, alive, locally `Ready` File Item.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct OfflineVersionPinEntry {
+    pub scope: OfflineVersionPinScope,
+    /// Provider's canonical target identifier (`SourceTarget.id`).
+    pub canonical_id: String,
+    /// Optional expected `target_key`; when supplied, must equal `blake3(canonical_id)`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_key: Option<String>,
+    /// Non-empty immutable provider version pin (`SourceTarget.version`).
+    pub version_pin: String,
+    /// Existing alive `ItemContentKind::File` UUID in `scope.space`.
+    pub item_id: String,
+    /// Expected content hash (64 lowercase hex blake3 digest).
+    pub file_hash: String,
+    /// Expected content size in bytes.
+    pub file_size: u64,
+}
+
+impl OfflineVersionPinEntry {
+    pub fn target_key(&self) -> String {
+        blake3::hash(self.canonical_id.as_bytes())
+            .to_hex()
+            .to_string()
+    }
+
+    pub fn validate(&self) -> JobResult<String> {
+        self.scope.validate()?;
+        validate_text(&self.canonical_id, 4096)?;
+        validate_text(&self.version_pin, 4096)?;
+        validate_uuid(&self.item_id)?;
+        if !valid_digest(&self.file_hash) || self.file_size > i64::MAX as u64 {
+            return Err(JobError::Invalid("invalid offline version pin file digest"));
+        }
+        let derived = self.target_key();
+        if let Some(expected) = &self.target_key
+            && expected != &derived
+        {
+            return Err(JobError::Invalid(
+                "offline version pin target_key does not match canonical_id",
+            ));
+        }
+        Ok(derived)
+    }
+}
+
+/// Per-entry disposition returned by offline version-pin registration.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OfflineVersionPinOutcome {
+    /// Newly registered in the publication ledger.
+    Inserted,
+    /// Identical scope, target, version pin, item, hash, and size already registered.
+    AlreadyPresent,
+    /// Existing ledger entry or referenced item disagrees on identity, version, hash, or size.
+    ConflictDifferentHash,
+    /// Referenced File item is missing/not alive or lacks a verified local `Ready` blob.
+    SkippedNotReady,
+}
+
+/// Aggregated counters and per-entry dispositions for an offline version-pin batch.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OfflineVersionPinReport {
+    pub inserted: u64,
+    pub already_present: u64,
+    pub conflict_different_hash: u64,
+    pub skipped_not_ready: u64,
+    pub outcomes: Vec<OfflineVersionPinOutcome>,
+}
+
+impl OfflineVersionPinReport {
+    pub(super) fn record(&mut self, outcome: OfflineVersionPinOutcome) {
+        match outcome {
+            OfflineVersionPinOutcome::Inserted => self.inserted += 1,
+            OfflineVersionPinOutcome::AlreadyPresent => self.already_present += 1,
+            OfflineVersionPinOutcome::ConflictDifferentHash => self.conflict_different_hash += 1,
+            OfflineVersionPinOutcome::SkippedNotReady => self.skipped_not_ready += 1,
+        }
+        self.outcomes.push(outcome);
+    }
 }

@@ -15,7 +15,7 @@ use sea_orm::{
 fn pending(key: &JobKey) -> Select<E> {
     E::find()
         .filter(target_key(key))
-        .filter(C::Directory.eq(false))
+        .filter(C::Projectable.eq(true))
         .filter(C::Projected.eq(false))
         .filter(C::ItemId.is_not_null())
 }
@@ -39,10 +39,10 @@ impl JobStore {
             return Ok(true);
         }
         Ok(job.request.incremental.is_some()
-            && Self::unprojected_files(connection, &job.request.key).await?)
+            && Self::unprojected_targets(connection, &job.request.key).await?)
     }
 
-    pub(super) async fn unprojected_files(
+    pub(super) async fn unprojected_targets(
         connection: &impl ConnectionTrait,
         key: &JobKey,
     ) -> JobResult<bool> {
@@ -55,7 +55,8 @@ impl JobStore {
             .is_some())
     }
 
-    /// Page durably published files, including while their siblings are downloading.
+    /// Page durably published targets awaiting product projection, including
+    /// zero-media pure-work metadata targets and files whose siblings are still downloading.
     pub async fn pending_projections(
         &self,
         key: &JobKey,
@@ -92,11 +93,13 @@ impl JobStore {
                 JobRecord::Full(_) => {}
                 _ => return Ok(()),
             }
-            let file = super::targets::read(&tx, key, target).await?;
-            if file.source.directory || file.publication.is_none() {
-                return Err(JobError::Invalid("projection requires a published file"));
+            let entry = super::targets::read(&tx, key, target).await?;
+            if !entry.source.is_projectable() || entry.publication.is_none() {
+                return Err(JobError::Invalid(
+                    "projection requires a published projectable target",
+                ));
             }
-            if !file.projected {
+            if !entry.projected {
                 E::update_many()
                     .col_expr(C::Projected, Expr::val(true))
                     .filter(target_key(key))

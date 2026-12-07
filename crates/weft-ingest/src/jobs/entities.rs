@@ -61,6 +61,7 @@ pub(super) mod target {
         pub parent_item_id: Option<String>,
         pub name: String,
         pub directory: bool,
+        pub projectable: bool,
         pub cursor: Vec<u8>,
         pub enumerated: bool,
         pub item_id: Option<String>,

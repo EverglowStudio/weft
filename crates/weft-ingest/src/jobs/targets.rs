@@ -582,6 +582,7 @@ impl JobStore {
             }
             let mut update = E::update_many()
                 .col_expr(C::Source, Expr::val(source.encode_control()?))
+                .col_expr(C::Projectable, Expr::val(source.is_projectable()))
                 .filter(target_key(job))
                 .filter(C::TargetKey.eq(key));
             if let Some((name, verified)) = stage {
@@ -1127,6 +1128,7 @@ fn new_target(
         parent_item_id: Set(parent.map(str::to_owned)),
         name: Set(name.to_owned()),
         directory: Set(source.directory),
+        projectable: Set(source.is_projectable()),
         cursor: Set(Vec::new()),
         enumerated: Set(false),
         item_id: Set(None),
