@@ -296,3 +296,68 @@ impl DerivedPlan {
         Ok(())
     }
 }
+
+const MAX_RUNTIME_COMPONENTS: usize = 256;
+const MAX_RUNTIME_COMPONENT_ID_BYTES: usize = 256;
+
+/// Compute a deterministic, peer-identical 64-hex-char `DerivedPlan::digest`
+/// binding the plan format, boundary root key, canonical definition bytes,
+/// renderer version, and an order-independent set of runtime rule/manifest
+/// components (`(component_id, component_bytes)`).
+///
+/// Duplicate `component_id`s with different bytes are rejected with `Invalid`.
+pub fn compute_derived_plan_digest(
+    format: u32,
+    root: &DerivedDirectory,
+    definition_bytes: &[u8],
+    renderer_version: &str,
+    runtime_components: &[(&str, &[u8])],
+) -> CatalogResult<String> {
+    root.validate()?;
+    if format == 0 || definition_bytes.is_empty() {
+        return Err(CatalogError::Invalid);
+    }
+    if definition_bytes.len() > MAX_DERIVED_PLAN_BYTES {
+        return Err(CatalogError::Capacity);
+    }
+    if renderer_version.is_empty()
+        || renderer_version.len() > MAX_RUNTIME_COMPONENT_ID_BYTES
+        || renderer_version.contains('\0')
+    {
+        return Err(CatalogError::Invalid);
+    }
+    if runtime_components.len() > MAX_RUNTIME_COMPONENTS {
+        return Err(CatalogError::Capacity);
+    }
+    let mut canonical = std::collections::BTreeMap::<&str, &[u8]>::new();
+    for &(id, bytes) in runtime_components {
+        if id.is_empty() || id.len() > MAX_RUNTIME_COMPONENT_ID_BYTES || id.contains('\0') {
+            return Err(CatalogError::Invalid);
+        }
+        if bytes.len() > MAX_DERIVED_PLAN_BYTES {
+            return Err(CatalogError::Capacity);
+        }
+        if let Some(existing) = canonical.insert(id, bytes)
+            && existing != bytes
+        {
+            return Err(CatalogError::Invalid);
+        }
+    }
+
+    let mut hasher = blake3::Hasher::new_derive_key("weft.mount.derived.plan-digest.v1");
+    hasher.update(&format.to_be_bytes());
+    hasher.update(&(root.key.len() as u64).to_be_bytes());
+    hasher.update(&root.key);
+    hasher.update(&(definition_bytes.len() as u64).to_be_bytes());
+    hasher.update(definition_bytes);
+    hasher.update(&(renderer_version.len() as u64).to_be_bytes());
+    hasher.update(renderer_version.as_bytes());
+    hasher.update(&(canonical.len() as u64).to_be_bytes());
+    for (id, bytes) in canonical {
+        hasher.update(&(id.len() as u64).to_be_bytes());
+        hasher.update(id.as_bytes());
+        hasher.update(&(bytes.len() as u64).to_be_bytes());
+        hasher.update(bytes);
+    }
+    Ok(hasher.finalize().to_hex().to_string())
+}

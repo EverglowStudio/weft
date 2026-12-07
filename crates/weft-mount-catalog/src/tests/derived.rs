@@ -14,6 +14,7 @@ mod member_page;
 mod mtime;
 mod point_reads;
 mod read_reuse;
+mod rule_hot_switch;
 mod v13_and_perf_boundaries;
 
 struct Files {

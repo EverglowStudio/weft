@@ -128,6 +128,7 @@ async fn checked_previous(
     db: &impl ConnectionTrait,
     candidate: &derived::Model,
     previous: &DerivedBinding,
+    allow_digest_change: bool,
 ) -> CatalogResult<derived::Model> {
     let row = load(db, &candidate.mount_id, &previous.generation_id).await?;
     let proposed = decode(candidate)?.binding;
@@ -137,7 +138,7 @@ async fn checked_previous(
         || previous.input.space != proposed.input.space
         || previous.input.version.epoch != candidate.input_epoch
         || previous.input.version.change_head > proposed.input.version.change_head
-        || previous.plan.digest != proposed.plan.digest
+        || (!allow_digest_change && previous.plan.digest != proposed.plan.digest)
         || previous.plan.format != proposed.plan.format
         || previous.plan.root != proposed.plan.root
     {
@@ -537,10 +538,11 @@ impl CatalogStore {
         let proposed = decode(&next)?.binding;
         if proposed.input.version.epoch != previous.input.version.epoch
             || proposed.input.version.change_head <= previous.input.version.change_head
+            || proposed.plan.digest != previous.plan.digest
         {
             return Ok(false);
         }
-        let current = checked_previous(&self.connection, &next, previous).await?;
+        let current = checked_previous(&self.connection, &next, previous, false).await?;
         let current_root = self.generation_root(mount, &current.generation_id).await?;
         let namespace = self
             .derived_namespace
@@ -585,7 +587,7 @@ impl CatalogStore {
             {
                 return Err(CatalogError::Conflict);
             }
-            let current = checked_previous(&tx, &row, previous).await?;
+            let current = checked_previous(&tx, &row, previous, false).await?;
             let state = Store::item_state_in_transaction(&tx, &proposed.input.space).await?;
             let live = ItemReadVersion::from(&state);
             if live.epoch != proposed.input.version.epoch
@@ -658,6 +660,42 @@ impl CatalogStore {
         snapshot: Option<&DerivedSnapshot<'_>>,
         check: &(dyn Fn() -> CatalogResult<()> + Sync),
     ) -> CatalogResult<GenerationRootRef> {
+        self.complete_derived_inner(mount, binding, plan, reuse, snapshot, check, false)
+            .await
+    }
+
+    /// Complete an unissued rule/renderer hot-switch candidate without requiring
+    /// any CRDT write (`change_head` may stay identical to the active generation).
+    /// Unlike `complete_derived_with_checkpoints`, explicit `reuse` may copy-on-write
+    /// share untouched subtrees across a `plan.digest` change when the caller proves
+    /// every affected directory is marked dirty.
+    pub async fn complete_derived_rule_switch(
+        &self,
+        mount: &str,
+        binding: &DerivedBinding,
+        plan: &DerivedPlan,
+        reuse: Option<DerivedReuse<'_>>,
+        snapshot: Option<&DerivedSnapshot<'_>>,
+        check: &(dyn Fn() -> CatalogResult<()> + Sync),
+    ) -> CatalogResult<GenerationRootRef> {
+        self.complete_derived_inner(mount, binding, plan, reuse, snapshot, check, true)
+            .await
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "Shared internal completion path unifying strict refresh and cross-digest rule hot-switch."
+    )]
+    async fn complete_derived_inner(
+        &self,
+        mount: &str,
+        binding: &DerivedBinding,
+        plan: &DerivedPlan,
+        reuse: Option<DerivedReuse<'_>>,
+        snapshot: Option<&DerivedSnapshot<'_>>,
+        check: &(dyn Fn() -> CatalogResult<()> + Sync),
+        allow_digest_change: bool,
+    ) -> CatalogResult<GenerationRootRef> {
         check()?;
         plan.validate()?;
         if plan.digest != binding.plan.digest
@@ -680,7 +718,13 @@ impl CatalogStore {
             {
                 return Err(CatalogError::Invalid);
             }
-            let src = checked_previous(&self.connection, &header, reuse.previous).await?;
+            let src = checked_previous(
+                &self.connection,
+                &header,
+                reuse.previous,
+                allow_digest_change,
+            )
+            .await?;
             let vs = (src.gen_seq, src.root_inode);
             (
                 Some(realize::Reuse {
@@ -757,7 +801,7 @@ impl CatalogStore {
                 return Err(CatalogError::StaleDirectory);
             }
             let prev_reuse = if let Some(reuse) = reuse {
-                let src = checked_previous(&tx, &row, reuse.previous).await?;
+                let src = checked_previous(&tx, &row, reuse.previous, allow_digest_change).await?;
                 Some((src.gen_seq, src.root_inode))
             } else {
                 None
@@ -809,6 +853,51 @@ impl CatalogStore {
             return Err(CatalogError::Schema);
         }
         rows.iter().map(decode).collect()
+    }
+
+    /// Return the active `Current` derived generation for one boundary, if installed.
+    pub async fn current_derived_generation(
+        &self,
+        mount: &str,
+        boundary_id: &str,
+    ) -> CatalogResult<Option<DerivedGeneration>> {
+        sql::uuid(boundary_id)?;
+        let row = derived::Entity::find()
+            .filter(derived::Column::MountId.eq(mount))
+            .filter(derived::Column::BoundaryId.eq(boundary_id))
+            .filter(derived::Column::Phase.eq("current"))
+            .one(&self.connection)
+            .await?;
+        row.as_ref().map(decode).transpose()
+    }
+
+    /// Report whether the desired derived mount requires a new generation switch
+    /// (because no `Current` generation exists yet or its `plan.digest` differs).
+    /// Returns `Conflict` if the boundary's structural location or plan format changed.
+    pub async fn derived_rule_switch_needed(
+        &self,
+        mount: &str,
+        desired: &DerivedMount,
+    ) -> CatalogResult<bool> {
+        desired.plan.validate()?;
+        sql::uuid(&desired.boundary_id)?;
+        if names::normalize_name(&desired.name)? != desired.name {
+            return Err(CatalogError::Invalid);
+        }
+        let Some(current) = self
+            .current_derived_generation(mount, &desired.boundary_id)
+            .await?
+        else {
+            return Ok(true);
+        };
+        if current.parent != desired.parent
+            || current.name != desired.name
+            || current.binding.plan.root != desired.plan.root
+            || current.binding.plan.format != desired.plan.format
+        {
+            return Err(CatalogError::Conflict);
+        }
+        Ok(current.binding.plan.digest != desired.plan.digest)
     }
 
     /// Changes advance only this dirty head; they never retarget a reader.
