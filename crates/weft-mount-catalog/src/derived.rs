@@ -725,6 +725,16 @@ impl CatalogStore {
                 allow_digest_change,
             )
             .await?;
+            realize::validate_dirty_ancestor_coverage(
+                &self.connection,
+                mount,
+                src.gen_seq,
+                src.root_inode,
+                &plan.root.key,
+                reuse.dirty_directories,
+                reuse.dirty_subtrees,
+            )
+            .await?;
             let vs = (src.gen_seq, src.root_inode);
             (
                 Some(realize::Reuse {

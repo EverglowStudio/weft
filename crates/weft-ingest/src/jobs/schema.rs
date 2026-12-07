@@ -137,6 +137,11 @@ pub async fn create_schema(connection: &impl ConnectionTrait) -> Result<(), Stor
             ],
         ),
         (
+            "weft_publication_object_item",
+            "weft_publication_object",
+            vec!["item_id", "namespace", "publication_scope", "target_key"],
+        ),
+        (
             "weft_ingest_job_unresolved",
             "weft_ingest_job",
             vec!["root_target", "namespace", "command_id"],

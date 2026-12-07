@@ -9,7 +9,7 @@ use super::{
 };
 use sea_orm::{
     ColumnTrait, ConnectionTrait, EntityTrait, QueryFilter, QueryOrder, QuerySelect, Select,
-    sea_query::Expr,
+    sea_query::{Expr, ExprTrait},
 };
 
 fn pending(key: &JobKey) -> Select<E> {
@@ -26,16 +26,25 @@ impl JobStore {
         job: &JobSnapshot,
     ) -> JobResult<bool> {
         // Both runtime admission and the locked raw compactor use this check.
-        if job::Entity::find()
+        // Zero-media metadata projections are counted on the job row so gating
+        // compaction for non-incremental jobs stays O(1) without scanning targets.
+        let Some((details, pending_metadata)) = job::Entity::find()
             .select_only()
-            .column(job::Column::CommandId)
+            .columns([
+                job::Column::Details,
+                job::Column::PendingMetadataProjections,
+            ])
             .filter(job_key(&job.request.key))
-            .filter(job::Column::Details.eq(super::compact::RETAINED))
-            .into_tuple::<String>()
+            .into_tuple::<(String, i64)>()
             .one(connection)
             .await?
-            .is_some()
-        {
+        else {
+            return Err(JobError::NotFound);
+        };
+        if pending_metadata < 0 {
+            return Err(JobError::Schema);
+        }
+        if details == super::compact::RETAINED || pending_metadata > 0 {
             return Ok(true);
         }
         Ok(job.request.incremental.is_some()
@@ -106,6 +115,20 @@ impl JobStore {
                     .filter(C::TargetKey.eq(target))
                     .exec(&tx)
                     .await?;
+                if entry.source.directory && entry.source.is_projectable() {
+                    let updated = job::Entity::update_many()
+                        .col_expr(
+                            job::Column::PendingMetadataProjections,
+                            Expr::col(job::Column::PendingMetadataProjections).sub(1),
+                        )
+                        .filter(job_key(key))
+                        .filter(job::Column::PendingMetadataProjections.gt(0))
+                        .exec(&tx)
+                        .await?;
+                    if updated.rows_affected != 1 {
+                        return Err(JobError::Schema);
+                    }
+                }
                 changed(&tx, key).await?;
             }
             Ok(())

@@ -37,6 +37,7 @@ pub(super) mod job {
         pub files_known: i64,
         pub files_without_size: i64,
         pub directories_pending: i64,
+        pub pending_metadata_projections: i64,
         pub failure: Option<Vec<u8>>,
     }
 

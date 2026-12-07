@@ -207,18 +207,19 @@ impl DiscoveryValidator {
     }
 }
 
-/// Each boundary attests to one file in this page. The provider owns both
-/// the position and the opaque resume token; a cursor cannot substitute for it.
+/// Each boundary attests to one projectable target (file or metadata-bearing work
+/// directory) in this page. The provider owns both the position and the opaque
+/// resume token; a cursor cannot substitute for it.
 pub fn check_target_checkpoints(frame: &DiscoveryFrame) -> Result<(), ConnectError> {
     if frame.checkpoints.len() > frame.targets.len() {
         return Err(ConnectError::data_loss("too many target checkpoints"));
     }
     for (index, boundary) in frame.checkpoints.iter().enumerate() {
         if boundary.checkpoint.is_empty()
-            || !frame
-                .targets
-                .iter()
-                .any(|file| !file.directory && file.id == boundary.target_id)
+            || !frame.targets.iter().any(|target| {
+                (!target.directory || !target.public_metadata.is_empty())
+                    && target.id == boundary.target_id
+            })
             || frame.checkpoints[..index].iter().any(|other| {
                 other.target_id == boundary.target_id
                     || (other.position == boundary.position
@@ -416,8 +417,12 @@ mod tests {
         frame.sequence = 2;
         frame.r#final = true;
         frame.cursor.clear();
-        frame.targets = vec![target("c", false)];
-        frame.checkpoints = vec![boundary("c", &[1])];
+        let mut metadata_work = target("work-meta", true);
+        metadata_work.public_metadata = br#"{"kind":"pure-work"}"#.to_vec();
+        frame.targets = vec![target("c", false), metadata_work, target("plain-dir", true)];
+        frame.checkpoints = vec![boundary("plain-dir", &[1])];
+        assert_eq!(stream.accept(&frame).unwrap_err().code, ErrorCode::DataLoss);
+        frame.checkpoints = vec![boundary("c", &[1]), boundary("work-meta", &[1])];
         frame.candidate_checkpoint = vec![33];
         stream.accept(&frame).unwrap();
         stream.finish().unwrap();

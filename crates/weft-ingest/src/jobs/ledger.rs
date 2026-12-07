@@ -16,8 +16,10 @@ use weft_core::files::{FileError, FileStore};
 use weft_storage::{
     Store,
     items::{
-        DIRECTORY_TYPE, ItemContentKind, LocalFileStatus,
-        publication::{publication_item, validate_publication_file},
+        DIRECTORY_TYPE, ItemContentKind, ItemSpaceKey, LocalFileStatus,
+        publication::{
+            lock_existing_publication_space, publication_item, validate_publication_file,
+        },
     },
 };
 
@@ -405,39 +407,88 @@ fn classify_existing_pin(
     })
 }
 
+async fn item_bound_in_space(
+    tx: &DatabaseTransaction,
+    space: &ItemSpaceKey,
+    item_id: &str,
+) -> JobResult<bool> {
+    let rows = object::Entity::find()
+        .select_only()
+        .columns([object::Column::Namespace, object::Column::PublicationScope])
+        .filter(object::Column::ItemId.eq(item_id))
+        .into_tuple::<(String, String)>()
+        .all(tx)
+        .await?;
+    for (namespace, publication_scope) in rows {
+        if let Some(scope_row) = scope::Entity::find_by_id((namespace, publication_scope))
+            .one(tx)
+            .await?
+            && scope_row.app_id == space.app_id
+            && scope_row.workspace_id == space.workspace_id
+        {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 async fn register_offline_version_pins_inner(
     tx: &DatabaseTransaction,
     entries: &[(&OfflineVersionPinEntry, String)],
     cas_checks: Option<&BTreeMap<(String, u64), CasPinCheck>>,
 ) -> JobResult<OfflineVersionPinReport> {
     let local_node = Store::identity_in(tx).await.map_err(|_| JobError::Schema)?;
-    let mut checked_scopes: BTreeSet<(&str, &str)> = BTreeSet::new();
-    for (entry, _) in entries {
+    // Collect unique scopes in canonical (namespace, publication_scope) order.
+    let mut ordered_scopes: BTreeMap<(&str, &str), &OfflineVersionPinScope> = BTreeMap::new();
+    for &(entry, _) in entries {
         if entry.scope.target_node != local_node {
             return Err(JobError::Conflict);
         }
-        let scope_key = (
-            entry.scope.namespace.as_str(),
-            entry.scope.publication_scope.as_str(),
+        ordered_scopes.insert(
+            (
+                entry.scope.namespace.as_str(),
+                entry.scope.publication_scope.as_str(),
+            ),
+            &entry.scope,
         );
-        if checked_scopes.insert(scope_key)
-            && let Some(existing) = scope::Entity::find_by_id((
-                entry.scope.namespace.clone(),
-                entry.scope.publication_scope.clone(),
-            ))
-            .one(tx)
-            .await?
-        {
-            validate_scope_fields(
-                &existing,
-                &entry.scope.plugin_id,
-                &entry.scope.target_node,
-                &entry.scope.space,
-            )?;
+    }
+
+    // Lock and validate every scope in canonical order BEFORE classifying any
+    // publication object (prevents PostgreSQL READ COMMITTED cross-workspace
+    // classification and multi-scope deadlocks).
+    let mut ordered_spaces: BTreeSet<&ItemSpaceKey> = BTreeSet::new();
+    for scope_binding in ordered_scopes.values() {
+        ensure_publication_scope(
+            tx,
+            &scope_binding.namespace,
+            &scope_binding.publication_scope,
+            &scope_binding.plugin_id,
+            &scope_binding.target_node,
+            &scope_binding.space,
+        )
+        .await?;
+        lock_scope_fields(
+            tx,
+            &scope_binding.namespace,
+            &scope_binding.publication_scope,
+            &scope_binding.plugin_id,
+            &scope_binding.target_node,
+            &scope_binding.space,
+        )
+        .await?;
+        ordered_spaces.insert(&scope_binding.space);
+    }
+
+    // Lock and validate every existing Item space in canonical (app_id, workspace_id)
+    // order (strictly after publication scope locks). Any space fenced with
+    // `rebuild_required` fails immediately with `JobError::Item(ItemError::RebuildRequired)`.
+    let mut existing_spaces: BTreeSet<&ItemSpaceKey> = BTreeSet::new();
+    for space in ordered_spaces {
+        if lock_existing_publication_space(tx, space).await?.is_some() {
+            existing_spaces.insert(space);
         }
     }
 
-    let mut locked_scopes: BTreeSet<(&str, &str)> = BTreeSet::new();
     let mut report = OfflineVersionPinReport {
         outcomes: Vec::with_capacity(entries.len()),
         ..Default::default()
@@ -452,6 +503,11 @@ async fn register_offline_version_pins_inner(
         if let Some(existing_row) = object_row(tx, &reference).await? {
             report.record(classify_existing_pin(&existing_row, entry)?);
             continue;
+        }
+        // Under the Item-space lock, reject binding a second unrelated target or
+        // scope to an already-bound mutable File item.
+        if item_bound_in_space(tx, &entry.scope.space, &entry.item_id).await? {
+            return Err(JobError::Conflict);
         }
         if let Some(checks) = cas_checks {
             match checks
@@ -468,6 +524,10 @@ async fn register_offline_version_pins_inner(
                     continue;
                 }
             }
+        }
+        if !existing_spaces.contains(&entry.scope.space) {
+            report.record(OfflineVersionPinOutcome::SkippedNotReady);
+            continue;
         }
         let Some(mut item) = publication_item(tx, &entry.scope.space, &entry.item_id).await? else {
             report.record(OfflineVersionPinOutcome::SkippedNotReady);
@@ -502,39 +562,11 @@ async fn register_offline_version_pins_inner(
             continue;
         }
 
-        let scope_key = (
-            entry.scope.namespace.as_str(),
-            entry.scope.publication_scope.as_str(),
-        );
-        if locked_scopes.insert(scope_key) {
-            ensure_publication_scope(
-                tx,
-                &entry.scope.namespace,
-                &entry.scope.publication_scope,
-                &entry.scope.plugin_id,
-                &entry.scope.target_node,
-                &entry.scope.space,
-            )
-            .await?;
-            lock_scope_fields(
-                tx,
-                &entry.scope.namespace,
-                &entry.scope.publication_scope,
-                &entry.scope.plugin_id,
-                &entry.scope.target_node,
-                &entry.scope.space,
-            )
-            .await?;
-        }
-        // Re-check under the exclusive PostgreSQL scope lock in case a concurrent
-        // writer inserted this target before our lock was acquired.
-        if let Some(existing_row) = object_row(tx, &reference).await? {
-            report.record(classify_existing_pin(&existing_row, entry)?);
-            continue;
-        }
-
+        // Retain only ingest-owned baseline metadata so downstream product
+        // properties and semantic types never conflict with future re-publishes.
         item.properties
             .retain(|key, _| key == FIRST_PUBLISHED_AT_MS);
+        item.summary.types.clear();
         let model = object::ActiveModel {
             namespace: Set(reference.namespace),
             publication_scope: Set(reference.publication_scope),

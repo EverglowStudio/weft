@@ -525,6 +525,24 @@ pub struct ItemBodyStalePage {
     pub has_more: bool,
 }
 
+/// Eligibility predicate rechecked inside `Store::item_body_select_batch` under
+/// the Item-space and item row locks before mutating `weft_item_body_state.selected`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ItemBodyBatchSelection {
+    /// Select alive items carrying a replicated body (`body_ref IS NOT NULL`).
+    /// When `semantic_types` is `Some`, each item must currently carry at least
+    /// one listed type inside the transaction. When `skip_ineligible` is true,
+    /// items that no longer match (deleted, non-body, or missing type) are skipped.
+    Select {
+        semantic_types: Option<Vec<String>>,
+        skip_ineligible: bool,
+    },
+    /// Unselect bodies. When `only_if_stale` is true, an item is unselected only
+    /// if its owning graph item is currently missing, deleted (`!alive`), or no
+    /// longer carries a body inside the transaction.
+    Unselect { only_if_stale: bool },
+}
+
 /// Consistent graph + body sync readiness snapshot for one Item space.
 /// Tracks graph head, body applied-version digest, and pending counts distinctly.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

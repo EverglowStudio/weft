@@ -74,8 +74,12 @@ async fn inspect(connection: &impl ConnectionTrait, recovery_node: Option<&str>)
             retained = retained.checked_add(1).ok_or(JobError::Schema)?;
         }
         let key = record.key().clone();
+        if row.pending_metadata_projections < 0 {
+            return Err(JobError::Schema);
+        }
         let mut cursor = String::new();
         let mut count = 0_u64;
+        let mut unprojected_metadata = 0_u64;
         loop {
             use target::Column as T;
             let Some(raw) = db!(target::Entity::find()
@@ -97,6 +101,13 @@ async fn inspect(connection: &impl ConnectionTrait, recovery_node: Option<&str>)
                 item_reference(connection, &scope, "weft_item_edge", "edge_id", id).await?;
             }
             let value = records::target(raw)?;
+            if value.source.directory
+                && value.source.is_projectable()
+                && value.publication.is_some()
+                && !value.projected
+            {
+                unprojected_metadata += 1;
+            }
             if matches!(
                 row.details.as_str(),
                 super::compact::ARCHIVED | super::compact::SETTLED_FULL
@@ -126,9 +137,12 @@ async fn inspect(connection: &impl ConnectionTrait, recovery_node: Option<&str>)
             }
         }
         let targets_valid = match row.details.as_str() {
-            "compacting" => count <= row.targets as u64,
-            "compacted" => count == 0,
-            _ => count == row.targets as u64,
+            "compacting" => count <= row.targets as u64 && row.pending_metadata_projections == 0,
+            "compacted" => count == 0 && row.pending_metadata_projections == 0,
+            _ => {
+                count == row.targets as u64
+                    && row.pending_metadata_projections as u64 == unprojected_metadata
+            }
         };
         if !targets_valid {
             return Err(JobError::Schema);

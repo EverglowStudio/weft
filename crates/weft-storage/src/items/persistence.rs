@@ -129,6 +129,25 @@ pub(super) async fn lock_space(
 ) -> ItemResult<space::Model> {
     lock_space_inner(tx, key, false).await
 }
+/// Lock and validate an existing space without inserting an absent space row.
+/// Propagates `RebuildRequired` if the space is fenced for projection rebuild.
+pub(super) async fn lock_existing_space(
+    tx: &DatabaseTransaction,
+    key: &ItemSpaceKey,
+) -> ItemResult<Option<space::Model>> {
+    let pk = (key.app_id.clone(), key.workspace_id.clone());
+    let query = space::Entity::find_by_id(pk);
+    let query = if tx.get_database_backend() == DbBackend::Postgres {
+        query.lock_exclusive()
+    } else {
+        query
+    };
+    let Some(row) = db!(query.one(tx))? else {
+        return Ok(None);
+    };
+    state(&row)?;
+    Ok(Some(row))
+}
 pub(super) async fn lock_space_for_rebuild(
     tx: &DatabaseTransaction,
     key: &ItemSpaceKey,

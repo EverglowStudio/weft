@@ -167,6 +167,7 @@ pub(super) async fn publish_in_transaction(
     let mut receipts = Vec::with_capacity(targets.len());
     let mut files = 0i64;
     let mut bytes = 0i64;
+    let mut metadata_projections = 0i64;
     for plan in plans {
         let receipt = match plan {
             Planned::Existing(receipt) => *receipt,
@@ -175,6 +176,10 @@ pub(super) async fn publish_in_transaction(
                     files += 1;
                     bytes = bytes
                         .checked_add(i64::try_from(file.size).map_err(|_| JobError::Capacity)?)
+                        .ok_or(JobError::Capacity)?;
+                } else if target.value.source.directory && target.value.source.is_projectable() {
+                    metadata_projections = metadata_projections
+                        .checked_add(1)
                         .ok_or(JobError::Capacity)?;
                 }
                 commit_publication(
@@ -190,20 +195,31 @@ pub(super) async fn publish_in_transaction(
         };
         receipts.push(receipt);
     }
-    if files > 0 {
-        let counted = job::Entity::update_many()
-            .col_expr(
-                job::Column::PublishedFiles,
-                Expr::col(job::Column::PublishedFiles).add(files),
-            )
-            .col_expr(
-                job::Column::PublishedBytes,
-                Expr::col(job::Column::PublishedBytes).add(bytes),
-            )
-            .filter(job_key(&request.key))
-            .filter(job::Column::PublishedBytes.lte(i64::MAX - bytes))
-            .exec(tx)
-            .await?;
+    if files > 0 || metadata_projections > 0 {
+        let mut update = job::Entity::update_many().filter(job_key(&request.key));
+        if files > 0 {
+            update = update
+                .col_expr(
+                    job::Column::PublishedFiles,
+                    Expr::col(job::Column::PublishedFiles).add(files),
+                )
+                .col_expr(
+                    job::Column::PublishedBytes,
+                    Expr::col(job::Column::PublishedBytes).add(bytes),
+                )
+                .filter(job::Column::PublishedBytes.lte(i64::MAX - bytes));
+        }
+        if metadata_projections > 0 {
+            update = update
+                .col_expr(
+                    job::Column::PendingMetadataProjections,
+                    Expr::col(job::Column::PendingMetadataProjections).add(metadata_projections),
+                )
+                .filter(
+                    job::Column::PendingMetadataProjections.lte(i64::MAX - metadata_projections),
+                );
+        }
+        let counted = update.exec(tx).await?;
         if counted.rows_affected != 1 {
             return Err(JobError::Capacity);
         }
@@ -531,7 +547,8 @@ async fn publication_mutate(
 }
 
 /// Read under the Item-space lock. Use the file's published property keys
-/// for both comparison and the next revision.
+/// and types for both comparison and the next revision, while still rejecting
+/// `DIRECTORY_TYPE` on a published File.
 pub(super) async fn item_baseline(
     tx: &DatabaseTransaction,
     space: &ItemSpaceKey,
@@ -544,6 +561,9 @@ pub(super) async fn item_baseline(
     {
         item.properties
             .retain(|key, _| base.properties.contains_key(key));
+        item.summary
+            .types
+            .retain(|ty| ty == DIRECTORY_TYPE || base.summary.types.contains(ty));
     }
     Ok(live)
 }

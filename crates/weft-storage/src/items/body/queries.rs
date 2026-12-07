@@ -469,7 +469,9 @@ impl Store {
     }
 }
 
-fn validate_semantic_types(semantic_types: Option<&[String]>) -> ItemResult<Option<Vec<String>>> {
+pub(super) fn validate_semantic_types(
+    semantic_types: Option<&[String]>,
+) -> ItemResult<Option<Vec<String>>> {
     let Some(types) = semantic_types else {
         return Ok(None);
     };

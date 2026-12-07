@@ -485,7 +485,7 @@ pub(super) fn edge_value(row: &QueryResult) -> ItemResult<ItemEdge> {
     })
 }
 
-fn projected_types(json: &str) -> ItemResult<Vec<String>> {
+pub(super) fn projected_types(json: &str) -> ItemResult<Vec<String>> {
     let values: Vec<String> = serde_json::from_str(json).map_err(|_| ItemError::Schema)?;
     if crdt::canonical_types(&values).map_err(|_| ItemError::Schema)? != values {
         return Err(ItemError::Schema);

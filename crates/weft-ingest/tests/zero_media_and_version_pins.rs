@@ -233,7 +233,10 @@ impl RuntimeHarness {
         }
     }
 
-    async fn run_job(&self, request: &SubmitJob) -> weft_ingest::JobSnapshot {
+    async fn run_job_result(
+        &self,
+        request: &SubmitJob,
+    ) -> Result<weft_ingest::JobSnapshot, weft_ingest::Error> {
         self.runtime.submit(request.clone()).await.unwrap();
         tokio::time::timeout(
             WAIT,
@@ -245,11 +248,19 @@ impl RuntimeHarness {
         )
         .await
         .unwrap()
-        .unwrap()
+    }
+
+    async fn run_job(&self, request: &SubmitJob) -> weft_ingest::JobSnapshot {
+        self.run_job_result(request).await.unwrap()
     }
 
     async fn close(self) {
-        self.runtime.close().await.unwrap();
+        self.close_with_failed(false).await;
+    }
+
+    async fn close_with_failed(self, expect_failed: bool) {
+        let result = self.runtime.close().await;
+        assert_eq!(result.is_err(), expect_failed);
         self.host.close().await.unwrap();
         self.server_stop.cancel();
         self.server_task.await.unwrap();
@@ -1211,4 +1222,684 @@ async fn seeded_version_pin_skips_media_download_and_isolates_versions_readiness
 
     fixture_store::check(h.store.connection()).await.unwrap();
     h.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn offline_version_pin_rejects_file_aliasing_enforces_scope_before_classification_and_propagates_rebuild_required()
+ {
+    use sea_orm::{
+        ConnectionTrait,
+        sea_query::{Alias, Expr, ExprTrait, Query},
+    };
+    use weft_storage::items::ItemError;
+
+    let h = RuntimeHarness::open().await;
+    let jobs = h.runtime.jobs().clone();
+    let node = h.store.identity().await.unwrap();
+    let space = ItemSpaceKey {
+        app_id: "test-app".into(),
+        workspace_id: uuid::Uuid::now_v7().to_string(),
+    };
+    let other_space = ItemSpaceKey {
+        app_id: "test-app".into(),
+        workspace_id: uuid::Uuid::now_v7().to_string(),
+    };
+    let scope_a = OfflineVersionPinScope {
+        namespace: "test-app".into(),
+        publication_scope: "scope-a".into(),
+        plugin_id: "test-provider".into(),
+        target_node: node.clone(),
+        space: space.clone(),
+    };
+    let scope_b_same_space = OfflineVersionPinScope {
+        namespace: "test-app".into(),
+        publication_scope: "scope-b".into(),
+        plugin_id: "test-provider".into(),
+        target_node: node.clone(),
+        space: space.clone(),
+    };
+    let scope_z_other_space = OfflineVersionPinScope {
+        namespace: "z-ns".into(),
+        publication_scope: "scope-z".into(),
+        plugin_id: "test-provider".into(),
+        target_node: node.clone(),
+        space: other_space.clone(),
+    };
+
+    let (item1_id, item1_file) = h
+        .seed_file_item(&space, "one.bin", b"mutable file one", true, true)
+        .await;
+    let (item2_id, item2_file) = h
+        .seed_file_item(&space, "two.bin", b"mutable file two", true, true)
+        .await;
+    let (other_item_id, other_item_file) = h
+        .seed_file_item(
+            &other_space,
+            "other.bin",
+            b"other workspace file",
+            true,
+            true,
+        )
+        .await;
+
+    // Bind target:first -> item1 in scope_a.
+    let first_entry = OfflineVersionPinEntry {
+        scope: scope_a.clone(),
+        canonical_id: "target:first".into(),
+        target_key: None,
+        version_pin: "v1".into(),
+        item_id: item1_id.clone(),
+        file_hash: item1_file.hash.clone(),
+        file_size: item1_file.size,
+    };
+    let r1 = jobs
+        .register_offline_version_pins_verified(&h.cas, std::slice::from_ref(&first_entry))
+        .await
+        .unwrap();
+    assert_eq!(r1.inserted, 1);
+
+    // Exact replay succeeds as AlreadyPresent.
+    let replay = jobs
+        .register_offline_version_pins_verified(&h.cas, std::slice::from_ref(&first_entry))
+        .await
+        .unwrap();
+    assert_eq!(replay.already_present, 1);
+
+    // P1 #1a: second canonical target in the SAME scope targeting the SAME mutable File is rejected.
+    let alias_same_scope = OfflineVersionPinEntry {
+        canonical_id: "target:second".into(),
+        ..first_entry.clone()
+    };
+    assert!(matches!(
+        jobs.register_offline_version_pins_verified(&h.cas, &[alias_same_scope])
+            .await,
+        Err(JobError::Conflict)
+    ));
+    assert!(
+        jobs.publication_object(&PublicationRef {
+            namespace: scope_a.namespace.clone(),
+            publication_scope: scope_a.publication_scope.clone(),
+            target_key: blake3::hash(b"target:second").to_hex().to_string(),
+        })
+        .await
+        .unwrap()
+        .is_none()
+    );
+
+    // P1 #1b: another scope in the SAME space targeting the SAME mutable File is rejected.
+    let alias_other_scope = OfflineVersionPinEntry {
+        scope: scope_b_same_space.clone(),
+        ..first_entry.clone()
+    };
+    assert!(matches!(
+        jobs.register_offline_version_pins_verified(&h.cas, &[alias_other_scope])
+            .await,
+        Err(JobError::Conflict)
+    ));
+
+    // P1 #1c: intra-batch aliasing onto item2 rolls back atomically.
+    let batch_alias_1 = OfflineVersionPinEntry {
+        scope: scope_a.clone(),
+        canonical_id: "target:x".into(),
+        target_key: None,
+        version_pin: "v1".into(),
+        item_id: item2_id.clone(),
+        file_hash: item2_file.hash.clone(),
+        file_size: item2_file.size,
+    };
+    let batch_alias_2 = OfflineVersionPinEntry {
+        canonical_id: "target:y".into(),
+        ..batch_alias_1.clone()
+    };
+    assert!(matches!(
+        jobs.register_offline_version_pins_verified(&h.cas, &[batch_alias_1, batch_alias_2])
+            .await,
+        Err(JobError::Conflict)
+    ));
+    assert!(
+        jobs.publication_object(&PublicationRef {
+            namespace: scope_a.namespace.clone(),
+            publication_scope: scope_a.publication_scope.clone(),
+            target_key: blake3::hash(b"target:x").to_hex().to_string(),
+        })
+        .await
+        .unwrap()
+        .is_none()
+    );
+
+    // P1 #2: multi-scope batch supplied in reverse canonical order locks in sorted order cleanly,
+    // and mismatched workspace on an existing scope fails Conflict BEFORE classifying the object.
+    let multi_z = OfflineVersionPinEntry {
+        scope: scope_z_other_space.clone(),
+        canonical_id: "target:z".into(),
+        target_key: None,
+        version_pin: "vz".into(),
+        item_id: other_item_id,
+        file_hash: other_item_file.hash,
+        file_size: other_item_file.size,
+    };
+    let multi_a = OfflineVersionPinEntry {
+        scope: scope_a.clone(),
+        canonical_id: "target:a2".into(),
+        target_key: None,
+        version_pin: "va2".into(),
+        item_id: item2_id.clone(),
+        file_hash: item2_file.hash.clone(),
+        file_size: item2_file.size,
+    };
+    let multi_report = jobs
+        .register_offline_version_pins_verified(&h.cas, &[multi_z, multi_a])
+        .await
+        .unwrap();
+    assert_eq!(multi_report.inserted, 2);
+
+    let wrong_workspace_for_existing_target = OfflineVersionPinEntry {
+        scope: OfflineVersionPinScope {
+            space: other_space.clone(),
+            ..scope_a.clone()
+        },
+        ..first_entry.clone()
+    };
+    assert!(matches!(
+        jobs.register_offline_version_pins_verified(&h.cas, &[wrong_workspace_for_existing_target])
+            .await,
+        Err(JobError::Conflict)
+    ));
+
+    // P1 #6: a space fenced with rebuild_required propagates JobError::Item(RebuildRequired)
+    // before reading the File, and succeeds once item_rebuild clears the fence.
+    let (item3_id, item3_file) = h
+        .seed_file_item(&space, "three.bin", b"after rebuild file", true, true)
+        .await;
+    h.store
+        .connection()
+        .execute(
+            Query::update()
+                .table(Alias::new("weft_item_space"))
+                .value(Alias::new("rebuild_required"), true)
+                .and_where(Expr::col(Alias::new("app_id")).eq(&space.app_id))
+                .and_where(Expr::col(Alias::new("workspace_id")).eq(&space.workspace_id)),
+        )
+        .await
+        .unwrap();
+
+    let fenced_entry = OfflineVersionPinEntry {
+        scope: scope_a.clone(),
+        canonical_id: "target:fenced".into(),
+        target_key: None,
+        version_pin: "v1".into(),
+        item_id: item3_id,
+        file_hash: item3_file.hash,
+        file_size: item3_file.size,
+    };
+    assert!(matches!(
+        jobs.register_offline_version_pins(std::slice::from_ref(&fenced_entry))
+            .await,
+        Err(JobError::Item(ItemError::RebuildRequired))
+    ));
+    assert!(matches!(
+        jobs.register_offline_version_pins_verified(&h.cas, std::slice::from_ref(&fenced_entry))
+            .await,
+        Err(JobError::Item(ItemError::RebuildRequired))
+    ));
+
+    h.store.item_rebuild(&space).await.unwrap();
+    let unfenced = jobs
+        .register_offline_version_pins_verified(&h.cas, &[fenced_entry])
+        .await
+        .unwrap();
+    assert_eq!(unfenced.inserted, 1);
+
+    fixture_store::check(h.store.connection()).await.unwrap();
+    h.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn non_incremental_zero_media_projection_blocks_compaction_and_incremental_accepts_checkpoints()
+ {
+    let h = RuntimeHarness::open().await;
+    let jobs = h.runtime.jobs().clone();
+    let node = h.store.identity().await.unwrap();
+    let space = ItemSpaceKey {
+        app_id: "test-app".into(),
+        workspace_id: uuid::Uuid::now_v7().to_string(),
+    };
+
+    // P1 #3: non-incremental job (incremental: None) containing a zero-media work AND a plain file.
+    {
+        let mut state = h.state.lock().unwrap();
+        state.nodes.insert(
+            "root".into(),
+            MockNode {
+                target: dir_target("root", "Root", "r1", Vec::new()),
+                children: vec!["work:meta".into(), "file:plain".into(), "dir:empty".into()],
+                payload: Vec::new(),
+            },
+        );
+        state.nodes.insert(
+            "work:meta".into(),
+            MockNode {
+                target: dir_target(
+                    "work:meta",
+                    "Zero Media Work",
+                    "w1",
+                    br#"{"kind":"pure-work"}"#.to_vec(),
+                ),
+                children: Vec::new(),
+                payload: Vec::new(),
+            },
+        );
+        state.nodes.insert(
+            "file:plain".into(),
+            MockNode {
+                target: file_target("file:plain", "plain.bin", "f1", 5, Vec::new()),
+                children: Vec::new(),
+                payload: b"hello".to_vec(),
+            },
+        );
+        state.nodes.insert(
+            "dir:empty".into(),
+            MockNode {
+                target: dir_target("dir:empty", "Empty Folder", "d1", Vec::new()),
+                children: Vec::new(),
+                payload: Vec::new(),
+            },
+        );
+    }
+
+    let non_inc_req = make_request(&node, &space, "scope-non-inc", "root", None);
+    let snap = h.run_job(&non_inc_req).await;
+    assert_eq!(snap.state, JobState::Completed);
+
+    // Compaction MUST refuse while the zero-media metadata work is unprojected even for incremental: None!
+    assert!(matches!(
+        jobs.compact_completed(&non_inc_req.key).await,
+        Err(JobError::Invalid(_))
+    ));
+
+    // Acknowledge ONLY the zero-media work (leaving file:plain unprojected) -> compaction succeeds,
+    // preserving existing non-incremental file behavior while protecting zero-media metadata projections.
+    let work_key = blake3::hash(b"work:meta").to_hex().to_string();
+    jobs.mark_projected(&non_inc_req.key, &work_key)
+        .await
+        .unwrap();
+    jobs.compact_completed(&non_inc_req.key).await.unwrap();
+
+    // P1 #4: incremental discovery accepts TargetCheckpoint on zero-media metadata works
+    // and rejects TargetCheckpoint on plain empty-metadata directories.
+    let inc_req = make_request(
+        &node,
+        &space,
+        "scope-inc-ckpt",
+        "root",
+        Some(IncrementalDiscovery::Initial),
+    );
+    jobs.submit(inc_req.clone()).await.unwrap();
+    let claim = jobs
+        .claim(&inc_req.key, &node, "ckpt-worker", 10_000)
+        .await
+        .unwrap();
+    let root_target = jobs
+        .record_root(
+            &claim,
+            SourceTarget {
+                id: "root".into(),
+                name: "Root".into(),
+                version: "r1".into(),
+                size: None,
+                directory: true,
+                public_metadata: Vec::new(),
+            },
+        )
+        .await
+        .unwrap();
+    jobs.pin_publication(&claim, &root_target.key)
+        .await
+        .unwrap();
+    jobs.prepare(&claim, &root_target.key, None).await.unwrap();
+    publish_job_target(&h.store, &claim, &root_target.key)
+        .await
+        .unwrap();
+
+    let zero_work = SourceTarget {
+        id: "work:ckpt".into(),
+        name: "Checkpoint Work".into(),
+        version: "v1".into(),
+        size: None,
+        directory: true,
+        public_metadata: br#"{"work":"with-checkpoint"}"#.to_vec(),
+    };
+    let plain_dir = SourceTarget {
+        id: "dir:plain".into(),
+        name: "Plain Dir".into(),
+        version: "v1".into(),
+        size: None,
+        directory: true,
+        public_metadata: Vec::new(),
+    };
+
+    // Checkpoint on plain empty-metadata directory MUST be rejected.
+    let bad_ckpt = [TargetCheckpoint {
+        target_id: "dir:plain".into(),
+        position: 1,
+        checkpoint: b"cursor-1".to_vec(),
+        ..Default::default()
+    }];
+    assert!(matches!(
+        jobs.record_page(
+            &claim,
+            &root_target.key,
+            &[],
+            DiscoveryPage {
+                next_cursor: &[],
+                targets: &[zero_work.clone(), plain_dir.clone()],
+                checkpoints: &bad_ckpt,
+                candidate_checkpoint: b"cursor-final",
+                confirmed_skips: 0,
+            },
+        )
+        .await,
+        Err(JobError::Invalid(_))
+    ));
+
+    // Checkpoint on zero-media work MUST be accepted and persisted.
+    let good_ckpt = [TargetCheckpoint {
+        target_id: "work:ckpt".into(),
+        position: 1,
+        checkpoint: b"cursor-1".to_vec(),
+        ..Default::default()
+    }];
+    let discovered = jobs
+        .record_page(
+            &claim,
+            &root_target.key,
+            &[],
+            DiscoveryPage {
+                next_cursor: &[],
+                targets: &[zero_work.clone(), plain_dir],
+                checkpoints: &good_ckpt,
+                candidate_checkpoint: b"cursor-final",
+                confirmed_skips: 0,
+            },
+        )
+        .await
+        .unwrap();
+    let stored_work = discovered
+        .iter()
+        .find(|t| t.source.id == "work:ckpt")
+        .unwrap();
+    let ckpt = stored_work.checkpoint_before.as_ref().unwrap();
+    assert_eq!(ckpt.position, 1);
+    assert_eq!(ckpt.checkpoint, b"cursor-1");
+
+    jobs.pause(&claim).await.unwrap();
+    fixture_store::check(h.store.connection()).await.unwrap();
+    h.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn republish_preserves_downstream_semantic_types_on_file_and_detects_owned_type_removal() {
+    use sea_orm::{
+        ConnectionTrait,
+        sea_query::{Alias, Expr, ExprTrait, Query},
+    };
+    use weft_storage::items::DIRECTORY_TYPE;
+
+    let h = RuntimeHarness::open().await;
+    let jobs = h.runtime.jobs().clone();
+    let node = h.store.identity().await.unwrap();
+    let space = ItemSpaceKey {
+        app_id: "test-app".into(),
+        workspace_id: uuid::Uuid::now_v7().to_string(),
+    };
+    let scope = "scope-file-types";
+
+    // Publish a File (v1) via runtime.
+    let payload_v1 = b"initial published file payload".to_vec();
+    let payload_v2 = b"updated published file payload v2".to_vec();
+    {
+        let mut state = h.state.lock().unwrap();
+        state.nodes.insert(
+            "root".into(),
+            MockNode {
+                target: dir_target("root", "Root", "r1", Vec::new()),
+                children: vec!["media:1".into()],
+                payload: Vec::new(),
+            },
+        );
+        state.nodes.insert(
+            "media:1".into(),
+            MockNode {
+                target: file_target(
+                    "media:1",
+                    "clip.bin",
+                    "v1",
+                    payload_v1.len() as u64,
+                    br#"{"media":1}"#.to_vec(),
+                ),
+                children: Vec::new(),
+                payload: payload_v1.clone(),
+            },
+        );
+    }
+
+    let req1 = make_request(
+        &node,
+        &space,
+        scope,
+        "root",
+        Some(IncrementalDiscovery::Initial),
+    );
+    let snap1 = h.run_job(&req1).await;
+    assert_eq!(snap1.state, JobState::Completed);
+    let pending1 = jobs.pending_projections(&req1.key, "", 16).await.unwrap();
+    assert_eq!(pending1.len(), 1);
+    let item_id = pending1[0]
+        .publication
+        .as_ref()
+        .unwrap()
+        .object
+        .item_id
+        .clone();
+    jobs.mark_projected(&req1.key, &pending1[0].key)
+        .await
+        .unwrap();
+    jobs.compact_completed(&req1.key).await.unwrap();
+
+    // Downstream product adds semantic catalog types to the published File item.
+    h.store
+        .item_mutate(
+            &space,
+            &uuid::Uuid::now_v7().to_string(),
+            None,
+            &[
+                ItemMutation::AddType {
+                    item: ItemRef::Id(item_id.clone()),
+                    type_id: "product:catalog".into(),
+                },
+                ItemMutation::AddType {
+                    item: ItemRef::Id(item_id.clone()),
+                    type_id: "product:file".into(),
+                },
+            ],
+        )
+        .await
+        .unwrap();
+
+    // Re-publish updated version v2 -> MUST succeed and preserve downstream semantic types!
+    {
+        let mut state = h.state.lock().unwrap();
+        state.nodes.insert(
+            "media:1".into(),
+            MockNode {
+                target: file_target(
+                    "media:1",
+                    "clip.bin",
+                    "v2",
+                    payload_v2.len() as u64,
+                    br#"{"media":1,"rev":2}"#.to_vec(),
+                ),
+                children: Vec::new(),
+                payload: payload_v2.clone(),
+            },
+        );
+    }
+    let req2 = make_request(
+        &node,
+        &space,
+        scope,
+        "root",
+        Some(IncrementalDiscovery::Initial),
+    );
+    let snap2 = h.run_job(&req2).await;
+    assert_eq!(snap2.state, JobState::Completed);
+    let pending2 = jobs.pending_projections(&req2.key, "", 16).await.unwrap();
+    assert_eq!(pending2.len(), 1);
+    let receipt2 = pending2[0].publication.as_ref().unwrap();
+    assert_eq!(receipt2.effect, PublicationEffect::Updated);
+    assert_eq!(receipt2.object.item_id, item_id);
+    assert_eq!(receipt2.object.revision, 2);
+    jobs.mark_projected(&req2.key, &pending2[0].key)
+        .await
+        .unwrap();
+    jobs.compact_completed(&req2.key).await.unwrap();
+
+    let live_after = h.store.item_get(&space, &item_id).await.unwrap().unwrap();
+    assert!(
+        live_after
+            .summary
+            .types
+            .iter()
+            .any(|t| t == "product:catalog")
+    );
+    assert!(live_after.summary.types.iter().any(|t| t == "product:file"));
+
+    // Adding DIRECTORY_TYPE to a File MUST still be rejected as Conflict on re-publish.
+    h.store
+        .item_mutate(
+            &space,
+            &uuid::Uuid::now_v7().to_string(),
+            None,
+            &[ItemMutation::AddType {
+                item: ItemRef::Id(item_id.clone()),
+                type_id: DIRECTORY_TYPE.into(),
+            }],
+        )
+        .await
+        .unwrap();
+    let payload_v3 = b"v3 payload".to_vec();
+    {
+        let mut state = h.state.lock().unwrap();
+        state.nodes.insert(
+            "media:1".into(),
+            MockNode {
+                target: file_target(
+                    "media:1",
+                    "clip.bin",
+                    "v3",
+                    payload_v3.len() as u64,
+                    Vec::new(),
+                ),
+                children: Vec::new(),
+                payload: payload_v3.clone(),
+            },
+        );
+    }
+    let req_dir_conflict = make_request(&node, &space, scope, "root", None);
+    assert!(matches!(
+        h.run_job_result(&req_dir_conflict).await,
+        Err(weft_ingest::Error::Job(JobError::Conflict))
+    ));
+    assert_eq!(
+        jobs.query(&req_dir_conflict.key).await.unwrap().state(),
+        JobState::Failed
+    );
+
+    // Remove DIRECTORY_TYPE and add an ingest-owned type into the persisted baseline,
+    // then remove that owned type from the live Item -> must also fail with Conflict!
+    h.store
+        .item_mutate(
+            &space,
+            &uuid::Uuid::now_v7().to_string(),
+            None,
+            &[
+                ItemMutation::RemoveType {
+                    item: ItemRef::Id(item_id.clone()),
+                    type_id: DIRECTORY_TYPE.into(),
+                },
+                ItemMutation::AddType {
+                    item: ItemRef::Id(item_id.clone()),
+                    type_id: "ingest:owned".into(),
+                },
+            ],
+        )
+        .await
+        .unwrap();
+    let mut baseline_with_owned = h.store.item_get(&space, &item_id).await.unwrap().unwrap();
+    baseline_with_owned
+        .summary
+        .types
+        .retain(|t| t == "ingest:owned");
+    baseline_with_owned
+        .properties
+        .retain(|k, _| k == "weft:ingest:first_published_at_ms");
+    let media_key = blake3::hash(b"media:1").to_hex().to_string();
+    h.store
+        .connection()
+        .execute(
+            Query::update()
+                .table(Alias::new("weft_publication_object"))
+                .value(
+                    Alias::new("baseline"),
+                    serde_json::to_vec(&baseline_with_owned).unwrap(),
+                )
+                .and_where(Expr::col(Alias::new("namespace")).eq("test-app"))
+                .and_where(Expr::col(Alias::new("publication_scope")).eq(scope))
+                .and_where(Expr::col(Alias::new("target_key")).eq(&media_key)),
+        )
+        .await
+        .unwrap();
+
+    // Removing the ingest-owned type from the live Item causes Conflict.
+    h.store
+        .item_mutate(
+            &space,
+            &uuid::Uuid::now_v7().to_string(),
+            None,
+            &[ItemMutation::RemoveType {
+                item: ItemRef::Id(item_id.clone()),
+                type_id: "ingest:owned".into(),
+            }],
+        )
+        .await
+        .unwrap();
+    let req_owned_removed = make_request(&node, &space, scope, "root", None);
+    assert!(matches!(
+        h.run_job_result(&req_owned_removed).await,
+        Err(weft_ingest::Error::Job(JobError::Conflict))
+    ));
+    assert_eq!(
+        jobs.query(&req_owned_removed.key).await.unwrap().state(),
+        JobState::Failed
+    );
+
+    // Restoring the ingest-owned type (while keeping downstream types) lets v3 succeed!
+    h.store
+        .item_mutate(
+            &space,
+            &uuid::Uuid::now_v7().to_string(),
+            None,
+            &[ItemMutation::AddType {
+                item: ItemRef::Id(item_id.clone()),
+                type_id: "ingest:owned".into(),
+            }],
+        )
+        .await
+        .unwrap();
+    let req_v3_ok = make_request(&node, &space, scope, "root", None);
+    let snap_v3_ok = h.run_job(&req_v3_ok).await;
+    assert_eq!(snap_v3_ok.state, JobState::Completed);
+
+    fixture_store::check(h.store.connection()).await.unwrap();
+    h.close_with_failed(true).await;
 }

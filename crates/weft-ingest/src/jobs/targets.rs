@@ -628,6 +628,25 @@ impl JobStore {
                 .next()
                 .ok_or(JobError::Conflict)?;
             Self::count_resolved_size(&tx, job, &previous.source, &source).await?;
+            if previous.item_id.is_some()
+                && !previous.projected
+                && previous.source.directory
+                && !previous.source.is_projectable()
+                && source.is_projectable()
+            {
+                let counted = job::Entity::update_many()
+                    .col_expr(
+                        job::Column::PendingMetadataProjections,
+                        Expr::col(job::Column::PendingMetadataProjections).add(1),
+                    )
+                    .filter(job_key(job))
+                    .filter(job::Column::PendingMetadataProjections.lte(i64::MAX - 1))
+                    .exec(&tx)
+                    .await?;
+                if counted.rows_affected != 1 {
+                    return Err(JobError::Capacity);
+                }
+            }
             changed(&tx, job).await?;
             super::records::target(row)
         }

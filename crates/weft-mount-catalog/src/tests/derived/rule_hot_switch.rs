@@ -870,3 +870,249 @@ async fn reopen_and_peer_component_ordering_produce_identical_digest_and_no_spur
     drop(reopened_catalog);
     reopened_store.close().await.unwrap();
 }
+
+#[tokio::test]
+async fn rule_switch_rejects_omitted_intermediate_ancestor_of_dirty_descendant() {
+    let mut f = Materialized::open().await;
+    let mount = f.config.mount_id.clone();
+    let boundary = id();
+    let definition = b"nested-rule-definition";
+    let alpha_item = f.items["old"].clone();
+    let beta_item = f.items["new"].clone();
+
+    let build_nested = |leaf_name: &str, sibling_name: &str| {
+        let mut dirs = BTreeMap::new();
+        dirs.insert(
+            b"rule-root".to_vec(),
+            vec![
+                dir_entry("group", b"group"),
+                dir_entry("clean-group", b"clean-group"),
+            ],
+        );
+        dirs.insert(b"group".to_vec(), vec![dir_entry("mid", b"group/mid")]);
+        dirs.insert(
+            b"group/mid".to_vec(),
+            vec![dir_entry("leaf", b"group/mid/leaf")],
+        );
+        dirs.insert(
+            b"group/mid/leaf".to_vec(),
+            vec![file_entry(leaf_name, b"leaf-work", &alpha_item, &f.old)],
+        );
+        dirs.insert(
+            b"clean-group".to_vec(),
+            vec![file_entry(sibling_name, b"clean-work", &beta_item, &f.new)],
+        );
+        dirs
+    };
+
+    // Gen 1: rule-root -> group -> mid -> leaf -> old-leaf.bin, clean-group -> clean-v1.bin.
+    let mount_v1 = build_mount(
+        &boundary,
+        definition,
+        "renderer-v1",
+        &[("plugin-alpha", b"v1"), ("plugin-beta", b"v1")],
+    );
+    let (ns1, _) = RuleNamespace::new(build_nested("old-leaf.bin", "clean-v1.bin"));
+    f.catalog = f
+        .catalog
+        .clone()
+        .with_derived_namespace(Some(Arc::new(ns1)));
+    let cand1 = f.catalog.begin_derived(&mount, &mount_v1).await.unwrap();
+    let root1 = f
+        .catalog
+        .complete_derived_rule_switch(
+            &mount,
+            &cand1.binding,
+            &cand1.binding.plan,
+            None,
+            None,
+            &|| Ok(()),
+        )
+        .await
+        .unwrap();
+    f.install(root1).await;
+    let gen1 = f
+        .catalog
+        .current_derived_generation(&mount, &boundary)
+        .await
+        .unwrap()
+        .unwrap();
+
+    // Gen 2: CoW-share `group` untouched from Gen 1 while updating only `clean-group`
+    // so `group -> mid -> leaf` lives on an older CoW slab!
+    let mount_v2 = build_mount(
+        &boundary,
+        definition,
+        "renderer-v1",
+        &[("plugin-alpha", b"v1"), ("plugin-beta", b"v2")],
+    );
+    let (ns2, visited2) = RuleNamespace::new(build_nested("old-leaf.bin", "clean-v2.bin"));
+    f.catalog = f
+        .catalog
+        .clone()
+        .with_derived_namespace(Some(Arc::new(ns2)));
+    let cand2 = f.catalog.begin_derived(&mount, &mount_v2).await.unwrap();
+    let dirty_v2 = BTreeSet::from([b"rule-root".to_vec(), b"clean-group".to_vec()]);
+    let empty = BTreeSet::new();
+    let root2 = f
+        .catalog
+        .complete_derived_rule_switch(
+            &mount,
+            &cand2.binding,
+            &cand2.binding.plan,
+            Some(DerivedReuse {
+                previous: &gen1.binding,
+                dirty_directories: &dirty_v2,
+                dirty_subtrees: &empty,
+                root_append: None,
+            }),
+            None,
+            &|| Ok(()),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        *visited2.lock().unwrap(),
+        vec![b"rule-root".to_vec(), b"clean-group".to_vec()]
+    );
+    f.install(root2).await;
+    let gen2 = f
+        .catalog
+        .current_derived_generation(&mount, &boundary)
+        .await
+        .unwrap()
+        .unwrap();
+
+    // Gen 3: plugin-alpha changes (renaming old-leaf.bin -> new-leaf.bin).
+    // Attempt reuse with omitted intermediate ancestor (`group` omitted, or `group/mid` omitted):
+    // BOTH MUST be rejected with CatalogError::Invalid (even across the Gen 1 -> Gen 2 CoW slab)!
+    let mount_v3 = build_mount(
+        &boundary,
+        definition,
+        "renderer-v1",
+        &[("plugin-alpha", b"v2"), ("plugin-beta", b"v2")],
+    );
+    let (ns3, visited3) = RuleNamespace::new(build_nested("new-leaf.bin", "clean-v2.bin"));
+    f.catalog = f
+        .catalog
+        .clone()
+        .with_derived_namespace(Some(Arc::new(ns3)));
+    let cand3 = f.catalog.begin_derived(&mount, &mount_v3).await.unwrap();
+
+    for bad_dirty in [
+        BTreeSet::from([b"rule-root".to_vec(), b"group/mid/leaf".to_vec()]),
+        BTreeSet::from([
+            b"rule-root".to_vec(),
+            b"group".to_vec(),
+            b"group/mid/leaf".to_vec(),
+        ]),
+        BTreeSet::from([
+            b"rule-root".to_vec(),
+            b"group/mid".to_vec(),
+            b"group/mid/leaf".to_vec(),
+        ]),
+    ] {
+        assert!(matches!(
+            f.catalog
+                .complete_derived_rule_switch(
+                    &mount,
+                    &cand3.binding,
+                    &cand3.binding.plan,
+                    Some(DerivedReuse {
+                        previous: &gen2.binding,
+                        dirty_directories: &bad_dirty,
+                        dirty_subtrees: &empty,
+                        root_append: None,
+                    }),
+                    None,
+                    &|| Ok(()),
+                )
+                .await,
+            Err(CatalogError::Invalid)
+        ));
+    }
+    assert!(
+        visited3.lock().unwrap().is_empty(),
+        "invalid ancestor coverage must be rejected before paging the namespace"
+    );
+
+    // Covering the intermediate subtree via `dirty_subtrees = { group }` (even without listing
+    // `group/mid` explicitly) IS valid because `group` forces full recursive recompilation.
+    let dirty_with_subtree = BTreeSet::from([
+        b"rule-root".to_vec(),
+        b"group".to_vec(),
+        b"group/mid/leaf".to_vec(),
+    ]);
+    let subtrees = BTreeSet::from([b"group".to_vec()]);
+    let root3 = f
+        .catalog
+        .complete_derived_rule_switch(
+            &mount,
+            &cand3.binding,
+            &cand3.binding.plan,
+            Some(DerivedReuse {
+                previous: &gen2.binding,
+                dirty_directories: &dirty_with_subtree,
+                dirty_subtrees: &subtrees,
+                root_append: None,
+            }),
+            None,
+            &|| Ok(()),
+        )
+        .await
+        .unwrap();
+    f.install(root3).await;
+
+    // Verify new-leaf.bin is published and clean-group remained CoW-shared!
+    let public3 = f
+        .catalog
+        .lookup(&mount, OccurrenceId::ROOT, "adaptive")
+        .await
+        .unwrap();
+    let group3 = f
+        .catalog
+        .lookup_native(
+            &mount,
+            public3.occurrence_id,
+            public3.native_incarnation,
+            "group",
+            |_| Ok(true),
+        )
+        .await
+        .unwrap();
+    let mid3 = f
+        .catalog
+        .lookup_native(
+            &mount,
+            group3.entry.occurrence_id,
+            group3.entry.native_incarnation,
+            "mid",
+            |_| Ok(true),
+        )
+        .await
+        .unwrap();
+    let leaf3 = f
+        .catalog
+        .lookup_native(
+            &mount,
+            mid3.entry.occurrence_id,
+            mid3.entry.native_incarnation,
+            "leaf",
+            |_| Ok(true),
+        )
+        .await
+        .unwrap();
+    let file3 = f
+        .catalog
+        .lookup_native(
+            &mount,
+            leaf3.entry.occurrence_id,
+            leaf3.entry.native_incarnation,
+            "new-leaf.bin",
+            |_| Ok(true),
+        )
+        .await
+        .unwrap();
+    assert_eq!(file3.entry.file, Some(f.old.clone()));
+    assert!(!visited3.lock().unwrap().contains(&b"clean-group".to_vec()));
+}

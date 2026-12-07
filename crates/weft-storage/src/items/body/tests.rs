@@ -726,3 +726,174 @@ async fn postgres_existing_bodies_do_not_lock_space_metadata_or_other_body() {
     a.close().await.unwrap();
     b.close().await.unwrap();
 }
+
+#[tokio::test]
+async fn item_body_select_batch_rechecks_semantic_types_restored_items_and_rebuild_fence() {
+    use sea_orm::sea_query::{Alias, Expr, Query};
+
+    let store = Store::open("sqlite::memory:").await.unwrap();
+    let space = ItemSpaceKey {
+        app_id: "body-reconcile".into(),
+        workspace_id: uuid::Uuid::now_v7().to_string(),
+    };
+    let created = store
+        .item_mutate(
+            &space,
+            &uuid::Uuid::now_v7().to_string(),
+            None,
+            &[
+                ItemMutation::Create {
+                    temp_id: "a".into(),
+                    kind: ItemContentKind::Text,
+                    types: vec!["test:work_body".into()],
+                    title: "A".into(),
+                    properties: Default::default(),
+                    file: None,
+                },
+                ItemMutation::Create {
+                    temp_id: "b".into(),
+                    kind: ItemContentKind::Text,
+                    types: vec!["test:work_body".into()],
+                    title: "B".into(),
+                    properties: Default::default(),
+                    file: None,
+                },
+            ],
+        )
+        .await
+        .unwrap();
+    let id_a = created.created_items["a"].clone();
+    let id_b = created.created_items["b"].clone();
+    let key_a = ItemBodyKey {
+        space: space.clone(),
+        item_id: id_a.clone(),
+    };
+    let key_b = ItemBodyKey {
+        space: space.clone(),
+        item_id: id_b.clone(),
+    };
+
+    // Scan sees both A and B as matching candidates.
+    let scanned = store
+        .item_body_candidates(&space, Some(&["test:work_body".into()]), None, 16)
+        .await
+        .unwrap();
+    assert_eq!(scanned.entries.len(), 2);
+
+    // Between scan and select transaction, item A loses its semantic type.
+    store
+        .item_mutate(
+            &space,
+            &uuid::Uuid::now_v7().to_string(),
+            None,
+            &[ItemMutation::RemoveType {
+                item: ItemRef::Id(id_a.clone()),
+                type_id: "test:work_body".into(),
+            }],
+        )
+        .await
+        .unwrap();
+
+    // Recheck inside the selection transaction skips A and selects only B.
+    let selected = store
+        .item_body_select_batch(
+            &space,
+            &[id_a.clone(), id_b.clone()],
+            &ItemBodyBatchSelection::Select {
+                semantic_types: Some(vec!["test:work_body".into()]),
+                skip_ineligible: true,
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(selected, 1);
+    assert!(!store.item_body_state(&key_a).await.unwrap().selected);
+    assert!(store.item_body_state(&key_b).await.unwrap().selected);
+
+    // Strict mode (skip_ineligible = false) rejects the ineligible item.
+    assert!(matches!(
+        store
+            .item_body_select_batch(
+                &space,
+                std::slice::from_ref(&id_a),
+                &ItemBodyBatchSelection::Select {
+                    semantic_types: Some(vec!["test:work_body".into()]),
+                    skip_ineligible: false,
+                },
+            )
+            .await,
+        Err(ItemError::InvalidMutation)
+    ));
+
+    // Delete B, observe it as stale, then restore B before the unselect transaction runs.
+    store
+        .item_mutate(
+            &space,
+            &uuid::Uuid::now_v7().to_string(),
+            None,
+            &[ItemMutation::Delete {
+                item: ItemRef::Id(id_b.clone()),
+            }],
+        )
+        .await
+        .unwrap();
+    let stale = store
+        .item_body_stale_selected(&space, None, 16)
+        .await
+        .unwrap();
+    assert_eq!(stale.item_ids, vec![id_b.clone()]);
+
+    store
+        .item_mutate(
+            &space,
+            &uuid::Uuid::now_v7().to_string(),
+            None,
+            &[ItemMutation::Restore {
+                item: ItemRef::Id(id_b.clone()),
+            }],
+        )
+        .await
+        .unwrap();
+
+    // Unselect { only_if_stale: true } rechecks liveness inside the transaction and preserves B.
+    let unselected = store
+        .item_body_select_batch(
+            &space,
+            &stale.item_ids,
+            &ItemBodyBatchSelection::Unselect {
+                only_if_stale: true,
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(unselected, 0);
+    assert!(store.item_body_state(&key_b).await.unwrap().selected);
+
+    // When the space is fenced for rebuild, selection batch fails with RebuildRequired.
+    store
+        .connection()
+        .execute(
+            Query::update()
+                .table(Alias::new("weft_item_space"))
+                .value(Alias::new("rebuild_required"), true)
+                .and_where(Expr::col(Alias::new("app_id")).eq(&space.app_id))
+                .and_where(Expr::col(Alias::new("workspace_id")).eq(&space.workspace_id)),
+        )
+        .await
+        .unwrap();
+    assert!(matches!(
+        store
+            .item_body_select_batch(
+                &space,
+                std::slice::from_ref(&id_b),
+                &ItemBodyBatchSelection::Select {
+                    semantic_types: None,
+                    skip_ineligible: true,
+                },
+            )
+            .await,
+        Err(ItemError::RebuildRequired)
+    ));
+
+    store.close().await.unwrap();
+}

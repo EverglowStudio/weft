@@ -212,13 +212,12 @@ impl ItemAccess {
         &self,
         space: ItemSpaceKey,
         item_ids: Vec<String>,
-        selected: bool,
-        skip_ineligible: bool,
+        selection: ItemBodyBatchSelection,
     ) -> Result<u64, ConnectError> {
         self.submit(true, move |store| {
             Box::pin(async move {
                 store
-                    .item_body_select_batch(&space, &item_ids, selected, skip_ineligible)
+                    .item_body_select_batch(&space, &item_ids, &selection)
                     .await
                     .map_err(error)
             })
@@ -270,7 +269,14 @@ impl ItemAccess {
             }
             if !to_select.is_empty() {
                 report.selected_count += self
-                    .item_body_select_batch(space.clone(), to_select, true, true)
+                    .item_body_select_batch(
+                        space.clone(),
+                        to_select,
+                        ItemBodyBatchSelection::Select {
+                            semantic_types: policy.semantic_types.clone(),
+                            skip_ineligible: true,
+                        },
+                    )
                     .await?;
             }
             if !page.has_more {
@@ -287,7 +293,13 @@ impl ItemAccess {
                 report.pages_scanned += 1;
                 if !page.item_ids.is_empty() {
                     report.unselected_deleted_count += self
-                        .item_body_select_batch(space.clone(), page.item_ids, false, true)
+                        .item_body_select_batch(
+                            space.clone(),
+                            page.item_ids,
+                            ItemBodyBatchSelection::Unselect {
+                                only_if_stale: true,
+                            },
+                        )
                         .await?;
                 }
                 if !page.has_more {

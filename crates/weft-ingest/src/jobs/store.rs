@@ -262,6 +262,7 @@ impl JobStore {
             files_known: Set(0),
             files_without_size: Set(0),
             directories_pending: Set(0),
+            pending_metadata_projections: Set(0),
             failure: Set(None),
         };
         let inserted = E::insert_many([row])

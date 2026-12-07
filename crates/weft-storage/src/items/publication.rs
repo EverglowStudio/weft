@@ -48,6 +48,22 @@ pub async fn publication_state(
     crdt::validate_key(key)?;
     persistence::state(&persistence::lock_space(tx, key).await?)
 }
+
+/// Lock and validate an existing Item space in the caller's transaction without
+/// creating an absent space row. Returns `Err(ItemError::RebuildRequired)` when
+/// the space is fenced for projection rebuild.
+#[cfg(not(target_arch = "wasm32"))]
+pub async fn lock_existing_publication_space(
+    tx: &DatabaseTransaction,
+    key: &ItemSpaceKey,
+) -> ItemResult<Option<ItemSpaceState>> {
+    crdt::validate_key(key)?;
+    persistence::lock_existing_space(tx, key)
+        .await?
+        .as_ref()
+        .map(persistence::state)
+        .transpose()
+}
 /// Only called after publication_state, on that same transaction.
 #[cfg(not(target_arch = "wasm32"))]
 pub async fn publication_item(

@@ -705,19 +705,33 @@ impl Store {
 
     /// Atomically update local selection for up to `MAX_ITEM_PAGE` bodies in
     /// canonical `item_id` lock order, publishing one coalesced discovery batch.
-    /// When `skip_ineligible` is true and `selected` is true, missing/deleted/non-body
-    /// items are skipped instead of failing the batch.
+    /// Rechecks graph liveness, body eligibility, and optional semantic types
+    /// under the Item-space and item row locks inside the transaction so stale
+    /// reconciliation scans never apply outdated selection decisions.
     pub async fn item_body_select_batch(
         &self,
         space: &ItemSpaceKey,
         item_ids: &[String],
-        selected: bool,
-        skip_ineligible: bool,
+        selection: &ItemBodyBatchSelection,
     ) -> ItemResult<u64> {
         crdt::validate_key(space)?;
         if item_ids.len() > MAX_ITEM_PAGE as usize {
             return Err(ItemError::Capacity);
         }
+        let (selected, required_types, skip_ineligible, only_if_stale) = match selection {
+            ItemBodyBatchSelection::Select {
+                semantic_types,
+                skip_ineligible,
+            } => (
+                true,
+                queries::validate_semantic_types(semantic_types.as_deref())?,
+                *skip_ineligible,
+                false,
+            ),
+            ItemBodyBatchSelection::Unselect { only_if_stale } => {
+                (false, None, false, *only_if_stale)
+            }
+        };
         let mut ordered = std::collections::BTreeSet::new();
         for item_id in item_ids {
             crdt::node_id(item_id)?;
@@ -729,18 +743,49 @@ impl Store {
         let tx = persistence::begin_transaction(self).await?;
         let mut changed: Vec<ItemBodyKey> = Vec::new();
         let result: ItemResult<u64> = async {
+            let space_exists = persistence::lock_existing_space(&tx, space)
+                .await?
+                .is_some();
             for item_id in ordered {
                 let key = ItemBodyKey {
                     space: space.clone(),
                     item_id,
                 };
                 if selected {
-                    let item = lock_item(&tx, &key).await?;
+                    let item = if space_exists {
+                        lock_item(&tx, &key).await?
+                    } else {
+                        None
+                    };
                     if let Err(error) = editable_item(item.as_ref(), &key) {
                         if skip_ineligible {
                             continue;
                         }
                         return Err(error);
+                    }
+                    if let Some(required) = required_types.as_deref() {
+                        let live_types = super::queries::projected_types(
+                            &item.as_ref().ok_or(ItemError::Schema)?.types,
+                        )?;
+                        let matches_type = live_types
+                            .iter()
+                            .any(|ty| required.binary_search(ty).is_ok());
+                        if !matches_type {
+                            if skip_ineligible {
+                                continue;
+                            }
+                            return Err(ItemError::InvalidMutation);
+                        }
+                    }
+                } else if only_if_stale {
+                    let item = if space_exists {
+                        lock_item(&tx, &key).await?
+                    } else {
+                        None
+                    };
+                    if editable_item(item.as_ref(), &key).is_ok() {
+                        // Item is currently alive and carries a replicated body; do not unselect.
+                        continue;
                     }
                 }
                 let Some(mut row) = lock_body(&tx, &key, selected).await? else {

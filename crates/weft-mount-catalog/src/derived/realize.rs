@@ -216,6 +216,100 @@ pub(super) struct Reuse<'a> {
     pub root_append: Option<&'a DerivedRootAppend>,
 }
 
+/// Verify that every explicitly dirty directory reachable in the previous
+/// generation has every intermediate ancestor up to the boundary root covered
+/// by `dirty_directories` (or by an ancestor in `dirty_subtrees`), so CoW
+/// reuse can never silently graft an unchanged intermediate subtree containing
+/// a dirty descendant.
+pub(super) async fn validate_dirty_ancestor_coverage(
+    db: &impl ConnectionTrait,
+    mount: &str,
+    previous_gen: i64,
+    previous_root_inode: i64,
+    root_key: &[u8],
+    dirty_directories: &BTreeSet<Vec<u8>>,
+    dirty_subtrees: &BTreeSet<Vec<u8>>,
+) -> CatalogResult<()> {
+    if dirty_subtrees.contains(root_key) {
+        return Ok(());
+    }
+    let mut key_by_hash: BTreeMap<String, (String, &Vec<u8>)> = BTreeMap::new();
+    for raw in dirty_directories {
+        DerivedDirectory { key: raw.clone() }.validate()?;
+        let encoded = encode_directory_identity_key(raw, MAX_KEY_RECORD_BYTES)?;
+        let hash = blake3::hash(encoded.as_bytes()).to_hex().to_string();
+        if let Some((existing, _)) = key_by_hash.insert(hash, (encoded.clone(), raw))
+            && existing != encoded
+        {
+            return Err(CatalogError::Conflict);
+        }
+    }
+    let hashes: Vec<String> = key_by_hash.keys().cloned().collect();
+    let mut dirty_file_ids: BTreeSet<i64> = BTreeSet::new();
+    let mut dirty_subtree_file_ids: BTreeSet<i64> = BTreeSet::new();
+    let mut check_targets: Vec<i64> = Vec::new();
+    for chunk in hashes.chunks(400) {
+        let rows = derived_identity::Entity::find()
+            .filter(derived_identity::Column::MountId.eq(mount))
+            .filter(derived_identity::Column::KeyHash.is_in(chunk.iter()))
+            .all(db)
+            .await?;
+        for row in rows {
+            if let Some((expected_key, raw)) = key_by_hash.get(&row.key_hash)
+                && &row.key == expected_key
+            {
+                dirty_file_ids.insert(row.file_id);
+                if dirty_subtrees.contains(*raw) {
+                    dirty_subtree_file_ids.insert(row.file_id);
+                }
+                if raw.as_slice() != root_key {
+                    check_targets.push(row.file_id);
+                }
+            }
+        }
+    }
+    for file_id in check_targets {
+        let reachable = shared::find_reachable_dirs_by_file_id(
+            db,
+            mount,
+            previous_gen,
+            previous_root_inode,
+            file_id,
+        )
+        .await?;
+        for row in reachable {
+            let mut ancestors = Vec::new();
+            let mut cur_gen = row.generation_sequence;
+            let mut cur_parent = row.parent_inode;
+            let mut reached_root = false;
+            for _ in 0..crate::MAX_DEPTH {
+                if cur_gen == previous_gen && cur_parent == previous_root_inode {
+                    reached_root = true;
+                    break;
+                }
+                let parent =
+                    shared::resolve_parent_row(db, mount, previous_gen, cur_gen, cur_parent)
+                        .await?;
+                ancestors.push(parent.file_id);
+                cur_gen = parent.generation_sequence;
+                cur_parent = parent.parent_inode;
+            }
+            if !reached_root {
+                return Err(CatalogError::Capacity);
+            }
+            for ancestor_file_id in ancestors.into_iter().rev() {
+                if dirty_subtree_file_ids.contains(&ancestor_file_id) {
+                    break;
+                }
+                if !dirty_file_ids.contains(&ancestor_file_id) {
+                    return Err(CatalogError::Invalid);
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 pub(super) struct CompileResult {
     pub total: u32,
     pub dir_subtree_nodes: BTreeMap<i64, i64>,
