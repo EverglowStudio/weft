@@ -87,7 +87,15 @@ impl<'a> Scope<'a> {
         read: Snapshot<'_>,
         selector: Option<&ItemGroupSelector>,
     ) -> ItemResult<(plan::Plan, Option<ItemGroupSelector>)> {
-        self.plan_with(read, selector, true).await
+        self.plan_with(read, selector, true, true).await
+    }
+
+    pub(super) async fn plan_without_reverse_driver(
+        self,
+        read: Snapshot<'_>,
+        selector: Option<&ItemGroupSelector>,
+    ) -> ItemResult<(plan::Plan, Option<ItemGroupSelector>)> {
+        self.plan_with(read, selector, true, false).await
     }
 
     async fn plan_with(
@@ -95,14 +103,18 @@ impl<'a> Scope<'a> {
         read: Snapshot<'_>,
         selector: Option<&ItemGroupSelector>,
         materialize_group_units: bool,
+        allow_reverse_driver: bool,
     ) -> ItemResult<(plan::Plan, Option<ItemGroupSelector>)> {
         let Snapshot { tx, input, key, .. } = read;
         let (plan, selector) = match self {
             Self::Units(scope) => {
                 let selector = selector.map(validate::selector).transpose()?;
+                let unit_predicate = validate::predicate(&scope.unit_predicate)?;
                 let plan = if let Some(selector) = &selector {
-                    let reverse_driver = if materialize_group_units
+                    let reverse_driver = if allow_reverse_driver
+                        && materialize_group_units
                         && scope.groups.is_empty()
+                        && !graph_queries::predicates::has_ids(&unit_predicate)
                         && matches!(
                             &scope.selection,
                             ItemSelection::Query { query }
@@ -137,7 +149,15 @@ impl<'a> Scope<'a> {
                 (plan, selector)
             }
             Self::Assertions(selection) => {
-                let plan = plan::Plan::assertions(tx, input, key, selection, selector).await?;
+                let plan = plan::Plan::assertions(
+                    tx,
+                    input,
+                    key,
+                    selection,
+                    selector,
+                    allow_reverse_driver,
+                )
+                .await?;
                 let selector = selector
                     .map(|s| validate::selector(&plan.unit_key.selector(s)?))
                     .transpose()?;
@@ -154,16 +174,28 @@ impl<'a> Scope<'a> {
         kind: &str,
         hash: &str,
     ) -> ItemResult<ItemGroupLookupResult> {
-        let (plan, selector) = self.plan_with(read, Some(selector), false).await?;
+        let (plan, resolved) = self.plan_with(read, Some(selector), false, true).await?;
         plan.admit(read.tx).await?;
-        groups::lookup(
+        let resolved_selector = resolved.ok_or(ItemError::InvalidPage)?;
+        let exact = groups::lookup_exact(
             read.tx,
-            &plan,
-            &selector.ok_or(ItemError::InvalidPage)?,
+            read.input,
+            read.key,
+            &resolved_selector,
             kind,
             hash,
         )
-        .await
+        .await?;
+        let mut query = groups::lookup_select(&plan, &resolved_selector, kind, exact.clone())?;
+        if plan.used_step_driver
+            && graph_queries::require_bindings(read.input.backend(), &query).is_err()
+        {
+            let (fallback, fallback_selector) =
+                self.plan_with(read, Some(selector), false, false).await?;
+            let fallback_selector = fallback_selector.ok_or(ItemError::InvalidPage)?;
+            query = groups::lookup_select(&fallback, &fallback_selector, kind, exact)?;
+        }
+        groups::lookup_execute(read.tx, read.input, &query).await
     }
 
     async fn calendar(
@@ -171,7 +203,15 @@ impl<'a> Scope<'a> {
         read: Snapshot<'_>,
         request: &ItemSelectionDateGroupRequest,
     ) -> ItemResult<ItemSelectionDateGroupPage> {
-        let (plan, _) = self.plan(read, None).await?;
+        let (mut plan, _) = self.plan(read, None).await?;
+        if plan.used_step_driver
+            && plan
+                .date
+                .as_ref()
+                .is_some_and(|date| !date.fits_calendar_bindings(read.input.backend()))
+        {
+            plan = self.plan_without_reverse_driver(read, None).await?.0;
+        }
         plan.admit(read.tx).await?;
         let (binding, units) = match self {
             Self::Units(_) => (

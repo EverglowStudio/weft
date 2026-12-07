@@ -1204,3 +1204,903 @@ async fn postgres_reverse_step_driver_and_scalar_group_parity() {
     Store::migrate(&url).await.unwrap();
     verify_reverse_step_and_scalar_group_parity(&url).await;
 }
+
+#[tokio::test]
+async fn assertion_reverse_step_driver_falls_back_when_complete_statement_exceeds_bind_budget() {
+    let (store, key) = fixture_at("sqlite::memory:").await;
+    let rel_link = |parent: &str, relation: &str, child: &str| ItemMutation::Link {
+        temp_id: format!("{parent}-{relation}-{child}"),
+        parent: ItemRef::Temp(parent.into()),
+        child: ItemRef::Temp(child.into()),
+        relation: relation.into(),
+        types: vec![],
+        name: child.into(),
+        properties: Default::default(),
+        order: ItemOrderTarget::End,
+    };
+    let prop_schema = |temp: &str, name: &str| {
+        create(
+            temp,
+            &[PROPERTY_SCHEMA_TYPE],
+            json!({SCHEMA_DEFINITION_PROPERTY: ItemPropertyDefinition {
+                name: name.into(),
+                value_index: true,
+                value_type: ItemSchemaValueType::String,
+                cardinality: ItemSchemaCardinality::One,
+                ref_types: vec![],
+            }}),
+        )
+    };
+    let made = store
+        .item_mutate(
+            &key,
+            "p1-assertion-budget",
+            None,
+            &[
+                prop_schema("s-dir", "parent_dir"),
+                prop_schema("s-k", "k"),
+                create("w0", &["work"], json!({"k": "v0"})),
+                create("m0", &["mid"], json!({"k": "v0"})),
+                create("m1", &["mid"], json!({"k": "v0"})),
+                create("t0", &["leaf"], json!({"parent_dir": "a/b", "k": "v0"})),
+                rel_link("w0", "r1", "m0"),
+                rel_link("m0", "r2", "m1"),
+                rel_link("m1", "r3", "t0"),
+            ],
+        )
+        .await
+        .unwrap();
+
+    // Build 3 steps whose combined predicates fit forward-only (~560 binds <= 900)
+    // and whose reverse `step_driven_units` alone also fits (~560 binds <= 900),
+    // but combining reverse traversal + forward `assertions::candidates` exceeds 900 binds.
+    let build_selection = |branch_count: usize| -> ItemAssertionSelection {
+        let rich_step_pred = |extra: Option<ItemPropertyFilter>| -> ItemPredicate {
+            let or_pred = ItemPredicate::Or {
+                predicates: (0..branch_count)
+                    .map(|i| {
+                        ItemFilter {
+                            types: vec![],
+                            properties: vec![ItemPropertyFilter {
+                                path: vec!["k".into()],
+                                operator: ItemPropertyOperator::Eq,
+                                value: ItemScalar::String(format!("v{i}")),
+                            }],
+                        }
+                        .into()
+                    })
+                    .collect(),
+            };
+            if let Some(eq) = extra {
+                ItemPredicate::And {
+                    predicates: vec![
+                        ItemFilter {
+                            types: vec!["leaf".into()],
+                            properties: vec![eq],
+                        }
+                        .into(),
+                        or_pred,
+                    ],
+                }
+            } else {
+                or_pred
+            }
+        };
+        let steps = vec![
+            DateRelationStep {
+                relation: "r1".into(),
+                direction: ItemRelationDirection::Outgoing,
+                edge_predicate: ItemEdgePredicate::default(),
+                target_predicate: rich_step_pred(None),
+            },
+            DateRelationStep {
+                relation: "r2".into(),
+                direction: ItemRelationDirection::Outgoing,
+                edge_predicate: ItemEdgePredicate::default(),
+                target_predicate: rich_step_pred(None),
+            },
+            DateRelationStep {
+                relation: "r3".into(),
+                direction: ItemRelationDirection::Outgoing,
+                edge_predicate: ItemEdgePredicate::default(),
+                target_predicate: rich_step_pred(Some(ItemPropertyFilter {
+                    path: vec!["parent_dir".into()],
+                    operator: ItemPropertyOperator::Eq,
+                    value: ItemScalar::String("a/b".into()),
+                })),
+            },
+        ];
+        ItemAssertionSelection {
+            scope: ItemSelectionScope {
+                selection: ItemSelection::Query {
+                    query: ItemQuery::matching(
+                        ItemFilter {
+                            types: vec!["work".into()],
+                            properties: vec![],
+                        }
+                        .into(),
+                    ),
+                },
+                groups: vec![],
+                unit_predicate: ItemPredicate::default(),
+                generation: "p1-assertion-budget".into(),
+            },
+            steps,
+            groups: vec![],
+            dates: None,
+            expected: ItemReadVersion::from(&made.state),
+        }
+    };
+
+    // Baseline precondition: the identical query shape with 2 branches uses the reverse step driver.
+    let small_req = ItemAssertionRequest {
+        selection: build_selection(2),
+        order: vec![],
+        identity: None,
+        after: String::new(),
+        limit: 16,
+    };
+    let small_explain = store
+        .item_selection_explain(
+            &key,
+            &ItemSelectionExplainRequest::Assertions { request: small_req },
+        )
+        .await
+        .unwrap();
+    assert!(
+        small_explain
+            .iter()
+            .any(|s| s.contains("SEARCH dt USING PRIMARY KEY")),
+        "precondition: small query shape must use reverse step driver: {small_explain:#?}"
+    );
+
+    // With 36 branches per step (108 String::Eq filters total), reverse + forward exceeds 900 binds
+    // (~1,100 binds), whereas forward-only fits (~560 binds <= 900) and must be selected instead.
+    let selection = build_selection(36);
+    let req = ItemAssertionRequest {
+        selection: selection.clone(),
+        order: vec![],
+        identity: None,
+        after: String::new(),
+        limit: 16,
+    };
+
+    let explain = store
+        .item_selection_explain(
+            &key,
+            &ItemSelectionExplainRequest::Assertions {
+                request: req.clone(),
+            },
+        )
+        .await
+        .unwrap();
+    assert!(
+        !explain.iter().any(|s| s.contains("SEARCH dt ")),
+        "over-budget reverse assertion plan must fall back to forward-only: {explain:#?}"
+    );
+    let page = store.item_selection_assertions(&key, &req).await.unwrap();
+    assert_eq!(page.entries.len(), 1);
+    assert_eq!(page.entries[0].item.id, made.created_items["t0"]);
+
+    let count = store
+        .item_selection_assertion_count(
+            &key,
+            &ItemAssertionCountRequest {
+                selection,
+                mode: DateCountMode::Exact,
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(count.value, 1);
+
+    store.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn reverse_scalar_groups_fall_back_when_composed_missing_query_exceeds_bind_budget() {
+    let (store, key) = fixture_at("sqlite::memory:").await;
+    let rel_link = |parent: &str, relation: &str, child: &str| ItemMutation::Link {
+        temp_id: format!("{parent}-{relation}-{child}"),
+        parent: ItemRef::Temp(parent.into()),
+        child: ItemRef::Temp(child.into()),
+        relation: relation.into(),
+        types: vec![],
+        name: child.into(),
+        properties: Default::default(),
+        order: ItemOrderTarget::End,
+    };
+    let prop_schema = |temp: &str, name: &str| {
+        create(
+            temp,
+            &[PROPERTY_SCHEMA_TYPE],
+            json!({SCHEMA_DEFINITION_PROPERTY: ItemPropertyDefinition {
+                name: name.into(),
+                value_index: true,
+                value_type: ItemSchemaValueType::String,
+                cardinality: ItemSchemaCardinality::One,
+                ref_types: vec![],
+            }}),
+        )
+    };
+    store
+        .item_mutate(
+            &key,
+            "p1-group-budget",
+            None,
+            &[
+                prop_schema("s-dir", "parent_dir"),
+                prop_schema("s-k", "k"),
+                create("w0", &["work"], json!({"k": "v0"})),
+                create("w1", &["work"], json!({"k": "v0"})),
+                create("loc0", &["location"], json!({"parent_dir": "a/b"})),
+                rel_link("w0", "located", "loc0"),
+            ],
+        )
+        .await
+        .unwrap();
+
+    // Mix one Title branch into the OR so `filename_candidates` does not duplicate the
+    // branches inside `selection_units`. With 100 String::Eq branches (~500 binds), forward
+    // groups fits cleanly (~530 binds <= 900), whereas reverse scalar groups duplicates
+    // `matching` in both `selection_units` (for `missing_unit`) and `selection_group_owners`
+    // (> 1,000 binds) and must fall back to forward with materialized `selection_units`.
+    let build_req = |branch_count: usize| -> ItemGroupRequest {
+        let mut predicates: Vec<ItemPredicate> = vec![ItemPredicate::Title {
+            value: "never-a-title".into(),
+            prefix: false,
+        }];
+        predicates.extend((0..branch_count).map(|i| {
+            ItemFilter {
+                types: vec![],
+                properties: vec![ItemPropertyFilter {
+                    path: vec!["k".into()],
+                    operator: ItemPropertyOperator::Eq,
+                    value: ItemScalar::String(format!("v{i}")),
+                }],
+            }
+            .into()
+        }));
+        let matching = ItemPredicate::And {
+            predicates: vec![
+                ItemFilter {
+                    types: vec!["work".into()],
+                    properties: vec![],
+                }
+                .into(),
+                ItemPredicate::Or { predicates },
+            ],
+        };
+        ItemGroupRequest {
+            scope: ItemSelectionScope {
+                selection: ItemSelection::Query {
+                    query: ItemQuery::matching(matching),
+                },
+                groups: vec![],
+                unit_predicate: ItemPredicate::default(),
+                generation: "p1-group-budget".into(),
+            },
+            selector: ItemGroupSelector::Property {
+                source: DateSourceSelector::Related {
+                    steps: vec![DateRelationStep {
+                        relation: "located".into(),
+                        direction: ItemRelationDirection::Outgoing,
+                        edge_predicate: ItemEdgePredicate::default(),
+                        target_predicate: ItemFilter {
+                            types: vec!["location".into()],
+                            properties: vec![ItemPropertyFilter {
+                                path: vec!["parent_dir".into()],
+                                operator: ItemPropertyOperator::Eq,
+                                value: ItemScalar::String("a/b".into()),
+                            }],
+                        }
+                        .into(),
+                    }],
+                    owner: DateSourceOwner::Target,
+                },
+                path: vec!["parent_dir".into()],
+            },
+            direction: ItemSortDirection::Asc,
+            after: String::new(),
+            limit: 16,
+        }
+    };
+
+    // Baseline precondition: the identical query shape with 2 branches uses reverse scalar groups.
+    let small_explain = store
+        .item_selection_explain(
+            &key,
+            &ItemSelectionExplainRequest::Groups {
+                request: build_req(2),
+            },
+        )
+        .await
+        .unwrap();
+    assert!(
+        small_explain
+            .iter()
+            .any(|s| s.contains("SEARCH dt USING PRIMARY KEY")),
+        "precondition: small query shape must use reverse scalar groups: {small_explain:#?}"
+    );
+
+    let req = build_req(100);
+    let explain = store
+        .item_selection_explain(
+            &key,
+            &ItemSelectionExplainRequest::Groups {
+                request: req.clone(),
+            },
+        )
+        .await
+        .unwrap();
+    assert!(
+        !explain.iter().any(|s| s.contains("SEARCH dt ")),
+        "over-budget reverse scalar group query must fall back to forward: {explain:#?}"
+    );
+    assert!(
+        explain
+            .iter()
+            .any(|s| s.contains("MATERIALIZE selection_units")),
+        "forward fallback must materialize selection_units on SQLite: {explain:#?}"
+    );
+    let page = store.item_selection_groups(&key, &req).await.unwrap();
+    assert_eq!(
+        page.entries,
+        vec![
+            ItemGroupKey::Scalar {
+                value: ItemScalar::String("a/b".into()),
+            },
+            ItemGroupKey::Missing,
+        ]
+    );
+    store.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn mandatory_unit_ids_in_unit_predicate_disable_reverse_traversal() {
+    let (store, key) = fixture_at("sqlite::memory:").await;
+    let rel_link = |parent: &str, relation: &str, child: &str| ItemMutation::Link {
+        temp_id: format!("{parent}-{relation}-{child}"),
+        parent: ItemRef::Temp(parent.into()),
+        child: ItemRef::Temp(child.into()),
+        relation: relation.into(),
+        types: vec![],
+        name: child.into(),
+        properties: Default::default(),
+        order: ItemOrderTarget::End,
+    };
+    let prop_schema = |temp: &str, name: &str| {
+        create(
+            temp,
+            &[PROPERTY_SCHEMA_TYPE],
+            json!({SCHEMA_DEFINITION_PROPERTY: ItemPropertyDefinition {
+                name: name.into(),
+                value_index: true,
+                value_type: ItemSchemaValueType::String,
+                cardinality: ItemSchemaCardinality::One,
+                ref_types: vec![],
+            }}),
+        )
+    };
+    let made = store
+        .item_mutate(
+            &key,
+            "p1-unit-ids",
+            None,
+            &[
+                prop_schema("s-prov", "provider"),
+                prop_schema("s-dir", "parent_dir"),
+                create("w0", &["work"], json!({"provider": "local"})),
+                create("w1", &["work"], json!({"provider": "local"})),
+                create("loc0", &["location"], json!({"parent_dir": "a/b/c"})),
+                create("loc1", &["location"], json!({"parent_dir": "a/b/d"})),
+                rel_link("w0", "located", "loc0"),
+                rel_link("w1", "located", "loc1"),
+            ],
+        )
+        .await
+        .unwrap();
+
+    for unit_predicate in [
+        ItemPredicate::Ids {
+            ids: vec![made.created_items["w0"].clone()],
+        },
+        ItemPredicate::And {
+            predicates: vec![
+                ItemPredicate::Title {
+                    value: "w0".into(),
+                    prefix: false,
+                },
+                ItemPredicate::Ids {
+                    ids: vec![made.created_items["w0"].clone()],
+                },
+            ],
+        },
+    ] {
+        let scope = ItemSelectionScope {
+            selection: ItemSelection::Query {
+                query: ItemQuery::matching(
+                    ItemFilter {
+                        types: vec!["work".into()],
+                        properties: vec![ItemPropertyFilter {
+                            path: vec!["provider".into()],
+                            operator: ItemPropertyOperator::Eq,
+                            value: ItemScalar::String("local".into()),
+                        }],
+                    }
+                    .into(),
+                ),
+            },
+            groups: vec![],
+            unit_predicate,
+            generation: "p1-unit-ids".into(),
+        };
+        let step = DateRelationStep {
+            relation: "located".into(),
+            direction: ItemRelationDirection::Outgoing,
+            edge_predicate: ItemEdgePredicate::default(),
+            target_predicate: ItemFilter {
+                types: vec!["location".into()],
+                properties: vec![
+                    ItemPropertyFilter {
+                        path: vec!["parent_dir".into()],
+                        operator: ItemPropertyOperator::Gte,
+                        value: ItemScalar::String("a/b/".into()),
+                    },
+                    ItemPropertyFilter {
+                        path: vec!["parent_dir".into()],
+                        operator: ItemPropertyOperator::Lt,
+                        value: ItemScalar::String("a/b0".into()),
+                    },
+                ],
+            }
+            .into(),
+        };
+
+        let group_req = ItemGroupRequest {
+            scope: scope.clone(),
+            selector: ItemGroupSelector::Property {
+                source: DateSourceSelector::Related {
+                    steps: vec![step.clone()],
+                    owner: DateSourceOwner::Target,
+                },
+                path: vec!["parent_dir".into()],
+            },
+            direction: ItemSortDirection::Asc,
+            after: String::new(),
+            limit: 16,
+        };
+        let group_explain = store
+            .item_selection_explain(
+                &key,
+                &ItemSelectionExplainRequest::Groups {
+                    request: group_req.clone(),
+                },
+            )
+            .await
+            .unwrap();
+        assert!(
+            !group_explain.iter().any(|s| s.contains("SEARCH dt ")),
+            "unit_predicate Ids must prevent reverse scalar-group driver: {group_explain:#?}"
+        );
+        let group_page = store.item_selection_groups(&key, &group_req).await.unwrap();
+        assert_eq!(
+            group_page.entries,
+            vec![ItemGroupKey::Scalar {
+                value: ItemScalar::String("a/b/c".into()),
+            }]
+        );
+
+        let assertion_req = ItemAssertionRequest {
+            selection: ItemAssertionSelection {
+                scope,
+                steps: vec![step],
+                groups: vec![],
+                dates: None,
+                expected: ItemReadVersion::from(&made.state),
+            },
+            order: vec![],
+            identity: None,
+            after: String::new(),
+            limit: 16,
+        };
+        let assertion_explain = store
+            .item_selection_explain(
+                &key,
+                &ItemSelectionExplainRequest::Assertions {
+                    request: assertion_req.clone(),
+                },
+            )
+            .await
+            .unwrap();
+        assert!(
+            !assertion_explain.iter().any(|s| s.contains("SEARCH dt ")),
+            "unit_predicate Ids must prevent reverse assertion driver: {assertion_explain:#?}"
+        );
+        let assertion_page = store
+            .item_selection_assertions(&key, &assertion_req)
+            .await
+            .unwrap();
+        assert_eq!(assertion_page.entries.len(), 1);
+        assert_eq!(
+            assertion_page.entries[0].item.id,
+            made.created_items["loc0"]
+        );
+    }
+
+    store.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn calendar_forward_window_falls_back_to_seek_when_bind_budget_exceeded() {
+    let (store, key) = fixture_at("sqlite::memory:").await;
+    store
+        .item_mutate(
+            &key,
+            "p1-calendar-seek-fallback",
+            None,
+            &[
+                create(
+                    "unit-2024",
+                    &["unit-work"],
+                    json!({"published": {"day": day("2024-03-15")}}),
+                ),
+                create(
+                    "unit-2026",
+                    &["unit-work"],
+                    json!({"published": {"day": day("2026-07-20")}}),
+                ),
+                create("unit-unknown", &["unit-work"], json!({})),
+            ],
+        )
+        .await
+        .unwrap();
+    let state = store.item_state(&key).await.unwrap();
+    let stamp = ItemReadVersion::from(&state);
+    let tx = store.item_query_snapshot().await.unwrap();
+    let input = QuerySource::resolve(&tx, &key).await.unwrap();
+
+    // Build a small supplied-units single-source DateQuery (5 Unit fields = 10 paths) whose
+    // bound filter pushes `sql::groups_materialized` over SQLite's 900-bind ceiling (because
+    // `sql::groups_materialized` binds `space_id`, `owner_kind`, `priority`, and `family` per
+    // path), whereas `seek::groups` emits those values as SQL constants and fits <= 900 binds.
+    let selection = query("unit-work");
+    let mut heavy_units = Query::select();
+    heavy_units
+        .expr_as(col("i", "item_id"), Alias::new("unit_id"))
+        .expr_as(col("i", "local_id"), Alias::new("unit_key"))
+        .from(input.table_as(QueryTable::Item, "i"))
+        .cond_where(input.scope(&key, "i"))
+        .and_where(col("i", "alive").eq(true))
+        .cond_where(
+            graph_queries::date_item_predicate(
+                &input,
+                &ItemFilter {
+                    types: vec!["unit-work".into()],
+                    properties: vec![],
+                }
+                .into(),
+                &key,
+                "i",
+            )
+            .unwrap(),
+        );
+    let excluded_titles: Vec<String> = (0..825).map(|i| format!("never-matches-{i}")).collect();
+    heavy_units.and_where(col("i", "title").is_not_in(excluded_titles));
+
+    let mut plan = selection::Selection::new(&input, &key, &selection).unwrap();
+    plan.use_units(heavy_units, None).unwrap();
+    plan.admit(&tx).await.unwrap();
+
+    let buckets = [plan
+        .calendar
+        .bucket(DateGroupKey::Year { year: 2024 })
+        .unwrap()];
+    let forward_one = sql::groups_materialized(&plan, &buckets, ItemSortDirection::Asc, 1).unwrap();
+    let forward_binds = graph_queries::binding_count(DbBackend::Sqlite, &forward_one).unwrap();
+    assert!(
+        forward_binds > graph_queries::MAX_BINDINGS,
+        "test precondition: forward 1-bucket window must exceed 900 binds, got {forward_binds}"
+    );
+    let seek_one = seek::groups(&plan, &buckets, ItemSortDirection::Asc, 1)
+        .unwrap()
+        .expect("seek::groups must fit under 900 binds");
+    let seek_binds = graph_queries::binding_count(DbBackend::Sqlite, &seek_one).unwrap();
+    assert!(
+        seek_binds <= graph_queries::MAX_BINDINGS,
+        "test precondition: seek 1-bucket window must fit <= 900 binds, got {seek_binds}"
+    );
+
+    let mut reads = Reads {
+        tx: &tx,
+        plans: Some(vec![]),
+    };
+    let page = groups::page(
+        &mut reads,
+        &key,
+        &plan,
+        &DateGroupRequest {
+            selection: selection.clone(),
+            granularity: DateGranularity::Year,
+            parent: None,
+            direction: ItemSortDirection::Asc,
+            after: String::new(),
+            limit: 6,
+        },
+        stamp.clone(),
+    )
+    .await
+    .unwrap();
+    let plans = reads.plans.unwrap();
+    assert!(
+        plans.iter().any(|line| line.contains("date_seek_paths")),
+        "over-budget forward calendar window must fall back to seek: {plans:#?}"
+    );
+    assert_eq!(
+        page.entries,
+        vec![
+            DateGroupKey::Year { year: 2024 },
+            DateGroupKey::Year { year: 2026 },
+            DateGroupKey::Unknown,
+        ]
+    );
+    assert!(!page.has_more);
+
+    // Also verify child Month granularity falls back to seek across continuation pages when
+    // 1-bucket forward overflows and 1-bucket seek fits.
+    let mut month_entries = Vec::new();
+    let mut month_after = String::new();
+    let mut saw_seek_plan = false;
+    loop {
+        let mut month_reads = Reads {
+            tx: &tx,
+            plans: Some(vec![]),
+        };
+        let month_page = groups::page(
+            &mut month_reads,
+            &key,
+            &plan,
+            &DateGroupRequest {
+                selection: selection.clone(),
+                granularity: DateGranularity::Month,
+                parent: Some(DateGroupKey::Year { year: 2024 }),
+                direction: ItemSortDirection::Asc,
+                after: month_after,
+                limit: 6,
+            },
+            stamp.clone(),
+        )
+        .await
+        .unwrap();
+        if month_reads
+            .plans
+            .unwrap()
+            .iter()
+            .any(|line| line.contains("date_seek_paths"))
+        {
+            saw_seek_plan = true;
+        }
+        month_entries.extend(month_page.entries);
+        if !month_page.has_more {
+            break;
+        }
+        month_after = month_page.through;
+    }
+    assert!(
+        saw_seek_plan,
+        "over-budget child Month forward window must fall back to seek"
+    );
+    assert_eq!(
+        month_entries,
+        vec![DateGroupKey::Month {
+            year: 2024,
+            month: 3,
+        }]
+    );
+
+    tx.rollback().await.unwrap();
+    store.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn calendar_terminal_and_unknown_only_continuations_skip_size_probe_with_zero_sql() {
+    let (store, key) = related_fixture_at("sqlite::memory:").await;
+    let state = store.item_state(&key).await.unwrap();
+    let stamp = ItemReadVersion::from(&state);
+    let selection = related_query();
+    let tx = store.item_query_snapshot().await.unwrap();
+    let input = QuerySource::resolve(&tx, &key).await.unwrap();
+
+    let mut plan = selection::Selection::new(&input, &key, &selection).unwrap();
+    plan.use_units(supplied_calendar_units(&input, &key, 7, 7), None)
+        .unwrap();
+    plan.admit(&tx).await.unwrap();
+
+    // Fetch the 5 dated years with limit=5 so cursor advances to `next: None, unknown_pending: true`.
+    let mut reads = Reads {
+        tx: &tx,
+        plans: Some(vec![]),
+    };
+    let dated_page = groups::page(
+        &mut reads,
+        &key,
+        &plan,
+        &DateGroupRequest {
+            selection: selection.clone(),
+            granularity: DateGranularity::Year,
+            parent: None,
+            direction: ItemSortDirection::Asc,
+            after: String::new(),
+            limit: 5,
+        },
+        stamp.clone(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(dated_page.entries.len(), 5);
+    assert!(dated_page.has_more);
+    let unknown_only_cursor = dated_page.through;
+
+    // Build a poisoned plan referencing a nonexistent table in `date_candidate_units`.
+    // Any SQL execution touching `date_units` (including `sql::has_more_units`, `extent`,
+    // `groups`, or `seek`) immediately errors with `no such table: no_such_probe_table`.
+    let mut poisoned_units = Query::select();
+    poisoned_units
+        .from(Alias::new("no_such_probe_table"))
+        .columns([Alias::new("unit_id"), Alias::new("unit_key")]);
+    let mut plan_poisoned = selection::Selection::new(&input, &key, &selection).unwrap();
+    plan_poisoned.use_units(poisoned_units, None).unwrap();
+    plan_poisoned.admit(&tx).await.unwrap();
+    let probe_err = tx
+        .query_one(&sql::has_more_units(&plan_poisoned, 16_384))
+        .await
+        .unwrap_err();
+    assert!(
+        probe_err.to_string().contains("no_such_probe_table"),
+        "precondition: poisoned size probe must fail if executed: {probe_err}"
+    );
+
+    // 1. Fetching the final already-confirmed Unknown executes ZERO SQL queries.
+    let mut unknown_reads = Reads {
+        tx: &tx,
+        plans: Some(vec![]),
+    };
+    let unknown_page = groups::page(
+        &mut unknown_reads,
+        &key,
+        &plan_poisoned,
+        &DateGroupRequest {
+            selection: selection.clone(),
+            granularity: DateGranularity::Year,
+            parent: None,
+            direction: ItemSortDirection::Asc,
+            after: unknown_only_cursor,
+            limit: 5,
+        },
+        stamp.clone(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(unknown_page.entries, vec![DateGroupKey::Unknown]);
+    assert!(!unknown_page.has_more);
+    assert!(unknown_reads.plans.unwrap().is_empty());
+
+    // 2. Replaying the completed (`done = true`) cursor executes ZERO SQL queries.
+    let mut done_reads = Reads {
+        tx: &tx,
+        plans: Some(vec![]),
+    };
+    let done_page = groups::page(
+        &mut done_reads,
+        &key,
+        &plan_poisoned,
+        &DateGroupRequest {
+            selection: selection.clone(),
+            granularity: DateGranularity::Year,
+            parent: None,
+            direction: ItemSortDirection::Asc,
+            after: unknown_page.through.clone(),
+            limit: 5,
+        },
+        stamp.clone(),
+    )
+    .await
+    .unwrap();
+    assert!(done_page.entries.is_empty());
+    assert!(!done_page.has_more);
+    assert!(done_reads.plans.unwrap().is_empty());
+
+    // 3. Stale cursor fails before touching SQL.
+    let stale_stamp = ItemReadVersion {
+        epoch: stamp.epoch.clone(),
+        change_head: stamp.change_head + 1,
+    };
+    let mut stale_reads = Reads {
+        tx: &tx,
+        plans: Some(vec![]),
+    };
+    let stale_err = groups::page(
+        &mut stale_reads,
+        &key,
+        &plan_poisoned,
+        &DateGroupRequest {
+            selection,
+            granularity: DateGranularity::Year,
+            parent: None,
+            direction: ItemSortDirection::Asc,
+            after: unknown_page.through,
+            limit: 5,
+        },
+        stale_stamp,
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(stale_err, ItemError::StaleVersion);
+    assert!(stale_reads.plans.unwrap().is_empty());
+
+    tx.rollback().await.unwrap();
+    store.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn calendar_size_probe_streams_without_materializing_candidate_units() {
+    let (store, key) = related_fixture_at("sqlite::memory:").await;
+    let tx = store.item_query_snapshot().await.unwrap();
+    let input = QuerySource::resolve(&tx, &key).await.unwrap();
+
+    // 1. Plain supplied units + UNION ALL supplied units (16,385 rows).
+    for total in [7_u64, 16_385_u64] {
+        let mut plan = selection::Selection::new(&input, &key, &related_query()).unwrap();
+        plan.use_units(supplied_calendar_units(&input, &key, 7, total), None)
+            .unwrap();
+        plan.admit(&tx).await.unwrap();
+
+        let probe = sql::has_more_units(&plan, 16_384);
+        let details = explain(&tx, probe).await.unwrap();
+        assert!(
+            !details
+                .iter()
+                .any(|line| line.contains("MATERIALIZE date_candidate_units")
+                    || line.contains("MATERIALIZE date_units")),
+            "size probe must stream without materializing date_candidate_units (total={total}): {details:#?}"
+        );
+    }
+
+    // 2. Supplied units WITH a DateConstraint also stream without materializing all candidates
+    // and count only rows satisfying the constraint.
+    let mut constrained = related_query();
+    constrained.constraints.push(DateConstraint {
+        field: DateField {
+            name: "published_only".into(),
+            source: DateSourceSelector::Unit,
+            instant_path: Some(vec!["published".into(), "ms".into()]),
+            civil_path: None,
+        },
+        reduce: DateSourceReduce::Earliest,
+        filter: DateMemberFilter::CalendarRange {
+            start_day: Some(day("2026-01-01")),
+            end_day: Some(day("2027-01-01")),
+        },
+    });
+    let mut plan = selection::Selection::new(&input, &key, &constrained).unwrap();
+    plan.use_units(supplied_calendar_units(&input, &key, 7, 16_385), None)
+        .unwrap();
+    plan.admit(&tx).await.unwrap();
+
+    let probe_at_0 = sql::has_more_units(&plan, 0);
+    let probe_at_1 = sql::has_more_units(&plan, 1);
+    let details = explain(&tx, probe_at_1.clone()).await.unwrap();
+    assert!(
+        !details
+            .iter()
+            .any(|line| line.contains("MATERIALIZE date_candidate_units")
+                || line.contains("MATERIALIZE date_units")),
+        "constrained size probe must stream without materializing date_candidate_units: {details:#?}"
+    );
+    // Exactly 1 real item (`publication`, 2026-05-06) satisfies the constraint.
+    assert_eq!(tx.query_all(&probe_at_0).await.unwrap().len(), 1);
+    assert!(tx.query_all(&probe_at_1).await.unwrap().is_empty());
+
+    tx.rollback().await.unwrap();
+    store.close().await.unwrap();
+}

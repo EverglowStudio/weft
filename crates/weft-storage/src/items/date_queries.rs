@@ -147,6 +147,28 @@ impl DateUnitPlan {
             .expect("DateUnitPlan::select requires a prebuilt statement")
     }
 
+    pub(in crate::items) fn fits_calendar_bindings(&self, backend: DbBackend) -> bool {
+        let extent_fits = graph_queries::require_bindings(backend, &sql::extent(&self.plan))
+            .is_ok()
+            || seek::extent(&self.plan)
+                .ok()
+                .flatten()
+                .is_some_and(|select| graph_queries::require_bindings(backend, &select).is_ok());
+        if !extent_fits {
+            return false;
+        }
+        let Ok(bucket) = self.plan.calendar.bucket(DateGroupKey::Year { year: 2000 }) else {
+            return true;
+        };
+        let buckets = [bucket];
+        sql::groups_materialized(&self.plan, &buckets, ItemSortDirection::Asc, 1)
+            .is_ok_and(|select| graph_queries::require_bindings(backend, &select).is_ok())
+            || seek::groups(&self.plan, &buckets, ItemSortDirection::Asc, 1)
+                .ok()
+                .flatten()
+                .is_some_and(|select| graph_queries::require_bindings(backend, &select).is_ok())
+    }
+
     /// An enclosing selection checks these exact unit groups after date
     /// membership. Use them to select a cheaper candidate source as well.
     pub(in crate::items) fn select_with_groups(

@@ -74,12 +74,12 @@ impl Request<'_> {
         }
     }
 
-    async fn prepare(self, read: Snapshot<'_>) -> ItemResult<Prepared> {
-        let group = match self.op {
-            Operation::Groups(selector, _) => Some(selector),
-            _ => None,
-        };
-        let (mut plan, selector) = self.scope.plan(read, group).await?;
+    fn build_statement(
+        self,
+        read: Snapshot<'_>,
+        plan: &mut plan::Plan,
+        selector: Option<ItemGroupSelector>,
+    ) -> ItemResult<(SelectStatement, Cursor, Option<graph_queries::DateOrdering>)> {
         let cursor = |plan: &plan::Plan, binding: String| {
             Cursor::new(
                 self.after,
@@ -92,13 +92,13 @@ impl Request<'_> {
             Operation::Groups(_, direction) => {
                 let selector = selector.ok_or(ItemError::InvalidPage)?;
                 let tag = self.scope.tag("groups", "assertion_groups");
-                let cursor = cursor(&plan, plan.binding(read.key, &(tag, &selector, direction))?)?;
-                let select = cursor.group_select(&plan, &selector, direction, self.limit)?;
+                let cursor = cursor(plan, plan.binding(read.key, &(tag, &selector, direction))?)?;
+                let select = cursor.group_select(plan, &selector, direction, self.limit)?;
                 (select, cursor)
             }
             Operation::Members(request) => {
                 let order = graph_queries::date_order_query(&request.order)?;
-                let cursor = cursor(&plan, plan.binding(read.key, &("members", &order))?)?;
+                let cursor = cursor(plan, plan.binding(read.key, &("members", &order))?)?;
                 let after = match &cursor.position {
                     Position::Start => "",
                     Position::Member { cursor } => cursor,
@@ -107,18 +107,18 @@ impl Request<'_> {
                 plan.add_order(order.clone());
                 let sorted =
                     graph_queries::DateOrdering::new(order, cursor.binding.clone(), after)?;
-                let page = request.member_page(&plan, &sorted)?;
+                let page = request.member_page(plan, &sorted)?;
                 ordering = Some(sorted);
                 (page, cursor)
             }
             Operation::Count(mode) => {
                 let select = match self.scope {
                     Scope::Units(_) => plan.finish(count_rows(plan::units(), mode, "count_units")),
-                    Scope::Assertions(_) => assertions::count(&plan, mode),
+                    Scope::Assertions(_) => assertions::count(plan, mode),
                 };
                 (
                     select,
-                    cursor(&plan, plan.binding(read.key, &("count", mode))?)?,
+                    cursor(plan, plan.binding(read.key, &("count", mode))?)?,
                 )
             }
             Operation::Assertions(request) => {
@@ -129,19 +129,45 @@ impl Request<'_> {
                 }
                 let binding =
                     plan.binding(read.key, &("assertions", &request.order, &request.identity))?;
-                let cursor = cursor(&plan, binding)?;
+                let cursor = cursor(plan, binding)?;
                 let after = match &cursor.position {
                     Position::Start => None,
                     Position::Assertion { position } => Some(position),
                     _ => return Err(ItemError::InvalidPage),
                 };
-                (assertions::select(&plan, request, after)?, cursor)
+                (assertions::select(plan, request, after)?, cursor)
             }
         };
-        plan.admit(read.tx).await?;
         if cursor.done {
-            select.and_where(Expr::val(false));
+            select.and_where(Expr::Constant(false.into()));
         }
+        Ok((select, cursor, ordering))
+    }
+
+    async fn prepare(self, read: Snapshot<'_>) -> ItemResult<Prepared> {
+        let group = match self.op {
+            Operation::Groups(selector, _) => Some(selector),
+            _ => None,
+        };
+        let (mut plan, selector) = self.scope.plan(read, group).await?;
+        let (mut select, mut cursor, mut ordering) =
+            self.build_statement(read, &mut plan, selector)?;
+        // Budget the COMPLETE composed statement (including both reverse and forward
+        // assertion traversals, hydration, ordering, and cursor witnesses) before
+        // committing to a reverse step driver; fall back to forward-only if it fits.
+        if (plan.used_step_driver || plan.reverse_group_driver.is_some())
+            && graph_queries::require_bindings(read.input.backend(), &select).is_err()
+        {
+            let (mut fallback_plan, fallback_selector) =
+                self.scope.plan_without_reverse_driver(read, group).await?;
+            let (fallback_select, fallback_cursor, fallback_ordering) =
+                self.build_statement(read, &mut fallback_plan, fallback_selector)?;
+            plan = fallback_plan;
+            select = fallback_select;
+            cursor = fallback_cursor;
+            ordering = fallback_ordering;
+        }
+        plan.admit(read.tx).await?;
         graph_queries::require_bindings(read.input.backend(), &select)?;
         Ok(Prepared {
             select,

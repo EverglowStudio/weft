@@ -12,6 +12,7 @@ pub(in crate::items) struct Plan {
     pub unit_key: date_queries::UnitKey,
     pub assertion_identity: Option<String>,
     pub reverse_group_driver: Option<SelectStatement>,
+    pub used_step_driver: bool,
     date_binding: Option<String>,
     anchor_date: Option<date_queries::DateUnitPlan>,
     admission: Vec<ItemQuery>,
@@ -94,6 +95,7 @@ impl Plan {
             };
         }
         scope.groups = normalize_groups(&scope.groups)?;
+        let mut used_step_driver = false;
         let base = match (&date, &matching) {
             (Some(date), _) if dynamic_groups => date.candidate_units()?,
             (Some(date), _) => date.select_with_groups(&scope.groups)?,
@@ -101,9 +103,16 @@ impl Plan {
                 if let Some(driven) = target_driven_units(input, key, matching, &scope.groups)? {
                     driven
                 } else if let Some((steps, target_driver)) = step_driver
-                    && let Some(driven) =
-                        step_driven_units(input, key, matching, steps, target_driver)?
+                    && let Some(driven) = step_driven_units(
+                        input,
+                        key,
+                        matching,
+                        &scope.unit_predicate,
+                        steps,
+                        target_driver,
+                    )?
                 {
+                    used_step_driver = true;
                     driven
                 } else {
                     let ids = graph_queries::eligible_item_select(input, key, matching)?;
@@ -125,6 +134,7 @@ impl Plan {
             unit_key: date_queries::UnitKey::Item,
             assertion_identity: None,
             reverse_group_driver: None,
+            used_step_driver,
             date_binding,
             anchor_date: None,
             admission: matching.into_iter().collect(),
@@ -211,19 +221,41 @@ impl Plan {
         key: &ItemSpaceKey,
         selection: &ItemAssertionSelection,
         selector: Option<&ItemGroupSelector>,
+        allow_step_driver: bool,
     ) -> ItemResult<Self> {
         let steps = validate::steps(&selection.steps)?;
-        let step_driver = if matches!(selection.scope.selection, ItemSelection::Query { .. }) {
+        let unit_predicate = validate::predicate(&selection.scope.unit_predicate)?;
+        let step_driver = if allow_step_driver
+            && matches!(selection.scope.selection, ItemSelection::Query { .. })
+            && !graph_queries::predicates::has_ids(&unit_predicate)
+        {
             resolve_step_driver(tx, input, key, &steps)
                 .await?
                 .map(|driver| (steps.as_slice(), driver))
         } else {
             None
         };
+        let result = Self::build_assertions(input, key, selection, &steps, selector, step_driver)?;
+        if result.used_step_driver
+            && graph_queries::require_bindings(input.backend(), &result.finish(units())).is_err()
+        {
+            return Self::build_assertions(input, key, selection, &steps, selector, None);
+        }
+        Ok(result)
+    }
+
+    fn build_assertions(
+        input: &QuerySource,
+        key: &ItemSpaceKey,
+        selection: &ItemAssertionSelection,
+        steps: &[DateRelationStep],
+        selector: Option<&ItemGroupSelector>,
+        step_driver: Option<(&[DateRelationStep], SelectStatement)>,
+    ) -> ItemResult<Self> {
         let mut anchor = Self::build(input, key, &selection.scope, None, true, step_driver)?;
-        anchor.add_steps(&steps)?;
+        anchor.add_steps(steps)?;
         let unit_key = date_queries::UnitKey::Assertion {
-            steps: steps.clone(),
+            steps: steps.to_vec(),
         };
         let mut scope = anchor.scope.clone();
         scope.groups = selection
@@ -238,7 +270,7 @@ impl Plan {
             .collect::<ItemResult<Vec<_>>>()?;
         scope.groups = normalize_groups(&scope.groups)?;
         scope.unit_predicate = ItemPredicate::default();
-        let candidate = assertions::candidates(&anchor, &steps)?;
+        let candidate = assertions::candidates(&anchor, steps)?;
         // The input anchor plan is nested once. Composite constraints see the
         // proven path columns, before either dates or final pair DISTINCT.
         let mut filtered = Query::select();
@@ -461,12 +493,18 @@ fn detect_target_driver(predicate: &ItemPredicate) -> Option<TargetDriver<'_>> {
         }
     }
     for (path, bounds) in by_path {
-        let has_lower = bounds
-            .iter()
-            .any(|p| matches!(p.operator, ItemPropertyOperator::Gt | ItemPropertyOperator::Gte));
-        let has_upper = bounds
-            .iter()
-            .any(|p| matches!(p.operator, ItemPropertyOperator::Lt | ItemPropertyOperator::Lte));
+        let has_lower = bounds.iter().any(|p| {
+            matches!(
+                p.operator,
+                ItemPropertyOperator::Gt | ItemPropertyOperator::Gte
+            )
+        });
+        let has_upper = bounds.iter().any(|p| {
+            matches!(
+                p.operator,
+                ItemPropertyOperator::Lt | ItemPropertyOperator::Lte
+            )
+        });
         if !has_lower || !has_upper {
             continue;
         }
@@ -517,10 +555,9 @@ fn target_driver_select(
                 .expr_as(col("dt", "owner_key"), "local_id")
                 .from(input.table_as(value.table(), "dt"))
                 .and_where(col("dt", "space_id").eq(space.clone()))
-                .and_where(
-                    col("dt", "owner_kind")
-                        .eq(Expr::Constant(physical_keys::OwnerKind::Item.as_i64().into())),
-                )
+                .and_where(col("dt", "owner_kind").eq(Expr::Constant(
+                    physical_keys::OwnerKind::Item.as_i64().into(),
+                )))
                 .and_where(col("dt", "path_id").eq(physical_keys::path_expr(space, &prop.path)?))
                 .cond_where(value.condition("dt", ItemPropertyOperator::Eq)?)
                 .distinct()
@@ -532,10 +569,9 @@ fn target_driver_select(
             q.expr_as(col("dt", "owner_key"), "local_id")
                 .from(input.table_as(first.table(), "dt"))
                 .and_where(col("dt", "space_id").eq(space.clone()))
-                .and_where(
-                    col("dt", "owner_kind")
-                        .eq(Expr::Constant(physical_keys::OwnerKind::Item.as_i64().into())),
-                )
+                .and_where(col("dt", "owner_kind").eq(Expr::Constant(
+                    physical_keys::OwnerKind::Item.as_i64().into(),
+                )))
                 .and_where(col("dt", "path_id").eq(physical_keys::path_expr(space, path)?));
             for prop in bounds {
                 let value = eav::Value::from_scalar(&prop.value)?;
@@ -570,11 +606,13 @@ fn step_driven_units(
     input: &QuerySource,
     key: &ItemSpaceKey,
     matching: &ItemQuery,
+    unit_predicate: &ItemPredicate,
     steps: &[DateRelationStep],
     target_driver: SelectStatement,
 ) -> ItemResult<Option<SelectStatement>> {
     if !matches!(matching.scope, ItemQueryScope::All)
         || graph_queries::predicates::has_ids(&matching.predicate)
+        || graph_queries::predicates::has_ids(unit_predicate)
         || steps.is_empty()
     {
         return Ok(None);

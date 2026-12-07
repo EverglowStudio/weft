@@ -149,12 +149,20 @@ fn reverse_property_candidates(
     let Some(target_driver) = &plan.reverse_group_driver else {
         return Ok(None);
     };
-    if !matches!(unit_key, date_queries::UnitKey::Item) || !plan.scope.groups.is_empty() {
+    if !matches!(unit_key, date_queries::UnitKey::Item)
+        || !plan.scope.groups.is_empty()
+        || graph_queries::predicates::has_ids(&plan.scope.unit_predicate)
+    {
         return Ok(None);
     }
     let ItemSelection::Query { query: matching } = &plan.scope.selection else {
         return Ok(None);
     };
+    if !matches!(matching.scope, ItemQueryScope::All)
+        || graph_queries::predicates::has_ids(&matching.predicate)
+    {
+        return Ok(None);
+    }
     let ItemGroupSelector::Property {
         source:
             DateSourceSelector::Related {
@@ -221,17 +229,7 @@ fn reverse_property_candidates(
         }
     }
     let candidates = union.ok_or(ItemError::Schema)?;
-    if [DbBackend::Sqlite, DbBackend::Postgres]
-        .into_iter()
-        .all(|backend| {
-            graph_queries::require_bindings(backend, &owners).is_ok()
-                && graph_queries::require_bindings(backend, &candidates).is_ok()
-        })
-    {
-        Ok(Some((owners, candidates)))
-    } else {
-        Ok(None)
-    }
+    Ok(Some((owners, candidates)))
 }
 
 fn values(
@@ -411,9 +409,33 @@ pub(super) fn select(
     after: Option<&Position>,
     limit: u32,
 ) -> ItemResult<SelectStatement> {
+    if let Some(reverse) = reverse_property_candidates(plan, selector)? {
+        let statement = build_select(plan, selector, direction, after, limit, Some(reverse))?;
+        // Budget the complete composed query (including `selection_units` read by
+        // the missing-group probe and any cursor witness) before selecting reverse.
+        if graph_queries::require_bindings(plan.input.backend(), &statement).is_ok() {
+            return Ok(statement);
+        }
+        // Fall back to the forward plan with materialized `selection_units` so
+        // SQLite retains unit-first traversal when reverse exceeds bind budget.
+        let forward =
+            plan::Plan::for_groups_materialized(&plan.input, &plan.key, &plan.scope, selector)?;
+        return build_select(&forward, selector, direction, after, limit, None);
+    }
+    build_select(plan, selector, direction, after, limit, None)
+}
+
+fn build_select(
+    plan: &plan::Plan,
+    selector: &ItemGroupSelector,
+    direction: ItemSortDirection,
+    after: Option<&Position>,
+    limit: u32,
+    reverse: Option<(SelectStatement, SelectStatement)>,
+) -> ItemResult<SelectStatement> {
     let backend = plan.input.backend();
     let mut with = plan.with.clone();
-    if let Some((owners_cte, candidates)) = reverse_property_candidates(plan, selector)? {
+    if let Some((owners_cte, candidates)) = reverse {
         with.materialize("selection_group_owners", owners_cte);
         with.materialize("selection_group_candidates", candidates);
     } else {
@@ -526,20 +548,28 @@ pub(super) fn select(
     Ok(select.with_cte(with).to_owned())
 }
 
-pub(super) async fn lookup(
+pub(super) async fn lookup_exact(
     tx: &DatabaseTransaction,
-    plan: &plan::Plan,
+    input: &QuerySource,
+    key: &ItemSpaceKey,
     selector: &ItemGroupSelector,
     kind: &str,
     hash: &str,
-) -> ItemResult<ItemGroupLookupResult> {
-    let (input, key) = (&plan.input, &plan.key);
-    let backend = input.backend();
+) -> ItemResult<Vec<Vec<u8>>> {
     let ItemGroupSelector::Property { path, .. } = selector else {
         return Err(ItemError::InvalidPage);
     };
     let (_, exact) =
         query_dsl::lookup_hash(tx, input, key, path, kind, &query_dsl::hash_bytes(hash)?).await?;
+    Ok(exact)
+}
+
+pub(super) fn lookup_select(
+    plan: &plan::Plan,
+    selector: &ItemGroupSelector,
+    kind: &str,
+    exact: Vec<Vec<u8>>,
+) -> ItemResult<SelectStatement> {
     let mut values = values(plan, selector, false)?;
     values
         .and_where(col("gp", "value_kind").eq(kind))
@@ -547,16 +577,23 @@ pub(super) async fn lookup(
     let mut with = plan.with.clone();
     with.define("selection_group_candidates", values);
     with.define("selection_group_values", dated_values(plan, selector)?);
-    let result = Query::select()
+    Ok(Query::select()
         .columns(["group_kind", "group_data"])
         .from("selection_group_values")
         .distinct()
         .order_by("group_data", Order::Asc)
         .limit(u64::from(MAX_ITEM_PAGE) + 1)
         .with_cte(with)
-        .to_owned();
-    graph_queries::require_bindings(backend, &result)?;
-    let rows = db!(tx.query_all(&result))?;
+        .to_owned())
+}
+
+pub(super) async fn lookup_execute(
+    tx: &DatabaseTransaction,
+    input: &QuerySource,
+    result: &SelectStatement,
+) -> ItemResult<ItemGroupLookupResult> {
+    graph_queries::require_bindings(input.backend(), result)?;
+    let rows = db!(tx.query_all(result))?;
     if rows.len() > MAX_ITEM_PAGE as usize {
         return Err(ItemError::Capacity);
     }

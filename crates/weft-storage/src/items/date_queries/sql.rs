@@ -311,7 +311,7 @@ pub(super) fn has_more_units(plan: &selection::Selection, limit: u64) -> SelectS
         .from("date_units")
         .limit(1)
         .offset(limit)
-        .with_cte(plan.admitted.clone())
+        .with_cte(plan.probe_admitted().clone())
         .take()
 }
 

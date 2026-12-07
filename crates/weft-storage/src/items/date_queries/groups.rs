@@ -27,7 +27,12 @@ async fn extent(
     prefer_forward: bool,
 ) -> ItemResult<(Option<(i64, i64)>, bool)> {
     let select = if prefer_forward {
-        sql::extent(plan)
+        let forward = sql::extent(plan);
+        if graph_queries::require_bindings(reads.tx.get_database_backend(), &forward).is_ok() {
+            forward
+        } else {
+            seek::extent(plan)?.unwrap_or(forward)
+        }
     } else {
         seek::extent(plan)?.unwrap_or_else(|| sql::extent(plan))
     };
@@ -100,6 +105,25 @@ pub(super) async fn page(
     page_bound(reads, plan, request, stamp, binding).await
 }
 
+async fn resolve_prefer_forward(
+    cached: &mut Option<bool>,
+    tx: &DatabaseTransaction,
+    plan: &selection::Selection,
+) -> ItemResult<bool> {
+    if let Some(value) = *cached {
+        return Ok(value);
+    }
+    let prefer = if plan.is_supplied_units() {
+        let probe = sql::has_more_units(plan, FORWARD_UNIT_LIMIT);
+        graph_queries::require_bindings(tx.get_database_backend(), &probe).is_ok()
+            && db!(tx.query_all(&probe))?.is_empty()
+    } else {
+        false
+    };
+    *cached = Some(prefer);
+    Ok(prefer)
+}
+
 pub(super) async fn page_bound(
     reads: &mut Reads<'_>,
     plan: &selection::Selection,
@@ -108,17 +132,14 @@ pub(super) async fn page_bound(
     binding: String,
 ) -> ItemResult<DateGroupPage> {
     let parent = calendar::parent_bounds(request)?;
-    let prefer_forward = if plan.is_supplied_units() {
-        let probe = sql::has_more_units(plan, FORWARD_UNIT_LIMIT);
-        graph_queries::require_bindings(reads.tx.get_database_backend(), &probe).is_ok()
-            && db!(reads.tx.query_all(&probe))?.is_empty()
-    } else {
-        false
-    };
+    let mut prefer_forward: Option<bool> = None;
     let mut cursor = if request.after.is_empty() {
         let (extent, unknown_pending) = match parent {
             Some(value) => (Some(value), false),
-            None => extent(reads, plan, prefer_forward).await?,
+            None => {
+                let forward = resolve_prefer_forward(&mut prefer_forward, reads.tx, plan).await?;
+                extent(reads, plan, forward).await?
+            }
         };
         let first = extent.map(|(lo, hi)| {
             if request.direction == ItemSortDirection::Asc {
@@ -175,6 +196,7 @@ pub(super) async fn page_bound(
         let Some(mut current) = cursor.next else {
             break;
         };
+        let forward = resolve_prefer_forward(&mut prefer_forward, reads.tx, plan).await?;
         let mut buckets = Vec::new();
         for _ in 0..calendar::MAX_BUCKETS {
             buckets.push(plan.calendar.bucket(current)?);
@@ -187,7 +209,7 @@ pub(super) async fn page_bound(
         // The final backend's exact bind count includes canonical predicates,
         // dates, source/units, and every repeated interval constant.
         let select = loop {
-            let select = if prefer_forward {
+            let select = if forward {
                 sql::groups_materialized(plan, &buckets, request.direction, remaining)?
             } else {
                 match seek::groups(plan, &buckets, request.direction, remaining)? {
@@ -199,6 +221,22 @@ pub(super) async fn page_bound(
                 Ok(()) => break select,
                 Err(ItemError::InvalidPage) if buckets.len() > 1 => {
                     buckets.pop();
+                }
+                Err(ItemError::InvalidPage) if forward => {
+                    // Forward windows bind space/ordinal parameters that calendar
+                    // seek emits as SQL literals; try the seek path before failing.
+                    prefer_forward = Some(false);
+                    if let Some(seek_select) =
+                        seek::groups(plan, &buckets, request.direction, remaining)?
+                        && graph_queries::require_bindings(
+                            reads.tx.get_database_backend(),
+                            &seek_select,
+                        )
+                        .is_ok()
+                    {
+                        break seek_select;
+                    }
+                    return Err(ItemError::InvalidPage);
                 }
                 Err(error) => return Err(error),
             }

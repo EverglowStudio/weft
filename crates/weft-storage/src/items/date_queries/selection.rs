@@ -24,6 +24,7 @@ pub(super) struct Selection {
     pub input: QuerySource,
     pub key: ItemSpaceKey,
     pub admitted: WithClause,
+    probe_admitted: Option<WithClause>,
     pub correlated: bool,
     supplied_units: bool,
 }
@@ -322,14 +323,19 @@ impl Selection {
         }
         let calendar = calendar::Calendar::new(&value.group_tz)?;
         let supplied_units = units.is_some();
-        let (with, selected, admitted) = Relations {
+        let relations = Relations {
             input,
             key,
             unit_key: &unit_key,
             groups: &source_groups,
             correlation: None,
-        }
-        .build(&value, &calendar, units, supplied_units)?;
+        };
+        let probe_admitted = units
+            .as_ref()
+            .map(|selected| relations.admit_probe(&value, &calendar, selected.clone()))
+            .transpose()?;
+        let (with, selected, admitted) =
+            relations.build(&value, &calendar, units, supplied_units)?;
         Ok(Self {
             value,
             calendar,
@@ -344,6 +350,7 @@ impl Selection {
             input: input.clone(),
             key: key.clone(),
             admitted,
+            probe_admitted,
             correlated: false,
             supplied_units,
         })
@@ -441,7 +448,9 @@ impl Selection {
     pub fn finish_extent(&self, mut select: SelectStatement) -> SelectStatement {
         // Only extent shares the completed dates between bounds and Unknown.
         // Other reads retain their existing CTE planning and correlation.
-        select.with_cte(self.with_materialized_selected()).to_owned()
+        select
+            .with_cte(self.with_materialized_selected())
+            .to_owned()
     }
 
     fn unit_field(&self) -> Option<&DateField> {
@@ -660,15 +669,23 @@ impl Selection {
         } else {
             units
         };
+        let probe_admitted =
+            self.relations(correlation)
+                .admit_probe(&self.value, &self.calendar, units.clone())?;
         (self.with, self.selected, self.admitted) = self.relations(correlation).build(
             &self.value,
             &self.calendar,
             Some(units),
             correlation.is_none(),
         )?;
+        self.probe_admitted = Some(probe_admitted);
         self.correlated = correlation.is_some();
         self.supplied_units = true;
         Ok(())
+    }
+
+    pub(super) fn probe_admitted(&self) -> &WithClause {
+        self.probe_admitted.as_ref().unwrap_or(&self.admitted)
     }
 
     pub fn projected_units(&self) -> ItemResult<SelectStatement> {
@@ -801,6 +818,65 @@ impl Relations<'_> {
             )?);
         }
         with.define("date_units", admitted);
+        Ok(with)
+    }
+
+    /// Build a non-materialized admission pipeline for `sql::has_more_units` so
+    /// SQLite streams `date_candidate_units` and stops immediately at row
+    /// `FORWARD_UNIT_LIMIT + 1` instead of materializing every supplied unit.
+    fn admit_probe(
+        &self,
+        value: &DateQuery,
+        calendar: &calendar::Calendar,
+        selected_units: SelectStatement,
+    ) -> ItemResult<WithClause> {
+        let mut with = WithClause::new();
+        with.inline("date_candidate_units", selected_units);
+        let mut admitted = Query::select();
+        self.unit_key.project_date(&mut admitted, "u", true);
+        admitted.from_as("date_candidate_units", "u");
+        if !value.constraints.is_empty() && matches!(self.unit_key, UnitKey::Item) {
+            for (index, constraint) in value.constraints.iter().enumerate() {
+                let prefix = format!("date_probe_constraint_{index}");
+                let unit_name = format!("{prefix}_unit");
+                let mut local = WithClause::new();
+                local.inline(&unit_name, outer_unit());
+                let selected = self.dates(
+                    &mut local,
+                    &unit_name,
+                    std::slice::from_ref(&constraint.field),
+                    constraint.reduce,
+                    &prefix,
+                    true,
+                )?;
+                local.cte(selected);
+                let dates =
+                    sql::selected_dates_for_unit(self.unit_key, &format!("{prefix}_selected"))
+                        .with_cte(local)
+                        .take();
+                admitted.and_where(sql::filter_dates(calendar, &constraint.filter, dates)?);
+            }
+        } else {
+            for (index, constraint) in value.constraints.iter().enumerate() {
+                let prefix = format!("date_constraint_{index}");
+                let selected = self.dates(
+                    &mut with,
+                    "date_candidate_units",
+                    std::slice::from_ref(&constraint.field),
+                    constraint.reduce,
+                    &prefix,
+                    false,
+                )?;
+                with.cte(selected);
+                admitted.and_where(sql::date_filter(
+                    calendar,
+                    self.unit_key,
+                    &constraint.filter,
+                    &format!("{prefix}_selected"),
+                )?);
+            }
+        }
+        with.inline("date_units", admitted);
         Ok(with)
     }
 
