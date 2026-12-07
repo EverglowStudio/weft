@@ -253,6 +253,9 @@ pub(crate) async fn is_reachable_in(
     Err(CatalogError::Capacity)
 }
 
+const REACHABLE_PAGE_ROWS: u64 = 1024;
+const REACH_CACHE_MAX_ENTRIES: usize = 16_384;
+
 pub(crate) async fn find_reachable_dirs_by_file_id(
     db: &impl ConnectionTrait,
     mount: &str,
@@ -260,36 +263,59 @@ pub(crate) async fn find_reachable_dirs_by_file_id(
     view_root_inode: i64,
     file_id: i64,
 ) -> CatalogResult<Vec<vfs_entry::Model>> {
-    // Sort in Rust rather than SQL `ORDER BY gen DESC, child_inode ASC`, which
-    // otherwise causes SQLite to scan `weft_mount_vfs_gen` across the whole mount
-    // instead of seeking `weft_mount_vfs_file_id (mount_id, file_id, kind, gen)`.
-    let mut candidates = vfs_entry::Entity::find()
-        .filter(vfs_entry::Column::MountId.eq(mount))
-        .filter(vfs_entry::Column::FileId.eq(file_id))
-        .filter(vfs_entry::Column::Kind.eq(1))
-        .filter(vfs_entry::Column::GenerationSequence.lte(view_gen))
-        .all(db)
-        .await?;
-    candidates.sort_unstable_by(|a, b| {
+    // Page strictly in `weft_mount_vfs_file_id (mount_id, file_id, kind, gen, child_inode)`
+    // order so SQLite uses an index range seek with no temp B-tree and bounded page memory,
+    // then sort the reachable survivors by `(gen DESC, child_inode ASC)`.
+    let mut reachable = Vec::new();
+    let mut cursor: Option<(i64, i64)> = None;
+    loop {
+        let mut query = vfs_entry::Entity::find()
+            .filter(vfs_entry::Column::MountId.eq(mount))
+            .filter(vfs_entry::Column::FileId.eq(file_id))
+            .filter(vfs_entry::Column::Kind.eq(1))
+            .filter(vfs_entry::Column::GenerationSequence.lte(view_gen));
+        if let Some((last_gen, last_inode)) = cursor {
+            query = query.filter(
+                Expr::tuple([
+                    Expr::col(vfs_entry::Column::GenerationSequence),
+                    Expr::col(vfs_entry::Column::ChildInode),
+                ])
+                .gt(Expr::tuple([Expr::val(last_gen), Expr::val(last_inode)])),
+            );
+        }
+        let page = query
+            .order_by_asc(vfs_entry::Column::GenerationSequence)
+            .order_by_asc(vfs_entry::Column::ChildInode)
+            .limit(REACHABLE_PAGE_ROWS)
+            .all(db)
+            .await?;
+        let hit_limit = page.len() == REACHABLE_PAGE_ROWS as usize;
+        if let Some(last) = page.last() {
+            cursor = Some((last.generation_sequence, last.child_inode));
+        }
+        for row in page {
+            if is_reachable_in(
+                db,
+                mount,
+                view_gen,
+                view_root_inode,
+                row.generation_sequence,
+                row.parent_inode,
+            )
+            .await?
+            {
+                reachable.push(row);
+            }
+        }
+        if !hit_limit {
+            break;
+        }
+    }
+    reachable.sort_unstable_by(|a, b| {
         b.generation_sequence
             .cmp(&a.generation_sequence)
             .then_with(|| a.child_inode.cmp(&b.child_inode))
     });
-    let mut reachable = Vec::new();
-    for row in candidates {
-        if is_reachable_in(
-            db,
-            mount,
-            view_gen,
-            view_root_inode,
-            row.generation_sequence,
-            row.parent_inode,
-        )
-        .await?
-        {
-            reachable.push(row);
-        }
-    }
     Ok(reachable)
 }
 
@@ -298,6 +324,69 @@ pub(crate) struct ReachableFileInfo {
     pub representative: vfs_entry::Model,
     /// `Some(n)` if every reachable row for this file stores `link_count == n`.
     pub uniform_stored_link_count: Option<i64>,
+}
+
+async fn fold_reachable_file_rows(
+    db: &impl ConnectionTrait,
+    mount: &str,
+    view_gen: i64,
+    view_root_inode: i64,
+    rows: Vec<vfs_entry::Model>,
+    result: &mut BTreeMap<i64, ReachableFileInfo>,
+    reach_cache: &mut BTreeMap<(i64, i64), bool>,
+) -> CatalogResult<()> {
+    for row in rows {
+        let key = (row.generation_sequence, row.parent_inode);
+        let reachable = match reach_cache.get(&key) {
+            Some(&cached) => cached,
+            None => {
+                let ok = is_reachable_in(
+                    db,
+                    mount,
+                    view_gen,
+                    view_root_inode,
+                    row.generation_sequence,
+                    row.parent_inode,
+                )
+                .await?;
+                if reach_cache.len() < REACH_CACHE_MAX_ENTRIES {
+                    reach_cache.insert(key, ok);
+                }
+                ok
+            }
+        };
+        if !reachable {
+            continue;
+        }
+        match result.get_mut(&row.file_id) {
+            Some(info) => {
+                info.count += 1;
+                if info.uniform_stored_link_count != Some(row.link_count) {
+                    info.uniform_stored_link_count = None;
+                }
+                // Keep the highest-generation, lowest-inode reachable row as representative,
+                // matching `(gen DESC, child_inode ASC)` independent of fetch pagination order.
+                if row.generation_sequence > info.representative.generation_sequence
+                    || (row.generation_sequence == info.representative.generation_sequence
+                        && row.child_inode < info.representative.child_inode)
+                {
+                    info.representative = row;
+                }
+            }
+            None => {
+                let link_count = row.link_count;
+                result.insert(
+                    row.file_id,
+                    ReachableFileInfo {
+                        count: 1,
+                        representative: row,
+                        uniform_stored_link_count: Some(link_count),
+                    },
+                );
+            }
+        }
+    }
+    Ok(())
 }
 
 pub(crate) async fn find_reachable_files(
@@ -312,62 +401,88 @@ pub(crate) async fn find_reachable_files(
     unique.dedup();
     let mut result: BTreeMap<i64, ReachableFileInfo> = BTreeMap::new();
     let mut reach_cache: BTreeMap<(i64, i64), bool> = BTreeMap::new();
-    for chunk in unique.chunks(400) {
-        // Omit SQL `ORDER BY gen DESC, child_inode ASC` so SQLite seeks
-        // `weft_mount_vfs_file_id` instead of scanning all rows of `weft_mount_vfs_gen`.
-        let mut rows = vfs_entry::Entity::find()
+    let mut pos = 0;
+    while pos < unique.len() {
+        let end = (pos + 400).min(unique.len());
+        let chunk = &unique[pos..end];
+        // Follow `weft_mount_vfs_file_id (mount_id, file_id, kind, gen, child_inode)`
+        // in index order with a strict row cap so SQLite seeks `weft_mount_vfs_file_id`
+        // without a temp B-tree and memory stays bounded even for a heavily hard-linked
+        // file spanning many generations.
+        let rows = vfs_entry::Entity::find()
             .filter(vfs_entry::Column::MountId.eq(mount))
             .filter(vfs_entry::Column::FileId.is_in(chunk.iter().copied()))
             .filter(vfs_entry::Column::Kind.eq(2))
             .filter(vfs_entry::Column::GenerationSequence.lte(view_gen))
+            .order_by_asc(vfs_entry::Column::FileId)
+            .order_by_asc(vfs_entry::Column::GenerationSequence)
+            .order_by_asc(vfs_entry::Column::ChildInode)
+            .limit(REACHABLE_PAGE_ROWS)
             .all(db)
             .await?;
-        rows.sort_unstable_by(|a, b| {
-            b.generation_sequence
-                .cmp(&a.generation_sequence)
-                .then_with(|| a.child_inode.cmp(&b.child_inode))
-        });
-        for row in rows {
-            let key = (row.generation_sequence, row.parent_inode);
-            let reachable = match reach_cache.get(&key) {
-                Some(&cached) => cached,
-                None => {
-                    let ok = is_reachable_in(
-                        db,
-                        mount,
-                        view_gen,
-                        view_root_inode,
-                        row.generation_sequence,
-                        row.parent_inode,
-                    )
-                    .await?;
-                    reach_cache.insert(key, ok);
-                    ok
-                }
-            };
-            if !reachable {
-                continue;
+        let hit_limit = rows.len() == REACHABLE_PAGE_ROWS as usize;
+        let last_cursor = rows
+            .last()
+            .map(|row| (row.file_id, row.generation_sequence, row.child_inode));
+        fold_reachable_file_rows(
+            db,
+            mount,
+            view_gen,
+            view_root_inode,
+            rows,
+            &mut result,
+            &mut reach_cache,
+        )
+        .await?;
+        if !hit_limit {
+            pos = end;
+            continue;
+        }
+        let Some((last_fid, mut last_gen, mut last_inode)) = last_cursor else {
+            pos = end;
+            continue;
+        };
+        // Exhaust remaining rows for `last_fid` using keyset pagination on the same index.
+        loop {
+            let more = vfs_entry::Entity::find()
+                .filter(vfs_entry::Column::MountId.eq(mount))
+                .filter(vfs_entry::Column::FileId.eq(last_fid))
+                .filter(vfs_entry::Column::Kind.eq(2))
+                .filter(vfs_entry::Column::GenerationSequence.lte(view_gen))
+                .filter(
+                    Expr::tuple([
+                        Expr::col(vfs_entry::Column::GenerationSequence),
+                        Expr::col(vfs_entry::Column::ChildInode),
+                    ])
+                    .gt(Expr::tuple([Expr::val(last_gen), Expr::val(last_inode)])),
+                )
+                .order_by_asc(vfs_entry::Column::GenerationSequence)
+                .order_by_asc(vfs_entry::Column::ChildInode)
+                .limit(REACHABLE_PAGE_ROWS)
+                .all(db)
+                .await?;
+            let more_hit_limit = more.len() == REACHABLE_PAGE_ROWS as usize;
+            if let Some(last) = more.last() {
+                last_gen = last.generation_sequence;
+                last_inode = last.child_inode;
             }
-            match result.get_mut(&row.file_id) {
-                Some(info) => {
-                    info.count += 1;
-                    if info.uniform_stored_link_count != Some(row.link_count) {
-                        info.uniform_stored_link_count = None;
-                    }
-                }
-                None => {
-                    let link_count = row.link_count;
-                    result.insert(
-                        row.file_id,
-                        ReachableFileInfo {
-                            count: 1,
-                            representative: row,
-                            uniform_stored_link_count: Some(link_count),
-                        },
-                    );
-                }
+            fold_reachable_file_rows(
+                db,
+                mount,
+                view_gen,
+                view_root_inode,
+                more,
+                &mut result,
+                &mut reach_cache,
+            )
+            .await?;
+            if !more_hit_limit {
+                break;
             }
         }
+        // Advance past `last_fid` (which is now completely drained) and resume remaining IDs.
+        let consumed = chunk.partition_point(|&fid| fid <= last_fid);
+        pos += consumed.max(1);
     }
     Ok(result)
 }
@@ -584,12 +699,14 @@ pub(crate) async fn is_slice_protected(
     if is_subtree_referenced(db, mount, gen_seq, parent_inode).await? {
         return Ok(true);
     }
-    Ok(vfs_entry::Entity::find_by_id((mount.to_owned(), parent_inode))
-        .select_only()
-        .column(vfs_entry::Column::GenerationSequence)
-        .filter(vfs_entry::Column::GenerationSequence.eq(gen_seq))
-        .into_tuple::<i64>()
-        .one(db)
-        .await?
-        .is_some())
+    Ok(
+        vfs_entry::Entity::find_by_id((mount.to_owned(), parent_inode))
+            .select_only()
+            .column(vfs_entry::Column::GenerationSequence)
+            .filter(vfs_entry::Column::GenerationSequence.eq(gen_seq))
+            .into_tuple::<i64>()
+            .one(db)
+            .await?
+            .is_some(),
+    )
 }

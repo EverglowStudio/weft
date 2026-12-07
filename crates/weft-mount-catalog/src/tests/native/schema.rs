@@ -146,6 +146,48 @@ async fn schema_nine_strictly_rejects_eight_legacy_rows_and_missing_native_layou
 }
 
 #[tokio::test]
+async fn schema_thirteen_strictly_rejects_v12_without_mutating_metadata() {
+    tokio::time::timeout(WAIT, async {
+        assert_eq!(crate::schema::VERSION, 13);
+        let f = configured(100).await;
+        entities::metadata::Entity::update_many()
+            .col_expr(entities::metadata::Column::SchemaVersion, Expr::val(12))
+            .filter(entities::metadata::Column::Id.eq(1))
+            .exec(f.store.connection())
+            .await
+            .unwrap();
+        assert!(matches!(
+            CatalogStore::open(&f.store).await,
+            Err(CatalogError::Schema)
+        ));
+        assert!(matches!(
+            CatalogStore::initialize(&f.store).await,
+            Err(CatalogError::Schema)
+        ));
+        let tx = f.catalog.begin().await.unwrap();
+        assert!(
+            CatalogStore::derived_file_in_use(&tx, &f.old.hash)
+                .await
+                .is_err()
+        );
+        tx.rollback().await.unwrap();
+        // Verify fail-closed rejection never rewrites or upgrades the old version row.
+        assert_eq!(
+            entities::metadata::Entity::find_by_id(1)
+                .one(f.store.connection())
+                .await
+                .unwrap()
+                .unwrap()
+                .schema_version,
+            12
+        );
+        f.close().await;
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
 async fn a_platform_without_a_mount_catalog_has_no_materialized_file_obligations() {
     let dir = tempfile::tempdir().unwrap();
     let store = Store::open(&format!(

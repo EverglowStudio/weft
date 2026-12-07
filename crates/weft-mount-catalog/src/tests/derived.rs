@@ -14,6 +14,7 @@ mod member_page;
 mod mtime;
 mod point_reads;
 mod read_reuse;
+mod v13_and_perf_boundaries;
 
 struct Files {
     store: Arc<Store>,

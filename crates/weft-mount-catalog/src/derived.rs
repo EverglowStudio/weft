@@ -31,7 +31,10 @@ use weft_storage::{
 // key and cursor envelopes local; ordinary catalog receipts stay at 16 KiB.
 const MAX_PLAN_RECORD_BYTES: usize =
     4 * crate::MAX_DERIVED_PLAN_BYTES + 4 * crate::MAX_DERIVED_KEY_BYTES + 4096;
-const MAX_KEY_RECORD_BYTES: usize = 4 * crate::MAX_DERIVED_KEY_BYTES + 256;
+pub(crate) const MAX_KEY_RECORD_BYTES: usize = 4 * crate::MAX_DERIVED_KEY_BYTES + 256;
+
+#[cfg(test)]
+pub(crate) use realize::encode_directory_identity_key;
 
 fn encode_bounded(value: &impl serde::Serialize, max: usize) -> CatalogResult<String> {
     let encoded = serde_json::to_string(value).map_err(|_| CatalogError::Invalid)?;
@@ -1224,8 +1227,10 @@ pub(super) fn eligible_reclaim_query(mount: &str) -> sea_orm::Select<vfs_reclaim
         .from(derived::Entity)
         .and_where(derived::Column::MountId.eq(mount))
         .and_where(
-            Expr::col((derived::Entity, derived::Column::GenSeq))
-                .eq(Expr::col((vfs_reclaim::Entity, vfs_reclaim::Column::GenSeq))),
+            Expr::col((derived::Entity, derived::Column::GenSeq)).eq(Expr::col((
+                vfs_reclaim::Entity,
+                vfs_reclaim::Column::GenSeq,
+            ))),
         )
         .and_where(derived::Column::Phase.ne("released"))
         .to_owned();

@@ -16,6 +16,12 @@ struct Identity<'a> {
     access: Option<&'a [u8]>,
 }
 
+// `["directory-hex",""]` adds 20 bytes of JSON framing around 2 lowercase hex bytes per raw byte.
+const DIRECTORY_HEX_FRAMING_BYTES: usize = r#"["directory-hex",""]"#.len();
+const MAX_DIRECTORY_HEX_RAW_BYTES: usize = (MAX_KEY_RECORD_BYTES - DIRECTORY_HEX_FRAMING_BYTES) / 2;
+
+const _: () = assert!(crate::MAX_DERIVED_KEY_BYTES <= MAX_DIRECTORY_HEX_RAW_BYTES);
+
 fn hex_bytes(bytes: &[u8]) -> String {
     const HEX: &[u8; 16] = b"0123456789abcdef";
     let mut out = String::with_capacity(bytes.len() * 2);
@@ -26,17 +32,37 @@ fn hex_bytes(bytes: &[u8]) -> String {
     out
 }
 
+/// Canonical, strictly injective directory identity key encoding within `max_record_bytes`:
+/// - Valid UTF-8 whose JSON `["directory-utf8","<str>"]` fits in `max_record_bytes`
+///   uses `"directory-utf8"`.
+/// - Otherwise (invalid UTF-8, or UTF-8 whose JSON escaping exceeds `max_record_bytes`,
+///   such as 16 KiB of `\u00xx` control characters) uses lowercase `"directory-hex"`.
+///
+/// Disjoint tag prefixes ensure no two distinct byte slices ever collide.
+pub(crate) fn encode_directory_identity_key(
+    raw: &[u8],
+    max_record_bytes: usize,
+) -> CatalogResult<String> {
+    if let Ok(text) = std::str::from_utf8(raw) {
+        match encode_bounded(&("directory-utf8", text), max_record_bytes) {
+            Ok(encoded) => return Ok(encoded),
+            Err(CatalogError::Capacity) => {}
+            Err(error) => return Err(error),
+        }
+    }
+    let max_hex_raw = max_record_bytes.saturating_sub(DIRECTORY_HEX_FRAMING_BYTES) / 2;
+    if raw.len() > max_hex_raw {
+        return Err(CatalogError::Capacity);
+    }
+    encode_bounded(&("directory-hex", hex_bytes(raw)), max_record_bytes)
+}
+
 fn identity(value: &DerivedTarget) -> CatalogResult<Identity<'_>> {
     let mut access = None;
     let key = match value {
         DerivedTarget::Directory(key) => {
             key.validate()?;
-            match std::str::from_utf8(&key.key) {
-                Ok(text) => encode_bounded(&("directory-utf8", text), MAX_KEY_RECORD_BYTES),
-                Err(_) => {
-                    encode_bounded(&("directory-hex", hex_bytes(&key.key)), MAX_KEY_RECORD_BYTES)
-                }
-            }
+            encode_directory_identity_key(&key.key, MAX_KEY_RECORD_BYTES)
         }
         DerivedTarget::File {
             canonical_item_id,
@@ -416,13 +442,8 @@ pub(super) async fn compile(
                 ))
             }
             .await;
-            let (
-                batch_children,
-                batch_shared_nodes,
-                batch_shared,
-                batch_dir_parents,
-                batch_deltas,
-            ) = sql::finish(tx, result).await?;
+            let (batch_children, batch_shared_nodes, batch_shared, batch_dir_parents, batch_deltas) =
+                sql::finish(tx, result).await?;
             shared_slices.extend_from(batch_shared);
             for (child_inode, parent_inode) in batch_dir_parents {
                 dir_parent.insert(child_inode, parent_inode);
@@ -501,7 +522,10 @@ async fn merge_root(
         {
             return Err(CatalogError::Invalid);
         }
-        children.insert(entry.name.clone(), (entry.clone(), entry.mtime_ns.is_some()));
+        children.insert(
+            entry.name.clone(),
+            (entry.clone(), entry.mtime_ns.is_some()),
+        );
     }
     let mut keys = BTreeSet::new();
     let mut entries = Vec::with_capacity(children.len());
@@ -530,8 +554,7 @@ struct FileVersion {
 }
 
 fn file_version_from_model(row: &vfs_entry::Model) -> CatalogResult<FileVersion> {
-    let (Some(hash), Some(size), Some(media_type)) =
-        (&row.cas_hash, row.size, &row.media_type)
+    let (Some(hash), Some(size), Some(media_type)) = (&row.cas_hash, row.size, &row.media_type)
     else {
         return Err(CatalogError::Schema);
     };
@@ -965,7 +988,10 @@ pub(super) async fn persist_subtree_nodes(
     for chunk in updates.chunks(256) {
         let query = Query::update()
             .table(vfs_entry::Entity)
-            .value(vfs_entry::Column::SubtreeNodes, sql::col("counts", "column2"))
+            .value(
+                vfs_entry::Column::SubtreeNodes,
+                sql::col("counts", "column2"),
+            )
             .from(TableRef::ValuesList(
                 chunk
                     .iter()
@@ -1240,9 +1266,7 @@ pub(super) async fn finalize_links(
             .and_where(vfs_entry::Column::MountId.eq(mount))
             .and_where(vfs_entry::Column::GenerationSequence.eq(sequence))
             .and_where(vfs_entry::Column::Kind.eq(2))
-            .and_where(
-                sql::col("weft_mount_vfs_entry", "file_id").eq(sql::col("links", "column1")),
-            )
+            .and_where(sql::col("weft_mount_vfs_entry", "file_id").eq(sql::col("links", "column1")))
             .to_owned();
         tx.execute(&query).await?;
     }
