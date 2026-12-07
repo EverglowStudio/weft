@@ -1112,5 +1112,59 @@ async fn single_file_across_multiple_generations_and_hardlinks_pages_file_id_ind
         }
     }
 
+    // Verify bounded FIFO reachability cache keeps caching new parents after saturation:
+    // with cache_cap = 4 across 20 shared G1 directories (55 hardlinks each = 1,100 rows)
+    // plus 3 G1..G3 dirty directories, a sticky-full cache would execute >880 subtree lookups
+    // whereas FIFO eviction caches each new directory and executes only O(distinct_parents).
+    let mut traced_conn = f.store.connection().clone();
+    let subtree_queries = Arc::new(AtomicUsize::new(0));
+    let counter = subtree_queries.clone();
+    traced_conn.set_metric_callback(move |info| {
+        if info.statement.sql.contains("weft_mount_vfs_subtree") {
+            counter.fetch_add(1, Ordering::SeqCst);
+        }
+    });
+    let capped_reachable = shared::find_reachable_files_with_cache_cap(
+        &traced_conn,
+        &mount,
+        g4_header.gen_seq,
+        g4_header.root_inode,
+        &[hot_fid],
+        4,
+    )
+    .await
+    .unwrap();
+    assert_eq!(capped_reachable[&hot_fid].count, expected_links as i64);
+    let probes = subtree_queries.load(Ordering::SeqCst);
+    assert!(
+        probes <= 40,
+        "FIFO ReachCache(4) must cache late-arriving parents instead of thrashing; got {probes} subtree probes"
+    );
+
     f.close().await;
+}
+
+#[test]
+fn reach_cache_evicts_oldest_entries_and_preserves_cap() {
+    let mut cache = shared::ReachCache::new(4);
+    for i in 0..4 {
+        cache.insert((1, i), i % 2 == 0);
+    }
+    assert_eq!(cache.len(), 4);
+    // Updating an existing entry must not evict or grow.
+    cache.insert((1, 0), false);
+    assert_eq!(cache.len(), 4);
+    assert_eq!(cache.get(&(1, 0)), Some(false));
+
+    // Inserting 4 new parents evicts the oldest 4 and caches all 4 new entries.
+    for i in 4..8 {
+        cache.insert((2, i), true);
+        assert_eq!(cache.len(), 4);
+    }
+    for old in 0..4 {
+        assert_eq!(cache.get(&(1, old)), None);
+    }
+    for fresh in 4..8 {
+        assert_eq!(cache.get(&(2, fresh)), Some(true));
+    }
 }

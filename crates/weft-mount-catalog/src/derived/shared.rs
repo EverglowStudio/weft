@@ -16,7 +16,7 @@ use sea_orm::{
     QueryOrder, QuerySelect, Set,
     sea_query::{Expr, OnConflict},
 };
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 
 pub(crate) const SHARED_OCCURRENCE_BIT: u64 = 1 << 61;
 pub(crate) const SHARED_INODE_BITS: u32 = 37;
@@ -326,6 +326,48 @@ pub(crate) struct ReachableFileInfo {
     pub uniform_stored_link_count: Option<i64>,
 }
 
+pub(crate) struct ReachCache {
+    max_entries: usize,
+    entries: BTreeMap<(i64, i64), bool>,
+    order: VecDeque<(i64, i64)>,
+}
+
+impl ReachCache {
+    pub(crate) fn new(max_entries: usize) -> Self {
+        Self {
+            max_entries,
+            entries: BTreeMap::new(),
+            order: VecDeque::new(),
+        }
+    }
+
+    pub(crate) fn get(&self, key: &(i64, i64)) -> Option<bool> {
+        self.entries.get(key).copied()
+    }
+
+    pub(crate) fn insert(&mut self, key: (i64, i64), value: bool) {
+        if self.max_entries == 0 {
+            return;
+        }
+        if let Some(slot) = self.entries.get_mut(&key) {
+            *slot = value;
+            return;
+        }
+        if self.entries.len() >= self.max_entries
+            && let Some(oldest) = self.order.pop_front()
+        {
+            self.entries.remove(&oldest);
+        }
+        self.entries.insert(key, value);
+        self.order.push_back(key);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn len(&self) -> usize {
+        self.entries.len()
+    }
+}
+
 async fn fold_reachable_file_rows(
     db: &impl ConnectionTrait,
     mount: &str,
@@ -333,12 +375,12 @@ async fn fold_reachable_file_rows(
     view_root_inode: i64,
     rows: Vec<vfs_entry::Model>,
     result: &mut BTreeMap<i64, ReachableFileInfo>,
-    reach_cache: &mut BTreeMap<(i64, i64), bool>,
+    reach_cache: &mut ReachCache,
 ) -> CatalogResult<()> {
     for row in rows {
         let key = (row.generation_sequence, row.parent_inode);
         let reachable = match reach_cache.get(&key) {
-            Some(&cached) => cached,
+            Some(cached) => cached,
             None => {
                 let ok = is_reachable_in(
                     db,
@@ -349,9 +391,7 @@ async fn fold_reachable_file_rows(
                     row.parent_inode,
                 )
                 .await?;
-                if reach_cache.len() < REACH_CACHE_MAX_ENTRIES {
-                    reach_cache.insert(key, ok);
-                }
+                reach_cache.insert(key, ok);
                 ok
             }
         };
@@ -396,11 +436,30 @@ pub(crate) async fn find_reachable_files(
     view_root_inode: i64,
     file_ids: &[i64],
 ) -> CatalogResult<BTreeMap<i64, ReachableFileInfo>> {
+    find_reachable_files_with_cache_cap(
+        db,
+        mount,
+        view_gen,
+        view_root_inode,
+        file_ids,
+        REACH_CACHE_MAX_ENTRIES,
+    )
+    .await
+}
+
+pub(crate) async fn find_reachable_files_with_cache_cap(
+    db: &impl ConnectionTrait,
+    mount: &str,
+    view_gen: i64,
+    view_root_inode: i64,
+    file_ids: &[i64],
+    cache_cap: usize,
+) -> CatalogResult<BTreeMap<i64, ReachableFileInfo>> {
     let mut unique: Vec<i64> = file_ids.to_vec();
     unique.sort_unstable();
     unique.dedup();
     let mut result: BTreeMap<i64, ReachableFileInfo> = BTreeMap::new();
-    let mut reach_cache: BTreeMap<(i64, i64), bool> = BTreeMap::new();
+    let mut reach_cache = ReachCache::new(cache_cap);
     let mut pos = 0;
     while pos < unique.len() {
         let end = (pos + 400).min(unique.len());
