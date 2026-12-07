@@ -2055,6 +2055,8 @@ async fn selective_step_targets_reverse_drive_groups_and_assertions() {
     store.close().await.unwrap();
 }
 
+mod perf_parity_tests;
+
 async fn related_fixture_at(url: &str) -> (Store, ItemSpaceKey) {
     let (store, key) = fixture_at(url).await;
     let mut seed = vec![create(

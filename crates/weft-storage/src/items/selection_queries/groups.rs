@@ -183,8 +183,8 @@ fn reverse_property_candidates(
     if !plan::is_trivial_predicate(&plan.scope.unit_predicate) {
         owners.cond_where(graph.predicate("w_start", &plan.scope.unit_predicate)?);
     }
-    let witness = BoundPath::new("w_start", "w", steps.len())
-        .owner(steps.len(), DateSourceOwner::Target)?;
+    let witness =
+        BoundPath::new("w_start", "w", steps.len()).owner(steps.len(), DateSourceOwner::Target)?;
     let owner_ref = witness.owner();
     owners
         .expr_as(col("w_start", "item_id"), "unit_id")
@@ -202,16 +202,15 @@ fn reverse_property_candidates(
         arm.from_as("selection_group_owners", "o")
             .cross_join(input.table_as(table, "v"))
             .and_where(col("v", "space_id").eq(col("o", "owner_space")))
-            .and_where(
-                col("v", "owner_kind")
-                    .eq(Expr::Constant(physical_keys::OwnerKind::Item.as_i64().into())),
-            )
+            .and_where(col("v", "owner_kind").eq(Expr::Constant(
+                physical_keys::OwnerKind::Item.as_i64().into(),
+            )))
             .and_where(col("v", "owner_key").eq(col("o", "owner_key")))
             .and_where(col("v", "path_id").eq(path_id.clone()))
             .column(("o", "unit_id"))
             .expr_as(kind, "group_kind")
             .expr_as(data, "group_data")
-            .expr_as(Expr::val(witness.name()), "anchor_kind")
+            .expr_as(Expr::Constant(witness.name().into()), "anchor_kind")
             .expr_as(col("o", "owner_uuid"), "anchor_owner")
             .expr_as(anchor, "anchor_entry");
         match &mut union {
@@ -605,4 +604,79 @@ fn dated_values(plan: &plan::Plan, selector: &ItemGroupSelector) -> ItemResult<S
         ));
     }
     Ok(values)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use sea_orm::sea_query::{PostgresQueryBuilder, SqliteQueryBuilder};
+
+    #[test]
+    fn reverse_property_candidates_builds_valid_sql_and_constant_anchor_on_sqlite_and_postgres() {
+        let key = ItemSpaceKey {
+            app_id: "test-app".into(),
+            workspace_id: "test-ws".into(),
+        };
+        let scope = ItemSelectionScope {
+            selection: ItemSelection::Query {
+                query: ItemQuery::matching(
+                    ItemFilter {
+                        types: vec!["work".into()],
+                        properties: vec![],
+                    }
+                    .into(),
+                ),
+            },
+            groups: vec![],
+            unit_predicate: ItemPredicate::default(),
+            generation: "pg-shape".into(),
+        };
+        let selector = ItemGroupSelector::Property {
+            source: DateSourceSelector::Related {
+                steps: vec![DateRelationStep {
+                    relation: "located".into(),
+                    direction: ItemRelationDirection::Outgoing,
+                    edge_predicate: ItemEdgePredicate::default(),
+                    target_predicate: ItemFilter {
+                        types: vec!["location".into()],
+                        properties: vec![ItemPropertyFilter {
+                            path: vec!["nullable_key".into()],
+                            operator: ItemPropertyOperator::Eq,
+                            value: ItemScalar::Null,
+                        }],
+                    }
+                    .into(),
+                }],
+                owner: DateSourceOwner::Target,
+            },
+            path: vec!["group_val".into()],
+        };
+        for backend in [DbBackend::Sqlite, DbBackend::Postgres] {
+            let input = QuerySource::current_for_backend(backend);
+            let driver = Query::select()
+                .expr_as(col("dt", "owner_key"), "local_id")
+                .from(input.table_as(QueryTable::Integer, "dt"))
+                .and_where(col("dt", "space_id").eq(input.dictionary_space(&key)))
+                .to_owned();
+            let plan = plan::Plan::for_groups_with_driver(&input, &key, &scope, &selector, driver)
+                .unwrap();
+            let query = select(&plan, &selector, ItemSortDirection::Asc, None, 16).unwrap();
+            graph_queries::require_bindings(backend, &query).unwrap();
+            let sql = match backend {
+                DbBackend::Sqlite => query.to_string(SqliteQueryBuilder),
+                DbBackend::Postgres => query.to_string(PostgresQueryBuilder),
+                _ => unreachable!(),
+            };
+            let sql = sql.split_whitespace().collect::<Vec<_>>().join(" ");
+            assert!(
+                sql.contains("\"selection_group_owners\" AS MATERIALIZED"),
+                "{backend:?}: {sql}"
+            );
+            assert_eq!(
+                sql.matches("'item' AS \"anchor_kind\"").count(),
+                3,
+                "each EAV UNION ALL branch should project constant 'item' anchor_kind on {backend:?}: {sql}"
+            );
+        }
+    }
 }
