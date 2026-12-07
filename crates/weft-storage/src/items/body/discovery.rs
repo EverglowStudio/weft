@@ -61,6 +61,48 @@ pub(in crate::items) async fn publish(
     Ok(())
 }
 
+/// Read the current body discovery cursor for a space (synthesizing the deterministic
+/// empty-index epoch when the space has never published a body change).
+pub(super) async fn current_cursor(
+    db: &impl ConnectionTrait,
+    space: &ItemSpaceKey,
+) -> ItemResult<ItemBodyChangeCursor> {
+    let clock = db!(body_clock::Entity::find_by_id((
+        space.app_id.clone(),
+        space.workspace_id.clone()
+    ))
+    .one(db))?;
+    match clock {
+        Some(clock)
+            if clock.position >= 0 && !clock.epoch.is_empty() && clock.epoch.len() <= 64 =>
+        {
+            Ok(ItemBodyChangeCursor {
+                epoch: clock.epoch,
+                position: clock.position as u64,
+            })
+        }
+        Some(_) => Err(ItemError::Schema),
+        None => {
+            // An empty space still has an identity. Otherwise empty -> first
+            // push -> database replacement -> empty can look like the same
+            // cursor if no discovery poll observed the intervening clock.
+            let owner = Store::identity_in(db).await.map_err(|error| match error {
+                crate::StoreError::Database(error) => ItemError::Database(error),
+                _ => ItemError::Schema,
+            })?;
+            let mut hash = blake3::Hasher::new_derive_key("weft.item.body.empty-index.v1");
+            for part in [&owner, &space.app_id, &space.workspace_id] {
+                hash.update(&(part.len() as u64).to_be_bytes());
+                hash.update(part.as_bytes());
+            }
+            Ok(ItemBodyChangeCursor {
+                epoch: hash.finalize().to_hex().to_string(),
+                position: 0,
+            })
+        }
+    }
+}
+
 impl Store {
     /// A bounded SQL-only header lookup. It never creates a body or restores Loro.
     pub async fn item_body_states(
@@ -127,34 +169,8 @@ impl Store {
         {
             return Err(ItemError::InvalidPage);
         }
-        let clock = db!(body_clock::Entity::find_by_id((
-            space.app_id.clone(),
-            space.workspace_id.clone()
-        ))
-        .one(&self.connection))?;
-        let (epoch, high) = match clock {
-            Some(clock)
-                if clock.position >= 0 && !clock.epoch.is_empty() && clock.epoch.len() <= 64 =>
-            {
-                (clock.epoch, clock.position as u64)
-            }
-            Some(_) => return Err(ItemError::Schema),
-            None => {
-                // An empty space still has an identity. Otherwise empty -> first
-                // push -> database replacement -> empty can look like the same
-                // cursor if no discovery poll observed the intervening clock.
-                let owner = self.identity().await.map_err(|error| match error {
-                    crate::StoreError::Database(error) => ItemError::Database(error),
-                    _ => ItemError::Schema,
-                })?;
-                let mut hash = blake3::Hasher::new_derive_key("weft.item.body.empty-index.v1");
-                for part in [&owner, &space.app_id, &space.workspace_id] {
-                    hash.update(&(part.len() as u64).to_be_bytes());
-                    hash.update(part.as_bytes());
-                }
-                (hash.finalize().to_hex().to_string(), 0)
-            }
-        };
+        let cursor = current_cursor(&self.connection, space).await?;
+        let (epoch, high) = (cursor.epoch, cursor.position);
         let reset = after.is_some_and(|v| v.epoch != epoch || v.position > high);
         let start = after.filter(|_| !reset).map_or(0, |v| v.position);
         let mut rows = db!(body_headers()

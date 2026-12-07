@@ -10,8 +10,9 @@ mod source_path;
 mod wire;
 pub(crate) use body::BodyActivities;
 pub use body::{
-    EditItemBody, ImportItemBody, ItemBodyActivity, ListItemBodies, MutateItemBody, PageItemBody,
-    PageItemBodyChanges, ReadItemBodyStates, SelectItemBody,
+    BodySelectionPolicy, BodySelectionReport, EditItemBody, ImportItemBody, ItemBodyActivity,
+    ListItemBodies, MutateItemBody, PageItemBody, PageItemBodyChanges, ReadItemBodyStates,
+    SelectItemBody,
 };
 pub use date::*;
 pub use organization::*;
@@ -120,6 +121,7 @@ pub(crate) fn error(value: ItemError) -> ConnectError {
 pub(crate) struct ItemAccess {
     tx: mpsc::Sender<Operation>,
     pub(crate) sync_extensions: watch::Receiver<Vec<Arc<dyn crate::item_sync::SyncRoundExtension>>>,
+    pub(crate) auto_select_bodies: watch::Receiver<Option<BodySelectionPolicy>>,
     pub(crate) changed: watch::Receiver<u64>,
     pub(crate) stop: CancellationToken,
     stats: Arc<crate::stats::Stats>,
@@ -131,6 +133,7 @@ impl Owner {
         ItemAccess {
             tx: self.tx.clone(),
             sync_extensions: self.sync_extensions.subscribe(),
+            auto_select_bodies: self.auto_select_bodies.subscribe(),
             changed: self.change_version.clone(),
             stop: self.stop.clone(),
             stats: self.stats.clone(),

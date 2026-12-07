@@ -38,6 +38,7 @@ pub struct Owner {
     #[cfg(not(target_arch = "wasm32"))]
     close_hooks: Mutex<Vec<Arc<dyn OwnerCloseHook>>>,
     pub(crate) sync_extensions: watch::Sender<Vec<Arc<dyn crate::item_sync::SyncRoundExtension>>>,
+    pub(crate) auto_select_bodies: watch::Sender<Option<crate::items::BodySelectionPolicy>>,
     pub(crate) tx: mpsc::Sender<Operation>,
     pub(crate) change_version: watch::Receiver<u64>,
     changes: watch::Receiver<Result<(), ConnectError>>,
@@ -57,6 +58,26 @@ impl Owner {
     /// body entries; externally owned RouteSessions must finish their own close.
     pub fn body_sync_queue_observer(&self) -> crate::BodySyncQueueObserver {
         self.body_sync_queues.observer()
+    }
+
+    /// Configure automatic body selection reconciliation for background body sync.
+    /// Defaults to `None` (manual `item_body_select`). Setting `Some(policy)` immediately
+    /// wakes active body sync loops to reconcile alive body items and deleted tombstones.
+    pub fn set_auto_select_bodies(
+        &self,
+        policy: Option<crate::items::BodySelectionPolicy>,
+    ) -> Result<(), ConnectError> {
+        self.ensure_open()?;
+        if let Some(ref policy) = policy {
+            policy.validate()?;
+        }
+        let _ = self.auto_select_bodies.send_replace(policy);
+        Ok(())
+    }
+
+    /// Return the active automatic body selection policy, if configured.
+    pub fn auto_select_bodies(&self) -> Option<crate::items::BodySelectionPolicy> {
+        self.auto_select_bodies.borrow().clone()
     }
     pub fn lifetime(&self) -> CancellationToken {
         self.stop.clone()
@@ -175,6 +196,7 @@ impl Owner {
             #[cfg(not(target_arch = "wasm32"))]
             close_hooks: Default::default(),
             sync_extensions: watch::channel(Vec::new()).0,
+            auto_select_bodies: watch::channel(None).0,
             tx,
             change_version,
             changes: notifications,

@@ -58,6 +58,67 @@ pub struct PageItemBodyChanges {
     pub limit: u32,
 }
 
+/// Policy controlling automatic or paginated body selection reconciliation for an Item space.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BodySelectionPolicy {
+    /// When `Some`, only alive items carrying at least one listed semantic type
+    /// are selected. When `None`, every alive item with `body_ref IS NOT NULL` is selected.
+    pub semantic_types: Option<Vec<String>>,
+    /// When `true`, previously selected bodies whose owning graph item is deleted
+    /// or no longer carries a body are unselected so body sync stops pulling them.
+    pub unselect_deleted: bool,
+}
+
+impl BodySelectionPolicy {
+    /// Select every alive item with a replicated body and unselect deleted items.
+    pub fn all() -> Self {
+        Self {
+            semantic_types: None,
+            unselect_deleted: true,
+        }
+    }
+
+    /// Select alive items carrying any of the given semantic types and unselect deleted items.
+    pub fn for_types(types: impl IntoIterator<Item = impl Into<String>>) -> Self {
+        Self {
+            semantic_types: Some(types.into_iter().map(Into::into).collect()),
+            unselect_deleted: true,
+        }
+    }
+
+    pub(crate) fn validate(&self) -> Result<(), ConnectError> {
+        if let Some(types) = &self.semantic_types {
+            if types.is_empty() {
+                return Err(ConnectError::invalid_argument(
+                    "body selection semantic_types must not be empty when specified",
+                ));
+            }
+            if types.len() > 64 {
+                return Err(ConnectError::resource_exhausted(
+                    "body selection semantic_types exceeds limit",
+                ));
+            }
+            for item_type in types {
+                if item_type.is_empty() || item_type.len() > 128 || item_type.contains('\0') {
+                    return Err(ConnectError::invalid_argument(
+                        "invalid semantic type in body selection policy",
+                    ));
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Summary returned by paginated body selection reconciliation.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct BodySelectionReport {
+    pub selected_count: u64,
+    pub already_selected_count: u64,
+    pub unselected_deleted_count: u64,
+    pub pages_scanned: u64,
+}
+
 impl ItemAccess {
     pub(crate) async fn item_body_states(
         &self,
@@ -95,6 +156,147 @@ impl ItemAccess {
             Box::pin(async move { store.item_body_sync_pending(&space).await.map_err(error) })
         })
         .await
+    }
+
+    pub(crate) async fn item_space_watermark(
+        &self,
+        space: ItemSpaceKey,
+    ) -> Result<(String, u64), ConnectError> {
+        self.submit(false, move |store| {
+            Box::pin(async move { store.item_space_watermark(&space).await.map_err(error) })
+        })
+        .await
+    }
+
+    pub(crate) async fn item_body_candidates(
+        &self,
+        space: ItemSpaceKey,
+        semantic_types: Option<Vec<String>>,
+        after_item_id: Option<String>,
+        limit: u32,
+    ) -> Result<ItemBodyCandidatePage, ConnectError> {
+        self.submit(false, move |store| {
+            Box::pin(async move {
+                store
+                    .item_body_candidates(
+                        &space,
+                        semantic_types.as_deref(),
+                        after_item_id.as_deref(),
+                        limit,
+                    )
+                    .await
+                    .map_err(error)
+            })
+        })
+        .await
+    }
+
+    pub(crate) async fn item_body_stale_selected(
+        &self,
+        space: ItemSpaceKey,
+        after_item_id: Option<String>,
+        limit: u32,
+    ) -> Result<ItemBodyStalePage, ConnectError> {
+        self.submit(false, move |store| {
+            Box::pin(async move {
+                store
+                    .item_body_stale_selected(&space, after_item_id.as_deref(), limit)
+                    .await
+                    .map_err(error)
+            })
+        })
+        .await
+    }
+
+    pub(crate) async fn item_body_select_batch(
+        &self,
+        space: ItemSpaceKey,
+        item_ids: Vec<String>,
+        selected: bool,
+        skip_ineligible: bool,
+    ) -> Result<u64, ConnectError> {
+        self.submit(true, move |store| {
+            Box::pin(async move {
+                store
+                    .item_body_select_batch(&space, &item_ids, selected, skip_ineligible)
+                    .await
+                    .map_err(error)
+            })
+        })
+        .await
+    }
+
+    pub(crate) async fn item_body_sync_readiness(
+        &self,
+        space: ItemSpaceKey,
+        semantic_types: Option<Vec<String>>,
+    ) -> Result<ItemBodySyncReadiness, ConnectError> {
+        self.submit(false, move |store| {
+            Box::pin(async move {
+                store
+                    .item_body_sync_readiness(&space, semantic_types.as_deref())
+                    .await
+                    .map_err(error)
+            })
+        })
+        .await
+    }
+
+    pub(crate) async fn select_missing_item_bodies(
+        &self,
+        space: ItemSpaceKey,
+        policy: BodySelectionPolicy,
+    ) -> Result<BodySelectionReport, ConnectError> {
+        policy.validate()?;
+        let mut report = BodySelectionReport::default();
+        let mut after: Option<String> = None;
+        loop {
+            let page = self
+                .item_body_candidates(
+                    space.clone(),
+                    policy.semantic_types.clone(),
+                    after,
+                    MAX_ITEM_PAGE,
+                )
+                .await?;
+            report.pages_scanned += 1;
+            let mut to_select = Vec::new();
+            for entry in page.entries {
+                if entry.selected {
+                    report.already_selected_count += 1;
+                } else {
+                    to_select.push(entry.item_id);
+                }
+            }
+            if !to_select.is_empty() {
+                report.selected_count += self
+                    .item_body_select_batch(space.clone(), to_select, true, true)
+                    .await?;
+            }
+            if !page.has_more {
+                break;
+            }
+            after = page.through;
+        }
+        if policy.unselect_deleted {
+            let mut after_stale: Option<String> = None;
+            loop {
+                let page = self
+                    .item_body_stale_selected(space.clone(), after_stale, MAX_ITEM_PAGE)
+                    .await?;
+                report.pages_scanned += 1;
+                if !page.item_ids.is_empty() {
+                    report.unselected_deleted_count += self
+                        .item_body_select_batch(space.clone(), page.item_ids, false, true)
+                        .await?;
+                }
+                if !page.has_more {
+                    break;
+                }
+                after_stale = page.through;
+            }
+        }
+        Ok(report)
     }
 
     pub(crate) async fn item_body_mutate(
@@ -383,6 +585,32 @@ impl Owner {
         key: ItemBodyKey,
     ) -> BoxStream<'static, Result<ItemBodySnapshot, ConnectError>> {
         self.item_access().item_body_watch(key)
+    }
+
+    /// Page through alive items with replicated bodies (`body_ref IS NOT NULL`),
+    /// selecting unselected eligible items and optionally unselecting deleted ones.
+    pub async fn select_missing_item_bodies(
+        &self,
+        space: ItemSpaceKey,
+        policy: BodySelectionPolicy,
+    ) -> Result<BodySelectionReport, ConnectError> {
+        self.ensure_open()?;
+        self.item_access()
+            .select_missing_item_bodies(space, policy)
+            .await
+    }
+
+    /// Consistent graph + body sync readiness snapshot tracking graph head,
+    /// body applied-version digest, and pending/unselected/deleted counts distinctly.
+    pub async fn item_body_sync_readiness(
+        &self,
+        space: ItemSpaceKey,
+        semantic_types: Option<Vec<String>>,
+    ) -> Result<ItemBodySyncReadiness, ConnectError> {
+        self.ensure_open()?;
+        self.item_access()
+            .item_body_sync_readiness(space, semantic_types)
+            .await
     }
 }
 impl Client {

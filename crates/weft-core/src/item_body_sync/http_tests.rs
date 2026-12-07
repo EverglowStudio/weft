@@ -823,3 +823,622 @@ async fn http_replaced_empty_source_resets_cursor_and_reconciles_selected_bodies
     local.close().await.unwrap();
     remote.close().await;
 }
+
+async fn wait_readiness(
+    owner: &Owner,
+    space: &ItemSpaceKey,
+    semantic_types: Option<Vec<String>>,
+    predicate: impl Fn(&ItemBodySyncReadiness) -> bool,
+) -> ItemBodySyncReadiness {
+    let mut changes = owner.changes();
+    tokio::time::timeout(WAIT, async {
+        loop {
+            let snapshot = owner
+                .item_body_sync_readiness(space.clone(), semantic_types.clone())
+                .await
+                .unwrap();
+            if predicate(&snapshot) {
+                return snapshot;
+            }
+            changes.changed().await.unwrap();
+            changes.borrow_and_update().as_ref().unwrap();
+        }
+    })
+    .await
+    .expect("body sync readiness predicate timed out")
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn http_auto_select_bodies_pulls_initial_and_subsequent_batches_and_stops_on_delete() {
+    let remote = Node::open("sqlite::memory:").await;
+    let local = Owner::open("sqlite::memory:").await.unwrap();
+    let space = space();
+
+    // Policy validation rejects empty semantic_types filter.
+    assert!(
+        local
+            .set_auto_select_bodies(Some(BodySelectionPolicy {
+                semantic_types: Some(Vec::new()),
+                unselect_deleted: true,
+            }))
+            .is_err()
+    );
+    assert!(local.auto_select_bodies().is_none());
+
+    // Seed remote with 10 work_body items (5 text + 5 structured), 1 unrelated body item,
+    // and 1 metadata-only item carrying the work_body type without any body_ref.
+    let mut mutations = Vec::new();
+    for i in 0..5 {
+        mutations.push(ItemMutation::Create {
+            temp_id: format!("text-{i}"),
+            kind: ItemContentKind::Text,
+            types: vec!["test:work_body".into()],
+            title: format!("text-{i}"),
+            properties: Default::default(),
+            file: None,
+        });
+    }
+    for i in 0..5 {
+        mutations.push(ItemMutation::Create {
+            temp_id: format!("struct-{i}"),
+            kind: ItemContentKind::Structured,
+            types: vec!["test:work_body".into()],
+            title: format!("struct-{i}"),
+            properties: Default::default(),
+            file: None,
+        });
+    }
+    mutations.push(ItemMutation::Create {
+        temp_id: "other-note".into(),
+        kind: ItemContentKind::Text,
+        types: vec!["test:other_note".into()],
+        title: "other-note".into(),
+        properties: Default::default(),
+        file: None,
+    });
+    mutations.push(ItemMutation::Create {
+        temp_id: "meta-only".into(),
+        kind: ItemContentKind::Metadata,
+        types: vec!["test:work_body".into()],
+        title: "meta-only".into(),
+        properties: Default::default(),
+        file: None,
+    });
+    let created = remote
+        .owner
+        .item_apply(ApplyItems {
+            space: space.clone(),
+            command_id: "seed-initial".into(),
+            expected_version: None,
+            mutations,
+        })
+        .await
+        .unwrap();
+
+    let mut work_text_keys = Vec::new();
+    for i in 0..5 {
+        let key = ItemBodyKey {
+            space: space.clone(),
+            item_id: created.created_items[&format!("text-{i}")].clone(),
+        };
+        remote
+            .owner
+            .item_body_edit(EditItemBody {
+                key: key.clone(),
+                command_id: format!("edit-text-{i}"),
+                expected_version: None,
+                text: format!("work-body-text-{i}"),
+            })
+            .await
+            .unwrap();
+        work_text_keys.push(key);
+    }
+    let mut work_struct_keys = Vec::new();
+    for i in 0..5 {
+        let key = ItemBodyKey {
+            space: space.clone(),
+            item_id: created.created_items[&format!("struct-{i}")].clone(),
+        };
+        remote
+            .owner
+            .item_body_mutate(MutateItemBody {
+                key: key.clone(),
+                command_id: format!("edit-struct-{i}"),
+                expected_version: None,
+                mutations: vec![ItemBodyMutation::MapSet {
+                    path: vec![],
+                    key: "summary".into(),
+                    value: ItemBodyValue::Text(format!("structured-body-{i}")),
+                }],
+            })
+            .await
+            .unwrap();
+        work_struct_keys.push(key);
+    }
+    let other_key = ItemBodyKey {
+        space: space.clone(),
+        item_id: created.created_items["other-note"].clone(),
+    };
+    remote
+        .owner
+        .item_body_edit(EditItemBody {
+            key: other_key.clone(),
+            command_id: "edit-other".into(),
+            expected_version: None,
+            text: "unrelated-note-body".into(),
+        })
+        .await
+        .unwrap();
+
+    // Fresh replica receives only the graph batches (0 rows in weft_item_body_state).
+    organization(&remote.owner, &local, &space).await;
+    let work_filter = Some(vec!["test:work_body".to_owned()]);
+    let before = local
+        .item_body_sync_readiness(space.clone(), work_filter.clone())
+        .await
+        .unwrap();
+    assert_eq!(before.total_alive_bodies, 10);
+    assert_eq!(before.selected_bodies, 0);
+    assert_eq!(before.unselected_bodies, 10);
+    assert_eq!(before.ready_bodies, 0);
+    assert!(!before.is_ready());
+
+    // (a) Enable automatic body selection on the replica and start body sync.
+    local
+        .set_auto_select_bodies(Some(BodySelectionPolicy::for_types(["test:work_body"])))
+        .unwrap();
+    assert_eq!(
+        local.auto_select_bodies(),
+        Some(BodySelectionPolicy::for_types(["test:work_body"]))
+    );
+    let mut running = Running::start(&local, &remote, &space);
+
+    let after_initial = wait_readiness(&local, &space, work_filter.clone(), |r| {
+        r.total_alive_bodies == 10 && r.is_ready()
+    })
+    .await;
+    running.ready().await;
+
+    let remote_initial = remote
+        .owner
+        .item_body_sync_readiness(space.clone(), work_filter.clone())
+        .await
+        .unwrap();
+    assert_eq!(after_initial.selected_bodies, 10);
+    assert_eq!(after_initial.ready_bodies, 10);
+    assert_eq!(after_initial.unselected_bodies, 0);
+    assert_eq!(after_initial.pending_bodies, 0);
+    assert_eq!(after_initial.deleted_selected_bodies, 0);
+    assert_eq!(
+        after_initial.graph_applied_version,
+        remote_initial.graph_applied_version
+    );
+    assert_eq!(
+        after_initial.body_applied_version_digest,
+        remote_initial.body_applied_version_digest
+    );
+    for (i, key) in work_text_keys.iter().enumerate() {
+        let snap = local.item_body_get(key.clone()).await.unwrap();
+        assert!(snap.state.selected);
+        assert_eq!(snap.state.availability, ItemBodyAvailability::Ready);
+        assert_eq!(
+            snap.text.as_deref(),
+            Some(format!("work-body-text-{i}").as_str())
+        );
+    }
+    for (i, key) in work_struct_keys.iter().enumerate() {
+        let snap = local.item_body_get(key.clone()).await.unwrap();
+        assert!(snap.state.selected);
+        assert_eq!(snap.state.availability, ItemBodyAvailability::Ready);
+        assert_eq!(
+            snap.structured,
+            Some(ItemBodyValue::Map(BTreeMap::from([(
+                "summary".into(),
+                ItemBodyValue::Text(format!("structured-body-{i}")),
+            )])))
+        );
+    }
+    // Unfiltered semantic type must remain unselected and unloaded.
+    let other_state = local.item_body_state(other_key.clone()).await.unwrap();
+    assert!(!other_state.selected);
+    assert_eq!(other_state.availability, ItemBodyAvailability::NotLoaded);
+
+    // (b) Subsequent graph batch adds new bodies; replica selects and pulls them automatically.
+    let batch2 = remote
+        .owner
+        .item_apply(ApplyItems {
+            space: space.clone(),
+            command_id: "seed-batch-2".into(),
+            expected_version: None,
+            mutations: vec![
+                ItemMutation::Create {
+                    temp_id: "later-text".into(),
+                    kind: ItemContentKind::Text,
+                    types: vec!["test:work_body".into()],
+                    title: "later-text".into(),
+                    properties: Default::default(),
+                    file: None,
+                },
+                ItemMutation::Create {
+                    temp_id: "later-struct".into(),
+                    kind: ItemContentKind::Structured,
+                    types: vec!["test:work_body".into()],
+                    title: "later-struct".into(),
+                    properties: Default::default(),
+                    file: None,
+                },
+            ],
+        })
+        .await
+        .unwrap();
+    let later_text = ItemBodyKey {
+        space: space.clone(),
+        item_id: batch2.created_items["later-text"].clone(),
+    };
+    let later_struct = ItemBodyKey {
+        space: space.clone(),
+        item_id: batch2.created_items["later-struct"].clone(),
+    };
+    remote
+        .owner
+        .item_body_edit(EditItemBody {
+            key: later_text.clone(),
+            command_id: "edit-later-text".into(),
+            expected_version: None,
+            text: "batch-2-text".into(),
+        })
+        .await
+        .unwrap();
+    remote
+        .owner
+        .item_body_mutate(MutateItemBody {
+            key: later_struct.clone(),
+            command_id: "edit-later-struct".into(),
+            expected_version: None,
+            mutations: vec![ItemBodyMutation::MapSet {
+                path: vec![],
+                key: "batch".into(),
+                value: ItemBodyValue::Integer(2),
+            }],
+        })
+        .await
+        .unwrap();
+    organization(&remote.owner, &local, &space).await;
+
+    let after_batch2 = wait_readiness(&local, &space, work_filter.clone(), |r| {
+        r.total_alive_bodies == 12 && r.is_ready()
+    })
+    .await;
+    let remote_batch2 = remote
+        .owner
+        .item_body_sync_readiness(space.clone(), work_filter.clone())
+        .await
+        .unwrap();
+    assert_eq!(
+        after_batch2.body_applied_version_digest,
+        remote_batch2.body_applied_version_digest
+    );
+    assert_eq!(
+        local
+            .item_body_get(later_text.clone())
+            .await
+            .unwrap()
+            .text
+            .as_deref(),
+        Some("batch-2-text")
+    );
+    assert_eq!(
+        local
+            .item_body_get(later_struct.clone())
+            .await
+            .unwrap()
+            .structured,
+        Some(ItemBodyValue::Map(BTreeMap::from([(
+            "batch".into(),
+            ItemBodyValue::Integer(2),
+        )])))
+    );
+
+    // (c) Deleted items are automatically unselected and stop pulling concurrent remote edits.
+    let remote_deleted = work_text_keys[0].clone();
+    let local_deleted = work_text_keys[1].clone();
+    let alive_probe = work_text_keys[2].clone();
+
+    remote
+        .owner
+        .item_apply(ApplyItems {
+            space: space.clone(),
+            command_id: "delete-remote".into(),
+            expected_version: None,
+            mutations: vec![ItemMutation::Delete {
+                item: ItemRef::Id(remote_deleted.item_id.clone()),
+            }],
+        })
+        .await
+        .unwrap();
+    organization(&remote.owner, &local, &space).await;
+    local
+        .item_apply(ApplyItems {
+            space: space.clone(),
+            command_id: "delete-local-concurrent".into(),
+            expected_version: None,
+            mutations: vec![ItemMutation::Delete {
+                item: ItemRef::Id(local_deleted.item_id.clone()),
+            }],
+        })
+        .await
+        .unwrap();
+
+    let after_delete = wait_readiness(&local, &space, work_filter.clone(), |r| {
+        r.total_alive_bodies == 10 && r.deleted_selected_bodies == 0 && r.is_ready()
+    })
+    .await;
+    assert_eq!(after_delete.selected_bodies, 10);
+    assert!(
+        !local
+            .item_body_state(remote_deleted)
+            .await
+            .unwrap()
+            .selected
+    );
+    let local_deleted_before = local.item_body_state(local_deleted.clone()).await.unwrap();
+    assert!(!local_deleted_before.selected);
+
+    let deleted_pages_before = remote
+        .trace
+        .observed
+        .lock()
+        .unwrap()
+        .pages
+        .iter()
+        .filter(|id| *id == &local_deleted.item_id)
+        .count();
+
+    // Remote edits both the concurrently-deleted item (still alive on remote) and an alive probe.
+    remote
+        .owner
+        .item_body_edit(EditItemBody {
+            key: local_deleted.clone(),
+            command_id: "edit-after-local-delete".into(),
+            expected_version: None,
+            text: "must-not-be-pulled-after-delete".into(),
+        })
+        .await
+        .unwrap();
+    let probe_updated = remote
+        .owner
+        .item_body_edit(EditItemBody {
+            key: alive_probe.clone(),
+            command_id: "edit-alive-probe".into(),
+            expected_version: None,
+            text: "alive-probe-v2".into(),
+        })
+        .await
+        .unwrap();
+
+    // Wait until the alive probe's edit arrives on local (guaranteeing a remote discovery round ran).
+    let mut changes = local.changes();
+    tokio::time::timeout(WAIT, async {
+        loop {
+            if local
+                .item_body_state(alive_probe.clone())
+                .await
+                .unwrap()
+                .applied_version
+                == probe_updated.snapshot.state.applied_version
+            {
+                break;
+            }
+            changes.changed().await.unwrap();
+            changes.borrow_and_update().as_ref().unwrap();
+        }
+    })
+    .await
+    .expect("alive probe body update timed out");
+
+    let deleted_pages_after = remote
+        .trace
+        .observed
+        .lock()
+        .unwrap()
+        .pages
+        .iter()
+        .filter(|id| *id == &local_deleted.item_id)
+        .count();
+    assert_eq!(
+        deleted_pages_after, deleted_pages_before,
+        "deleted item must not trigger any further BodyPage pull"
+    );
+    assert_eq!(
+        local
+            .item_body_state(local_deleted.clone())
+            .await
+            .unwrap()
+            .applied_version,
+        local_deleted_before.applied_version
+    );
+    assert_eq!(
+        local
+            .item_body_get(alive_probe)
+            .await
+            .unwrap()
+            .text
+            .as_deref(),
+        Some("alive-probe-v2")
+    );
+
+    running.close().await;
+    local.close().await.unwrap();
+    remote.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn http_paginated_body_selection_and_readiness_span_multiple_pages() {
+    let remote = Node::open("sqlite::memory:").await;
+    let local = Owner::open("sqlite::memory:").await.unwrap();
+    let space = space();
+
+    // Create 135 body items (> MAX_ITEM_PAGE = 128) plus 4 metadata-only items.
+    let body_count = MAX_ITEM_PAGE as usize + 7;
+    let mut mutations = Vec::with_capacity(body_count + 4);
+    for i in 0..body_count {
+        mutations.push(ItemMutation::Create {
+            temp_id: format!("b-{i}"),
+            kind: ItemContentKind::Text,
+            types: vec!["test:work_body".into()],
+            title: format!("b-{i}"),
+            properties: Default::default(),
+            file: None,
+        });
+    }
+    for i in 0..4 {
+        mutations.push(ItemMutation::Create {
+            temp_id: format!("m-{i}"),
+            kind: ItemContentKind::Metadata,
+            types: vec!["test:work_body".into()],
+            title: format!("m-{i}"),
+            properties: Default::default(),
+            file: None,
+        });
+    }
+    let created = remote
+        .owner
+        .item_apply(ApplyItems {
+            space: space.clone(),
+            command_id: "seed-multi-page".into(),
+            expected_version: None,
+            mutations,
+        })
+        .await
+        .unwrap();
+
+    let mut keys = Vec::with_capacity(body_count);
+    for i in 0..body_count {
+        let key = ItemBodyKey {
+            space: space.clone(),
+            item_id: created.created_items[&format!("b-{i}")].clone(),
+        };
+        remote
+            .owner
+            .item_body_edit(EditItemBody {
+                key: key.clone(),
+                command_id: format!("edit-{i}"),
+                expected_version: None,
+                text: format!("payload-{i}"),
+            })
+            .await
+            .unwrap();
+        keys.push(key);
+    }
+
+    organization(&remote.owner, &local, &space).await;
+
+    // Manual paginated reconciliation across > MAX_ITEM_PAGE items.
+    let first = local
+        .select_missing_item_bodies(space.clone(), BodySelectionPolicy::all())
+        .await
+        .unwrap();
+    assert_eq!(first.selected_count, body_count as u64);
+    assert_eq!(first.already_selected_count, 0);
+    assert_eq!(first.unselected_deleted_count, 0);
+    assert!(
+        first.pages_scanned >= 3,
+        "must span >=2 candidate pages plus stale scan: {}",
+        first.pages_scanned
+    );
+
+    // Second sweep is an idempotent no-op.
+    let second = local
+        .select_missing_item_bodies(space.clone(), BodySelectionPolicy::all())
+        .await
+        .unwrap();
+    assert_eq!(second.selected_count, 0);
+    assert_eq!(second.already_selected_count, body_count as u64);
+    assert_eq!(second.unselected_deleted_count, 0);
+
+    // Readiness distinguishes graph convergence from pending body transfer.
+    let pre_sync = local
+        .item_body_sync_readiness(space.clone(), None)
+        .await
+        .unwrap();
+    assert_eq!(pre_sync.graph_pending, 0);
+    assert_eq!(pre_sync.total_alive_bodies, body_count as u64);
+    assert_eq!(pre_sync.selected_bodies, body_count as u64);
+    assert_eq!(pre_sync.ready_bodies, 0);
+    assert_eq!(pre_sync.pending_bodies, body_count as u64);
+    assert!(!pre_sync.is_ready());
+
+    // Start body sync and verify all 135 bodies pull cleanly across pages.
+    let running = Running::start(&local, &remote, &space);
+    let converged = wait_readiness(&local, &space, None, |r| r.is_ready()).await;
+    let remote_ready = remote
+        .owner
+        .item_body_sync_readiness(space.clone(), None)
+        .await
+        .unwrap();
+    assert_eq!(converged.ready_bodies, body_count as u64);
+    assert_eq!(converged.pending_bodies, 0);
+    assert_eq!(
+        converged.body_applied_version_digest,
+        remote_ready.body_applied_version_digest
+    );
+    assert_eq!(
+        local
+            .item_body_get(keys[0].clone())
+            .await
+            .unwrap()
+            .text
+            .as_deref(),
+        Some("payload-0")
+    );
+    assert_eq!(
+        local
+            .item_body_get(keys[body_count - 1].clone())
+            .await
+            .unwrap()
+            .text
+            .as_deref(),
+        Some(format!("payload-{}", body_count - 1).as_str())
+    );
+
+    // Delete 3 items on local and verify paginated stale unselection cleans them up.
+    local
+        .item_apply(ApplyItems {
+            space: space.clone(),
+            command_id: "delete-three".into(),
+            expected_version: None,
+            mutations: (0..3)
+                .map(|i| ItemMutation::Delete {
+                    item: ItemRef::Id(keys[i].item_id.clone()),
+                })
+                .collect(),
+        })
+        .await
+        .unwrap();
+    let before_cleanup = local
+        .item_body_sync_readiness(space.clone(), None)
+        .await
+        .unwrap();
+    assert_eq!(before_cleanup.deleted_selected_bodies, 3);
+    assert!(!before_cleanup.is_ready());
+
+    let cleaned = local
+        .select_missing_item_bodies(space.clone(), BodySelectionPolicy::all())
+        .await
+        .unwrap();
+    assert_eq!(cleaned.selected_count, 0);
+    assert_eq!(cleaned.already_selected_count, (body_count - 3) as u64);
+    assert_eq!(cleaned.unselected_deleted_count, 3);
+
+    let after_cleanup = local
+        .item_body_sync_readiness(space.clone(), None)
+        .await
+        .unwrap();
+    assert_eq!(after_cleanup.deleted_selected_bodies, 0);
+    assert_eq!(after_cleanup.total_alive_bodies, (body_count - 3) as u64);
+    assert!(after_cleanup.is_ready());
+
+    running.close().await;
+    local.close().await.unwrap();
+    remote.close().await;
+}

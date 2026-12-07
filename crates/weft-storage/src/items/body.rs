@@ -702,6 +702,87 @@ impl Store {
         .await;
         self.finish_body(key, tx, result).await
     }
+
+    /// Atomically update local selection for up to `MAX_ITEM_PAGE` bodies in
+    /// canonical `item_id` lock order, publishing one coalesced discovery batch.
+    /// When `skip_ineligible` is true and `selected` is true, missing/deleted/non-body
+    /// items are skipped instead of failing the batch.
+    pub async fn item_body_select_batch(
+        &self,
+        space: &ItemSpaceKey,
+        item_ids: &[String],
+        selected: bool,
+        skip_ineligible: bool,
+    ) -> ItemResult<u64> {
+        crdt::validate_key(space)?;
+        if item_ids.len() > MAX_ITEM_PAGE as usize {
+            return Err(ItemError::Capacity);
+        }
+        let mut ordered = std::collections::BTreeSet::new();
+        for item_id in item_ids {
+            crdt::node_id(item_id)?;
+            ordered.insert(item_id.clone());
+        }
+        if ordered.is_empty() {
+            return Ok(0);
+        }
+        let tx = persistence::begin_transaction(self).await?;
+        let mut changed: Vec<ItemBodyKey> = Vec::new();
+        let result: ItemResult<u64> = async {
+            for item_id in ordered {
+                let key = ItemBodyKey {
+                    space: space.clone(),
+                    item_id,
+                };
+                if selected {
+                    let item = lock_item(&tx, &key).await?;
+                    if let Err(error) = editable_item(item.as_ref(), &key) {
+                        if skip_ineligible {
+                            continue;
+                        }
+                        return Err(error);
+                    }
+                }
+                let Some(mut row) = lock_body(&tx, &key, selected).await? else {
+                    continue;
+                };
+                if row.selected != selected {
+                    row.selected = selected;
+                    save(&tx, &row).await?;
+                    changed.push(key);
+                }
+            }
+            if !changed.is_empty() {
+                crate::notify_changed(&tx).await.map_err(ItemError::from)?;
+                let refs: Vec<&str> = changed.iter().map(|k| k.item_id.as_str()).collect();
+                discovery::publish(&tx, space, &refs).await?;
+            }
+            Ok(changed.len() as u64)
+        }
+        .await;
+        match result {
+            Ok(count) => {
+                if let Err(error) = db!(tx.commit()) {
+                    let mut cache = self.body_cache_guard();
+                    for key in &changed {
+                        cache.invalidate(key);
+                    }
+                    return Err(error.into());
+                }
+                Ok(count)
+            }
+            Err(error) => {
+                {
+                    let mut cache = self.body_cache_guard();
+                    for key in &changed {
+                        cache.invalidate(key);
+                    }
+                }
+                db!(tx.rollback()).map_err(ItemError::from)?;
+                Err(error)
+            }
+        }
+    }
     pub async fn item_body_import_many(
         &self,
         key: &ItemBodyKey,

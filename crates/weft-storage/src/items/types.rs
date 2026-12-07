@@ -493,6 +493,72 @@ pub struct ItemBodyChanges {
     /// A replaced/rewound source requires reconciliation from its current index.
     pub reset: bool,
 }
+
+/// One alive graph Item carrying a replicated body (`body_ref IS NOT NULL`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ItemBodyCandidate {
+    pub item_id: String,
+    pub kind: ItemContentKind,
+    pub selected: bool,
+    pub availability: ItemBodyAvailability,
+    pub pending: u32,
+}
+
+/// One keyset-paginated page of alive items with a replicated body.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ItemBodyCandidatePage {
+    pub entries: Vec<ItemBodyCandidate>,
+    pub through: Option<String>,
+    pub has_more: bool,
+}
+
+/// One keyset-paginated window of selected `weft_item_body_state` rows filtered
+/// to those whose owning graph item is deleted or no longer carries a body.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ItemBodyStalePage {
+    /// Stale selected item IDs found within this scanned window (may be empty
+    /// even when `has_more` is true if all selected rows in this window are alive).
+    pub item_ids: Vec<String>,
+    /// Last scanned selected item ID in this window; pass as `after_item_id`
+    /// while `has_more` is true.
+    pub through: Option<String>,
+    pub has_more: bool,
+}
+
+/// Consistent graph + body sync readiness snapshot for one Item space.
+/// Tracks graph head, body applied-version digest, and pending counts distinctly.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ItemBodySyncReadiness {
+    pub space: ItemSpaceKey,
+    pub graph_epoch: String,
+    pub graph_head: u64,
+    pub graph_change_head: u64,
+    pub graph_pending: u32,
+    pub graph_applied_version: ItemVersion,
+    pub body_change_cursor: ItemBodyChangeCursor,
+    /// Deterministic blake3 digest over sorted `(item_id, applied_version)` of
+    /// all alive eligible bodies in this scope. Converged peers match identically.
+    pub body_applied_version_digest: String,
+    pub total_alive_bodies: u64,
+    pub selected_bodies: u64,
+    pub ready_bodies: u64,
+    pub unselected_bodies: u64,
+    pub pending_bodies: u64,
+    pub deleted_selected_bodies: u64,
+}
+
+impl ItemBodySyncReadiness {
+    /// True when the graph has no pending batches and every alive eligible item
+    /// with a body is selected, initialized (`Ready`), and has zero pending body
+    /// batches (with no stale deleted bodies still selected).
+    pub fn is_ready(&self) -> bool {
+        self.graph_pending == 0
+            && self.unselected_bodies == 0
+            && self.pending_bodies == 0
+            && self.deleted_selected_bodies == 0
+            && self.ready_bodies == self.total_alive_bodies
+    }
+}
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct ItemSnapshot {
     pub item: Item,

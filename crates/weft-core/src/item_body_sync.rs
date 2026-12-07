@@ -362,15 +362,34 @@ async fn run(
         return Ok(());
     };
     let mut changes = access.changed.clone();
+    let mut auto_select = access.auto_select_bodies.clone();
+    let mut reconciled: Option<(String, u64, BodySelectionPolicy)> = None;
     let mut local_more = true;
     let mut remote_more = true;
     let mut remote_first = false;
     let mut polled = web_time::Instant::now();
     loop {
-        let active = access.activities.keys(space).into_iter().collect();
-        scheduler.foreground(access, space, &active).await?;
         let wake = changes.has_changed().unwrap_or(false);
         changes.borrow_and_update();
+        let policy = auto_select.borrow_and_update().clone();
+        if let Some(policy) = policy {
+            let (graph_epoch, graph_change_head) =
+                access.item_space_watermark(space.clone()).await?;
+            let stamp = (graph_epoch, graph_change_head, policy.clone());
+            if reconciled.as_ref() != Some(&stamp) {
+                let report = access
+                    .select_missing_item_bodies(space.clone(), policy)
+                    .await?;
+                reconciled = Some(stamp);
+                if report.selected_count > 0 || report.unselected_deleted_count > 0 {
+                    local_more = true;
+                }
+            }
+        } else {
+            reconciled = None;
+        }
+        let active = access.activities.keys(space).into_iter().collect();
+        scheduler.foreground(access, space, &active).await?;
         local_more |= wake || scheduler.local_after.is_none();
         remote_more |= polled.elapsed() >= POLL || scheduler.remote_after.is_none();
         // Alternate admission so continuous local writes cannot starve remote
@@ -426,6 +445,7 @@ async fn run(
             tokio::select! {
                 _ = crate::sleep(POLL.saturating_sub(polled.elapsed())) => { remote_more = true; local_more = true; },
                 changed = changes.changed() => { if changed.is_err() { return Ok(()); } local_more = true; },
+                changed = auto_select.changed() => { if changed.is_err() { return Ok(()); } local_more = true; },
             }
         } else {
             publish.send_modify(|state| state.phase = "Connecting".into());
