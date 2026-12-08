@@ -13,6 +13,7 @@ pub(in crate::items) struct Plan {
     pub assertion_identity: Option<String>,
     pub reverse_group_driver: Option<SelectStatement>,
     pub used_step_driver: bool,
+    pub undriven_item_stream: bool,
     date_binding: Option<String>,
     anchor_date: Option<date_queries::DateUnitPlan>,
     admission: Vec<ItemQuery>,
@@ -96,6 +97,7 @@ impl Plan {
         }
         scope.groups = normalize_groups(&scope.groups)?;
         let mut used_step_driver = false;
+        let mut undriven_item_stream = false;
         let base = match (&date, &matching) {
             (Some(date), _) if dynamic_groups => date.candidate_units()?,
             (Some(date), _) => date.select_with_groups(&scope.groups)?,
@@ -115,6 +117,9 @@ impl Plan {
                     used_step_driver = true;
                     driven
                 } else {
+                    undriven_item_stream = scope.groups.is_empty()
+                        && is_trivial_predicate(&scope.unit_predicate)
+                        && graph_queries::is_undriven_item_scan(matching);
                     let ids = graph_queries::eligible_item_select(input, key, matching)?;
                     Query::select()
                         .expr_as(col("eligible", "item_id"), "unit_id")
@@ -135,6 +140,7 @@ impl Plan {
             assertion_identity: None,
             reverse_group_driver: None,
             used_step_driver,
+            undriven_item_stream,
             date_binding,
             anchor_date: None,
             admission: matching.into_iter().collect(),
@@ -327,6 +333,7 @@ impl Plan {
             dynamic_groups,
             unit_key,
             assertion_identity,
+            undriven_item_stream: false,
             ..anchor
         };
         result.add_groups()?;

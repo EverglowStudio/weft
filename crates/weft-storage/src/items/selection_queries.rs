@@ -334,19 +334,33 @@ impl ItemSelectionMemberRequest {
         {
             return Ok(page);
         }
-        // Preserve the admitted driver when a continuation also bounds Item UUID.
         let unit = col("u", "unit_id");
         let mut page = rows("selection_units", "u");
-        graph.item(
-            &mut page,
-            "i",
-            "item_id",
-            Func::coalesce([unit.clone(), unit]).into(),
-        );
-        query_dsl::item_summary(&mut page, "i");
-        page.order_by(("i", "item_id"), Order::Asc)
-            .limit(u64::from(self.limit) + 1);
-        order.apply(&plan.input, &mut page, &plan.key, backend)?;
+        if plan.undriven_item_stream && self.order.is_empty() {
+            // `selection_base` drives directly from the full live `weft_item`
+            // stream without a narrower index driver. Joining, ordering, and
+            // keyset-seeking directly on `u.unit_id` lets SQLite/PostgreSQL
+            // push `item_id > ?` into `weft_item_visible` and satisfy
+            // `ORDER BY item_id ASC LIMIT N` without a full scan + temp sort
+            // per page.
+            graph.item(&mut page, "i", "item_id", unit);
+            query_dsl::item_summary(&mut page, "i");
+            page.order_by(("u", "unit_id"), Order::Asc)
+                .limit(u64::from(self.limit) + 1);
+            order.apply_unit_id_stream(&mut page)?;
+        } else {
+            // Preserve the admitted driver when a continuation also bounds Item UUID.
+            graph.item(
+                &mut page,
+                "i",
+                "item_id",
+                Func::coalesce([unit.clone(), unit]).into(),
+            );
+            query_dsl::item_summary(&mut page, "i");
+            page.order_by(("i", "item_id"), Order::Asc)
+                .limit(u64::from(self.limit) + 1);
+            order.apply(&plan.input, &mut page, &plan.key, backend)?;
+        }
         Ok(plan.finish(page))
     }
 

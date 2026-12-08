@@ -908,6 +908,183 @@ pub async fn dated_selection(store: &Store) {
     );
 }
 
+pub async fn undriven_or_member_paging_avoids_temp_sort(store: &Store) {
+    let key = space("undriven-or-members");
+    let mut mutations = Vec::new();
+    for i in 0..12 {
+        mutations.push(file(&format!("typed-file-{i:02}")));
+    }
+    for i in 0..8 {
+        mutations.push(create(&format!("art-{i:02}"), "artifact", json!({})));
+        mutations.push(ItemMutation::Create {
+            temp_id: format!("linked-file-{i:02}"),
+            kind: ItemContentKind::File,
+            types: vec!["legacy-blob".into()],
+            title: format!("linked-file-{i:02}"),
+            properties: Default::default(),
+            file: Some(ItemFile {
+                hash: format!("{:064x}", i + 1),
+                size: 1,
+                media_type: "image/jpeg".into(),
+            }),
+        });
+        mutations.push(link(
+            &format!("repr-{i:02}"),
+            &format!("art-{i:02}"),
+            &format!("linked-file-{i:02}"),
+            "representation",
+            json!({}),
+        ));
+    }
+    for i in 0..10 {
+        mutations.push(create(&format!("noise-{i:02}"), "work", json!({})));
+    }
+    let made = store.item_mutate(&key, "seed", None, &mutations).await.unwrap();
+    let mut expected: Vec<String> = (0..12)
+        .map(|i| made.created_items[&format!("typed-file-{i:02}")].clone())
+        .chain((0..8).map(|i| made.created_items[&format!("linked-file-{i:02}")].clone()))
+        .collect();
+    expected.sort();
+
+    let scope = ItemSelectionScope {
+        selection: ItemSelection::Query {
+            query: ItemQuery {
+                scope: ItemQueryScope::All,
+                predicate: ItemPredicate::Or {
+                    predicates: vec![
+                        ItemFilter {
+                            types: vec!["file".into()],
+                            properties: vec![],
+                        }
+                        .into(),
+                        ItemPredicate::Exists {
+                            relation: "representation".into(),
+                            direction: ItemRelationDirection::Incoming,
+                            edge_predicate: ItemEdgePredicate::default(),
+                            target_predicate: Box::new(ItemPredicate::default()),
+                        },
+                    ],
+                },
+                order: vec![],
+            },
+        },
+        groups: vec![],
+        unit_predicate: ItemPredicate::default(),
+        generation: "objects-v1".into(),
+    };
+
+    let mut request = ItemSelectionMemberRequest {
+        order: vec![],
+        ..members(scope, 5)
+    };
+    let mut actual = Vec::new();
+    let mut page_index = 0usize;
+    loop {
+        if store.connection().get_database_backend() == DbBackend::Sqlite {
+            let plan = store
+                .item_selection_explain(
+                    &key,
+                    &ItemSelectionExplainRequest::Members {
+                        request: request.clone(),
+                    },
+                )
+                .await
+                .unwrap();
+            assert!(
+                !plan
+                    .iter()
+                    .any(|line| line.contains("USE TEMP B-TREE FOR ORDER BY")),
+                "undriven OR member paging page {page_index} must not spill to temp B-tree sort: {plan:#?}"
+            );
+            let visible_seek = plan.iter().any(|line| {
+                line.contains("weft_item_visible")
+                    && (page_index == 0 || line.contains("item_id>?"))
+            });
+            assert!(
+                visible_seek,
+                "undriven OR member paging page {page_index} must seek weft_item_visible: {plan:#?}"
+            );
+        }
+        let page = store.item_selection_members(&key, &request).await.unwrap();
+        actual.extend(page.entries.into_iter().map(|entry| entry.id));
+        page_index += 1;
+        if !page.has_more {
+            break;
+        }
+        request.after = page.through;
+    }
+    assert_eq!(actual, expected);
+    assert_eq!(page_index, 4);
+
+    // Conversely, a selective `Title OR FileHash` disjunction keeps its
+    // `COALESCE` fence so SQLite preserves `MULTI-INDEX OR` seeks on continuation
+    // instead of scanning `weft_item_visible`.
+    let target_hash = format!("{:064x}", 1);
+    let selective_scope = ItemSelectionScope {
+        selection: ItemSelection::Query {
+            query: ItemQuery {
+                scope: ItemQueryScope::All,
+                predicate: ItemPredicate::Or {
+                    predicates: vec![
+                        ItemPredicate::Title {
+                            value: "typed-file-00".into(),
+                            prefix: false,
+                        },
+                        ItemPredicate::FileHash {
+                            value: target_hash,
+                            prefix: false,
+                        },
+                    ],
+                },
+                order: vec![],
+            },
+        },
+        groups: vec![],
+        unit_predicate: ItemPredicate::default(),
+        generation: "selective-or-v1".into(),
+    };
+    let mut selective_req = ItemSelectionMemberRequest {
+        order: vec![],
+        ..members(selective_scope, 1)
+    };
+    let first = store
+        .item_selection_members(&key, &selective_req)
+        .await
+        .unwrap();
+    assert_eq!(first.entries.len(), 1);
+    assert!(first.has_more);
+    selective_req.after = first.through;
+    if store.connection().get_database_backend() == DbBackend::Sqlite {
+        let plan = store
+            .item_selection_explain(
+                &key,
+                &ItemSelectionExplainRequest::Members {
+                    request: selective_req.clone(),
+                },
+            )
+            .await
+            .unwrap();
+        assert!(
+            !plan.iter().any(|line| line.contains("item_id>?")),
+            "Title OR FileHash continuation must keep its COALESCE fence instead of pushing item_id>? into weft_item_visible: {plan:#?}"
+        );
+    }
+    let second = store
+        .item_selection_members(&key, &selective_req)
+        .await
+        .unwrap();
+    assert_eq!(second.entries.len(), 1);
+    assert!(!second.has_more);
+    let mut selective_actual = vec![first.entries[0].id.clone(), second.entries[0].id.clone()];
+    selective_actual.sort();
+    let mut selective_expected = vec![
+        made.created_items["typed-file-00"].clone(),
+        made.created_items["linked-file-00"].clone(),
+    ];
+    selective_expected.sort();
+    assert_eq!(selective_actual, selective_expected);
+}
+
 // Keep concrete scenario-future construction out of `all`'s poll frame.
 // The constructor frame returns before the boxed scenario is polled.
 #[inline(never)]
@@ -928,6 +1105,7 @@ pub async fn all(store: &Store) {
     boxed_fixture(|| correlated_groups(store)).await;
     boxed_fixture(|| assertions_and_paging(store)).await;
     boxed_fixture(|| dated_selection(store)).await;
+    boxed_fixture(|| undriven_or_member_paging_avoids_temp_sort(store)).await;
 }
 
 pub async fn assertion_selection(

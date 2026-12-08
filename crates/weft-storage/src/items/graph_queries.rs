@@ -99,6 +99,11 @@ impl DateOrdering {
         )
     }
 
+    pub fn apply_unit_id_stream(&self, select: &mut SelectStatement) -> ItemResult<()> {
+        debug_assert!(self.query.order.is_empty());
+        ordering::apply_unit_id_cursor(select, self.cursor.as_ref())
+    }
+
     pub fn encode(&self, row: &sea_orm::QueryResult, item: &ItemSummary) -> ItemResult<String> {
         ordering::encode(
             &self.binding,
@@ -446,6 +451,44 @@ fn apply_matching(
         select.cond_where(predicate);
     }
     Ok(has_candidate)
+}
+
+fn has_item_index_seek(value: &ItemPredicate) -> bool {
+    match value {
+        ItemPredicate::Ids { .. }
+        | ItemPredicate::Title { .. }
+        | ItemPredicate::FileHash { .. } => true,
+        ItemPredicate::And { predicates } => predicates.iter().any(has_item_index_seek),
+        ItemPredicate::Or { predicates } => {
+            !predicates.is_empty() && predicates.iter().all(has_item_index_seek)
+        }
+        _ => false,
+    }
+}
+
+/// Return `true` when `eligible_item_select` drives directly from the live
+/// `weft_item` stream without a narrower scope, ID/title/file-hash seek (or
+/// multi-index `OR` across them), filename, property/type filter, or relation
+/// candidate driver.
+///
+/// In that case the natural keyset order is `(space_id, alive, item_id)` via
+/// `weft_item_visible`, so an enclosing `ORDER BY item_id ASC LIMIT N` member
+/// page must bind and order directly on `u.unit_id` instead of fencing the join
+/// with `COALESCE(u.unit_id, u.unit_id)` (which blocks keyset pushdown and
+/// forces a full-table scan + temp B-tree sort on every page).
+pub(super) fn is_undriven_item_scan(query: &ItemQuery) -> bool {
+    if !matches!(query.scope, ItemQueryScope::All) {
+        return false;
+    }
+    if has_item_index_seek(&query.predicate) {
+        return false;
+    }
+    let plan = candidate_plan(query);
+    plan.filename.is_none()
+        && plan.filter.is_none()
+        && plan.relation.is_none()
+        && !plan.reverse_reachable
+        && !plan.small_descendants
 }
 
 /// Build a unique Item-ID relation for SQL CTEs/subqueries. Validate the public

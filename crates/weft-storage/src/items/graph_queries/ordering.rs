@@ -380,6 +380,16 @@ pub(super) fn forward_time_select(
     Ok(Some(select))
 }
 
+pub(super) fn apply_unit_id_cursor(
+    select: &mut SelectStatement,
+    cursor: Option<&Cursor>,
+) -> ItemResult<()> {
+    if let Some(cursor) = cursor {
+        select.and_where(col("u", "unit_id").gt(physical_keys::uuid_bytes(&cursor.id)?));
+    }
+    Ok(())
+}
+
 pub(super) fn apply(
     input: &QuerySource,
     select: &mut SelectStatement,
