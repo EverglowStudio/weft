@@ -26,6 +26,10 @@ pub struct AddedItemRelation {
     pub child: String,
 }
 
+fn default_true() -> bool {
+    true
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ItemChangeSummary {
@@ -36,6 +40,14 @@ pub struct ItemChangeSummary {
     pub touched_types: BTreeSet<String>,
     pub membership_types: BTreeSet<String>,
     pub untyped_membership: bool,
+    /// True when `membership_item_ids` may include an item creation, deletion,
+    /// revival, `kind` change, or typed/untyped transition. When `false`,
+    /// every entry in `membership_item_ids` only added or removed types listed
+    /// in `membership_types` on an existing item with unchanged `alive`,
+    /// `kind`, and typedness. Defaults to `true` when deserializing pre-existing
+    /// summaries that omitted this field so older rows fail closed.
+    #[serde(default = "default_true")]
+    pub lifecycle_membership: bool,
     pub title_types: BTreeSet<String>,
     pub untyped_titles: bool,
     /// Changed top-level keys, including changes to nested values.
@@ -185,18 +197,33 @@ impl ItemChangeSummary {
         if old.is_none() {
             self.created_item_ids.insert(id.clone());
         }
-        if old.is_none_or(|r| r.alive != item.alive || r.kind != crdt::kind_name(item.kind))
-            || old_types != item.types
-        {
+        let lifecycle_changed =
+            old.is_none_or(|r| r.alive != item.alive || r.kind != crdt::kind_name(item.kind));
+        let untyped_changed = old.is_some() && (old_types.is_empty() != item.types.is_empty());
+        let old_type_set: BTreeSet<&str> = old_types.iter().map(String::as_str).collect();
+        let new_type_set: BTreeSet<&str> = item.types.iter().map(String::as_str).collect();
+        if lifecycle_changed || old_type_set != new_type_set {
             self.membership_item_ids.insert(id.clone());
-            self.untyped_membership |= untyped;
-            for ty in old_types.iter().chain(&item.types) {
-                add(
-                    &mut self.membership_types,
-                    ty.clone(),
-                    MAX_CHANGE_SUMMARY_NAMES,
-                    &mut self.sets_overflow,
-                );
+            if lifecycle_changed || untyped_changed {
+                self.lifecycle_membership = true;
+                self.untyped_membership |= untyped;
+                for ty in old_type_set.iter().chain(&new_type_set) {
+                    add(
+                        &mut self.membership_types,
+                        (*ty).to_owned(),
+                        MAX_CHANGE_SUMMARY_NAMES,
+                        &mut self.sets_overflow,
+                    );
+                }
+            } else {
+                for ty in old_type_set.symmetric_difference(&new_type_set) {
+                    add(
+                        &mut self.membership_types,
+                        (*ty).to_owned(),
+                        MAX_CHANGE_SUMMARY_NAMES,
+                        &mut self.sets_overflow,
+                    );
+                }
             }
         }
         if old.is_none_or(|r| r.title != item.title) {
@@ -289,6 +316,7 @@ impl ItemChangeSummary {
     fn merge(&mut self, other: Self) {
         self.definitions_changed |= other.definitions_changed;
         self.untyped_membership |= other.untyped_membership;
+        self.lifecycle_membership |= other.lifecycle_membership;
         self.untyped_titles |= other.untyped_titles;
         self.files_changed |= other.files_changed;
         self.existing_edges_changed |= other.existing_edges_changed;
@@ -633,4 +661,129 @@ async fn read_summary_prefix(
         changes.push(change);
     }
     Ok(changes)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn old_row(alive: bool, kind: &str, types: &[&str]) -> item::Model {
+        item::Model {
+            local_id: 1,
+            space_id: 1,
+            item_id: vec![0; 16],
+            doc_id: "doc-1".into(),
+            created_by: "author".into(),
+            kind: kind.into(),
+            types: serde_json::to_string(&types).unwrap(),
+            alive,
+            file_hash: None,
+            file_size: None,
+            media_type: None,
+            projected_bytes: 0,
+            valid_from: 1,
+            title: "Creator".into(),
+            title_sort: Vec::new(),
+            shuffle_key: 0,
+            properties: "{}".into(),
+            body_ref: None,
+        }
+    }
+
+    fn new_item(alive: bool, kind: ItemContentKind, types: &[&str]) -> Item {
+        Item {
+            summary: ItemSummary {
+                id: "01a254ca-af84-7189-b3e6-1c30be86a683".into(),
+                kind,
+                types: types.iter().map(|t| (*t).to_owned()).collect(),
+                title: "Creator".into(),
+                alive,
+                file: None,
+            },
+            properties: ItemProperties::new(),
+            body_ref: None,
+        }
+    }
+
+    #[test]
+    fn adding_auxiliary_type_tag_records_only_symmetric_diff_without_lifecycle_flag() {
+        let mut summary = ItemChangeSummary::default();
+        let old = old_row(true, "metadata", &["alpha:author", "alpha:catalog"]);
+        let new = new_item(
+            true,
+            ItemContentKind::Metadata,
+            &["alpha:author", "alpha:catalog", "alpha:subscription"],
+        );
+        summary.record_item(Some(&old), &new, false).unwrap();
+        assert!(!summary.lifecycle_membership);
+        assert!(!summary.untyped_membership);
+        assert_eq!(
+            summary.membership_types,
+            BTreeSet::from(["alpha:subscription".to_owned()])
+        );
+        assert_eq!(
+            summary.membership_item_ids,
+            BTreeSet::from([new.summary.id.clone()])
+        );
+    }
+
+    #[test]
+    fn delete_revive_kind_and_untyped_transitions_set_lifecycle_membership() {
+        let old = old_row(true, "metadata", &["alpha:author"]);
+        let deleted = new_item(false, ItemContentKind::Metadata, &["alpha:author"]);
+        let mut del_summary = ItemChangeSummary::default();
+        del_summary.record_item(Some(&old), &deleted, false).unwrap();
+        assert!(del_summary.lifecycle_membership);
+        assert_eq!(
+            del_summary.membership_types,
+            BTreeSet::from(["alpha:author".to_owned()])
+        );
+
+        let old_untyped = old_row(true, "file", &[]);
+        let now_typed = new_item(true, ItemContentKind::File, &["alpha:file"]);
+        let mut untyped_summary = ItemChangeSummary::default();
+        untyped_summary
+            .record_item(Some(&old_untyped), &now_typed, false)
+            .unwrap();
+        assert!(untyped_summary.lifecycle_membership);
+        assert!(untyped_summary.untyped_membership);
+        assert_eq!(
+            untyped_summary.membership_types,
+            BTreeSet::from(["alpha:file".to_owned()])
+        );
+
+        let mut merged = ItemChangeSummary::default();
+        merged.merge(del_summary);
+        assert!(merged.lifecycle_membership);
+    }
+
+    #[test]
+    fn legacy_json_without_lifecycle_membership_fails_closed_to_true() {
+        let legacy = serde_json::json!({
+            "definitions_changed": false,
+            "items_overflow": false,
+            "edges_overflow": false,
+            "sets_overflow": false,
+            "touched_types": ["alpha:author"],
+            "membership_types": ["alpha:author"],
+            "untyped_membership": false,
+            "title_types": [],
+            "untyped_titles": false,
+            "properties": [],
+            "property_paths": [],
+            "relations": [],
+            "files_changed": false,
+            "touched_item_ids": ["01a254ca-af84-7189-b3e6-1c30be86a683"],
+            "created_item_ids": [],
+            "membership_item_ids": ["01a254ca-af84-7189-b3e6-1c30be86a683"],
+            "title_item_ids": [],
+            "untyped_item_ids": [],
+            "file_item_ids": [],
+            "edge_endpoint_ids": [],
+            "existing_edges_changed": false,
+            "added_edges": []
+        });
+        let parsed: ItemChangeSummary = serde_json::from_value(legacy).unwrap();
+        assert!(parsed.lifecycle_membership);
+    }
 }
