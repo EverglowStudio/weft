@@ -120,6 +120,32 @@ async fn prepared_publication_survives_reopen_and_callback_receipt_is_idempotent
                 .await,
             Err(CatalogError::Conflict)
         ));
+        // Equal-cursor advance_cursor takes the read-only fast path without WAL growth
+        // while preserving Conflict checks on mismatched cursors.
+        let wal = f.dir.path().join("catalog.sqlite-wal");
+        catalog
+            .advance_cursor(&intent.mount_id, &intent.cursor, &intent.cursor)
+            .await
+            .unwrap();
+        let wal_before = std::fs::metadata(&wal).expect("wal file exists").len();
+        assert!(wal_before > 0);
+        for _ in 0..16 {
+            catalog
+                .advance_cursor(&intent.mount_id, &intent.cursor, &intent.cursor)
+                .await
+                .unwrap();
+        }
+        let wal_after = std::fs::metadata(&wal).expect("wal file exists").len();
+        assert_eq!(
+            wal_after, wal_before,
+            "noop equal advance_cursor must not emit SQLite WAL writes"
+        );
+        assert!(matches!(
+            catalog
+                .advance_cursor(&intent.mount_id, &impossible, &impossible)
+                .await,
+            Err(CatalogError::Conflict)
+        ));
         drop(catalog);
         store.close().await.unwrap();
     })

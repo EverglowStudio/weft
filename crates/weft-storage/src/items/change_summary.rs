@@ -64,6 +64,12 @@ pub struct ItemChangeSummary {
     pub file_item_ids: BTreeSet<String>,
     pub edge_endpoint_ids: BTreeSet<String>,
     pub existing_edges_changed: bool,
+    /// True when an existing edge's `parent_id` changed in place (for example
+    /// `MoveEdge`), so its previous parent can no longer be recovered from
+    /// retained edge rows. Defaults to `true` when deserializing pre-existing
+    /// summaries that omitted this field so older rows fail closed.
+    #[serde(default = "default_true")]
+    pub edge_reparented: bool,
     pub added_edges: BTreeSet<AddedItemRelation>,
 }
 
@@ -283,6 +289,9 @@ impl ItemChangeSummary {
             let old_parent = uuid::Uuid::from_slice(&row.parent_id)
                 .map_err(|_| ItemError::Schema)?
                 .to_string();
+            if old_parent != parent {
+                self.edge_reparented = true;
+            }
             add(
                 &mut self.edge_endpoint_ids,
                 old_parent,
@@ -320,6 +329,7 @@ impl ItemChangeSummary {
         self.untyped_titles |= other.untyped_titles;
         self.files_changed |= other.files_changed;
         self.existing_edges_changed |= other.existing_edges_changed;
+        self.edge_reparented |= other.edge_reparented;
         self.items_overflow |= other.items_overflow;
         self.edges_overflow |= other.edges_overflow;
         self.sets_overflow |= other.sets_overflow;
@@ -787,5 +797,67 @@ mod tests {
         });
         let parsed: ItemChangeSummary = serde_json::from_value(legacy).unwrap();
         assert!(parsed.lifecycle_membership);
+        assert!(parsed.edge_reparented);
+    }
+
+    #[test]
+    fn edge_reparented_distinguishes_in_place_parent_move_from_same_parent_edge_edits() {
+        let old_parent = uuid::Uuid::now_v7();
+        let new_parent = uuid::Uuid::now_v7();
+        let child = uuid::Uuid::now_v7();
+        let old_edge = edge::Model {
+            local_id: 1,
+            space_id: 1,
+            edge_id: uuid::Uuid::now_v7().into_bytes().to_vec(),
+            doc_id: String::new(),
+            created_by: String::new(),
+            parent_id: old_parent.into_bytes().to_vec(),
+            child_id: child.into_bytes().to_vec(),
+            parent_key: 1,
+            child_key: 2,
+            relation_id: 1,
+            types: "[]".into(),
+            position: Vec::new(),
+            alive: true,
+            projected_bytes: 0,
+            valid_from: 0,
+            name: String::new(),
+            properties: "{}".into(),
+        };
+
+        let mut same_parent = ItemChangeSummary::default();
+        same_parent
+            .record_edge(
+                Some(&old_edge),
+                "alpha:authored",
+                &old_parent.to_string(),
+                &child.to_string(),
+                &ItemProperties::new(),
+            )
+            .unwrap();
+        assert!(same_parent.existing_edges_changed);
+        assert!(!same_parent.edge_reparented);
+
+        let mut reparented = ItemChangeSummary::default();
+        reparented
+            .record_edge(
+                Some(&old_edge),
+                "alpha:authored",
+                &new_parent.to_string(),
+                &child.to_string(),
+                &ItemProperties::new(),
+            )
+            .unwrap();
+        assert!(reparented.existing_edges_changed);
+        assert!(reparented.edge_reparented);
+        assert!(
+            reparented
+                .edge_endpoint_ids
+                .contains(&old_parent.to_string())
+        );
+
+        let mut merged = same_parent.clone();
+        merged.merge(reparented);
+        assert!(merged.edge_reparented);
     }
 }

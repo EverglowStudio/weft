@@ -535,6 +535,34 @@ impl CatalogStore {
         expected: &CatalogCursor,
         next: &CatalogCursor,
     ) -> CatalogResult<()> {
+        if expected == next {
+            let read_tx = self.attribute_read_snapshot().await?;
+            let result = async {
+                let row = sql::mount(&read_tx, mount_id).await?;
+                let current = graph::cursor(&read_tx, &sql::space(&row)).await?;
+                if row.epoch != expected.epoch
+                    || row.through as u64 != expected.through
+                    || next.epoch != current.epoch
+                    || next.through > current.through
+                {
+                    return Err(CatalogError::Conflict);
+                }
+                if intent::Entity::find()
+                    .filter(intent::Column::MountId.eq(mount_id))
+                    .filter(intent::Column::Settled.eq(false))
+                    .filter(intent::Column::Through.lte(sql::number(next.through)?))
+                    .one(&read_tx)
+                    .await?
+                    .is_some()
+                {
+                    return Err(CatalogError::Conflict);
+                }
+                Ok(())
+            }
+            .await;
+            let _ = read_tx.rollback().await;
+            return result;
+        }
         let tx = self.begin().await?;
         let result = async {
             let row = sql::mount(&tx, mount_id).await?;

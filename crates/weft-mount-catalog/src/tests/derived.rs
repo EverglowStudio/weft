@@ -1067,3 +1067,87 @@ async fn materialized_descendants_reopen_without_the_product_adapter() {
     .await
     .unwrap();
 }
+
+#[tokio::test]
+async fn idle_dirty_derived_and_refresh_work_check_avoid_noop_writes_and_detect_dirty_or_candidates()
+ {
+    tokio::time::timeout(WAIT, async {
+        let f = Materialized::open().await;
+        let mut request = f.request(&id(), false);
+        request.plan.bytes = vec![42; 24 * 1024];
+        let (_saved, root) = f.prepare(&request).await;
+        f.install(root).await;
+
+        assert!(
+            !f.catalog
+                .has_derived_refresh_work(&f.config.mount_id)
+                .await
+                .unwrap()
+        );
+        // Clean steady-state dirty_derived must not rewrite the large plan row into SQLite WAL.
+        let wal = f._dir.path().join("catalog.sqlite-wal");
+        f.catalog.dirty_derived(&f.config.mount_id).await.unwrap();
+        let wal_before = std::fs::metadata(&wal).expect("wal file exists").len();
+        assert!(wal_before > 0);
+        for _ in 0..16 {
+            f.catalog.dirty_derived(&f.config.mount_id).await.unwrap();
+            assert!(
+                !f.catalog
+                    .has_derived_refresh_work(&f.config.mount_id)
+                    .await
+                    .unwrap()
+            );
+        }
+        let wal_after = std::fs::metadata(&wal).expect("wal file exists").len();
+        assert_eq!(
+            wal_after, wal_before,
+            "idle dirty_derived must not emit SQLite WAL writes"
+        );
+
+        // A real graph mutation advances head: dirty_derived marks current dirty and work check turns true.
+        f.mutate(&[create(
+            "dirty-trigger",
+            ItemContentKind::File,
+            Some(f.old.clone()),
+        )])
+        .await;
+        f.catalog.dirty_derived(&f.config.mount_id).await.unwrap();
+        assert!(
+            f.catalog
+                .has_derived_refresh_work(&f.config.mount_id)
+                .await
+                .unwrap()
+        );
+
+        // Once caught up, a preparing candidate also triggers has_derived_refresh_work.
+        let (_next, next_root) = f.prepare(&request).await;
+        f.install(next_root).await;
+        assert!(
+            !f.catalog
+                .has_derived_refresh_work(&f.config.mount_id)
+                .await
+                .unwrap()
+        );
+        let preparing = f
+            .catalog
+            .begin_derived(&f.config.mount_id, &request)
+            .await
+            .unwrap();
+        assert!(
+            f.catalog
+                .has_derived_refresh_work(&f.config.mount_id)
+                .await
+                .unwrap()
+        );
+        f.retire(&preparing.binding.generation_id).await;
+        assert!(
+            !f.catalog
+                .has_derived_refresh_work(&f.config.mount_id)
+                .await
+                .unwrap()
+        );
+        f.close().await;
+    })
+    .await
+    .unwrap();
+}

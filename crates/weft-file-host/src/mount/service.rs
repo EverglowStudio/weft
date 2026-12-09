@@ -626,6 +626,7 @@ impl MountService for MountHost {
                         .read_snapshot(None, |order, file_use| async move {
                             let directory = Inner::native_occurrence(&request.target)?;
                             let mount = &inner.options.catalog.mount_id;
+                            let mut wake_publisher = false;
                             let (observed, through, has_more, dots) = if inner
                                 .catalog
                                 .is_live_derived_directory(mount, directory)
@@ -667,6 +668,7 @@ impl MountService for MountHost {
                                     .inspect_err(|e| {
                                         super::resource_failure("host_page_target", e, 0, 0);
                                     })?;
+                                wake_publisher = generation.as_deref().is_none_or(str::is_empty);
                                 let page = inner
                                     .catalog
                                     .page_with_generation(
@@ -734,7 +736,9 @@ impl MountService for MountHost {
                                 };
                                 entries.push(request.child_snapshot(snapshot));
                             }
-                            inner.wake.notify_one();
+                            if wake_publisher {
+                                inner.wake.notify_one();
+                            }
                             Ok(Some(wire::DirectoryPage {
                                 entries,
                                 through,

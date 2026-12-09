@@ -17,8 +17,8 @@ use crate::{
     graph, names, sql,
 };
 use sea_orm::{
-    ColumnTrait, ConnectionTrait, DatabaseTransaction, EntityTrait, IntoActiveModel, QueryFilter,
-    QueryOrder, QuerySelect, Set,
+    ColumnTrait, Condition, ConnectionTrait, DatabaseTransaction, EntityTrait, IntoActiveModel,
+    QueryFilter, QueryOrder, QuerySelect, Set,
     sea_query::{Expr, ExprTrait, Query},
 };
 use std::collections::BTreeSet;
@@ -910,20 +910,79 @@ impl CatalogStore {
         Ok(current.binding.plan.digest != desired.plan.digest)
     }
 
+    /// Check whether any derived generation needs refresh or candidate cleanup
+    /// without loading or deserializing persisted plan blobs.
+    pub async fn has_derived_refresh_work(&self, mount: &str) -> CatalogResult<bool> {
+        let rows: Vec<(String, String, i64, String, i64)> = derived::Entity::find()
+            .select_only()
+            .columns([
+                derived::Column::Phase,
+                derived::Column::InputEpoch,
+                derived::Column::InputHead,
+                derived::Column::DirtyEpoch,
+                derived::Column::DirtyHead,
+            ])
+            .filter(derived::Column::MountId.eq(mount))
+            .limit(MAX_DERIVED_GENERATIONS + 1)
+            .into_tuple()
+            .all(self.read_connection()?)
+            .await?;
+        if rows.len() as u64 > MAX_DERIVED_GENERATIONS {
+            return Err(CatalogError::Schema);
+        }
+        Ok(rows.iter().any(
+            |(phase, input_epoch, input_head, dirty_epoch, dirty_head)| {
+                matches!(phase.as_str(), "preparing" | "ready")
+                    || (phase == "current"
+                        && (input_epoch != dirty_epoch || input_head != dirty_head))
+            },
+        ))
+    }
+
     /// Changes advance only this dirty head; they never retarget a reader.
     pub async fn dirty_derived(&self, mount: &str) -> CatalogResult<()> {
+        let read_tx = self.attribute_read_snapshot().await?;
+        let needs_update = async {
+            let config = sql::mount(&read_tx, mount).await?;
+            let head = graph::cursor(&read_tx, &sql::space(&config)).await?;
+            let head_through = sql::number(head.through)?;
+            Ok::<_, CatalogError>(
+                derived::Entity::find()
+                    .select_only()
+                    .column(derived::Column::GenerationId)
+                    .filter(derived::Column::MountId.eq(mount))
+                    .filter(derived::Column::Phase.eq("current"))
+                    .filter(
+                        Condition::any()
+                            .add(derived::Column::DirtyEpoch.ne(&head.epoch))
+                            .add(derived::Column::DirtyHead.ne(head_through)),
+                    )
+                    .into_tuple::<String>()
+                    .one(&read_tx)
+                    .await?
+                    .is_some(),
+            )
+        }
+        .await;
+        let _ = read_tx.rollback().await;
+        if !needs_update? {
+            return Ok(());
+        }
         let tx = self.begin().await?;
         let result = async {
             let config = sql::mount(&tx, mount).await?;
             let head = graph::cursor(&tx, &sql::space(&config)).await?;
+            let head_through = sql::number(head.through)?;
             derived::Entity::update_many()
-                .col_expr(derived::Column::DirtyEpoch, Expr::val(head.epoch))
-                .col_expr(
-                    derived::Column::DirtyHead,
-                    Expr::val(sql::number(head.through)?),
-                )
+                .col_expr(derived::Column::DirtyEpoch, Expr::val(head.epoch.clone()))
+                .col_expr(derived::Column::DirtyHead, Expr::val(head_through))
                 .filter(derived::Column::MountId.eq(mount))
                 .filter(derived::Column::Phase.eq("current"))
+                .filter(
+                    Condition::any()
+                        .add(derived::Column::DirtyEpoch.ne(&head.epoch))
+                        .add(derived::Column::DirtyHead.ne(head_through)),
+                )
                 .exec(&tx)
                 .await?;
             Ok(())

@@ -493,6 +493,18 @@ impl Inner {
         self.catalog
             .dirty_derived(&self.options.catalog.mount_id)
             .await?;
+        if !self
+            .catalog
+            .has_derived_refresh_work(&self.options.catalog.mount_id)
+            .await?
+        {
+            self.derived_blocked
+                .lock()
+                .expect("derived blocked")
+                .clear();
+            self.clear_derived_failure_if_unblocked();
+            return Ok(DerivedRefreshStep::Idle);
+        }
         let rows = self
             .catalog
             .derived_generations(&self.options.catalog.mount_id)
