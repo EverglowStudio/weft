@@ -63,7 +63,9 @@ impl Inner {
                     {
                         continue;
                     }
-                    Some(Progress::SharedFiles | Progress::Trimming { .. } | Progress::Files(_)) => {}
+                    Some(
+                        Progress::SharedFiles | Progress::Trimming { .. } | Progress::Files(_),
+                    ) => {}
                     _ => {
                         directories.get_or_insert_with(|| items.directories());
                     }
@@ -126,12 +128,16 @@ impl Inner {
             progress,
             Some(Progress::Trimming { .. } | Progress::Files(_))
         );
-        if check_shared && let Some(ordinal) = self.catalog.retiring_generation_ordinal(mount, id).await? {
+        if check_shared
+            && let Some(ordinal) = self.catalog.retiring_generation_ordinal(mount, id).await?
+        {
             let _order = self.snapshots.write().await;
             let handles = self.held_handle_occurrences();
             let mut items = self.items.lock().expect("native items");
-            let mut held_shared: BTreeSet<OccurrenceId> =
-                items.shared_files_for_ordinal(ordinal).into_iter().collect();
+            let mut held_shared: BTreeSet<OccurrenceId> = items
+                .shared_files_for_ordinal(ordinal)
+                .into_iter()
+                .collect();
             for inode in handles {
                 if weft_mount_catalog::shared_occurrence_ordinal(inode) == Some(ordinal) {
                     held_shared.insert(inode);

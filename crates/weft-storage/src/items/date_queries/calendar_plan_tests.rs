@@ -1590,7 +1590,10 @@ async fn target_relation_group_drives_date_seek_and_avoids_witness_subqueries() 
         !explained.iter().any(|step| step.contains("group_prop")),
         "{explained:#?}"
     );
-    let page = store.item_selection_assertions(&key, &one_hop).await.unwrap();
+    let page = store
+        .item_selection_assertions(&key, &one_hop)
+        .await
+        .unwrap();
     let titles: Vec<_> = page.entries.into_iter().map(|e| e.item.title).collect();
     assert_eq!(titles, vec!["art-a1-1-file", "art-a1-2-file"]);
 
@@ -1609,7 +1612,10 @@ async fn target_relation_group_drives_date_seek_and_avoids_witness_subqueries() 
         explained.iter().any(|step| step.contains("group_rel_e1")),
         "{explained:#?}"
     );
-    let page = store.item_selection_assertions(&key, &two_hop).await.unwrap();
+    let page = store
+        .item_selection_assertions(&key, &two_hop)
+        .await
+        .unwrap();
     let titles: Vec<_> = page.entries.into_iter().map(|e| e.item.title).collect();
     assert_eq!(
         titles,
@@ -1646,7 +1652,10 @@ async fn target_relation_group_drives_date_seek_and_avoids_witness_subqueries() 
 
     // Non-existent target UUID returns empty cleanly.
     let absent = make_assertions(vec![missing_target_group]);
-    let page = store.item_selection_assertions(&key, &absent).await.unwrap();
+    let page = store
+        .item_selection_assertions(&key, &absent)
+        .await
+        .unwrap();
     assert!(page.entries.is_empty());
 
     // Target group listing paginates works + trailing Missing without witness subqueries.
@@ -1682,10 +1691,7 @@ async fn target_relation_group_drives_date_seek_and_avoids_witness_subqueries() 
     );
     let mut collected = Vec::new();
     loop {
-        let page = store
-            .item_selection_groups(&key, &group_req)
-            .await
-            .unwrap();
+        let page = store.item_selection_groups(&key, &group_req).await.unwrap();
         collected.extend(page.entries);
         if !page.has_more {
             break;
@@ -1775,7 +1781,9 @@ async fn target_relation_group_drives_date_seek_and_avoids_witness_subqueries() 
         "{cal_explain:#?}"
     );
     assert!(
-        !cal_explain.iter().any(|step| step.contains("date_seek_paths")),
+        !cal_explain
+            .iter()
+            .any(|step| step.contains("date_seek_paths")),
         "{cal_explain:#?}"
     );
     tx.rollback().await.unwrap();

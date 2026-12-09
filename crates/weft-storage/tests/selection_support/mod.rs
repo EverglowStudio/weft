@@ -939,7 +939,10 @@ pub async fn undriven_or_member_paging_avoids_temp_sort(store: &Store) {
     for i in 0..10 {
         mutations.push(create(&format!("noise-{i:02}"), "work", json!({})));
     }
-    let made = store.item_mutate(&key, "seed", None, &mutations).await.unwrap();
+    let made = store
+        .item_mutate(&key, "seed", None, &mutations)
+        .await
+        .unwrap();
     let mut expected: Vec<String> = (0..12)
         .map(|i| made.created_items[&format!("typed-file-{i:02}")].clone())
         .chain((0..8).map(|i| made.created_items[&format!("linked-file-{i:02}")].clone()))

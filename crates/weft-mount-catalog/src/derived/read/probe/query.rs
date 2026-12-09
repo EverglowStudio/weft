@@ -189,9 +189,11 @@ fn parent_override_expr() -> Expr {
         .and_where(col("s", S::SourceGen).eq(col("v", V::GenerationSequence)))
         .and_where(col("s", S::SourceParentInode).eq(col("v", V::ParentInode)))
         .and_where(
-            col("s", S::OwnerGen).eq(col("d", D::GenSeq)).or(col("s", S::Committed)
-                .eq(true)
-                .and(col("s", S::OwnerGen).lt(col("d", D::GenSeq)))),
+            col("s", S::OwnerGen)
+                .eq(col("d", D::GenSeq))
+                .or(col("s", S::Committed)
+                    .eq(true)
+                    .and(col("s", S::OwnerGen).lt(col("d", D::GenSeq)))),
         )
         .order_by((Alias::new("s"), S::OwnerGen), Order::Desc)
         .limit(1)
@@ -384,12 +386,28 @@ pub(super) fn build(mount_id: &str, target: Target, read: Read<'_>) -> SelectSta
             Alias::new("v"),
             owner_key("v").and(col("v", V::ChildInode).eq(physical_id)),
         )
-        .join_as(JoinType::LeftJoin, derived::Entity, Alias::new("d"), derived_on)
-        .join_as(JoinType::LeftJoin, derived::Entity, Alias::new("a"), anchor_on)
+        .join_as(
+            JoinType::LeftJoin,
+            derived::Entity,
+            Alias::new("d"),
+            derived_on,
+        )
+        .join_as(
+            JoinType::LeftJoin,
+            derived::Entity,
+            Alias::new("a"),
+            anchor_on,
+        )
         .and_where(col("m", mount::Column::MountId).eq(mount_id))
         .expr_as(col("v", V::ChildInode), "member")
         .expr_as(col("v", V::Kind), "member_kind");
-    for column in [D::GenSeq, D::GenOrdinal, D::RootInode, D::PublicInode, D::Phase] {
+    for column in [
+        D::GenSeq,
+        D::GenOrdinal,
+        D::RootInode,
+        D::PublicInode,
+        D::Phase,
+    ] {
         query.expr_as(generation(column), column.as_str());
     }
     if matches!(read, Read::Begin) {
@@ -407,13 +425,7 @@ pub(super) fn build(mount_id: &str, target: Target, read: Read<'_>) -> SelectSta
             );
             query.expr_as(parent_override_expr(), "parent_override");
         }
-        entry_columns(
-            &mut query,
-            "v",
-            shared.then_some("lo"),
-            "v_",
-            native,
-        );
+        entry_columns(&mut query, "v", shared.then_some("lo"), "v_", native);
         query.expr_as(col("a", D::PublicSnapshot), "anchor_snapshot");
     }
     if anchor_entry {
@@ -476,7 +488,12 @@ pub(super) fn build(mount_id: &str, target: Target, read: Read<'_>) -> SelectSta
                 .and(col("c", V::ParentInode).eq(children_parent_expr()))
                 .and(predicate);
             query
-                .join_as(JoinType::LeftJoin, vfs_entry::Entity, Alias::new("c"), child_on)
+                .join_as(
+                    JoinType::LeftJoin,
+                    vfs_entry::Entity,
+                    Alias::new("c"),
+                    child_on,
+                )
                 .join_as(
                     JoinType::LeftJoin,
                     vfs_link_override::Entity,

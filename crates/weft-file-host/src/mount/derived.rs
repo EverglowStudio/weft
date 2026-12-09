@@ -1590,7 +1590,8 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn publish_derived_rule_hotswap_switches_atomically_is_idempotent_and_preserves_open_old_handle() {
+    async fn publish_derived_rule_hotswap_switches_atomically_is_idempotent_and_preserves_open_old_handle()
+     {
         struct RuleHotSwapNamespace {
             v1_item: (String, ItemFile),
             v2_item: (String, ItemFile),
@@ -1872,7 +1873,10 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(replayed, pub_v2);
-        assert_eq!(namespace.compile_calls.load(Ordering::SeqCst), compiles_after_swap);
+        assert_eq!(
+            namespace.compile_calls.load(Ordering::SeqCst),
+            compiles_after_swap
+        );
 
         // Reusing operation_id with a different plan digest MUST conflict.
         let mut conflicting = req_v2.clone();
@@ -2310,14 +2314,18 @@ mod tests {
             .unwrap();
         assert!(
             gens.iter().any(|g| {
-                g.binding.generation_id == root1.generation_id
-                    && g.phase == DerivedPhase::Retiring
+                g.binding.generation_id == root1.generation_id && g.phase == DerivedPhase::Retiring
             }),
             "G1 header must remain Retiring while its raw file inside a shared subtree is held"
         );
         // Opening and reading the retained raw G1 file MUST still succeed!
         assert_eq!(
-            mount.get(item_target(&info.session, &g1_leaf)).await.unwrap().entry.occurrence_id,
+            mount
+                .get(item_target(&info.session, &g1_leaf))
+                .await
+                .unwrap()
+                .entry
+                .occurrence_id,
             g1_leaf.entry.occurrence_id
         );
         let opened = mount
@@ -2650,7 +2658,12 @@ mod tests {
         // Repeated retirement passes MUST keep G2's directory edge + G1's backing row intact!
         while mount.inner.retire_derived().await.unwrap() {}
         assert_eq!(
-            mount.get(item_target(&info.session, &g2_leaf)).await.unwrap().entry.occurrence_id,
+            mount
+                .get(item_target(&info.session, &g2_leaf))
+                .await
+                .unwrap()
+                .entry
+                .occurrence_id,
             g2_leaf.entry.occurrence_id
         );
         let opened = mount
@@ -2700,7 +2713,7 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn publish_derived_replays_pruned_settled_operation_without_clearing_later_refresh_failure()
-    {
+     {
         struct ReplayFailureNs {
             fail_refresh: AtomicBool,
             plan_calls: AtomicUsize,
@@ -2817,8 +2830,7 @@ mod tests {
             .unwrap();
         assert_eq!(gens.len(), 1);
         assert_eq!(
-            gens[0].binding.generation_id,
-            pub_b.request.next.generation_id,
+            gens[0].binding.generation_id, pub_b.request.next.generation_id,
             "A's derived header must be pruned before testing replay"
         );
 

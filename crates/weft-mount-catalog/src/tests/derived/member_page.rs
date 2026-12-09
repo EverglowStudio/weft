@@ -1236,8 +1236,12 @@ async fn sqlite_item_rebuild_reconciles_persisted_vfs_entry_item_keys_and_partia
         )
         .await
         .unwrap();
-    let second_other_local =
-        item_local_id(&f.store, &space_b, &second_other.created_items["other-file-2"]).await;
+    let second_other_local = item_local_id(
+        &f.store,
+        &space_b,
+        &second_other.created_items["other-file-2"],
+    )
+    .await;
     assert!(second_other_local > local_id_after);
     f.store.item_rebuild(&space_a).await.unwrap();
     let local_id_final = item_local_id(&f.store, &space_a, &canonical).await;

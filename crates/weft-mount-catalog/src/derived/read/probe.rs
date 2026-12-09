@@ -116,7 +116,12 @@ impl Hit {
 
     fn child<T: FromQueryResult>(&self, name: &str) -> CatalogResult<T> {
         let name = names::component(name)?;
-        if names::reserved(&name) || self.row.try_get::<Option<i64>>("", "child_inode")?.is_none() {
+        if names::reserved(&name)
+            || self
+                .row
+                .try_get::<Option<i64>>("", "child_inode")?
+                .is_none()
+        {
             return Err(CatalogError::NotFound);
         }
         Ok(T::from_query_result(&self.row, "")?)

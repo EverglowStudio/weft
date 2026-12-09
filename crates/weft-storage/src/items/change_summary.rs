@@ -732,7 +732,9 @@ mod tests {
         let old = old_row(true, "metadata", &["alpha:author"]);
         let deleted = new_item(false, ItemContentKind::Metadata, &["alpha:author"]);
         let mut del_summary = ItemChangeSummary::default();
-        del_summary.record_item(Some(&old), &deleted, false).unwrap();
+        del_summary
+            .record_item(Some(&old), &deleted, false)
+            .unwrap();
         assert!(del_summary.lifecycle_membership);
         assert_eq!(
             del_summary.membership_types,

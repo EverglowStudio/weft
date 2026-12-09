@@ -127,19 +127,32 @@ async fn semantic_directory_mtime_persists_falls_back_rejects_negative_and_survi
             )
             .await
             .unwrap();
-        assert_eq!(looked.attributes.modify_time_ns, item.attributes.modify_time_ns);
+        assert_eq!(
+            looked.attributes.modify_time_ns,
+            item.attributes.modify_time_ns
+        );
         let attrs = f
             .catalog
-            .attributes_native(&mount, item.entry.occurrence_id, item.entry.native_incarnation)
+            .attributes_native(
+                &mount,
+                item.entry.occurrence_id,
+                item.entry.native_incarnation,
+            )
             .await
             .unwrap();
-        assert_eq!(attrs.attributes.modify_time_ns, item.attributes.modify_time_ns);
+        assert_eq!(
+            attrs.attributes.modify_time_ns,
+            item.attributes.modify_time_ns
+        );
         let plain = f
             .catalog
             .attributes(&mount, item.entry.occurrence_id)
             .await
             .unwrap();
-        assert_eq!(plain.attributes.modify_time_ns, item.attributes.modify_time_ns);
+        assert_eq!(
+            plain.attributes.modify_time_ns,
+            item.attributes.modify_time_ns
+        );
     }
     let bulk_keys: Vec<_> = page1
         .entries
@@ -153,7 +166,10 @@ async fn semantic_directory_mtime_persists_falls_back_rejects_negative_and_survi
         .unwrap();
     assert_eq!(bulk.len(), 3);
     for (got, expected) in bulk.iter().zip(&page1.entries) {
-        assert_eq!(got.attributes.modify_time_ns, expected.attributes.modify_time_ns);
+        assert_eq!(
+            got.attributes.modify_time_ns,
+            expected.attributes.modify_time_ns
+        );
     }
 
     // Equivalent refresh after advancing change_head: same semantic timestamps -> discarded as equivalent.
@@ -392,52 +408,59 @@ async fn file_mtime_preserves_version_on_unchanged_bytes_and_advances_incarnatio
 
     let member_uuid = id();
     let guarded_uuid = id();
-    let build_ns = |file: ItemFile, mtime_ns: Option<i64>, member_mtime: i64, guarded_mtime: i64| {
-        let mut files = BTreeMap::new();
-        files.insert(
-            b"bucket".to_vec(),
-            vec![
-                DerivedEntry {
-                    identity: b"plain.bin".to_vec(),
-                    name: "plain.bin".into(),
-                    target: DerivedTarget::File {
-                        canonical_item_id: canonical.clone(),
-                        file: file.clone(),
+    let build_ns =
+        |file: ItemFile, mtime_ns: Option<i64>, member_mtime: i64, guarded_mtime: i64| {
+            let mut files = BTreeMap::new();
+            files.insert(
+                b"bucket".to_vec(),
+                vec![
+                    DerivedEntry {
+                        identity: b"plain.bin".to_vec(),
+                        name: "plain.bin".into(),
+                        target: DerivedTarget::File {
+                            canonical_item_id: canonical.clone(),
+                            file: file.clone(),
+                        },
+                        mtime_ns,
                     },
-                    mtime_ns,
-                },
-                DerivedEntry {
-                    identity: b"member.bin".to_vec(),
-                    name: "member.bin".into(),
-                    target: DerivedTarget::MemberFile {
-                        canonical_item_id: canonical.clone(),
-                        member_id: member_uuid.clone(),
-                        file: file.clone(),
+                    DerivedEntry {
+                        identity: b"member.bin".to_vec(),
+                        name: "member.bin".into(),
+                        target: DerivedTarget::MemberFile {
+                            canonical_item_id: canonical.clone(),
+                            member_id: member_uuid.clone(),
+                            file: file.clone(),
+                        },
+                        mtime_ns: Some(member_mtime),
                     },
-                    mtime_ns: Some(member_mtime),
-                },
-                DerivedEntry {
-                    identity: b"guarded.bin".to_vec(),
-                    name: "guarded.bin".into(),
-                    target: DerivedTarget::GuardedFile {
-                        object_id: guarded_uuid.clone(),
-                        access_key: b"k1".to_vec(),
-                        file,
+                    DerivedEntry {
+                        identity: b"guarded.bin".to_vec(),
+                        name: "guarded.bin".into(),
+                        target: DerivedTarget::GuardedFile {
+                            object_id: guarded_uuid.clone(),
+                            access_key: b"k1".to_vec(),
+                            file,
+                        },
+                        mtime_ns: Some(guarded_mtime),
                     },
-                    mtime_ns: Some(guarded_mtime),
-                },
-            ],
-        );
-        SemanticTree {
-            dirs: vec![("bucket".into(), b"bucket".to_vec(), Some(ts_initial))],
-            files,
-        }
-    };
+                ],
+            );
+            SemanticTree {
+                dirs: vec![("bucket".into(), b"bucket".to_vec(), Some(ts_initial))],
+                files,
+            }
+        };
 
     // Gen 1: brand-new FileVersion uses explicit semantic mtime_ns.
-    f.catalog = f.catalog.clone().with_derived_namespace(Some(Arc::new(
-        build_ns(f.old.clone(), Some(ts_initial), ts_member, ts_guarded),
-    )));
+    f.catalog = f
+        .catalog
+        .clone()
+        .with_derived_namespace(Some(Arc::new(build_ns(
+            f.old.clone(),
+            Some(ts_initial),
+            ts_member,
+            ts_guarded,
+        ))));
     let (gen1, root1) = f.prepare(&request).await;
     f.install(root1).await;
     let pub1 = f
@@ -493,14 +516,15 @@ async fn file_mtime_preserves_version_on_unchanged_bytes_and_advances_incarnatio
         title: "metadata-only".into(),
     }])
     .await;
-    f.catalog = f.catalog.clone().with_derived_namespace(Some(Arc::new(
-        build_ns(
+    f.catalog = f
+        .catalog
+        .clone()
+        .with_derived_namespace(Some(Arc::new(build_ns(
             f.old.clone(),
             Some(ts_ignored_same_bytes),
             ts_member + 99,
             ts_guarded + 99,
-        ),
-    )));
+        ))));
     let cand2 = f.catalog.begin_derived(&mount, &request).await.unwrap();
     let dirty = BTreeSet::from([request.plan.root.key.clone(), b"bucket".to_vec()]);
     let root2 = f
@@ -576,14 +600,15 @@ async fn file_mtime_preserves_version_on_unchanged_bytes_and_advances_incarnatio
         file: f.new.clone(),
     }])
     .await;
-    f.catalog = f.catalog.clone().with_derived_namespace(Some(Arc::new(
-        build_ns(
+    f.catalog = f
+        .catalog
+        .clone()
+        .with_derived_namespace(Some(Arc::new(build_ns(
             f.new.clone(),
             Some(ts_changed_bytes),
             ts_changed_bytes + 1,
             ts_changed_bytes + 2,
-        ),
-    )));
+        ))));
     let cand3 = f.catalog.begin_derived(&mount, &request).await.unwrap();
     let root3 = f
         .catalog

@@ -214,10 +214,11 @@ impl Snapshot {
         } else {
             None
         };
-        let (children_gen, children_parent) = row.as_ref().map_or(
-            (generation.gen_seq, generation.root_inode),
-            |row| (row.children_gen, row.children_parent_inode),
-        );
+        let (children_gen, children_parent) = row
+            .as_ref()
+            .map_or((generation.gen_seq, generation.root_inode), |row| {
+                (row.children_gen, row.children_parent_inode)
+            });
         Ok(Self {
             directory,
             generation,

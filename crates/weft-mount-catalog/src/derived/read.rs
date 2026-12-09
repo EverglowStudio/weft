@@ -412,50 +412,49 @@ pub(crate) async fn directory_with_access(
     access: DirectoryAccess<'_>,
 ) -> CatalogResult<Directory> {
     let activation;
-    let (children_gen, children_parent, header) =
-        if let Some((row, header)) = resolve_inode(tx, mount, id).await? {
-            if row.native.entry.kind != 1 {
-                return Err(CatalogError::NotDirectory);
+    let (children_gen, children_parent, header) = if let Some((row, header)) =
+        resolve_inode(tx, mount, id).await?
+    {
+        if row.native.entry.kind != 1 {
+            return Err(CatalogError::NotDirectory);
+        }
+        (row.children_gen, row.children_parent_inode, header)
+    } else if let Some(header) = public_header(tx, mount, id).await? {
+        (header.state.gen_seq, header.state.root_inode, header)
+    } else {
+        let row = sql::entry(tx, mount, id).await?;
+        let lease = match access {
+            DirectoryAccess::Lease(lease) => lease,
+            DirectoryAccess::Native { held } => {
+                activation = match crate::generation::row_generation(tx, mount, &row).await {
+                    Err(CatalogError::StaleDirectory) if held => {
+                        crate::generation::installed_activation(tx, mount, &row)
+                            .await?
+                            .ok_or(CatalogError::StaleDirectory)?
+                    }
+                    result => result?,
+                };
+                Some(activation.as_str())
             }
-            (row.children_gen, row.children_parent_inode, header)
-        } else if let Some(header) = public_header(tx, mount, id).await? {
-            (header.state.gen_seq, header.state.root_inode, header)
-        } else {
-            let row = sql::entry(tx, mount, id).await?;
-            let lease = match access {
-                DirectoryAccess::Lease(lease) => lease,
-                DirectoryAccess::Native { held } => {
-                    activation = match crate::generation::row_generation(tx, mount, &row).await {
-                        Err(CatalogError::StaleDirectory) if held => {
-                            crate::generation::installed_activation(tx, mount, &row)
-                                .await?
-                                .ok_or(CatalogError::StaleDirectory)?
-                        }
-                        result => result?,
-                    };
-                    Some(activation.as_str())
-                }
-            };
-            let contents = crate::generation::contents(tx, mount, &row, lease).await?;
-            // An explicit GenerationRootRef names the private root. Frozen trees
-            // and native staging directories continue to use their own contents.
-            if row.kind != "directory"
-                || row.generation_id.as_deref() != Some(&row.canonical_item_id)
-            {
-                return Ok(Directory::Current(contents));
-            }
-            let Some(header) = headers()
-                .filter(derived::Column::MountId.eq(mount))
-                .filter(derived::Column::GenSeq.eq(row.occurrence_id))
-                .into_model::<Header>()
-                .one(tx)
-                .await?
-            else {
-                return Ok(Directory::Current(contents));
-            };
-            header.activation(tx, mount, lease).await?;
-            return materialized(header.state.gen_seq, header.state.root_inode, header);
         };
+        let contents = crate::generation::contents(tx, mount, &row, lease).await?;
+        // An explicit GenerationRootRef names the private root. Frozen trees
+        // and native staging directories continue to use their own contents.
+        if row.kind != "directory" || row.generation_id.as_deref() != Some(&row.canonical_item_id) {
+            return Ok(Directory::Current(contents));
+        }
+        let Some(header) = headers()
+            .filter(derived::Column::MountId.eq(mount))
+            .filter(derived::Column::GenSeq.eq(row.occurrence_id))
+            .into_model::<Header>()
+            .one(tx)
+            .await?
+        else {
+            return Ok(Directory::Current(contents));
+        };
+        header.activation(tx, mount, lease).await?;
+        return materialized(header.state.gen_seq, header.state.root_inode, header);
+    };
     match access {
         DirectoryAccess::Lease(lease) => {
             header.activation(tx, mount, lease).await?;
@@ -474,7 +473,11 @@ pub(crate) async fn directory_with_access(
     materialized(children_gen, children_parent, header)
 }
 
-fn materialized(children_gen: i64, children_parent: i64, header: Header) -> CatalogResult<Directory> {
+fn materialized(
+    children_gen: i64,
+    children_parent: i64,
+    header: Header,
+) -> CatalogResult<Directory> {
     Ok(Directory::Materialized {
         generation_id: header.generation_id,
         sequence: header.state.gen_seq,
@@ -540,8 +543,12 @@ pub(crate) async fn lookup(
     }
     let row = named_child(tx, mount, children_gen, children_parent, name).await?;
     let mut entry = snapshot(row.native.entry)?;
-    entry.occurrence_id =
-        shared::expose_occurrence(sequence, ordinal, row.generation_sequence, entry.occurrence_id.0 as i64)?;
+    entry.occurrence_id = shared::expose_occurrence(
+        sequence,
+        ordinal,
+        row.generation_sequence,
+        entry.occurrence_id.0 as i64,
+    )?;
     entry.parent = parent;
     Ok(entry)
 }
@@ -942,7 +949,12 @@ pub(crate) fn page_attributes(
     owner: &native_mount::Model,
     native: u64,
 ) -> CatalogResult<AttributeSnapshot> {
-    let mut value = attributes(resolved.row.native.clone(), &resolved.header.state, owner, native)?;
+    let mut value = attributes(
+        resolved.row.native.clone(),
+        &resolved.header.state,
+        owner,
+        native,
+    )?;
     value.entry.occurrence_id = resolved.occurrence;
     if let Some(parent) = resolved.parent_override {
         value.entry.parent = parent;

@@ -79,7 +79,8 @@ pub(super) async fn trees(
                     let old_target = (old.children_gen, old.children_parent_inode);
                     let new_target = (new.children_gen, new.children_parent_inode);
                     if !any_overrides && old_target == new_target {
-                        let sub = u32::try_from(old.subtree_nodes).map_err(|_| CatalogError::Schema)?;
+                        let sub =
+                            u32::try_from(old.subtree_nodes).map_err(|_| CatalogError::Schema)?;
                         matched = matched.checked_add(sub).ok_or(CatalogError::Schema)?;
                         if matched > nodes {
                             return Err(CatalogError::Schema);

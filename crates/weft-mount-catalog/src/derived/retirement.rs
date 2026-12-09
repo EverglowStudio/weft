@@ -33,16 +33,15 @@ async fn is_parent_protected(
         if trail.len() >= crate::MAX_DEPTH {
             return Err(CatalogError::Capacity);
         }
-        let Some((row_gen, next_parent)) =
-            vfs_entry::Entity::find_by_id((mount.to_owned(), cur))
-                .select_only()
-                .columns([
-                    vfs_entry::Column::GenerationSequence,
-                    vfs_entry::Column::ParentInode,
-                ])
-                .into_tuple::<(i64, i64)>()
-                .one(db)
-                .await?
+        let Some((row_gen, next_parent)) = vfs_entry::Entity::find_by_id((mount.to_owned(), cur))
+            .select_only()
+            .columns([
+                vfs_entry::Column::GenerationSequence,
+                vfs_entry::Column::ParentInode,
+            ])
+            .into_tuple::<(i64, i64)>()
+            .one(db)
+            .await?
         else {
             break false;
         };
