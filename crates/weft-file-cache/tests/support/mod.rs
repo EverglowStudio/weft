@@ -130,6 +130,8 @@ impl BodyGate {
 pub struct Probe {
     pub gets: AtomicUsize,
     pub controls: AtomicUsize,
+    pub manifests: AtomicUsize,
+    pub manifest_pages: AtomicUsize,
     pub tickets: AtomicUsize,
     pub chunk_rpcs: AtomicUsize,
     pub bytes: AtomicU64,
@@ -234,6 +236,8 @@ impl Server {
                                         range_response(&http, request, probe).await
                                     } else {
                                         probe.controls.fetch_add(1, Ordering::AcqRel);
+                                        if request.uri().path().ends_with("/Manifest") { probe.manifests.fetch_add(1, Ordering::AcqRel); }
+                                        if request.uri().path().ends_with("/ManifestPage") { probe.manifest_pages.fetch_add(1, Ordering::AcqRel); }
                                         if request.uri().path().ends_with("/OpenRead") { probe.tickets.fetch_add(1, Ordering::AcqRel); }
                                         if request.uri().path().ends_with("/DownloadChunk") { probe.chunk_rpcs.fetch_add(1, Ordering::AcqRel); }
                                         let rpc_fault = probe

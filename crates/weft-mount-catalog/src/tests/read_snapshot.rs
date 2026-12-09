@@ -359,7 +359,7 @@ async fn attribute_readers_reuse_occurrences_within_their_snapshot() {
         let counts = Arc::new(Mutex::new((0_usize, 0_usize)));
         let observed = counts.clone();
         let mut catalog = f.catalog.clone();
-        catalog.connection.set_metric_callback(move |info| {
+        catalog.set_metric_callback(move |info| {
             let mut counts = observed.lock().unwrap();
             match info.statement.sql.split_ascii_whitespace().next() {
                 Some("SELECT" | "WITH") => counts.0 += 1,
@@ -427,6 +427,84 @@ async fn attribute_readers_reuse_occurrences_within_their_snapshot() {
             );
         }
         drop(catalog);
+        f.close().await;
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn same_store_catalog_reads_do_not_block_while_primary_sqlite_connection_holds_write_tx() {
+    tokio::time::timeout(WAIT, async {
+        let f = Fixture::open(100).await;
+        let mount = &f.config.mount_id;
+        f.catalog
+            .configure_attributes(mount, 501, 20)
+            .await
+            .unwrap();
+        let parent = f.path(&["P1"]).await;
+        let file = f.path(&["P1", "alias.bin"]).await;
+        let expected_attrs = f
+            .catalog
+            .attributes_native(mount, file.occurrence_id, file.native_incarnation)
+            .await
+            .unwrap();
+
+        // Hold the SAME Store's single primary connection inside an active write transaction.
+        let writer_tx = f
+            .store
+            .connection()
+            .begin_with_options(TransactionOptions {
+                sqlite_transaction_mode: Some(SqliteTransactionMode::Immediate),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        entities::metadata::Entity::update_many()
+            .col_expr(
+                entities::metadata::Column::Revision,
+                Expr::col(entities::metadata::Column::Revision).add(1),
+            )
+            .filter(entities::metadata::Column::Id.eq(1))
+            .exec(&writer_tx)
+            .await
+            .unwrap();
+
+        // Read-only catalog queries on the SAME Store must complete immediately via the WAL read pool.
+        let requested = [key(&parent), key(&file)];
+        let (looked_up, attrs, page_attrs, xattrs) = tokio::time::timeout(READ_WAIT, async {
+            tokio::try_join!(
+                f.catalog.lookup_native(
+                    mount,
+                    parent.occurrence_id,
+                    parent.native_incarnation,
+                    "alias.bin",
+                    |_| Ok(false),
+                ),
+                f.catalog
+                    .attributes_native(mount, file.occurrence_id, file.native_incarnation),
+                f.catalog.attributes_native_page(mount, &requested),
+                f.catalog
+                    .list_xattrs_native(mount, file.occurrence_id, file.native_incarnation),
+            )
+        })
+        .await
+        .expect("same-Store catalog reads must not block behind primary writer transaction")
+        .unwrap();
+
+        assert_eq!(looked_up, expected_attrs);
+        assert_eq!(attrs, expected_attrs);
+        assert_eq!(page_attrs.len(), 2);
+        assert_eq!(page_attrs[1], expected_attrs);
+        assert!(xattrs.is_empty());
+
+        writer_tx.commit().await.unwrap();
+        let after = f
+            .catalog
+            .attributes_native(mount, file.occurrence_id, file.native_incarnation)
+            .await
+            .unwrap();
+        assert_eq!(after.revision, expected_attrs.revision + 1);
         f.close().await;
     })
     .await

@@ -13,8 +13,9 @@ use std::{
 use support::{DEADLINE, Fault, Fixture, RpcFault, Server, pattern};
 use weft_core::files::CHUNK_SIZE;
 use weft_file_cache::{
-    CacheError, CacheLimits, CacheReader, CacheResult, CancellationToken, FileCache, Manifest,
-    Priority, READ_RESERVATION, ReadBuffer,
+    CacheError, CacheLimits, CacheReader, CacheResult, CancellationToken, FileCache,
+    MAX_BACKGROUND_REQUESTS, MAX_FOREGROUND_REQUESTS, MAX_IN_FLIGHT, MAX_PREFETCH_REQUESTS,
+    MAX_REQUESTS, Manifest, Priority, READ_RESERVATION, ReadBuffer,
 };
 
 fn cache(fixture: &Fixture) -> FileCache {
@@ -418,9 +419,9 @@ async fn admission_is_bounded_even_for_coalesced_observers() {
     let reader = remote(&cache, &fixture, &server);
     let mut tasks = Vec::new();
     for (priority, limit) in [
-        (Priority::Foreground, 32),
-        (Priority::Prefetch, 16),
-        (Priority::Background, 16),
+        (Priority::Foreground, MAX_FOREGROUND_REQUESTS),
+        (Priority::Prefetch, MAX_PREFETCH_REQUESTS),
+        (Priority::Background, MAX_BACKGROUND_REQUESTS),
     ] {
         for _ in 0..limit {
             tasks.push(
@@ -435,7 +436,7 @@ async fn admission_is_bounded_even_for_coalesced_observers() {
         ));
     }
     gate.entered().await;
-    assert_eq!(cache.snapshot().requests, 64);
+    assert_eq!(cache.snapshot().requests, MAX_REQUESTS);
     assert_eq!(cache.snapshot().in_flight, 1);
     assert_eq!(cache.snapshot().resident_bytes, READ_RESERVATION);
     assert_eq!(server.probe.count(), 1);
@@ -1304,6 +1305,239 @@ async fn empty_manifest_is_eof_without_a_remote_request() {
     assert!(coverage.all_blocks_cached);
     assert_eq!(server.probe.controls.load(Ordering::Acquire), 0);
     assert_eq!(server.probe.count(), 0);
+    close(&cache, &reader).await;
+    server.close().await;
+}
+
+#[tokio::test]
+async fn remote_caches_manifest_and_manifest_page_across_concurrent_and_random_chunks() {
+    let fixture = Fixture::new(10 * CHUNK_SIZE + 37);
+    let server = Server::start(fixture.store.clone()).await;
+    let cache = cache(&fixture);
+    let reader = remote(&cache, &fixture, &server);
+
+    // Issue concurrent cold misses on distinct chunks in the same manifest page.
+    let concurrent: Vec<_> = [0_usize, 7, 3, 9]
+        .into_iter()
+        .map(|chunk| {
+            let start = chunk * CHUNK_SIZE + 5;
+            (
+                start,
+                reader
+                    .read_at(
+                        start as u64,
+                        (start + 17) as u64,
+                        Priority::Foreground,
+                        CancellationToken::new(),
+                    )
+                    .unwrap(),
+            )
+        })
+        .collect();
+    for (start, task) in concurrent {
+        let buffer = tokio::time::timeout(DEADLINE, task.wait())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(buffer.as_slice(), pattern(start, start + 17));
+        drop(buffer);
+    }
+
+    // Follow with sequential and random misses on the remaining chunks of the same page.
+    for chunk in [1_usize, 2, 4, 8, 5, 6, 10] {
+        let start = chunk * CHUNK_SIZE + 1;
+        let end = (start + 13).min(fixture.manifest.size as usize);
+        let buffer = read(&reader, start, end, Priority::Foreground)
+            .await
+            .unwrap();
+        assert_eq!(buffer.as_slice(), pattern(start, end));
+        drop(buffer);
+    }
+
+    assert_eq!(server.probe.count(), 11);
+    assert_eq!(
+        server.probe.manifests.load(Ordering::Acquire),
+        1,
+        "manifest summary must be fetched once per Remote reader"
+    );
+    assert_eq!(
+        server.probe.manifest_pages.load(Ordering::Acquire),
+        1,
+        "manifest page 0 must be fetched once across all 11 chunks"
+    );
+    assert_eq!(server.probe.tickets.load(Ordering::Acquire), 1);
+
+    close(&cache, &reader).await;
+    server.close().await;
+}
+
+#[tokio::test]
+async fn queued_and_in_flight_cancellation_frees_slots_immediately() {
+    let total_chunks = MAX_IN_FLIGHT + 4;
+    let fixture = Fixture::new(total_chunks * CHUNK_SIZE);
+    let server = Server::start(fixture.store.clone()).await;
+    let cache = cache(&fixture);
+    let reader = remote(&cache, &fixture, &server);
+
+    // Saturate all MAX_IN_FLIGHT slots with gated remote chunk reads.
+    let mut in_flight_gates = Vec::with_capacity(MAX_IN_FLIGHT);
+    let mut in_flight_tokens = Vec::with_capacity(MAX_IN_FLIGHT);
+    let mut in_flight_tasks = Vec::with_capacity(MAX_IN_FLIGHT);
+    for chunk in 0..MAX_IN_FLIGHT {
+        let gate = server.probe.gate(chunk as u64);
+        let token = CancellationToken::new();
+        let start = (chunk * CHUNK_SIZE) as u64;
+        let task = reader
+            .read_at(start, start + 16, Priority::Foreground, token.clone())
+            .unwrap();
+        in_flight_gates.push(gate);
+        in_flight_tokens.push(token);
+        in_flight_tasks.push(task);
+    }
+    for gate in &in_flight_gates {
+        gate.entered().await;
+    }
+    assert_eq!(cache.snapshot().in_flight, MAX_IN_FLIGHT);
+
+    // Queue extra foreground requests behind the saturated in-flight slots.
+    let queued_cancel_a = CancellationToken::new();
+    let queued_cancel_b = CancellationToken::new();
+    let queued_a = reader
+        .read_at(
+            (MAX_IN_FLIGHT * CHUNK_SIZE) as u64,
+            (MAX_IN_FLIGHT * CHUNK_SIZE + 16) as u64,
+            Priority::Foreground,
+            queued_cancel_a.clone(),
+        )
+        .unwrap();
+    let queued_b = reader
+        .read_at(
+            ((MAX_IN_FLIGHT + 1) * CHUNK_SIZE) as u64,
+            ((MAX_IN_FLIGHT + 1) * CHUNK_SIZE + 16) as u64,
+            Priority::Foreground,
+            queued_cancel_b.clone(),
+        )
+        .unwrap();
+    let live_queued_chunk = MAX_IN_FLIGHT + 2;
+    let live_queued = reader
+        .read_at(
+            (live_queued_chunk * CHUNK_SIZE) as u64,
+            (live_queued_chunk * CHUNK_SIZE + 16) as u64,
+            Priority::Foreground,
+            CancellationToken::new(),
+        )
+        .unwrap();
+    assert_eq!(cache.snapshot().requests, MAX_IN_FLIGHT + 3);
+
+    // Cancelling queued foreground requests immediately removes them and frees their request slots.
+    queued_cancel_a.cancel();
+    queued_cancel_b.cancel();
+    assert!(matches!(
+        tokio::time::timeout(DEADLINE, queued_a.wait())
+            .await
+            .unwrap(),
+        Err(CacheError::Cancelled)
+    ));
+    assert!(matches!(
+        tokio::time::timeout(DEADLINE, queued_b.wait())
+            .await
+            .unwrap(),
+        Err(CacheError::Cancelled)
+    ));
+    assert_eq!(cache.snapshot().requests, MAX_IN_FLIGHT + 1);
+    assert_eq!(cache.snapshot().in_flight, MAX_IN_FLIGHT);
+
+    // Cancelling an in-flight chunk aborts its remote fetch and immediately admits the queued chunk.
+    in_flight_tokens[0].cancel();
+    assert!(matches!(
+        tokio::time::timeout(DEADLINE, in_flight_tasks.remove(0).wait())
+            .await
+            .unwrap(),
+        Err(CacheError::Cancelled)
+    ));
+    in_flight_gates[0].dropped().await;
+
+    let live_buf = tokio::time::timeout(DEADLINE, live_queued.wait())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        live_buf.as_slice(),
+        pattern(
+            live_queued_chunk * CHUNK_SIZE,
+            live_queued_chunk * CHUNK_SIZE + 16
+        )
+    );
+    drop(live_buf);
+
+    // Release remaining in-flight chunks and verify zero leaked slots or reservations.
+    for gate in in_flight_gates.iter().skip(1) {
+        gate.release.cancel();
+    }
+    for task in in_flight_tasks {
+        drop(
+            tokio::time::timeout(DEADLINE, task.wait())
+                .await
+                .unwrap()
+                .unwrap(),
+        );
+    }
+    let state = cache.snapshot();
+    assert_eq!(
+        (state.requests, state.in_flight, state.resident_bytes),
+        (0, 0, 0)
+    );
+
+    // Verify opening >128 concurrent remote readers succeeds under the raised limit.
+    let extra_readers: Vec<_> = (0..200)
+        .map(|_| remote(&cache, &fixture, &server))
+        .collect();
+    for extra in extra_readers {
+        extra.close().await.unwrap();
+    }
+
+    close(&cache, &reader).await;
+    server.close().await;
+}
+
+#[tokio::test]
+async fn foreground_burst_waits_for_in_flight_resident_budget_instead_of_spurious_busy() {
+    let fixture = Fixture::new(8 * CHUNK_SIZE);
+    let server = Server::start(fixture.store.clone()).await;
+    let cache = FileCache::open(
+        fixture.cache_root(),
+        CacheLimits {
+            resident_bytes: 4 * READ_RESERVATION,
+            ..CacheLimits::default()
+        },
+    )
+    .unwrap();
+    let reader = remote(&cache, &fixture, &server);
+    let tasks: Vec<_> = (0..8_usize)
+        .map(|chunk| {
+            let start = chunk * CHUNK_SIZE + 3;
+            (
+                start,
+                reader
+                    .read_at(
+                        start as u64,
+                        (start + 11) as u64,
+                        Priority::Foreground,
+                        CancellationToken::new(),
+                    )
+                    .unwrap(),
+            )
+        })
+        .collect();
+    for (start, task) in tasks {
+        let buffer = tokio::time::timeout(DEADLINE, task.wait())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(buffer.as_slice(), pattern(start, start + 11));
+        drop(buffer);
+    }
+    assert_eq!(server.probe.count(), 8);
     close(&cache, &reader).await;
     server.close().await;
 }

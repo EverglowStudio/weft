@@ -65,9 +65,7 @@ async fn sealed_anchors_and_members_read_one_indexed_statement() {
     let mut reader = f.catalog.clone();
     let log = Arc::new(Mutex::new(Vec::new()));
     let sink = log.clone();
-    reader
-        .connection
-        .set_metric_callback(move |info| sink.lock().unwrap().push(info.statement.clone()));
+    reader.set_metric_callback(move |info| sink.lock().unwrap().push(info.statement.clone()));
     let single_select = || {
         let mut statements = std::mem::take(&mut *log.lock().unwrap());
         assert_eq!(statements.len(), 1, "{statements:?}");

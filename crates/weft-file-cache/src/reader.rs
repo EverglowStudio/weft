@@ -1,7 +1,7 @@
 use crate::{
     CacheCoverage, CacheError, CacheLimits, CachePin, CacheResult, CacheSnapshot,
     CancellationToken, ExactEviction, MAX_READERS, MAX_REQUESTS, Manifest, Priority, ReadPeer,
-    disk::{Disk, eviction::MAX_BATCH},
+    disk::{DiskCache, eviction::MAX_BATCH},
     lifetime::{Gate, Memory, Operation, ReaderCore, ReaderLife, Shared, lock},
     remote::Remote,
     scheduler::{self, Request},
@@ -32,9 +32,11 @@ pub struct FileCache {
 
 impl FileCache {
     pub fn open(root: impl AsRef<Path>, limits: CacheLimits) -> CacheResult<Self> {
-        let disk = Disk::open(root.as_ref(), limits)?;
-        let disk_bytes = disk.bytes;
-        let blocks = disk.blocks();
+        let disk = DiskCache::open(root.as_ref(), limits)?;
+        let (disk_bytes, blocks) = {
+            let guard = disk.lock();
+            (guard.bytes, guard.blocks())
+        };
         let shared = Arc::new(Shared {
             gate: Mutex::new(Gate {
                 closing: false,
@@ -43,12 +45,14 @@ impl FileCache {
                 next_id: 0,
                 error: None,
             }),
-            disk: Arc::new(Mutex::new(disk)),
+            disk: Arc::new(disk),
             limits,
             stop: CancellationToken::new(),
             wake: Notify::new(),
             resident: AtomicU64::new(0),
             low_resident: AtomicU64::new(0),
+            pending_delivery: AtomicUsize::new(0),
+            pending_low_delivery: AtomicUsize::new(0),
             pins: AtomicUsize::new(0),
             in_flight: AtomicUsize::new(0),
             maintenance: AtomicUsize::new(0),
@@ -126,19 +130,16 @@ impl FileCache {
     /// Bounded metadata only; an all-blocks-cached result is not a root verification or CAS Ready.
     pub fn coverage(&self, manifest: &Manifest) -> CacheResult<CacheCoverage> {
         let _operation = self.maintenance()?;
-        lock(&self.shared.disk).coverage(manifest)
+        self.shared.disk.lock().coverage(manifest)
     }
 
     /// Remove up to a whole-record rounding of target_bytes from the least recently read,
     /// unpinned cache records. Never inspects CAS, catalog, dirty or publication roots.
     pub fn evict_unpinned(&self, target_bytes: u64) -> CacheResult<u64> {
         let _operation = self.maintenance()?;
-        let result = {
-            let mut disk = lock(&self.shared.disk);
-            let result = disk.evict(target_bytes);
-            self.shared.disk_stats(&disk);
-            result
-        };
+        let result = self.shared.disk.evict(target_bytes, |bytes, blocks| {
+            self.shared.update_disk_stats(bytes, blocks);
+        });
         if let Err(error) = &result {
             self.shared.record_error(error);
         }
@@ -160,7 +161,7 @@ impl FileCache {
         }
         let _operation = self.maintenance()?;
         let result = {
-            let mut disk = lock(&self.shared.disk);
+            let mut disk = self.shared.disk.lock();
             let result = disk.evict_exact(manifest, operation, committed_blocks, limit);
             self.shared.disk_stats(&disk);
             result
@@ -181,7 +182,7 @@ impl FileCache {
         committed_blocks: u64,
     ) -> CacheResult<Option<ExactEviction>> {
         let _operation = self.maintenance()?;
-        let mut disk = lock(&self.shared.disk);
+        let mut disk = self.shared.disk.lock();
         let result = disk.replay_exact(manifest, operation, committed_blocks);
         self.shared.disk_stats(&disk);
         result
@@ -190,7 +191,10 @@ impl FileCache {
     /// Delete eviction receipts after durable caller accounting.
     pub fn acknowledge_exact(&self, operation: [u8; 32], committed_blocks: u64) -> CacheResult<()> {
         let _operation = self.maintenance()?;
-        lock(&self.shared.disk).acknowledge_exact(operation, committed_blocks)
+        self.shared
+            .disk
+            .lock()
+            .acknowledge_exact(operation, committed_blocks)
     }
 
     fn maintenance(&self) -> CacheResult<Maintenance> {
@@ -303,6 +307,7 @@ impl CacheReader {
                 }),
                 from: 0,
                 len: 0,
+                pending_delivery: None,
                 _operation: operation,
             };
             drop(source);
@@ -372,8 +377,16 @@ impl ReadTask {
             .await
             .map_err(|_| CacheError::Worker)?;
         match result {
-            Ok(_) if self.cancel.is_cancelled() => Err(CacheError::Cancelled),
-            result => result,
+            Ok(mut buffer) => {
+                if self.cancel.is_cancelled() {
+                    drop(buffer);
+                    Err(CacheError::Cancelled)
+                } else {
+                    buffer.mark_delivered();
+                    Ok(buffer)
+                }
+            }
+            Err(error) => Err(error),
         }
     }
 }
@@ -394,9 +407,15 @@ pub struct ReadBuffer {
     pub(crate) chunk: Arc<Chunk>,
     pub(crate) from: usize,
     pub(crate) len: usize,
+    pub(crate) pending_delivery: Option<Priority>,
     pub(crate) _operation: Operation,
 }
 impl ReadBuffer {
+    pub(crate) fn mark_delivered(&mut self) {
+        if let Some(priority) = self.pending_delivery.take() {
+            self._operation.shared.mark_delivered(priority);
+        }
+    }
     pub fn as_slice(&self) -> &[u8] {
         &self.chunk.bytes[self.from..self.from + self.len]
     }
@@ -405,6 +424,11 @@ impl ReadBuffer {
     }
     pub fn is_empty(&self) -> bool {
         self.len == 0
+    }
+}
+impl Drop for ReadBuffer {
+    fn drop(&mut self) {
+        self.mark_delivered();
     }
 }
 impl AsRef<[u8]> for ReadBuffer {

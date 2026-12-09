@@ -1,7 +1,7 @@
 use crate::{
     CacheError, CacheLimits, CacheResult, CacheSnapshot, CancellationToken, MAX_PINS, Manifest,
     Priority, READ_RESERVATION,
-    disk::{Disk, PinEntry},
+    disk::{Disk, DiskCache, PinEntry},
     reader::Source,
 };
 use std::sync::{
@@ -24,12 +24,14 @@ pub(crate) struct Gate {
 
 pub(crate) struct Shared {
     pub gate: Mutex<Gate>,
-    pub disk: Arc<Mutex<Disk>>,
+    pub disk: Arc<DiskCache>,
     pub limits: CacheLimits,
     pub stop: CancellationToken,
     pub wake: Notify,
     pub resident: AtomicU64,
     pub low_resident: AtomicU64,
+    pub pending_delivery: AtomicUsize,
+    pub pending_low_delivery: AtomicUsize,
     pub pins: AtomicUsize,
     pub in_flight: AtomicUsize,
     pub maintenance: AtomicUsize,
@@ -69,15 +71,19 @@ impl Shared {
     }
 
     pub fn disk_stats(&self, disk: &Disk) {
-        self.disk_bytes.store(disk.bytes, Ordering::Release);
-        self.blocks.store(disk.blocks(), Ordering::Release);
+        self.update_disk_stats(disk.bytes, disk.blocks());
+    }
+
+    pub fn update_disk_stats(&self, bytes: u64, blocks: usize) {
+        self.disk_bytes.store(bytes, Ordering::Release);
+        self.blocks.store(blocks, Ordering::Release);
     }
 
     /// Admission and pin acquisition are serialized with close and eviction.
     pub fn pin(self: &Arc<Self>, manifest: &Manifest) -> CacheResult<CachePin> {
         // This method belongs on a blocking worker. Never hold the admission gate while
         // waiting behind filesystem I/O; read_at/cancel/close need that gate immediately.
-        let mut disk = lock(&self.disk);
+        let mut disk = self.disk.lock();
         let gate = lock(&self.gate);
         if gate.closing {
             return Err(CacheError::Closed);
@@ -96,26 +102,65 @@ impl Shared {
         })
     }
 
-    pub fn reserve(self: &Arc<Self>, priority: Priority) -> CacheResult<Memory> {
+    pub fn mark_undelivered(&self, priority: Priority) {
+        self.pending_delivery.fetch_add(1, Ordering::AcqRel);
+        if priority != Priority::Foreground {
+            self.pending_low_delivery.fetch_add(1, Ordering::AcqRel);
+        }
+    }
+
+    pub fn mark_delivered(&self, priority: Priority) {
+        self.pending_delivery.fetch_sub(1, Ordering::AcqRel);
+        if priority != Priority::Foreground {
+            self.pending_low_delivery.fetch_sub(1, Ordering::AcqRel);
+        }
+        self.wake.notify_one();
+    }
+
+    pub fn try_reserve(
+        self: &Arc<Self>,
+        priority: Priority,
+        running_total: usize,
+        running_low: usize,
+    ) -> ReserveOutcome {
         let _gate = lock(&self.gate);
         let resident = self.resident.load(Ordering::Acquire);
         let low = self.low_resident.load(Ordering::Acquire);
-        if resident.saturating_add(READ_RESERVATION) > self.limits.resident_bytes
-            || (priority != Priority::Foreground
-                && low.saturating_add(READ_RESERVATION) > self.limits.resident_bytes / 2)
-        {
-            return Err(CacheError::Busy);
+        let pending_total = self.pending_delivery.load(Ordering::Acquire);
+        let pending_low = self.pending_low_delivery.load(Ordering::Acquire);
+        let total_full = resident.saturating_add(READ_RESERVATION) > self.limits.resident_bytes;
+        let low_full = priority != Priority::Foreground
+            && low.saturating_add(READ_RESERVATION) > self.limits.resident_bytes / 2;
+        if total_full {
+            return if running_total > 0 || pending_total > 0 {
+                ReserveOutcome::Wait
+            } else {
+                ReserveOutcome::Busy
+            };
+        }
+        if low_full {
+            return if running_low > 0 || pending_low > 0 {
+                ReserveOutcome::Wait
+            } else {
+                ReserveOutcome::Busy
+            };
         }
         self.resident.fetch_add(READ_RESERVATION, Ordering::AcqRel);
         if priority != Priority::Foreground {
             self.low_resident
                 .fetch_add(READ_RESERVATION, Ordering::AcqRel);
         }
-        Ok(Memory {
+        ReserveOutcome::Reserved(Memory {
             shared: self.clone(),
             priority,
         })
     }
+}
+
+pub(crate) enum ReserveOutcome {
+    Reserved(Memory),
+    Wait,
+    Busy,
 }
 
 /// A scoped retention claim on rebuildable bytes, never a durable dirty/publish record.
@@ -230,7 +275,7 @@ impl Drop for Operation {
 
 pub(crate) struct Memory {
     shared: Arc<Shared>,
-    priority: Priority,
+    pub(crate) priority: Priority,
 }
 
 impl Drop for Memory {

@@ -370,7 +370,7 @@ async fn partial_refresh_with_fifty_clean_subtrees_writes_o_dirty_rows() {
     let captured = Arc::new(Mutex::new(Vec::<(String, Vec<sea_orm::Value>)>::new()));
     let observed = captured.clone();
     let mut traced = f.catalog.clone();
-    traced.connection.set_metric_callback(move |info| {
+    traced.set_metric_callback(move |info| {
         if info.statement.sql.trim_start().starts_with("SELECT") {
             observed.lock().unwrap().push((
                 info.statement.sql.clone(),

@@ -147,8 +147,9 @@ impl Priority {
     }
     pub(crate) fn capacity(self) -> usize {
         match self {
-            Self::Foreground => 32,
-            Self::Prefetch | Self::Background => 16,
+            Self::Foreground => crate::MAX_FOREGROUND_REQUESTS,
+            Self::Prefetch => crate::MAX_PREFETCH_REQUESTS,
+            Self::Background => crate::MAX_BACKGROUND_REQUESTS,
         }
     }
 }
@@ -167,7 +168,7 @@ impl Default for CacheLimits {
     fn default() -> Self {
         Self {
             disk_bytes: 2 * 1024 * 1024 * 1024,
-            resident_bytes: 8 * 1024 * 1024,
+            resident_bytes: 32 * 1024 * 1024,
             blocks: 8192,
         }
     }

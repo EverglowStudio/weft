@@ -19,10 +19,13 @@ pub use types::{
 };
 pub use weft_core::{CancellationToken, files::Manifest};
 
-pub const MAX_REQUESTS: usize = 64;
-pub const MAX_READERS: usize = 128;
-pub const MAX_PINS: usize = 256;
-pub const MAX_IN_FLIGHT: usize = 4;
+pub const MAX_REQUESTS: usize = 256;
+pub const MAX_FOREGROUND_REQUESTS: usize = 192;
+pub const MAX_PREFETCH_REQUESTS: usize = 32;
+pub const MAX_BACKGROUND_REQUESTS: usize = 32;
+pub const MAX_READERS: usize = 1024;
+pub const MAX_PINS: usize = 2048;
+pub const MAX_IN_FLIGHT: usize = 16;
 pub const MAX_BACKGROUND_IN_FLIGHT: usize = 2;
 pub const MAX_PREFETCH_IN_FLIGHT: usize = 1;
 /// One payload, a possible source/transport copy, and one bounded manifest page.

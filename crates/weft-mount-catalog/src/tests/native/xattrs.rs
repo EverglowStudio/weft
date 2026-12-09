@@ -50,7 +50,7 @@ async fn native_xattr_reads_complete_under_wal_writer_with_bounded_read_only_sql
         // BEGIN/COMMIT are driver operations; the old writer fence is an UPDATE.
         let counts = Arc::new(Mutex::new((0_usize, 0_usize)));
         let observed = counts.clone();
-        reader.connection.set_metric_callback(move |info| {
+        reader.set_metric_callback(move |info| {
             let mut counts = observed.lock().unwrap();
             match info.statement.sql.split_ascii_whitespace().next() {
                 Some("SELECT" | "WITH") => counts.0 += 1,

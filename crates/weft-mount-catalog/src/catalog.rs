@@ -15,6 +15,7 @@ use weft_storage::Store;
 #[derive(Clone)]
 pub struct CatalogStore {
     pub(crate) connection: DatabaseConnection,
+    pub(crate) read_connection: DatabaseConnection,
     pub(crate) derived_namespace: Option<std::sync::Arc<dyn crate::DerivedNamespace>>,
     pub(crate) live_derived: crate::derived::live::Boundaries,
 }
@@ -25,9 +26,23 @@ impl CatalogStore {
     pub fn new(store: &Store) -> Self {
         Self {
             connection: store.connection().clone(),
+            read_connection: store.read_connection().clone(),
             derived_namespace: None,
             live_derived: Default::default(),
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_metric_callback(
+        &mut self,
+        callback: impl Fn(&sea_orm::metric::Info<'_>) + Send + Sync + 'static,
+    ) {
+        let callback = std::sync::Arc::new(callback);
+        let read_callback = callback.clone();
+        self.connection
+            .set_metric_callback(move |info| callback(info));
+        self.read_connection
+            .set_metric_callback(move |info| read_callback(info));
     }
 
     /// Fixed product adapter on the same Store/Owner. It is never called while
@@ -66,7 +81,7 @@ impl CatalogStore {
 
     pub(crate) fn read_connection(&self) -> CatalogResult<&DatabaseConnection> {
         self.check_backend()?;
-        Ok(&self.connection)
+        Ok(&self.read_connection)
     }
 
     /// Immediate SQLite transactions fence file metadata before catalog SQL.
@@ -99,7 +114,7 @@ impl CatalogStore {
     /// not need the metadata-writer fence in `begin`.
     pub(crate) async fn attribute_read_snapshot(&self) -> CatalogResult<DatabaseTransaction> {
         self.check_backend()?;
-        Ok(self.connection.begin_with_config(None, None).await?)
+        Ok(self.read_connection.begin_with_config(None, None).await?)
     }
 
     pub async fn create_mount(&self, config: &MountConfig) -> CatalogResult<Entry> {
@@ -189,11 +204,12 @@ impl CatalogStore {
     /// Get current shared inode attributes independently of a particular path.
     pub async fn file(&self, mount: &str, id: crate::FileId) -> CatalogResult<crate::FileSnapshot> {
         sql::uuid(mount)?;
+        let db = self.read_connection()?;
         if entry::Entity::find()
             .filter(entry::Column::MountId.eq(mount))
             .filter(entry::Column::FileId.eq(sql::number(id.0)?))
             .filter(entry::Column::Reserved.eq(false))
-            .one(&self.connection)
+            .one(db)
             .await?
             .is_none()
         {
@@ -202,7 +218,7 @@ impl CatalogStore {
         let value = object::Entity::find()
             .filter(object::Column::MountId.eq(mount))
             .filter(object::Column::FileId.eq(sql::number(id.0)?))
-            .one(&self.connection)
+            .one(db)
             .await?
             .ok_or(CatalogError::NotFound)?;
         if value.file_size < 0 || value.revision < 0 {
@@ -604,11 +620,12 @@ impl CatalogStore {
     ) -> CatalogResult<Option<Entry>> {
         sql::uuid(mount)?;
         sql::uuid(edge)?;
-        let parent_row = sql::entry(&self.connection, mount, parent).await?;
+        let db = self.read_connection()?;
+        let parent_row = sql::entry(db, mount, parent).await?;
         if parent_row.kind != "directory" || parent_row.reserved {
             return Err(CatalogError::NotDirectory);
         }
-        sql::occurrence(&self.connection, mount, parent, edge)
+        sql::occurrence(db, mount, parent, edge)
             .await?
             .filter(|row| !row.reserved)
             .as_ref()
@@ -674,7 +691,7 @@ impl CatalogStore {
         query
             .order_by_asc(entry::Column::OccurrenceId)
             .limit(u64::from(limit))
-            .all(&self.connection)
+            .all(self.read_connection()?)
             .await?
             .iter()
             .map(sql::snapshot)
@@ -708,7 +725,7 @@ impl CatalogStore {
             .filter(entry::Column::OccurrenceId.gt(sql::number(after.0)?))
             .order_by_asc(entry::Column::OccurrenceId)
             .limit(u64::from(limit))
-            .all(&self.connection)
+            .all(self.read_connection()?)
             .await?
             .iter()
             .map(sql::snapshot)
@@ -754,7 +771,7 @@ impl CatalogStore {
     }
 
     pub async fn cursor(&self, mount: &str) -> CatalogResult<CatalogCursor> {
-        let row = sql::mount(&self.connection, mount).await?;
+        let row = sql::mount(self.read_connection()?, mount).await?;
         Ok(CatalogCursor {
             epoch: row.epoch,
             through: row.through as u64,

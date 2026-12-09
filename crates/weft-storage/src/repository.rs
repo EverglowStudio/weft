@@ -29,6 +29,23 @@ pub(crate) use db;
 
 const SCHEMA_VERSION: i32 = 7;
 const METADATA_ID: i32 = 1;
+#[cfg(not(target_arch = "wasm32"))]
+const SQLITE_READ_POOL_MAX_CONNECTIONS: u32 = 4;
+
+#[cfg(not(target_arch = "wasm32"))]
+fn is_file_backed_sqlite_url(url: &str) -> bool {
+    let Some(rest) = url.strip_prefix("sqlite:") else {
+        return false;
+    };
+    let (path, query) = rest.split_once('?').unwrap_or((rest, ""));
+    let path = path.strip_prefix("//").unwrap_or(path);
+    if path.is_empty() || path == ":memory:" || path.ends_with(":memory:") {
+        return false;
+    }
+    !query
+        .split('&')
+        .any(|param| param.eq_ignore_ascii_case("mode=memory"))
+}
 
 #[derive(Clone, Debug, thiserror::Error)]
 pub enum StoreError {
@@ -56,6 +73,8 @@ impl From<DbErr> for StoreError {
 
 pub struct Store {
     pub(crate) connection: DatabaseConnection,
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) read_connection: Option<DatabaseConnection>,
     pub(crate) body_cache: std::sync::Mutex<crate::items::BodyCache>,
     pub(crate) item_cache: std::sync::Mutex<crate::items::ItemCache>,
     #[cfg(not(target_arch = "wasm32"))]
@@ -137,6 +156,8 @@ impl Store {
         let connection = db!(Database::connect(options))?;
         let store = Self {
             connection,
+            #[cfg(not(target_arch = "wasm32"))]
+            read_connection: None,
             body_cache: Default::default(),
             item_cache: Default::default(),
             #[cfg(not(target_arch = "wasm32"))]
@@ -210,13 +231,40 @@ impl Store {
         Ok(())
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
+    async fn open_sqlite_read_pool(&mut self) -> Result<(), StoreError> {
+        let pool = self.connection.get_sqlite_connection_pool();
+        let options = (*pool.connect_options())
+            .clone()
+            .create_if_missing(false)
+            .read_only(true)
+            .pragma("query_only", "ON");
+        let reads = sqlx::sqlite::SqlitePoolOptions::new()
+            .max_connections(SQLITE_READ_POOL_MAX_CONNECTIONS)
+            .min_connections(1)
+            .acquire_timeout(Duration::from_secs(5))
+            .connect_with(options)
+            .await
+            .map_err(|error| DbErr::Conn(sea_orm::RuntimeErr::SqlxError(error.into())))?;
+        self.read_connection = Some(sea_orm::SqlxSqliteConnector::from_sqlx_sqlite_pool(reads));
+        Ok(())
+    }
+
     pub async fn open(url: &str) -> Result<Self, StoreError> {
+        #[cfg(not(target_arch = "wasm32"))]
+        let mut store = Self::connect(url, true).await?;
+        #[cfg(target_arch = "wasm32")]
         let store = Self::connect(url, true).await?;
         let result = async {
             if store.connection.get_database_backend() == DbBackend::Sqlite {
                 store.bootstrap().await?;
             }
-            store.validate().await
+            store.validate().await?;
+            #[cfg(not(target_arch = "wasm32"))]
+            if is_file_backed_sqlite_url(url) {
+                store.open_sqlite_read_pool().await?;
+            }
+            Ok(())
         }
         .await;
         store.finish_open(result).await
@@ -226,8 +274,15 @@ impl Store {
     /// OPFS acquisition has a separate lifecycle and is deliberately not covered by this API.
     #[cfg(not(target_arch = "wasm32"))]
     pub async fn open_existing(url: &str) -> Result<Self, StoreError> {
-        let store = Self::connect(url, false).await?;
-        let result = store.validate().await;
+        let mut store = Self::connect(url, false).await?;
+        let result = async {
+            store.validate().await?;
+            if is_file_backed_sqlite_url(url) {
+                store.open_sqlite_read_pool().await?;
+            }
+            Ok(())
+        }
+        .await;
         store.finish_open(result).await
     }
 
@@ -350,6 +405,16 @@ impl Store {
         &self.connection
     }
 
+    /// Borrow a bounded read-only SQLite WAL pool for file-backed SQLite stores,
+    /// falling back to the primary connection for in-memory SQLite, WASM, or PostgreSQL.
+    pub fn read_connection(&self) -> &DatabaseConnection {
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some(read) = &self.read_connection {
+            return read;
+        }
+        &self.connection
+    }
+
     /// Capture a view input without retaining the Owner's SQLite connection.
     #[cfg(not(target_arch = "wasm32"))]
     pub async fn pin_item_reads(
@@ -377,6 +442,7 @@ impl Store {
         Ok(ItemReadSnapshot {
             store: tokio::sync::Mutex::new(Self {
                 connection,
+                read_connection: None,
                 body_cache: Default::default(),
                 item_cache: Default::default(),
                 item_read_snapshot: Some(tx),
@@ -410,8 +476,28 @@ impl Store {
     }
 
     async fn close_connection(self) -> Result<(), StoreError> {
+        // Close the read-only WAL pool before the primary writer connection so the
+        // final SQLite close can cleanly checkpoint and remove WAL sidecar files.
+        #[cfg(not(target_arch = "wasm32"))]
+        let read_result = match self.read_connection {
+            Some(read) => {
+                let result = db!(read.close_by_ref()).map_err(StoreError::from);
+                drop(read);
+                result
+            }
+            None => Ok(()),
+        };
         let result = db!(self.connection.close_by_ref()).map_err(StoreError::from);
         drop(self.connection);
+        #[cfg(not(target_arch = "wasm32"))]
+        let result = match (result, read_result) {
+            (Ok(()), read_result) => read_result,
+            (Err(primary), Ok(())) => Err(primary),
+            (Err(primary), Err(cleanup)) => Err(StoreError::Cleanup {
+                primary: Box::new(primary),
+                cleanup: Box::new(cleanup),
+            }),
+        };
         #[cfg(target_arch = "wasm32")]
         {
             // Release OPFS after dropping the connection even when database close failed.

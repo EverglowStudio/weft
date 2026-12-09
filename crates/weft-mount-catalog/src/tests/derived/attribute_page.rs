@@ -35,7 +35,7 @@ fn traced(catalog: &CatalogStore) -> (CatalogStore, Arc<Mutex<SqlCounts>>) {
     let mut catalog = catalog.clone();
     let counts = Arc::new(Mutex::new(SqlCounts::default()));
     let observed = counts.clone();
-    catalog.connection.set_metric_callback(move |info| {
+    catalog.set_metric_callback(move |info| {
         let mut counts = observed.lock().unwrap();
         counts.statements += 1;
         let mut words = info.statement.sql.split_ascii_whitespace();

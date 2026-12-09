@@ -243,7 +243,7 @@ async fn sealed_aliases_share_exact_bytes_and_identity_with_distinct_parents_and
     // Exercise the public root as well as a directory and a file. All are
     // served from the materialization, including bulk Finder attributes.
     let mut reader = f.catalog.clone();
-    reader.connection.set_metric_callback(|metric| {
+    reader.set_metric_callback(|metric| {
         let statement = &metric.statement.sql;
         for table in [
             "weft_mount_attributes",

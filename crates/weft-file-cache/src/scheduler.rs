@@ -2,7 +2,7 @@ use crate::{
     CacheError, CacheResult, CancellationToken, MAX_BACKGROUND_IN_FLIGHT, MAX_IN_FLIGHT,
     MAX_PREFETCH_IN_FLIGHT, Manifest, Priority,
     disk::Key,
-    lifetime::{Memory, Operation, Shared, lock},
+    lifetime::{Memory, Operation, ReserveOutcome, Shared, lock},
     reader::{Chunk, ReadBuffer, Source},
 };
 use futures::{FutureExt, StreamExt, future::BoxFuture, stream::FuturesUnordered};
@@ -89,32 +89,68 @@ pub(crate) async fn run(shared: Arc<Shared>, mut rx: mpsc::Receiver<Request>) ->
         while let Ok(request) = rx.try_recv() {
             admit(request, &mut jobs, &mut monitors);
         }
-        let cancelled: Vec<_> = jobs
-            .iter_mut()
-            .filter_map(|(key, job)| {
+        let mut empty_queued = Vec::new();
+        let mut cancelled_requests = Vec::new();
+        for (key, job) in &mut jobs {
+            if job.running {
                 if job.requests.iter().all(Request::cancelled) {
                     job.stop.cancel();
-                    (!job.running).then(|| key.clone())
-                } else {
-                    None
                 }
-            })
-            .collect();
-        for key in cancelled {
-            if let Some(job) = jobs.remove(&key) {
-                complete(job, Err(CacheError::Cancelled));
+                let mut live_successors = Vec::with_capacity(job.successors.len());
+                for request in job.successors.drain(..) {
+                    if request.cancelled() {
+                        cancelled_requests.push(request);
+                    } else {
+                        live_successors.push(request);
+                    }
+                }
+                job.successors = live_successors;
+            } else {
+                let mut live = Vec::with_capacity(job.requests.len());
+                for request in job.requests.drain(..) {
+                    if request.cancelled() {
+                        cancelled_requests.push(request);
+                    } else {
+                        live.push(request);
+                    }
+                }
+                if live.is_empty() {
+                    job.stop.cancel();
+                    empty_queued.push(key.clone());
+                } else {
+                    job.priority = live
+                        .iter()
+                        .map(|request| request.priority)
+                        .min()
+                        .unwrap_or(job.priority);
+                    job.requests = live;
+                }
             }
         }
+        for key in empty_queued {
+            jobs.remove(&key);
+        }
+        if !cancelled_requests.is_empty() {
+            complete_requests(cancelled_requests, Err(CacheError::Cancelled));
+        }
+        let mut allow_low = true;
         while running.len() < MAX_IN_FLIGHT {
-            let Some(key) = choose(&jobs, &active, &mut turn) else {
+            let Some(key) = choose(&jobs, &active, &mut turn, allow_low) else {
                 break;
             };
             let priority = jobs[&key].priority;
-            let memory = match shared.reserve(priority) {
-                Ok(memory) => memory,
-                Err(error) => {
+            let memory = match shared.try_reserve(priority, running.len(), active[1] + active[2]) {
+                ReserveOutcome::Reserved(memory) => memory,
+                ReserveOutcome::Wait => {
+                    if priority == Priority::Foreground {
+                        break;
+                    }
+                    allow_low = false;
+                    continue;
+                }
+                ReserveOutcome::Busy => {
                     if let Some(job) = jobs.remove(&key) {
-                        complete(job, Err(error));
+                        complete(job, Err(CacheError::Busy));
                     }
                     continue;
                 }
@@ -154,7 +190,7 @@ pub(crate) async fn run(shared: Arc<Shared>, mut rx: mpsc::Receiver<Request>) ->
             && shared.maintenance.load(Ordering::Acquire) == 0
         {
             let disk = shared.disk.clone();
-            let result = tokio::task::spawn_blocking(move || lock(&disk).close())
+            let result = tokio::task::spawn_blocking(move || disk.lock().close())
                 .await
                 .map_err(|_| CacheError::Worker)?;
             if let Err(error) = result {
@@ -216,7 +252,12 @@ fn admit(
     job.requests.push(request);
 }
 
-fn choose(jobs: &BTreeMap<Key, Job>, active: &[usize; 3], turn: &mut usize) -> Option<Key> {
+fn choose(
+    jobs: &BTreeMap<Key, Job>,
+    active: &[usize; 3],
+    turn: &mut usize,
+    allow_low: bool,
+) -> Option<Key> {
     const ORDER: [Priority; 4] = [
         Priority::Foreground,
         Priority::Foreground,
@@ -226,7 +267,9 @@ fn choose(jobs: &BTreeMap<Key, Job>, active: &[usize; 3], turn: &mut usize) -> O
     for _ in 0..ORDER.len() {
         let priority = ORDER[*turn];
         *turn = (*turn + 1) % ORDER.len();
-        if priority != Priority::Foreground && active[1] + active[2] >= MAX_BACKGROUND_IN_FLIGHT {
+        if priority != Priority::Foreground
+            && (!allow_low || active[1] + active[2] >= MAX_BACKGROUND_IN_FLIGHT)
+        {
             continue;
         }
         if priority == Priority::Prefetch && active[1] >= MAX_PREFETCH_IN_FLIGHT {
@@ -244,9 +287,12 @@ fn choose(jobs: &BTreeMap<Key, Job>, active: &[usize; 3], turn: &mut usize) -> O
 }
 
 fn complete(job: Job, result: CacheResult<Arc<Chunk>>) {
+    complete_requests(job.requests, result);
+}
+
+fn complete_requests(requests: Vec<Request>, result: CacheResult<Arc<Chunk>>) {
     // Release all redundant source references before the last operation can release its pin.
-    let requests: Vec<_> = job
-        .requests
+    let requests: Vec<_> = requests
         .into_iter()
         .map(|request| {
             let Request {
@@ -292,10 +338,15 @@ fn complete(job: Job, result: CacheResult<Arc<Chunk>>) {
                 Err(error)
             }
             Ok(chunk) => {
+                let pending_delivery = chunk._memory.as_ref().map(|memory| memory.priority);
+                if let Some(priority) = pending_delivery {
+                    operation.shared.mark_undelivered(priority);
+                }
                 let _ = reply.send(Ok(ReadBuffer {
                     chunk: chunk.clone(),
                     from,
                     len,
+                    pending_delivery,
                     _operation: operation,
                 }));
                 continue;
@@ -349,7 +400,7 @@ async fn work(
             let hit = tokio::task::spawn_blocking(move || {
                 let _allocation = allocation;
                 check(&cancelled)?;
-                let result = lock(&state.disk).read(&expected, index)?;
+                let result = state.disk.read(&expected, index)?;
                 check(&cancelled)?;
                 Ok::<_, CacheError>(result)
             })
@@ -365,10 +416,16 @@ async fn work(
                 tokio::task::spawn_blocking(move || {
                     let _allocation = allocation;
                     check(&cancelled)?;
-                    let mut disk = lock(&state.disk);
-                    let result = disk.insert(&manifest, index, digest, &bytes, &cancelled);
-                    state.disk_stats(&disk);
-                    result?;
+                    state.disk.insert(
+                        &manifest,
+                        index,
+                        digest,
+                        &bytes,
+                        &cancelled,
+                        |bytes, blocks| {
+                            state.update_disk_stats(bytes, blocks);
+                        },
+                    )?;
                     check(&cancelled)?;
                     Ok::<_, CacheError>(bytes)
                 })

@@ -35,7 +35,7 @@ impl Disk {
         if let Some(receipt) = self.replay_exact(manifest, operation, committed_blocks)? {
             return Ok(receipt);
         }
-        if self.is_pinned(manifest) {
+        if self.is_busy(manifest) {
             return Err(CacheError::Busy);
         }
 
@@ -117,7 +117,7 @@ impl Disk {
         sync(batch)?;
         sync(&self.root.join("blocks"))?;
         let mut result = ExactEviction {
-            more: self.is_pinned(manifest) || self.matching(manifest).next().is_some(),
+            more: self.is_busy(manifest) || self.matching(manifest).next().is_some(),
             ..Default::default()
         };
         for entry in removed {
@@ -178,6 +178,19 @@ impl Disk {
             }
         }
         Ok(())
+    }
+
+    fn is_busy(&self, manifest: &Manifest) -> bool {
+        self.is_pinned(manifest)
+            || self.active_reads.keys().any(|(h, _)| h == &manifest.hash)
+            || self
+                .in_flight_writes
+                .keys()
+                .any(|(h, _)| h == &manifest.hash)
+            || self
+                .in_flight_evictions
+                .iter()
+                .any(|(h, _)| h == &manifest.hash)
     }
 
     fn is_pinned(&self, manifest: &Manifest) -> bool {
@@ -376,21 +389,23 @@ mod tests {
     fn reopen_compacts_an_already_detached_block_and_keeps_its_receipt() {
         let parent = tempfile::tempdir().unwrap();
         let root = parent.path().join("cache");
-        let mut disk = Disk::open(&root, CacheLimits::default()).unwrap();
+        let cache = crate::disk::DiskCache::open(&root, CacheLimits::default()).unwrap();
         let payload = b"cache record before compaction";
         let digest = blake3::hash(payload);
         let manifest = Manifest {
             hash: digest.to_hex().to_string(),
             size: payload.len() as u64,
         };
-        disk.insert(
-            &manifest,
-            0,
-            *digest.as_bytes(),
-            payload,
-            &CancellationToken::new(),
-        )
-        .unwrap();
+        cache
+            .insert(
+                &manifest,
+                0,
+                *digest.as_bytes(),
+                payload,
+                &CancellationToken::new(),
+                |_, _| {},
+            )
+            .unwrap();
         let blocks = root.join("blocks");
         let operation = [42; 32];
         let scope = operation_path(&root, operation);
@@ -399,13 +414,13 @@ mod tests {
         create_directory(&scope).unwrap();
         create_directory(&batch).unwrap();
         let key = (manifest.hash.clone(), 0);
-        let active = disk.path(&key, "block");
+        let active = cache.lock().path(&key, "block");
         let (allocated, linked) = allocation(&fs::metadata(&active).unwrap());
         let detached = staged_path(&batch, &key, manifest.size, allocated, linked);
         fs::rename(active, &detached).unwrap();
         sync(&batch).unwrap();
         sync(&blocks).unwrap();
-        drop(disk);
+        drop(cache);
         assert_eq!(
             fs::metadata(&detached).unwrap().len(),
             manifest.size + HEADER

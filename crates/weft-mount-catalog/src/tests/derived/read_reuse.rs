@@ -9,7 +9,7 @@ fn traced(catalog: &CatalogStore) -> (CatalogStore, Arc<Mutex<(usize, usize)>>) 
     let mut catalog = catalog.clone();
     let counts = Arc::new(Mutex::new((0, 0)));
     let observed = counts.clone();
-    catalog.connection.set_metric_callback(move |info| {
+    catalog.set_metric_callback(move |info| {
         let mut counts = observed.lock().unwrap();
         let mut words = info.statement.sql.split_ascii_whitespace();
         match words.next() {

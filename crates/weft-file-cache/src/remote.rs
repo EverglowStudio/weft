@@ -6,12 +6,13 @@ use http::{HeaderMap, Request, Response, StatusCode, Uri, header};
 use http_body::{Body as HttpBody, Frame, SizeHint};
 use http_body_util::{BodyExt, Empty};
 use std::{
+    collections::HashMap,
     pin::Pin,
-    sync::{Arc, Mutex as StdMutex},
+    sync::{Arc, Mutex as StdMutex, Weak},
     task::{Context, Poll},
     time::Duration,
 };
-use tokio::sync::Mutex;
+use tokio::sync::{Mutex, OnceCell};
 use weft_core::{
     ConnectError, ErrorCode,
     file_reads::{MAX_TICKET_MESSAGE, ReadTicket},
@@ -21,6 +22,64 @@ use weft_core::{
     transport::{Body as TransportBody, Transport},
 };
 
+const MAX_CACHED_MANIFEST_PAGES: usize = 16;
+
+type PageHashes = Arc<Vec<[u8; 32]>>;
+type PageCell = OnceCell<PageHashes>;
+
+struct PageEntry {
+    hashes: PageHashes,
+    touched: u64,
+}
+
+#[derive(Default)]
+struct PageCache {
+    clock: u64,
+    pages: HashMap<u64, PageEntry>,
+    in_flight: HashMap<u64, Weak<PageCell>>,
+}
+
+impl PageCache {
+    fn get(&mut self, start_page: u64) -> Option<PageHashes> {
+        let entry = self.pages.get_mut(&start_page)?;
+        self.clock = self.clock.saturating_add(1);
+        entry.touched = self.clock;
+        Some(entry.hashes.clone())
+    }
+
+    fn coalesce(&mut self, start_page: u64) -> Arc<PageCell> {
+        self.in_flight.retain(|_, weak| weak.strong_count() > 0);
+        if let Some(cell) = self.in_flight.get(&start_page).and_then(Weak::upgrade) {
+            return cell;
+        }
+        let cell = Arc::new(OnceCell::new());
+        self.in_flight.insert(start_page, Arc::downgrade(&cell));
+        cell
+    }
+
+    fn insert(&mut self, start_page: u64, hashes: PageHashes) {
+        self.in_flight.remove(&start_page);
+        self.clock = self.clock.saturating_add(1);
+        if !self.pages.contains_key(&start_page)
+            && self.pages.len() >= MAX_CACHED_MANIFEST_PAGES
+            && let Some(evict) = self
+                .pages
+                .iter()
+                .min_by_key(|(_, entry)| entry.touched)
+                .map(|(&page, _)| page)
+        {
+            self.pages.remove(&evict);
+        }
+        self.pages.insert(
+            start_page,
+            PageEntry {
+                hashes,
+                touched: self.clock,
+            },
+        );
+    }
+}
+
 /// Reuses the pairing's transport, TLS trust and authentication. No second HTTP client or routes.
 pub(crate) struct Remote {
     manifest: Manifest,
@@ -29,6 +88,8 @@ pub(crate) struct Remote {
     config: ClientConfig,
     ttl: u32,
     ticket: Mutex<Option<ReadTicket>>,
+    manifest_verified: OnceCell<()>,
+    pages: StdMutex<PageCache>,
 }
 
 #[derive(Default)]
@@ -244,6 +305,8 @@ impl Remote {
             config,
             ttl,
             ticket: Mutex::new(None),
+            manifest_verified: OnceCell::new(),
+            pages: StdMutex::new(PageCache::default()),
         }))
     }
 
@@ -299,25 +362,65 @@ impl Remote {
         Ok(ticket)
     }
 
+    async fn verify_manifest(&self) -> CacheResult<()> {
+        self.manifest_verified
+            .get_or_try_init(|| async {
+                let (rpc, observation) = self.observed_rpc();
+                let summary = rpc
+                    .manifest(&self.manifest.hash)
+                    .await
+                    .map_err(|error| classify_rpc_error(error, &observation, MAX_MESSAGE_SIZE))?;
+                if summary != self.manifest {
+                    return Err(CacheError::Integrity("remote hash/size changed"));
+                }
+                Ok(())
+            })
+            .await
+            .copied()
+    }
+
+    async fn chunk_digest(&self, index: u64) -> CacheResult<[u8; 32]> {
+        let start_page = index / MAX_MANIFEST_PAGE_CHUNKS as u64 * MAX_MANIFEST_PAGE_CHUNKS as u64;
+        let cached = {
+            let mut cache = lock(&self.pages);
+            if let Some(hashes) = cache.get(start_page) {
+                Ok(hashes)
+            } else {
+                Err(cache.coalesce(start_page))
+            }
+        };
+        let hashes = match cached {
+            Ok(hashes) => hashes,
+            Err(cell) => cell
+                .get_or_try_init(|| async {
+                    let (rpc, observation) = self.observed_rpc();
+                    let page = rpc
+                        .manifest_page(&self.manifest.hash, start_page)
+                        .await
+                        .map_err(|error| {
+                            classify_rpc_error(error, &observation, MAX_MESSAGE_SIZE)
+                        })?;
+                    page.validate(&self.manifest, start_page)?;
+                    let hashes = Arc::new(page.chunk_hashes);
+                    lock(&self.pages).insert(start_page, hashes.clone());
+                    Ok::<_, CacheError>(hashes)
+                })
+                .await?
+                .clone(),
+        };
+        let offset = usize::try_from(index - start_page)
+            .map_err(|_| CacheError::Integrity("manifest page offset"))?;
+        hashes
+            .get(offset)
+            .copied()
+            .ok_or(CacheError::Integrity("manifest page chunk missing"))
+    }
+
     async fn fetch(&self, index: u64) -> CacheResult<(Vec<u8>, [u8; 32])> {
         let len = self.manifest.chunk_len(index)?;
         self.peer.verify().await?;
-        let (rpc, observation) = self.observed_rpc();
-        let summary = rpc
-            .manifest(&self.manifest.hash)
-            .await
-            .map_err(|error| classify_rpc_error(error, &observation, MAX_MESSAGE_SIZE))?;
-        if summary != self.manifest {
-            return Err(CacheError::Integrity("remote hash/size changed"));
-        }
-        let start_page = index / MAX_MANIFEST_PAGE_CHUNKS as u64 * MAX_MANIFEST_PAGE_CHUNKS as u64;
-        let (rpc, observation) = self.observed_rpc();
-        let page = rpc
-            .manifest_page(&self.manifest.hash, start_page)
-            .await
-            .map_err(|error| classify_rpc_error(error, &observation, MAX_MESSAGE_SIZE))?;
-        page.validate(&self.manifest, start_page)?;
-        let digest = page.chunk_hashes[(index - start_page) as usize];
+        self.verify_manifest().await?;
+        let digest = self.chunk_digest(index).await?;
         let start = index
             .checked_mul(CHUNK_SIZE as u64)
             .ok_or(CacheError::Invalid("chunk offset"))?;
@@ -599,5 +702,33 @@ mod tests {
         assert!(!range_err.retained(), "{range_err:?}");
 
         stall.abort();
+    }
+
+    #[test]
+    fn manifest_page_cache_coalesces_and_evicts_lru_at_cap() {
+        let mut cache = PageCache::default();
+        let a = cache.coalesce(0);
+        let b = cache.coalesce(0);
+        assert!(Arc::ptr_eq(&a, &b));
+
+        for page in 0..MAX_CACHED_MANIFEST_PAGES as u64 {
+            let start = page * MAX_MANIFEST_PAGE_CHUNKS as u64;
+            cache.insert(start, Arc::new(vec![[page as u8; 32]]));
+        }
+        assert_eq!(cache.pages.len(), MAX_CACHED_MANIFEST_PAGES);
+        // Touch page 0 so page 1 becomes the least recently used entry.
+        assert_eq!(cache.get(0).unwrap()[0], [0; 32]);
+        let next_start = (MAX_CACHED_MANIFEST_PAGES as u64) * MAX_MANIFEST_PAGE_CHUNKS as u64;
+        cache.insert(next_start, Arc::new(vec![[0xee; 32]]));
+        assert_eq!(cache.pages.len(), MAX_CACHED_MANIFEST_PAGES);
+        assert!(
+            cache.get(0).is_some(),
+            "recently touched page 0 stays cached"
+        );
+        assert!(
+            cache.get(MAX_MANIFEST_PAGE_CHUNKS as u64).is_none(),
+            "least recently used page 1 was evicted"
+        );
+        assert_eq!(cache.get(next_start).unwrap()[0], [0xee; 32]);
     }
 }
