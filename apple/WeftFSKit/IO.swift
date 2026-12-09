@@ -7,12 +7,14 @@ extension WeftVolume {
     func read(from item: FSItem, at offset: off_t, length: Int,
               into buffer: FSMutableFileDataBuffer) async throws -> FSReadFileResult {
         do {
-            let lease = try callbacks.admit()
+            if Task.isCancelled { throw fsError(ECANCELED) }
+            let lease = try callbacks.admitRead()
             defer { lease.finish() }
             guard offset >= 0, length >= 0, length <= buffer.length else { throw fsError(EINVAL) }
             let nativeID = try id(item)
             var filled = 0
             repeat {
+                if Task.isCancelled { throw fsError(ECANCELED) }
                 let requested = min(length - filled, 256 * 1024)
                 let (position, overflow) = UInt64(offset).addingReportingOverflow(UInt64(filled))
                 guard !overflow, position <= UInt64(Int64.max) else { throw fsError(EOVERFLOW) }
@@ -40,7 +42,12 @@ extension WeftVolume {
                                                           itemAttributes: items.attributes(result.snapshot)))
                 }
             } while true
-        } catch { throw nativeError(error) }
+        } catch is CancellationError {
+            throw fsError(ECANCELED)
+        } catch {
+            if Task.isCancelled { throw fsError(ECANCELED) }
+            throw nativeError(error)
+        }
     }
 
     func write(contents: Data, to item: FSItem, at offset: off_t) async throws -> FSWriteFileResult {
@@ -84,16 +91,15 @@ extension WeftVolume {
         do {
             let lease = try callbacks.admit()
             defer { lease.finish() }
-            let nativeID = try id(item)
-            let snapshot = try await bridge.getItem(nativeId: nativeID)
-            if snapshot.entry.kind == .directory {
+            let weftItem = try native(item)
+            if weftItem.kind == .directory {
                 // Directory descriptors retain the native FSItem; they do not
                 // open a file-content handle in the shared read/write pipeline.
                 guard !modes.contains(.write) else { throw fsError(EISDIR) }
                 return FSOpenItemResult(grantedCoherency: .noCache)
             }
             let mode: OpenMode = modes.contains(.write) ? .write : .read
-            _ = try await bridge.openItem(nativeId: nativeID, mode: mode)
+            _ = try await bridge.openItem(nativeId: weftItem.nativeID, mode: mode)
             return FSOpenItemResult(grantedCoherency: .noCache)
         } catch { throw nativeError(error) }
     }
@@ -101,11 +107,13 @@ extension WeftVolume {
     func close(_ item: FSItem, context: FSContext) async {
         // DataCacheHandler calls close once when all kernel references are gone.
         // The SDK supplies no mode or FD; Rust closes this native item's owned
-        // read/write handles and retains any failure for the host close result.
+        // read/write handles on the non-failing cleanup lane and retains any failure.
+        let lease = callbacks.admitClose()
+        defer { lease.finish() }
         do {
-            let lease = try callbacks.admit(publisherPossible: true)
-            defer { lease.finish() }
-            try await bridge.closeItem(nativeId: id(item))
+            let nativeID = try id(item)
+            let bridge = self.bridge
+            try await Task { try await bridge.closeItem(nativeId: nativeID) }.value
         }
         catch { recordCloseFailure() }
     }

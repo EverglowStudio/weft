@@ -325,6 +325,20 @@ impl MountService for Fixture {
     fn lookup(&self, request: LookupRequest) -> MountFuture<'_, Snapshot> {
         async move {
             assert_eq!(request.target.session, self.info.session);
+            let hold = self.io.lock().unwrap().lookup_hold.take();
+            if let Some((entered, dropped)) = hold {
+                struct DropNotify(Option<oneshot::Sender<()>>);
+                impl Drop for DropNotify {
+                    fn drop(&mut self) {
+                        if let Some(tx) = self.0.take() {
+                            let _ = tx.send(());
+                        }
+                    }
+                }
+                let _notify = DropNotify(Some(dropped));
+                let _ = entered.send(());
+                futures::future::pending::<()>().await;
+            }
             if request.name == ".." {
                 return Ok(self.pin(self.info.root.clone()));
             }
@@ -428,7 +442,7 @@ impl MountService for Fixture {
         async move { self.fixture_open(request) }.boxed()
     }
     fn read(&self, request: ReadRequest) -> MountFuture<'_, ReadResult> {
-        async move { self.fixture_read(request) }.boxed()
+        async move { self.fixture_read_async(request).await }.boxed()
     }
     unsupported!(write, WriteRequest, WriteResult);
     unsupported!(truncate, TruncateRequest, Snapshot);
@@ -436,7 +450,7 @@ impl MountService for Fixture {
         async move { self.fixture_flush(request) }.boxed()
     }
     fn close(&self, request: HandleRequest) -> MountFuture<'_, ()> {
-        async move { self.fixture_close(request) }.boxed()
+        async move { self.fixture_close_async(request).await }.boxed()
     }
     fn reclaim(&self, request: ReclaimRequest) -> MountFuture<'_, ()> {
         async move {

@@ -9,7 +9,10 @@ use std::{
     collections::{BTreeMap, BTreeSet, VecDeque},
     future::Future,
     panic::AssertUnwindSafe,
-    sync::{Arc, Mutex, MutexGuard},
+    sync::{
+        Arc, Mutex, MutexGuard,
+        atomic::{AtomicU64, Ordering},
+    },
 };
 use tokio::sync::{Mutex as AsyncMutex, Notify};
 use weft_core::task::Owned;
@@ -97,6 +100,7 @@ struct NativeItem {
     native_incarnation: u64,
     retain_id: String,
     kind: EntryKind,
+    close_epoch: AtomicU64,
     io: AsyncMutex<ItemIo>,
 }
 
@@ -148,6 +152,7 @@ impl HandleSlot {
 struct ItemIo {
     read: Option<HandleSlot>,
     write: Option<HandleSlot>,
+    closed: bool,
     reclaimed: bool,
 }
 
@@ -197,6 +202,7 @@ struct State {
     evicted_pages: VecDeque<DirectoryCheckpoint>,
     directory_callbacks: BTreeMap<String, DirectoryCallback>,
     pending: usize,
+    read_pending: usize,
     cleanup_pending: usize,
     stopping: bool,
     detached: bool,
@@ -255,6 +261,12 @@ fn page_error(error: MountError, source: &'static str) -> MountError {
 fn closed() -> MountError {
     MountError::new(FailureCode::Closed, "native mount admission is closed")
 }
+fn cancelled() -> MountError {
+    MountError::new(FailureCode::Unavailable, "native read operation cancelled")
+}
+fn handle_closed() -> MountError {
+    MountError::new(FailureCode::Conflict, "native handle closed")
+}
 fn task_error() -> MountError {
     MountError::new(
         FailureCode::ReplyLost,
@@ -265,17 +277,24 @@ fn uuid() -> String {
     uuid::Uuid::now_v7().to_string()
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Lane {
+    Metadata,
+    Read,
+    Cleanup,
+}
+
 struct Work {
     inner: Arc<Inner>,
-    cleanup: bool,
+    lane: Lane,
 }
 impl Drop for Work {
     fn drop(&mut self) {
         let mut state = lock(&self.inner.state);
-        if self.cleanup {
-            state.cleanup_pending -= 1;
-        } else {
-            state.pending -= 1;
+        match self.lane {
+            Lane::Metadata => state.pending -= 1,
+            Lane::Read => state.read_pending -= 1,
+            Lane::Cleanup => state.cleanup_pending -= 1,
         }
         drop(state);
         self.inner.changed.notify_waiters();
@@ -302,24 +321,42 @@ impl Inner {
             handle_id,
         }
     }
-    fn admit(self: &Arc<Self>, callback: bool) -> Result<Work> {
+    fn admit(self: &Arc<Self>, lane: Lane, callback: bool) -> Result<Work> {
         let mut state = lock(&self.state);
         // Already captured native publisher callbacks may finish during drain.
         if state.stopping && !callback {
             return Err(closed());
         }
-        if state.pending >= MAX_PENDING_OPERATIONS {
-            return Err(resource_error(
-                FailureCode::Capacity,
-                "bridge_pending",
-                state.pending,
-                MAX_PENDING_OPERATIONS,
-            ));
+        match lane {
+            Lane::Metadata => {
+                if state.pending >= MAX_METADATA_OPERATIONS {
+                    return Err(resource_error(
+                        FailureCode::Capacity,
+                        "bridge_pending",
+                        state.pending,
+                        MAX_METADATA_OPERATIONS,
+                    ));
+                }
+                state.pending += 1;
+            }
+            Lane::Read => {
+                if state.read_pending >= MAX_READ_OPERATIONS {
+                    return Err(resource_error(
+                        FailureCode::Capacity,
+                        "bridge_read_pending",
+                        state.read_pending,
+                        MAX_READ_OPERATIONS,
+                    ));
+                }
+                state.read_pending += 1;
+            }
+            Lane::Cleanup => {
+                unreachable!("cleanup operations admit through owned_cleanup")
+            }
         }
-        state.pending += 1;
         Ok(Work {
             inner: self.clone(),
-            cleanup: false,
+            lane,
         })
     }
     async fn drained(&self) {
@@ -329,7 +366,7 @@ impl Inner {
             changed.as_mut().enable();
             let drained = {
                 let state = lock(&self.state);
-                state.pending == 0 && state.cleanup_pending == 0
+                state.pending == 0 && state.read_pending == 0 && state.cleanup_pending == 0
             };
             if drained {
                 return;
@@ -343,12 +380,12 @@ impl Inner {
     {
         let guard = {
             let mut state = lock(&self.state);
-            if state.cleanup_pending >= MAX_PENDING_OPERATIONS {
+            if state.cleanup_pending >= MAX_CLEANUP_OPERATIONS {
                 let error = resource_error(
                     FailureCode::Capacity,
                     "bridge_cleanup",
                     state.cleanup_pending,
-                    MAX_PENDING_OPERATIONS,
+                    MAX_CLEANUP_OPERATIONS,
                 );
                 state
                     .reply_failure
@@ -358,7 +395,7 @@ impl Inner {
             state.cleanup_pending += 1;
             Work {
                 inner: self.clone(),
-                cleanup: true,
+                lane: Lane::Cleanup,
             }
         };
         let inner = self.clone();
@@ -387,7 +424,7 @@ impl Inner {
         T: Send + 'static,
         F: Future<Output = Result<T>> + Send + 'static,
     {
-        let guard = self.admit(callback)?;
+        let guard = self.admit(Lane::Metadata, callback)?;
         let owner = self.clone();
         let task = weft_core::spawn(async move {
             let _guard = guard;
@@ -401,6 +438,55 @@ impl Inner {
             }
         });
         Ok(async move { task.wait().await.map_err(|_| task_error())? }.boxed())
+    }
+    /// Read-only work whose cancellation token fires synchronously when the
+    /// UniFFI observer future is dropped, dropping the in-flight Connect RPC
+    /// while still keeping lane accounting accurate until the worker exits.
+    fn owned_cancellable<T, F>(
+        self: &Arc<Self>,
+        lane: Lane,
+        work: F,
+    ) -> Result<BoxFuture<'static, Result<T>>>
+    where
+        T: Send + 'static,
+        F: FnOnce(weft_core::CancellationToken) -> BoxFuture<'static, Result<T>> + Send + 'static,
+    {
+        let guard = self.admit(lane, false)?;
+        let owner = self.clone();
+        let cancel = weft_core::CancellationToken::new();
+        let worker_cancel = cancel.clone();
+        let task = weft_core::spawn(async move {
+            let _guard = guard;
+            match AssertUnwindSafe(work(worker_cancel)).catch_unwind().await {
+                Ok(result) => result,
+                Err(_) => {
+                    let error = task_error();
+                    owner.record_failure(FailureStage::BridgeCleanup, &error);
+                    Err(error)
+                }
+            }
+        });
+        Ok(async move {
+            struct CancelOnDrop {
+                cancel: weft_core::CancellationToken,
+                armed: bool,
+            }
+            impl Drop for CancelOnDrop {
+                fn drop(&mut self) {
+                    if self.armed {
+                        self.cancel.cancel();
+                    }
+                }
+            }
+            let mut drop_guard = CancelOnDrop {
+                cancel,
+                armed: true,
+            };
+            let result = task.wait().await.map_err(|_| task_error())?;
+            drop_guard.armed = false;
+            result
+        }
+        .boxed())
     }
 }
 
@@ -426,6 +512,13 @@ impl MountBridge {
         F: Future<Output = Result<T>> + Send + 'static,
     {
         self.inner.owned(false, work)?.await
+    }
+    async fn owned_cancellable<T, F>(&self, lane: Lane, work: F) -> Result<T>
+    where
+        T: Send + 'static,
+        F: FnOnce(weft_core::CancellationToken) -> BoxFuture<'static, Result<T>> + Send + 'static,
+    {
+        self.inner.owned_cancellable(lane, work)?.await
     }
 }
 
@@ -543,32 +636,36 @@ impl MountBridge {
 
     pub async fn watch_live_directories(&self, after: u64) -> Result<NativeDirectoryChanges> {
         let inner = self.inner.clone();
-        self.owned(async move {
-            let change = inner
-                .client
-                .watch_live_directories(WatchLiveDirectoriesRequest {
-                    session: inner.session(),
-                    after,
+        self.owned_cancellable(Lane::Metadata, move |cancel| {
+            async move {
+                let change = tokio::select! {
+                    biased;
+                    _ = cancel.cancelled() => return Err(cancelled()),
+                    result = inner.client.watch_live_directories(WatchLiveDirectoriesRequest {
+                        session: inner.session(),
+                        after,
+                    }) => result?,
+                };
+                let native_ids = if change.revision != after && change.first_alias != 0 {
+                    lock(&inner.state)
+                        .items
+                        .iter()
+                        .filter(|(_, item)| {
+                            item.kind == EntryKind::Directory
+                                && (item.identity.occurrence_id >= change.first_alias
+                                    || change.roots.contains(&item.identity.occurrence_id))
+                        })
+                        .map(|(&id, _)| id)
+                        .collect()
+                } else {
+                    Vec::new()
+                };
+                Ok(NativeDirectoryChanges {
+                    revision: change.revision,
+                    native_ids,
                 })
-                .await?;
-            let native_ids = if change.revision != after && change.first_alias != 0 {
-                lock(&inner.state)
-                    .items
-                    .iter()
-                    .filter(|(_, item)| {
-                        item.kind == EntryKind::Directory
-                            && (item.identity.occurrence_id >= change.first_alias
-                                || change.roots.contains(&item.identity.occurrence_id))
-                    })
-                    .map(|(&id, _)| id)
-                    .collect()
-            } else {
-                Vec::new()
-            };
-            Ok(NativeDirectoryChanges {
-                revision: change.revision,
-                native_ids,
-            })
+            }
+            .boxed()
         })
         .await
     }
@@ -623,7 +720,9 @@ impl MountBridge {
                     if detached.is_ok() {
                         let items: Vec<_> = lock(&inner.state).items.values().cloned().collect();
                         for item in items {
+                            item.close_epoch.fetch_add(1, Ordering::AcqRel);
                             let mut io = item.io.lock().await;
+                            io.closed = true;
                             io.read = None;
                             io.write = None;
                         }

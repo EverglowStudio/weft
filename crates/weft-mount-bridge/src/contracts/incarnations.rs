@@ -9,10 +9,17 @@ pub(super) struct FixtureIo {
     contents: BTreeMap<(u64, u64), ReadResult>,
     handles: BTreeMap<String, (OpenRequest, ReadResult)>,
     opens: Vec<OpenRequest>,
+    open_calls: usize,
     closes: Vec<String>,
     creates: VecDeque<Snapshot>,
     wrong_incarnation: Option<u64>,
     fail_write_open: Option<MountError>,
+    read_hold_offset: Option<u64>,
+    read_gate: Option<Arc<Notify>>,
+    read_entered: Option<tokio::sync::mpsc::UnboundedSender<u64>>,
+    read_dropped: Option<tokio::sync::mpsc::UnboundedSender<u64>>,
+    close_gate: Option<(oneshot::Sender<()>, oneshot::Receiver<()>)>,
+    pub(super) lookup_hold: Option<(oneshot::Sender<()>, oneshot::Sender<()>)>,
 }
 
 fn stale_fixture() -> MountError {
@@ -52,6 +59,7 @@ impl Fixture {
     pub(super) fn fixture_open(&self, request: OpenRequest) -> Result<OpenedHandle> {
         self.binding(&request.target)?;
         let mut io = self.io.lock().unwrap();
+        io.open_calls += 1;
         if request.mode == OpenMode::Write
             && let Some(error) = io.fail_write_open.clone()
         {
@@ -88,6 +96,50 @@ impl Fixture {
         })
     }
 
+    pub(super) async fn fixture_read_async(&self, request: ReadRequest) -> Result<ReadResult> {
+        let (gate, entered, dropped) = {
+            let io = self.io.lock().unwrap();
+            let should_hold = io
+                .read_hold_offset
+                .is_none_or(|target| target == request.offset);
+            if should_hold {
+                (
+                    io.read_gate.clone(),
+                    io.read_entered.clone(),
+                    io.read_dropped.clone(),
+                )
+            } else {
+                (None, None, None)
+            }
+        };
+        struct DropSignal {
+            offset: u64,
+            tx: Option<tokio::sync::mpsc::UnboundedSender<u64>>,
+        }
+        impl Drop for DropSignal {
+            fn drop(&mut self) {
+                if let Some(tx) = self.tx.take() {
+                    let _ = tx.send(self.offset);
+                }
+            }
+        }
+        let mut drop_signal = DropSignal {
+            offset: request.offset,
+            tx: dropped,
+        };
+        if let Some(gate) = gate {
+            let notified = gate.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            if let Some(tx) = entered {
+                let _ = tx.send(request.offset);
+            }
+            notified.await;
+        }
+        drop_signal.tx = None;
+        self.fixture_read(request)
+    }
+
     pub(super) fn fixture_read(&self, request: ReadRequest) -> Result<ReadResult> {
         assert_eq!(request.handle.session, self.info.session);
         let io = self.io.lock().unwrap();
@@ -119,6 +171,15 @@ impl Fixture {
             .get(&request.handle_id)
             .ok_or_else(|| MountError::new(FailureCode::Conflict, "unknown handle"))?;
         Ok(data.snapshot.clone())
+    }
+
+    pub(super) async fn fixture_close_async(&self, request: HandleRequest) -> Result<()> {
+        let gate = self.io.lock().unwrap().close_gate.take();
+        if let Some((entered, release)) = gate {
+            let _ = entered.send(());
+            let _ = release.await;
+        }
+        self.fixture_close(request)
     }
 
     pub(super) fn fixture_close(&self, request: HandleRequest) -> Result<()> {
@@ -675,4 +736,303 @@ fn nonzero_incarnations_and_paired_over_operands_are_required() {
         snapshot.native_incarnation = 50;
         assert!(snapshot.validate().is_ok());
     }
+}
+
+#[tokio::test]
+async fn read_item_reuses_open_handle_across_chunks_and_runs_reads_concurrently() {
+    let fixture = Fixture::new(delivery());
+    let server = Server::start(fixture.clone()).await;
+    let bridge = MountBridge::new(server.client(), fixture.info.clone());
+    let payload: Vec<u8> = (0..1024).map(|i| (i % 251) as u8).collect();
+    let file = fixture.content(70, 51, 20, payload.clone());
+    let native = bridge.retain_item(fixture.pin(file)).unwrap();
+
+    bridge.open_item(native, OpenMode::Read).await.unwrap();
+    assert_eq!(fixture.io.lock().unwrap().open_calls, 1);
+
+    // Multi-chunk reads must reuse the open handle with zero redundant Open RPCs.
+    for chunk in 0..4u64 {
+        let offset = chunk * 256;
+        let result = bridge.read_item(native, offset, 256).await.unwrap();
+        assert_eq!(
+            result.data.as_slice(),
+            &payload[offset as usize..(offset as usize + 256)]
+        );
+    }
+    assert_eq!(
+        fixture.io.lock().unwrap().open_calls,
+        1,
+        "multi-chunk read_item must reuse the open handle without extra Open RPCs"
+    );
+
+    // Concurrent reads on the same open file must not serialize on item.io.
+    let gate = Arc::new(Notify::new());
+    let (entered_tx, mut entered_rx) = tokio::sync::mpsc::unbounded_channel();
+    {
+        let mut io = fixture.io.lock().unwrap();
+        io.read_hold_offset = Some(0);
+        io.read_gate = Some(gate.clone());
+        io.read_entered = Some(entered_tx);
+    }
+    let slow = {
+        let bridge = bridge.clone();
+        tokio::spawn(async move { bridge.read_item(native, 0, 256).await })
+    };
+    assert_eq!(
+        tokio::time::timeout(Duration::from_secs(5), entered_rx.recv())
+            .await
+            .unwrap(),
+        Some(0)
+    );
+    let fast = tokio::time::timeout(Duration::from_secs(5), bridge.read_item(native, 256, 256))
+        .await
+        .expect("second read on the same file blocked behind first read")
+        .unwrap();
+    assert_eq!(fast.data.as_slice(), &payload[256..512]);
+    assert_eq!(fixture.io.lock().unwrap().open_calls, 1);
+
+    gate.notify_waiters();
+    assert_eq!(slow.await.unwrap().unwrap().data.as_slice(), &payload[..256]);
+    {
+        let mut io = fixture.io.lock().unwrap();
+        io.read_hold_offset = None;
+        io.read_gate = None;
+        io.read_entered = None;
+    }
+    bridge.close_item(native).await.unwrap();
+    bridge.detach().await.unwrap();
+    server.close().await;
+}
+
+#[tokio::test]
+async fn read_item_racing_close_item_never_resurrects_or_leaks_a_handle() {
+    let fixture = Fixture::new(delivery());
+    let server = Server::start(fixture.clone()).await;
+    let bridge = MountBridge::new(server.client(), fixture.info.clone());
+    let file = fixture.content(70, 51, 20, b"no-handle-resurrection".to_vec());
+    let native = bridge.retain_item(fixture.pin(file)).unwrap();
+
+    bridge.open_item(native, OpenMode::Read).await.unwrap();
+    assert_eq!(fixture.io.lock().unwrap().open_calls, 1);
+    assert_eq!(fixture.io.lock().unwrap().handles.len(), 1);
+
+    // Hold close on the server so a racing read_item queues behind item.io while close is in flight.
+    let (close_entered_tx, close_entered_rx) = oneshot::channel();
+    let (close_release_tx, close_release_rx) = oneshot::channel();
+    fixture.io.lock().unwrap().close_gate = Some((close_entered_tx, close_release_rx));
+
+    let closing = {
+        let bridge = bridge.clone();
+        tokio::spawn(async move { bridge.close_item(native).await })
+    };
+    tokio::time::timeout(Duration::from_secs(5), close_entered_rx)
+        .await
+        .unwrap()
+        .unwrap();
+
+    let racing_read = {
+        let bridge = bridge.clone();
+        tokio::spawn(async move { bridge.read_item(native, 0, 16).await })
+    };
+    tokio::task::yield_now().await;
+
+    close_release_tx.send(()).unwrap();
+    closing.await.unwrap().unwrap();
+    let race_result = racing_read.await.unwrap();
+    assert!(
+        matches!(
+            race_result,
+            Err(MountError::Failure {
+                code: FailureCode::Conflict,
+                ..
+            })
+        ),
+        "expected Conflict for read racing close_item, got {race_result:?}"
+    );
+
+    // Calling read_item again after close_item without open_item must also never reopen.
+    assert!(matches!(
+        bridge.read_item(native, 0, 16).await,
+        Err(MountError::Failure {
+            code: FailureCode::Conflict,
+            ..
+        })
+    ));
+    assert_eq!(fixture.io.lock().unwrap().open_calls, 1);
+    assert!(
+        fixture.io.lock().unwrap().handles.is_empty(),
+        "racing read_item resurrected a leaked host handle"
+    );
+
+    // An explicit new open_item re-enables reads cleanly.
+    bridge.open_item(native, OpenMode::Read).await.unwrap();
+    assert_eq!(fixture.io.lock().unwrap().open_calls, 2);
+    assert_eq!(
+        bridge.read_item(native, 0, 64).await.unwrap().data,
+        b"no-handle-resurrection"
+    );
+    assert_eq!(fixture.io.lock().unwrap().open_calls, 2);
+
+    bridge.close_item(native).await.unwrap();
+    assert!(fixture.io.lock().unwrap().handles.is_empty());
+    bridge.detach().await.unwrap();
+    server.close().await;
+}
+
+#[tokio::test]
+async fn saturated_bridge_reads_never_block_metadata_or_close_item() {
+    let fixture = Fixture::new(delivery());
+    let server = Server::start(fixture.clone()).await;
+    let bridge = MountBridge::new(server.client(), fixture.info.clone());
+    let root = bridge
+        .retain_item(bridge.root_item().await.unwrap())
+        .unwrap();
+    let file = fixture.content(70, 51, 20, b"saturated-read-lane-bytes".to_vec());
+    let native = bridge.retain_item(fixture.pin(file)).unwrap();
+    bridge.open_item(native, OpenMode::Read).await.unwrap();
+
+    let gate = Arc::new(Notify::new());
+    let (entered_tx, mut entered_rx) = tokio::sync::mpsc::unbounded_channel();
+    {
+        let mut io = fixture.io.lock().unwrap();
+        io.read_hold_offset = None;
+        io.read_gate = Some(gate.clone());
+        io.read_entered = Some(entered_tx);
+    }
+
+    let mut readers = Vec::with_capacity(MAX_READ_OPERATIONS);
+    for _ in 0..MAX_READ_OPERATIONS {
+        let bridge = bridge.clone();
+        readers.push(tokio::spawn(async move { bridge.read_item(native, 0, 16).await }));
+    }
+    for _ in 0..MAX_READ_OPERATIONS {
+        tokio::time::timeout(Duration::from_secs(5), entered_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+    }
+
+    // The 65th concurrent read rejects on the read lane with Capacity.
+    assert!(matches!(
+        bridge.read_item(native, 0, 16).await,
+        Err(MountError::Failure {
+            code: FailureCode::Capacity,
+            ..
+        })
+    ));
+
+    // Metadata operations and close_item on the cleanup/completion lane succeed!
+    let looked = tokio::time::timeout(
+        Duration::from_secs(5),
+        bridge.lookup_item(root, "entry".into()),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    bridge.select_snapshot(0, looked).unwrap();
+    bridge.drain_native_retains().await.unwrap();
+
+    let got = tokio::time::timeout(Duration::from_secs(5), bridge.get_item(native))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(got.native_incarnation, 70);
+
+    let lease = tokio::time::timeout(Duration::from_secs(5), bridge.begin_directory(root, 0, 0))
+        .await
+        .unwrap()
+        .unwrap();
+    let page = tokio::time::timeout(
+        Duration::from_secs(5),
+        bridge.enumerate_item(root, lease.clone(), 0, 0, false),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(page.entries.len(), 128);
+    bridge.end_directory(lease).await.unwrap();
+
+    // close_item runs on owned_cleanup + completion transport without blocking behind reads.
+    tokio::time::timeout(Duration::from_secs(5), bridge.close_item(native))
+        .await
+        .expect("close_item blocked behind saturated reads")
+        .unwrap();
+
+    gate.notify_waiters();
+    for reader in readers {
+        let _ = reader.await.unwrap();
+    }
+    bridge.detach().await.unwrap();
+    server.close().await;
+}
+
+#[tokio::test]
+async fn dropping_readonly_bridge_futures_cancels_server_rpcs_and_frees_slots() {
+    let fixture = Fixture::new(delivery());
+    let server = Server::start(fixture.clone()).await;
+    let bridge = MountBridge::new(server.client(), fixture.info.clone());
+    let root = bridge
+        .retain_item(bridge.root_item().await.unwrap())
+        .unwrap();
+    let file = fixture.content(70, 51, 20, b"cancellable-bridge-read".to_vec());
+    let native = bridge.retain_item(fixture.pin(file)).unwrap();
+    bridge.open_item(native, OpenMode::Read).await.unwrap();
+
+    // Part A: Dropping read_item cancels the Connect HTTP/2 RPC on the server.
+    let gate = Arc::new(Notify::new());
+    let (entered_tx, mut entered_rx) = tokio::sync::mpsc::unbounded_channel();
+    let (dropped_tx, mut dropped_rx) = tokio::sync::mpsc::unbounded_channel();
+    {
+        let mut io = fixture.io.lock().unwrap();
+        io.read_gate = Some(gate.clone());
+        io.read_entered = Some(entered_tx);
+        io.read_dropped = Some(dropped_tx);
+    }
+    let mut reading = Box::pin(bridge.read_item(native, 0, 16));
+    tokio::time::timeout(Duration::from_secs(5), async {
+        tokio::select! {
+            res = &mut reading => panic!("stalled read completed unexpectedly: {res:?}"),
+            entered = entered_rx.recv() => assert_eq!(entered, Some(0)),
+        }
+    })
+    .await
+    .unwrap();
+    drop(reading);
+    assert_eq!(
+        tokio::time::timeout(Duration::from_secs(5), dropped_rx.recv())
+            .await
+            .expect("dropping read_item did not cancel server-side Connect RPC"),
+        Some(0)
+    );
+    {
+        let mut io = fixture.io.lock().unwrap();
+        io.read_gate = None;
+        io.read_entered = None;
+        io.read_dropped = None;
+    }
+
+    // Part B: Dropping lookup_item cancels the server RPC and releases retain reservation.
+    let (lookup_entered_tx, lookup_entered_rx) = oneshot::channel();
+    let (lookup_dropped_tx, lookup_dropped_rx) = oneshot::channel();
+    fixture.io.lock().unwrap().lookup_hold = Some((lookup_entered_tx, lookup_dropped_tx));
+    let mut looking = Box::pin(bridge.lookup_item(root, "entry".into()));
+    tokio::time::timeout(Duration::from_secs(5), async {
+        tokio::select! {
+            res = &mut looking => panic!("stalled lookup completed unexpectedly: {res:?}"),
+            res = lookup_entered_rx => res.unwrap(),
+        }
+    })
+    .await
+    .unwrap();
+    drop(looking);
+    tokio::time::timeout(Duration::from_secs(5), lookup_dropped_rx)
+        .await
+        .expect("dropping lookup_item did not cancel server-side Connect RPC")
+        .unwrap();
+
+    // Detach succeeds cleanly only when pending, read_pending, cleanup_pending,
+    // and retain_reservations have all drained to zero.
+    bridge.close_item(native).await.unwrap();
+    bridge.detach().await.unwrap();
+    server.close().await;
 }

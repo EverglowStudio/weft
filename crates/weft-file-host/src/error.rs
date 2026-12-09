@@ -4,6 +4,8 @@ use std::sync::Arc;
 pub enum Error {
     #[error("file host is closing")]
     Closed,
+    #[error("mount operation cancelled")]
+    Cancelled,
     #[error("invalid file host request: {0}")]
     Invalid(&'static str),
     #[error("mount resource capacity exhausted")]

@@ -19,7 +19,7 @@ func nativeName(_ name: FSFileName) throws -> String {
 // may be arbitrary; never forward one to unified logging.
 private let resourceLog = Logger(subsystem: "studio.everglow.weft.fskit", category: "MountResource")
 private let resourceSites: Set<String> = [
-    "bridge_pending", "bridge_cleanup", "bridge_retain_track", "bridge_retain_reserve",
+    "bridge_pending", "bridge_read_pending", "bridge_cleanup", "bridge_retain_track", "bridge_retain_reserve",
     "bridge_directory_callbacks", "directory_reclaimed",
     "directory_page", "directory_empty_pages", "bridge_page_parent", "bridge_page_target", "bridge_page_wire",
 ]

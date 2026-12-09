@@ -6,10 +6,12 @@ import WeftMountBridge
 final class WeftItem: FSItem {
     let fileID: UInt64
     let nativeID: UInt64
+    let kind: EntryKind
 
-    init(fileID: UInt64, nativeID: UInt64) {
+    init(fileID: UInt64, nativeID: UInt64, kind: EntryKind = .file) {
         self.fileID = fileID
         self.nativeID = nativeID
+        self.kind = kind
         super.init()
     }
 }
@@ -42,7 +44,7 @@ final class WeftItems: @unchecked Sendable {
         if let existing = values[nativeID] {
             item = existing
         } else {
-            item = WeftItem(fileID: snapshot.entry.fileId, nativeID: nativeID)
+            item = WeftItem(fileID: snapshot.entry.fileId, nativeID: nativeID, kind: snapshot.entry.kind)
             values[nativeID] = item
             created = item
         }

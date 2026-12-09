@@ -26,15 +26,39 @@ private enum Event: Equatable { case entered, rejected(UInt64), detaching, detac
 
 private class ReclaimBridge: MountBridge, @unchecked Sendable {
     let events = AsyncStream<Event>.makeStream()
-    let release = AsyncStream<Void>.makeStream()
     private let lock = NSLock()
+    private var releaseWaiters: [CheckedContinuation<Void, Never>] = []
+    private var released = false
     private var retired: Set<UInt64> = []
     private var completed: Set<UInt64> = []
-    private var active: UInt64?
+    private var active: Set<UInt64> = []
+    private var maxObservedConcurrent = 0
     private(set) var detached = false
 
     var retiredIDs: Set<UInt64> { lock.withLock { retired } }
     var completedIDs: Set<UInt64> { lock.withLock { completed } }
+    var peakConcurrent: Int { lock.withLock { maxObservedConcurrent } }
+
+    func releaseHeld() {
+        let waiters: [CheckedContinuation<Void, Never>] = lock.withLock {
+            released = true
+            let pending = releaseWaiters
+            releaseWaiters.removeAll()
+            return pending
+        }
+        for waiter in waiters { waiter.resume() }
+    }
+
+    private func waitForRelease() async {
+        await withCheckedContinuation { continuation in
+            let immediate = lock.withLock {
+                if released { return true }
+                releaseWaiters.append(continuation)
+                return false
+            }
+            if immediate { continuation.resume() }
+        }
+    }
 
     override func retireItem(nativeId: UInt64) throws {
         lock.withLock { precondition(retired.insert(nativeId).inserted, "Retired twice") }
@@ -43,23 +67,24 @@ private class ReclaimBridge: MountBridge, @unchecked Sendable {
     override func reclaimItem(nativeId: UInt64) async throws {
         try Task.checkCancellation() // A queued caller may already have been cancelled.
         lock.withLock {
-            precondition(retired.contains(nativeId) && active == nil)
-            active = nativeId
+            precondition(retired.contains(nativeId) && active.insert(nativeId).inserted)
+            precondition(active.count <= NativeCallbacks.maxConcurrentReclaims, "Exceeded reclaim concurrency")
+            maxObservedConcurrent = max(maxObservedConcurrent, active.count)
         }
-        if nativeId == 1 {
+        if nativeId <= UInt64(NativeCallbacks.maxConcurrentReclaims) {
             events.continuation.yield(.entered)
-            for await _ in release.stream { break }
+            await waitForRelease()
         }
         try Task.checkCancellation() // Cancellation during the bridge await also matters.
         lock.withLock {
-            precondition(active == nativeId && completed.insert(nativeId).inserted)
-            active = nil
+            precondition(active.remove(nativeId) != nil && completed.insert(nativeId).inserted)
         }
     }
 
     override func detach() async throws {
+        let expected = NativeCallbacks.maxConcurrentReclaims + NativeCallbacks.maxQueuedReclaims
         lock.withLock {
-            precondition(!detached && active == nil && completed == retired && completed.count == 64,
+            precondition(!detached && active.isEmpty && completed == retired && completed.count == expected,
                          "Shutdown crossed an accepted reclaim")
             detached = true
         }
@@ -105,7 +130,7 @@ private struct ReclaimAdmissionContract {
                 waiter.resume(returning: returned.wait(timeout: .now()) == .timedOut)
             }
         }
-        bridge.release.continuation.yield(())
+        bridge.releaseHeld()
         try await reclaim.value
         let completedAtReturn = await unmount.value
         return stillWaiting && completedAtReturn == [1] && bridge.retiredIDs == [1]
@@ -125,13 +150,23 @@ private struct ReclaimAdmissionContract {
             volumeUuid: "00000000-0000-4000-8000-000000000001", volumeName: "Contract",
             statistics: .init(blockSize: 4096, totalBytes: 0, freeBytes: 0, availableBytes: 0, totalFiles: 0, freeFiles: 0))
         let volume = try WeftVolume(bridge: bridge, info: info, filesystemType: "weft")
-        let items = (1...65).map { WeftItem(fileID: UInt64(100 + $0), nativeID: UInt64($0)) }
-        var ordinary = try (0..<64).map { _ in try volume.callbacks.admit() }
-        do { _ = try volume.callbacks.admit(); preconditionFailure("65th ordinary callback admitted") }
+        let totalReclaims = NativeCallbacks.maxConcurrentReclaims + NativeCallbacks.maxQueuedReclaims
+        let items = (1...(totalReclaims + 1)).map { WeftItem(fileID: UInt64(100 + $0), nativeID: UInt64($0)) }
+        var ordinary = try (0..<NativeCallbacks.metadataCapacity).map { _ in try volume.callbacks.admit() }
+        do { _ = try volume.callbacks.admit(); preconditionFailure("129th metadata callback admitted") }
         catch {
             let failure = error as NSError
             precondition(failure.domain == NSPOSIXErrorDomain && failure.code == Int(EBUSY))
         }
+        var reads = try (0..<NativeCallbacks.readCapacity).map { _ in try volume.callbacks.admitRead() }
+        do { _ = try volume.callbacks.admitRead(); preconditionFailure("65th read callback admitted") }
+        catch {
+            let failure = error as NSError
+            precondition(failure.domain == NSPOSIXErrorDomain && failure.code == Int(EBUSY))
+        }
+        // Close never fails with EBUSY even when metadata and read lanes are both saturated.
+        let closeLease = volume.callbacks.admitClose()
+        closeLease.finish()
         try await volume.reclaimItem(WeftItem(fileID: 700, nativeID: 700))
         precondition(bridge.retiredIDs.isEmpty, "An undelivered FSItem was retired")
         KernelPermittedItem.permitTestItems()
@@ -143,9 +178,15 @@ private struct ReclaimAdmissionContract {
             }
         }
         var events = bridge.events.stream.makeAsyncIterator()
-        let first = start(items[0])
-        let entry = await events.next()
-        precondition(entry == .entered, "Ordinary pressure blocked the real cleanup")
+        var jobs: [UInt64: Task<NSError?, Never>] = [:]
+        for item in items.prefix(NativeCallbacks.maxConcurrentReclaims) {
+            jobs[item.nativeID] = start(item)
+        }
+        for _ in 0..<NativeCallbacks.maxConcurrentReclaims {
+            let entry = await events.next()
+            precondition(entry == .entered, "Ordinary pressure blocked the real cleanup")
+        }
+        precondition(bridge.peakConcurrent == NativeCallbacks.maxConcurrentReclaims)
 
         // Leave a free ordinary slot so ENODEV (not an occupied slot) observes
         // unmount's stopOrdinary before the remaining reclaims are submitted.
@@ -160,21 +201,21 @@ private struct ReclaimAdmissionContract {
             }
             await Task.yield()
         }
-        var jobs = [UInt64(1): first]
-        for item in items.dropFirst() { jobs[item.nativeID] = start(item) }
-        // With the first cleanup held, the first rejection proves that all 63
-        // waiting slots are occupied regardless of the order tasks were scheduled.
+        for item in items.dropFirst(NativeCallbacks.maxConcurrentReclaims) { jobs[item.nativeID] = start(item) }
+        // With all concurrent reclaim slots held, the first rejection proves that all
+        // queued waiting slots are occupied regardless of task scheduling order.
         guard case let .rejected(excess)? = await events.next(), let refused = jobs[excess] else {
             preconditionFailure("Expected exactly one over-limit callback")
         }
         let error = await refused.value
         precondition(error?.domain == NSPOSIXErrorDomain && error?.code == Int(EBUSY))
-        precondition(bridge.retiredIDs == [1], "Waiting or rejected FSItems were retired early")
+        let activeSet = Set((1...NativeCallbacks.maxConcurrentReclaims).map(UInt64.init))
+        precondition(bridge.retiredIDs == activeSet, "Waiting or rejected FSItems were retired early")
 
-        first.cancel()
-        for (id, job) in jobs where id != 1 && id != excess { job.cancel() }
+        for (id, job) in jobs where id != excess { job.cancel() }
         for lease in ordinary { lease.finish() }
-        bridge.release.continuation.yield(())
+        for lease in reads { lease.finish() }
+        bridge.releaseHeld()
         for (id, job) in jobs where id != excess {
             let error = await job.value
             precondition(error == nil, "Accepted cleanup lost after cancellation")
@@ -186,7 +227,7 @@ private struct ReclaimAdmissionContract {
         let retry = items[Int(excess) - 1]
         try await volume.reclaimItem(retry)
         precondition(bridge.completedIDs == Set(jobs.keys))
-        print("FSKit reclaim admission contract passed: 64 ordinary, 64 reclaimed, 1 retry, shutdown drained")
+        print("FSKit reclaim admission contract passed: \(NativeCallbacks.metadataCapacity) metadata, \(NativeCallbacks.readCapacity) reads, \(totalReclaims) reclaimed, 1 retry, shutdown drained")
         guard try await drainsAfterDetachFailure(info) else {
             FileHandle.standardError.write(Data("Unmount returned before the accepted reclaim finished after detach failed\n".utf8))
             exit(1)

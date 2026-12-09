@@ -338,7 +338,10 @@ impl Server {
             assert!(state.enumerations.is_empty());
             assert!(state.items.is_empty());
             assert!(state.retains.is_empty());
-            assert_eq!((state.pending, state.cleanup_pending), (0, 0));
+            assert_eq!(
+                (state.pending, state.read_pending, state.cleanup_pending),
+                (0, 0, 0)
+            );
         }
         let _ = self.stop.send(());
         self.task.await.unwrap();
@@ -789,7 +792,7 @@ async fn resource_pressure_with_unreclaimed_native_owners() {
 
     // Delayed delivery still has a real bound. Distinguish outstanding RPCs
     // from DTOs already received but not yet delivered or reclaimed.
-    let reserved: Vec<_> = (0..MAX_PENDING_OPERATIONS)
+    let reserved: Vec<_> = (0..MAX_METADATA_OPERATIONS)
         .map(|_| bridge.inner.reserve_retain().unwrap())
         .collect();
     assert_eq!(
@@ -798,7 +801,7 @@ async fn resource_pressure_with_unreclaimed_native_owners() {
             FailureCode::Capacity,
             "bridge_retain_reserve",
             0,
-            MAX_PENDING_OPERATIONS
+            MAX_METADATA_OPERATIONS
         )
     );
     let mut delivered = None;
@@ -812,7 +815,7 @@ async fn resource_pressure_with_unreclaimed_native_owners() {
         resource_error(
             FailureCode::Capacity,
             "bridge_retain_reserve",
-            MAX_PENDING_OPERATIONS,
+            MAX_METADATA_OPERATIONS,
             0
         )
     );
@@ -825,7 +828,7 @@ async fn resource_pressure_with_unreclaimed_native_owners() {
             .releases
             .contains(delivered.retain_id.as_ref().unwrap())
     );
-    assert_eq!(state.unadopted, MAX_PENDING_OPERATIONS);
+    assert_eq!(state.unadopted, MAX_METADATA_OPERATIONS);
 }
 
 #[tokio::test]

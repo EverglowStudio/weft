@@ -502,7 +502,9 @@ pub(super) fn error(error: Error) -> wire::MountError {
         Error::Publisher(weft_mount_publisher::Error::CallbackMismatch)
         | Error::Stale
         | Error::ProcessIdentity => F::Stale,
-        Error::Disconnected => F::Unavailable,
+        Error::Cancelled
+        | Error::Cache(weft_file_cache::CacheError::Cancelled)
+        | Error::Disconnected => F::Unavailable,
         Error::Io(io) if io.raw_os_error() == Some(28) => F::NoSpace,
         Error::Io(_)
         | Error::Files(_)

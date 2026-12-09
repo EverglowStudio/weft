@@ -255,140 +255,147 @@ impl MountBridge {
             }
             lease.generation.clone()
         };
-        self.owned(async move {
-            // One item-local lock serializes cursor changes with reclaim. It is
-            // never the native attribute lock and never used by Complete.
-            let io = item.io.lock().await;
-            if io.reclaimed {
-                return Err(resource_error(
-                    FailureCode::Stale,
-                    "directory_reclaimed",
-                    0,
-                    0,
-                ));
-            }
-            let (next_verifier, mut scanned, start, dots, replay) = {
-                let mut state = lock(&inner.state);
-                if cookie == 0 && verifier == 0 {
-                    state.enumeration_sequence = state
-                        .enumeration_sequence
-                        .checked_add(1)
-                        .ok_or_else(capacity)?;
-                    (
-                        state.enumeration_sequence,
-                        String::new(),
-                        0,
-                        include_dots,
-                        None,
-                    )
-                } else {
-                    let (point, rows) = state
-                        .directory_page(native_id, &generation, verifier, cookie)
-                        .ok_or_else(cookie_error)?;
-                    if cookie == point.end {
-                        if !point.has_more {
-                            return Ok(NativeDirectoryPage {
-                                entries: Vec::new(),
-                                verifier,
-                                has_more: false,
-                            });
-                        }
-                        (verifier, point.through.clone(), cookie, false, None)
-                    } else if let Some(rows) = rows {
-                        return Ok(suffix(rows, point, cookie));
-                    } else {
-                        (
-                            verifier,
-                            point.after.clone(),
-                            point.start,
-                            point.dots,
-                            Some((
-                                point.end - point.start,
-                                point.through.clone(),
-                                point.has_more,
-                            )),
-                        )
-                    }
-                }
-            };
-            let mut prefix = Vec::new();
-            let limit = if dots {
-                MAX_PAGE_ENTRIES - 2
-            } else {
-                MAX_PAGE_ENTRIES
-            };
-            let mut empty_steps = 0;
-            let page = loop {
-                let mut page = inner
-                    .client
-                    .page(PageRequest {
-                        target: item.target(inner.session()),
-                        lease_id: Some(lease_id.clone()),
-                        through: scanned.clone(),
-                        limit,
-                        // A cold checkpoint may start after skipped empty pages.
-                        // Ask once, even when its saved cursor is nonempty.
-                        include_dots: dots && prefix.is_empty(),
-                    })
-                    .await
-                    .map_err(|e| page_error(e, "directory_page"))?;
-                if let Some(DirectoryDots {
-                    mut current,
-                    mut parent,
-                }) = page.dots.take()
-                {
-                    current.entry.name = ".".into();
-                    parent.entry.name = "..".into();
-                    prefix.extend([current, parent]);
-                }
-                if page.has_more && page.through == scanned {
-                    return Err(cookie_error());
-                }
-                if let Some((len, through, has_more)) = &replay {
-                    // Fail closed before exposing a suffix if the exact host
-                    // cursor no longer produces the same page boundary.
-                    if *len != (prefix.len() + page.entries.len()) as u64
-                        || *has_more != page.has_more
-                        || through != &page.through
-                    {
-                        return Err(cookie_error());
-                    }
-                    break page;
-                }
-                if !page.entries.is_empty() || !page.has_more {
-                    break page;
-                }
-                empty_steps += 1;
-                if empty_steps == 32 {
+        self.owned_cancellable(Lane::Metadata, move |cancel| {
+            async move {
+                // One item-local lock serializes cursor changes with reclaim. It is
+                // never the native attribute lock and never used by Complete.
+                let io = tokio::select! {
+                    biased;
+                    _ = cancel.cancelled() => return Err(cancelled()),
+                    guard = item.io.lock() => guard,
+                };
+                if io.reclaimed {
                     return Err(resource_error(
-                        FailureCode::Capacity,
-                        "directory_empty_pages",
-                        empty_steps,
-                        32,
+                        FailureCode::Stale,
+                        "directory_reclaimed",
+                        0,
+                        0,
                     ));
                 }
-                scanned = page.through;
-            };
-            prefix.extend(page.entries);
-            let checkpoint = DirectoryCheckpoint {
-                generation,
-                native_id,
-                verifier: next_verifier,
-                start,
-                end: start
-                    .checked_add(prefix.len() as u64)
-                    .ok_or_else(capacity)?,
-                after: scanned,
-                through: page.through,
-                dots,
-                has_more: page.has_more,
-            };
-            let response = suffix(&prefix, &checkpoint, cookie);
-            lock(&inner.state).cache_directory_page(Enumeration {
-                checkpoint,
-                rows: prefix,
-            });
-            Ok(response)
+                let (next_verifier, mut scanned, start, dots, replay) = {
+                    let mut state = lock(&inner.state);
+                    if cookie == 0 && verifier == 0 {
+                        state.enumeration_sequence = state
+                            .enumeration_sequence
+                            .checked_add(1)
+                            .ok_or_else(capacity)?;
+                        (
+                            state.enumeration_sequence,
+                            String::new(),
+                            0,
+                            include_dots,
+                            None,
+                        )
+                    } else {
+                        let (point, rows) = state
+                            .directory_page(native_id, &generation, verifier, cookie)
+                            .ok_or_else(cookie_error)?;
+                        if cookie == point.end {
+                            if !point.has_more {
+                                return Ok(NativeDirectoryPage {
+                                    entries: Vec::new(),
+                                    verifier,
+                                    has_more: false,
+                                });
+                            }
+                            (verifier, point.through.clone(), cookie, false, None)
+                        } else if let Some(rows) = rows {
+                            return Ok(suffix(rows, point, cookie));
+                        } else {
+                            (
+                                verifier,
+                                point.after.clone(),
+                                point.start,
+                                point.dots,
+                                Some((
+                                    point.end - point.start,
+                                    point.through.clone(),
+                                    point.has_more,
+                                )),
+                            )
+                        }
+                    }
+                };
+                let mut prefix = Vec::new();
+                let limit = if dots {
+                    MAX_PAGE_ENTRIES - 2
+                } else {
+                    MAX_PAGE_ENTRIES
+                };
+                let mut empty_steps = 0;
+                let page = loop {
+                    let mut page = tokio::select! {
+                        biased;
+                        _ = cancel.cancelled() => return Err(cancelled()),
+                        result = inner.client.page(PageRequest {
+                            target: item.target(inner.session()),
+                            lease_id: Some(lease_id.clone()),
+                            through: scanned.clone(),
+                            limit,
+                            // A cold checkpoint may start after skipped empty pages.
+                            // Ask once, even when its saved cursor is nonempty.
+                            include_dots: dots && prefix.is_empty(),
+                        }) => result.map_err(|e| page_error(e, "directory_page"))?,
+                    };
+                    if let Some(DirectoryDots {
+                        mut current,
+                        mut parent,
+                    }) = page.dots.take()
+                    {
+                        current.entry.name = ".".into();
+                        parent.entry.name = "..".into();
+                        prefix.extend([current, parent]);
+                    }
+                    if page.has_more && page.through == scanned {
+                        return Err(cookie_error());
+                    }
+                    if let Some((len, through, has_more)) = &replay {
+                        // Fail closed before exposing a suffix if the exact host
+                        // cursor no longer produces the same page boundary.
+                        if *len != (prefix.len() + page.entries.len()) as u64
+                            || *has_more != page.has_more
+                            || through != &page.through
+                        {
+                            return Err(cookie_error());
+                        }
+                        break page;
+                    }
+                    if !page.entries.is_empty() || !page.has_more {
+                        break page;
+                    }
+                    empty_steps += 1;
+                    if empty_steps == 32 {
+                        return Err(resource_error(
+                            FailureCode::Capacity,
+                            "directory_empty_pages",
+                            empty_steps,
+                            32,
+                        ));
+                    }
+                    scanned = page.through;
+                };
+                prefix.extend(page.entries);
+                let checkpoint = DirectoryCheckpoint {
+                    generation,
+                    native_id,
+                    verifier: next_verifier,
+                    start,
+                    end: start
+                        .checked_add(prefix.len() as u64)
+                        .ok_or_else(capacity)?,
+                    after: scanned,
+                    through: page.through,
+                    dots,
+                    has_more: page.has_more,
+                };
+                let response = suffix(&prefix, &checkpoint, cookie);
+                lock(&inner.state).cache_directory_page(Enumeration {
+                    checkpoint,
+                    rows: prefix,
+                });
+                Ok(response)
+            }
+            .boxed()
         })
         .await
     }

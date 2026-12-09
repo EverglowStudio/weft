@@ -504,13 +504,13 @@ fn capacity<T: std::fmt::Debug>(result: Result<T, wire::MountError>) {
 }
 
 #[tokio::test(flavor = "current_thread")]
-async fn sixty_four_metadata_calls_pass_during_exclusive_release_and_the_next_is_refused() {
+async fn metadata_lane_passes_during_exclusive_release_and_the_next_is_refused() {
     let f = Fixture::new().await;
     let root = f.root().await;
     let exclusive = f.exclusive_release().await.unwrap();
     let baseline = f.mount.inner.items.lock().unwrap().len();
-    let count = wire::MAX_PENDING_OPERATIONS;
-    assert_eq!(count, 64);
+    let count = crate::mount::MAX_METADATA_OPERATIONS;
+    assert_eq!(count, 128);
     let order = f.mount.inner.snapshots.write().await;
     let mut workers = tokio::task::JoinSet::new();
     for index in 0..count {
@@ -882,4 +882,489 @@ async fn missing_local_reader_records_only_its_error_class_and_errno() {
     assert!(!output.contains("private/test"));
     assert!(!output.contains(fixture._temporary.path().to_str().unwrap()));
     fixture.finish().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn max_handles_and_lanes_allow_1024_handle_budget_and_clean_drain() {
+    assert_eq!(crate::mount::MAX_HANDLES, 1024);
+    assert_eq!(crate::mount::MAX_METADATA_OPERATIONS, 128);
+    assert_eq!(crate::mount::MAX_READ_OPERATIONS, 64);
+
+    let f = Fixture::new().await;
+    // Cap live reader opens by the current cache reader limit so this test
+    // remains green before and after weft-file-cache raises MAX_READERS to 1024.
+    let target_opens = weft_file_cache::MAX_READERS.min(crate::mount::MAX_HANDLES);
+    let mut handles = Vec::with_capacity(target_opens);
+    for _ in 0..target_opens {
+        handles.push(f.open(wire::OpenMode::Read).await);
+    }
+    assert_eq!(handles.len(), target_opens);
+    for handle in handles {
+        f.close_handle(&handle).await;
+    }
+    assert_eq!(f.mount.inner.cache.snapshot().pins, 0);
+    f.finish().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn readonly_close_never_blocks_or_waits_behind_snapshots_while_reader_drains() {
+    use std::time::Duration;
+
+    let f = Fixture::new().await;
+    let root = f.root().await;
+    let handle = f.open(wire::OpenMode::Read).await;
+    let internal = f.mount.inner.handle(&handle).unwrap();
+    let reader = internal.test_reader().expect("read-only handle");
+
+    // Hold a live ReadBuffer so reader.close().await deterministically stays
+    // pending inside weft-file-cache until this buffer is dropped.
+    let pinned = reader
+        .read_at(
+            0,
+            1,
+            weft_file_cache::Priority::Foreground,
+            weft_core::CancellationToken::new(),
+        )
+        .unwrap()
+        .wait()
+        .await
+        .unwrap();
+
+    let close_first = {
+        let mount = f.mount.clone();
+        let req = handle.clone();
+        tokio::spawn(async move { MountService::close(mount.as_ref(), req).await })
+    };
+    // Wait until close_handle has taken the resource and entered reader.close().await.
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while internal.test_reader().is_some() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    assert!(!close_first.is_finished());
+
+    // A second concurrent close on the same read-only handle must serialize on
+    // the per-handle close lock and observe the same Ok(()) result.
+    let close_second = {
+        let mount = f.mount.clone();
+        let req = handle.clone();
+        tokio::spawn(async move { MountService::close(mount.as_ref(), req).await })
+    };
+
+    // While reader.close().await is draining, the volume snapshot gate is
+    // completely free and concurrent metadata RPCs succeed immediately.
+    assert!(f.mount.inner.snapshots.try_write().is_ok());
+    let looked = tokio::time::timeout(Duration::from_secs(5), f.mount.lookup(child(&root)))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(looked.entry.identity(), f.target.item);
+    f.mount
+        .reclaim(wire::ReclaimRequest {
+            target: f.target.clone(),
+            retain_id: looked.retain_id.unwrap(),
+        })
+        .await
+        .unwrap();
+    assert_eq!(
+        tokio::time::timeout(Duration::from_secs(5), f.mount.get(f.target.clone()))
+            .await
+            .unwrap()
+            .unwrap()
+            .attributes
+            .size,
+        DATA.len() as u64
+    );
+    let listed = tokio::time::timeout(Duration::from_secs(5), f.mount.page(page(&root)))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(listed.entries.len(), 1);
+
+    // Even while another caller holds snapshots.write() exclusively, dropping
+    // the pinned buffer lets BOTH read-only closes finish immediately!
+    let exclusive_snapshots = f.mount.inner.snapshots.write().await;
+    drop(pinned);
+    tokio::time::timeout(Duration::from_secs(5), close_first)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(5), close_second)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    drop(exclusive_snapshots);
+    assert_eq!(f.mount.inner.cache.snapshot().pins, 0);
+    f.finish().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn close_succeeds_on_cleanup_lane_when_read_and_metadata_lanes_are_saturated() {
+    let f = Fixture::new().await;
+    let handle = f.open(wire::OpenMode::Read).await;
+    let root = f.root().await;
+    let looked = f.mount.lookup(child(&root)).await.unwrap();
+
+    let read_permits = f
+        .mount
+        .inner
+        .read_slots
+        .clone()
+        .acquire_many_owned(crate::mount::MAX_READ_OPERATIONS as u32)
+        .await
+        .unwrap();
+    let meta_permits = f
+        .mount
+        .inner
+        .slots
+        .clone()
+        .acquire_many_owned(crate::mount::MAX_METADATA_OPERATIONS as u32)
+        .await
+        .unwrap();
+
+    // Ordinary read and metadata lanes reject with Capacity when saturated.
+    capacity(
+        f.mount
+            .read(wire::ReadRequest {
+                handle: handle.clone(),
+                offset: 0,
+                length: 16,
+            })
+            .await,
+    );
+    capacity(f.mount.get(f.target.clone()).await);
+
+    // Close and reclaim run on dedicated non-starving cleanup lanes and succeed.
+    MountService::close(f.mount.as_ref(), handle).await.unwrap();
+    f.mount
+        .reclaim(wire::ReclaimRequest {
+            target: f.target.clone(),
+            retain_id: looked.retain_id.unwrap(),
+        })
+        .await
+        .unwrap();
+
+    drop(read_permits);
+    drop(meta_permits);
+    assert!(f.mount.inner.failure.borrow().is_none());
+    f.finish().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn saturated_reads_never_block_or_reject_metadata_operations() {
+    let f = Fixture::new().await;
+    let root = f.root().await;
+    let handle = f.open(wire::OpenMode::Read).await;
+
+    let read_permits = f
+        .mount
+        .inner
+        .read_slots
+        .clone()
+        .acquire_many_owned(crate::mount::MAX_READ_OPERATIONS as u32)
+        .await
+        .unwrap();
+    assert_eq!(f.mount.inner.read_slots.available_permits(), 0);
+
+    // Additional data reads reject with Capacity on the read lane.
+    capacity(
+        f.mount
+            .read(wire::ReadRequest {
+                handle: handle.clone(),
+                offset: 0,
+                length: 16,
+            })
+            .await,
+    );
+
+    // Metadata RPCs (lookup, get, begin_directory, page, end_directory) all succeed!
+    let looked = f.mount.lookup(child(&root)).await.unwrap();
+    assert_eq!(looked.entry.identity(), f.target.item);
+    f.mount
+        .reclaim(wire::ReclaimRequest {
+            target: f.target.clone(),
+            retain_id: looked.retain_id.unwrap(),
+        })
+        .await
+        .unwrap();
+    assert_eq!(
+        f.mount.get(f.target.clone()).await.unwrap().attributes.size,
+        DATA.len() as u64
+    );
+    let lease_id = id();
+    let lease = f
+        .mount
+        .begin_directory(wire::BeginDirectoryRequest {
+            target: root.clone(),
+            lease_id: lease_id.clone(),
+        })
+        .await
+        .unwrap();
+    assert_eq!(lease.lease_id, lease_id);
+    let listed = f
+        .mount
+        .page(wire::PageRequest {
+            target: root.clone(),
+            through: String::new(),
+            limit: 64,
+            lease_id: Some(lease_id.clone()),
+            include_dots: true,
+        })
+        .await
+        .unwrap();
+    assert_eq!(listed.entries.len(), 1);
+    f.mount
+        .end_directory(wire::EndDirectoryRequest {
+            session: f.target.session.clone(),
+            lease_id,
+        })
+        .await
+        .unwrap();
+
+    drop(read_permits);
+    f.close_handle(&handle).await;
+    assert!(f.mount.inner.failure.borrow().is_none());
+    f.finish().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn dropping_readonly_rpcs_cancels_cache_reads_and_frees_slots_cleanly() {
+    use std::time::Duration;
+    use tokio::io::AsyncReadExt;
+    use tokio::sync::oneshot;
+    use weft_storage::items::{ItemContentKind, ItemFile, ItemMutation, ItemOrderTarget, ItemRef, ItemSpaceKey};
+
+    // Part A: Real remote ReadPeer stalled on loopback TCP; dropping the read
+    // RPC future cancels weft-file-cache's CancellationToken and aborts the fetch.
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let (accepted_tx, accepted_rx) = oneshot::channel();
+    let (eof_tx, eof_rx) = oneshot::channel();
+    let server = tokio::spawn(async move {
+        let (mut stream, _) = listener.accept().await.unwrap();
+        let _ = accepted_tx.send(());
+        let mut buf = [0u8; 4096];
+        loop {
+            match stream.read(&mut buf).await {
+                Ok(0) | Err(_) => {
+                    let _ = eof_tx.send(());
+                    break;
+                }
+                Ok(_) => {}
+            }
+        }
+    });
+
+    let temporary = tempfile::tempdir().unwrap();
+    let host = FileHost::initialize(crate::Config {
+        data_root: temporary.path().join("library"),
+        log_filter: "off".into(),
+        ingest: weft_ingest::Config {
+            lease_ms: 3000,
+            call_timeout: Duration::from_secs(30),
+            provider_capacity: Default::default(),
+            max_staging_bytes: 1024 * 1024,
+        },
+    })
+    .await
+    .unwrap();
+    let space = ItemSpaceKey {
+        app_id: "cancel-read-contract".into(),
+        workspace_id: id(),
+    };
+    let root_created = host
+        .platform()
+        .item_mutate(
+            &space,
+            &id(),
+            None,
+            &[ItemMutation::Create {
+                types: vec![weft_storage::items::DIRECTORY_TYPE.into()],
+                temp_id: "root".into(),
+                kind: ItemContentKind::Metadata,
+                title: "Root".into(),
+                properties: Default::default(),
+                file: None,
+            }],
+        )
+        .await
+        .unwrap();
+    let remote_hash = blake3::hash(b"remote-only-file-not-in-local-cas")
+        .to_hex()
+        .to_string();
+    let root_id = root_created.created_items["root"].clone();
+    host.platform()
+        .item_mutate(
+            &space,
+            &id(),
+            None,
+            &[
+                ItemMutation::Create {
+                    types: vec![],
+                    temp_id: "remote-file".into(),
+                    kind: ItemContentKind::File,
+                    title: "remote.bin".into(),
+                    properties: Default::default(),
+                    file: Some(ItemFile {
+                        hash: remote_hash,
+                        size: 4096,
+                        media_type: "application/octet-stream".into(),
+                    }),
+                },
+                ItemMutation::Link {
+                    relation: weft_storage::items::DIRECTORY_RELATION.into(),
+                    types: vec![],
+                    temp_id: "link".into(),
+                    parent: ItemRef::Id(root_id.clone()),
+                    child: ItemRef::Temp("remote-file".into()),
+                    name: "remote.bin".into(),
+                    properties: Default::default(),
+                    order: ItemOrderTarget::End,
+                },
+            ],
+        )
+        .await
+        .unwrap();
+    let remote_client = weft_core::client::Client::authenticated_loopback(
+        &format!("http://{addr}/"),
+        "cancel-test-token-0123456789abcdef",
+    )
+    .unwrap();
+    let mount = host
+        .initialize_mount(crate::mount::MountOptions {
+            filesystem_type: wire::FileSystemType::parse("weftfs".into()).unwrap(),
+            derived_namespace: None,
+            catalog: weft_mount_catalog::MountConfig {
+                mount_id: id(),
+                space,
+                root_item_id: root_id,
+                max_realized_entries: 1000,
+            },
+            cache: Default::default(),
+            writeback: weft_writeback::Limits {
+                max_dirty_bytes: 4 * 1024 * 1024,
+                max_sessions: 16,
+                max_operations_per_session: 128,
+            },
+            uid: 501,
+            gid: 20,
+            volume_name: "Cancel contract".into(),
+            remote: Some(weft_file_cache::ReadPeer::from(remote_client.clone())),
+        })
+        .await
+        .unwrap();
+    let info = mount
+        .bootstrap(wire::BootstrapRequest {
+            mount_id: mount.inner.options.catalog.mount_id.clone(),
+            process: extension_process_identity(std::process::id(), id()).unwrap(),
+        })
+        .await
+        .unwrap();
+    let root_snap = mount.get_root(info.session.mount_id.clone()).await.unwrap();
+    let root_req = wire::ItemRequest {
+        session: info.session.clone(),
+        item: root_snap.entry.identity(),
+        native_incarnation: root_snap.native_incarnation,
+    };
+    let remote_snap = mount
+        .lookup(wire::LookupRequest {
+            target: root_req.clone(),
+            name: "remote.bin".into(),
+        })
+        .await
+        .unwrap();
+    let remote_target = wire::ItemRequest {
+        session: info.session.clone(),
+        item: remote_snap.entry.identity(),
+        native_incarnation: remote_snap.native_incarnation,
+    };
+    let opened = mount
+        .open(wire::OpenRequest {
+            target: remote_target.clone(),
+            handle_id: id(),
+            mode: wire::OpenMode::Read,
+        })
+        .await
+        .unwrap();
+    let handle = wire::HandleRequest {
+        session: info.session.clone(),
+        handle_id: opened.handle_id,
+    };
+
+    let mut reading = Box::pin(mount.read(wire::ReadRequest {
+        handle: handle.clone(),
+        offset: 0,
+        length: 64,
+    }));
+    tokio::time::timeout(Duration::from_secs(5), async {
+        tokio::select! {
+            res = &mut reading => panic!("stalled remote read completed unexpectedly: {res:?}"),
+            res = accepted_rx => res.unwrap(),
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(
+        mount.inner.read_slots.available_permits(),
+        crate::mount::MAX_READ_OPERATIONS - 1
+    );
+
+    // Dropping the read RPC future must immediately trigger cancellation in weft-file-cache.
+    drop(reading);
+    tokio::time::timeout(Duration::from_secs(5), eof_rx)
+        .await
+        .expect("cancelling read did not abort remote HTTP request in weft-file-cache")
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while mount.inner.read_slots.available_permits() != crate::mount::MAX_READ_OPERATIONS {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("read slot was not released after cancellation");
+    assert!(mount.inner.failure.borrow().is_none());
+
+    // Part B: Dropping queued lookup/get/page frees metadata slots immediately
+    // without waiting for snapshots.write() and leaks zero retains.
+    let baseline_retains = mount.inner.items.lock().unwrap().len();
+    let order = mount.inner.snapshots.write().await;
+    let mut pending_lookup = Box::pin(mount.lookup(wire::LookupRequest {
+        target: root_req.clone(),
+        name: "remote.bin".into(),
+    }));
+    let mut pending_get = Box::pin(mount.get(remote_target.clone()));
+    let mut pending_page = Box::pin(mount.page(page(&root_req)));
+    assert!(futures::poll!(&mut pending_lookup).is_pending());
+    assert!(futures::poll!(&mut pending_get).is_pending());
+    assert!(futures::poll!(&mut pending_page).is_pending());
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while mount.inner.slots.available_permits() != crate::mount::MAX_METADATA_OPERATIONS - 3 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    drop(pending_lookup);
+    drop(pending_get);
+    drop(pending_page);
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while mount.inner.slots.available_permits() != crate::mount::MAX_METADATA_OPERATIONS {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("metadata slots did not release immediately on cancellation");
+    assert_eq!(mount.inner.items.lock().unwrap().len(), baseline_retains);
+    assert!(mount.inner.failure.borrow().is_none());
+    drop(order);
+
+    MountService::close(mount.as_ref(), handle).await.unwrap();
+    mount.detach(info.session).await.unwrap();
+    remote_client.close().await;
+    host.close().await.unwrap();
+    server.await.unwrap();
 }

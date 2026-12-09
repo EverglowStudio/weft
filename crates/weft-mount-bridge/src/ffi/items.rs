@@ -47,7 +47,7 @@ fn track_retain(
     }
     // Production responses reserve this slot before their RPC. Keep the same
     // bound for direct Rust callers of synchronous retain/select.
-    if state.unadopted + state.retain_reservations >= MAX_PENDING_OPERATIONS {
+    if state.unadopted + state.retain_reservations >= MAX_METADATA_OPERATIONS {
         let error = resource_error(
             FailureCode::Capacity,
             "bridge_retain_track",
@@ -95,7 +95,7 @@ impl Inner {
         if state.detached {
             return Err(closed());
         }
-        if state.unadopted + state.retain_reservations >= MAX_PENDING_OPERATIONS {
+        if state.unadopted + state.retain_reservations >= MAX_METADATA_OPERATIONS {
             return Err(resource_error(
                 FailureCode::Capacity,
                 "bridge_retain_reserve",
@@ -396,6 +396,7 @@ impl MountBridge {
                 native_incarnation: snapshot.native_incarnation,
                 retain_id: token,
                 kind: snapshot.entry.kind,
+                close_epoch: AtomicU64::new(0),
                 io: AsyncMutex::new(ItemIo::default()),
             }),
         );
@@ -449,29 +450,57 @@ impl MountBridge {
     pub async fn lookup_item(&self, parent_native_id: u64, name: String) -> Result<Snapshot> {
         let inner = self.inner.clone();
         let target = inner.item(parent_native_id)?.target(inner.session());
-        self.owned(async move {
-            let reservation = inner.reserve_retain()?;
-            let snapshot = inner.client.lookup(LookupRequest { target, name }).await?;
-            reservation.receive(&snapshot)?;
-            Ok(snapshot)
+        self.owned_cancellable(Lane::Metadata, move |cancel| {
+            async move {
+                let reservation = inner.reserve_retain()?;
+                let snapshot = tokio::select! {
+                    biased;
+                    _ = cancel.cancelled() => return Err(cancelled()),
+                    result = inner.client.lookup(LookupRequest { target, name }) => result?,
+                };
+                reservation.receive(&snapshot)?;
+                if cancel.is_cancelled() {
+                    inner.release_snapshot(&snapshot);
+                    let _ = inner.drain_retains().await;
+                    return Err(cancelled());
+                }
+                Ok(snapshot)
+            }
+            .boxed()
         })
         .await
     }
     pub async fn get_item(&self, native_id: u64) -> Result<Snapshot> {
         let inner = self.inner.clone();
         let item = inner.item(native_id)?;
-        self.owned(async move {
-            let snapshot = inner.client.get(item.target(inner.session())).await?;
-            item.check(&snapshot)?;
-            Ok(snapshot)
+        self.owned_cancellable(Lane::Metadata, move |cancel| {
+            async move {
+                let snapshot = tokio::select! {
+                    biased;
+                    _ = cancel.cancelled() => return Err(cancelled()),
+                    result = inner.client.get(item.target(inner.session())) => result?,
+                };
+                item.check(&snapshot)?;
+                Ok(snapshot)
+            }
+            .boxed()
         })
         .await
     }
     pub async fn readlink_item(&self, native_id: u64) -> Result<String> {
         let inner = self.inner.clone();
         let target = inner.target(native_id)?;
-        self.owned(async move { inner.client.readlink(target).await })
-            .await
+        self.owned_cancellable(Lane::Metadata, move |cancel| {
+            async move {
+                tokio::select! {
+                    biased;
+                    _ = cancel.cancelled() => Err(cancelled()),
+                    result = inner.client.readlink(target) => result,
+                }
+            }
+            .boxed()
+        })
+        .await
     }
     pub async fn set_attributes(
         &self,
@@ -497,14 +526,32 @@ impl MountBridge {
     pub async fn get_xattr(&self, native_id: u64, name: String) -> Result<Vec<u8>> {
         let inner = self.inner.clone();
         let target = inner.target(native_id)?;
-        self.owned(async move { inner.client.get_xattr(XattrRequest { target, name }).await })
-            .await
+        self.owned_cancellable(Lane::Metadata, move |cancel| {
+            async move {
+                tokio::select! {
+                    biased;
+                    _ = cancel.cancelled() => Err(cancelled()),
+                    result = inner.client.get_xattr(XattrRequest { target, name }) => result,
+                }
+            }
+            .boxed()
+        })
+        .await
     }
     pub async fn list_xattrs(&self, native_id: u64) -> Result<Vec<String>> {
         let inner = self.inner.clone();
         let target = inner.target(native_id)?;
-        self.owned(async move { inner.client.list_xattrs(target).await })
-            .await
+        self.owned_cancellable(Lane::Metadata, move |cancel| {
+            async move {
+                tokio::select! {
+                    biased;
+                    _ = cancel.cancelled() => Err(cancelled()),
+                    result = inner.client.list_xattrs(target) => result,
+                }
+            }
+            .boxed()
+        })
+        .await
     }
     pub async fn set_xattr(
         &self,
@@ -536,6 +583,7 @@ impl MountBridge {
         let item = inner.item(native_id)?;
         self.owned(async move {
             let mut io = item.io.lock().await;
+            io.closed = false;
             Ok(inner.open_handle(&item, &mut io, mode).await?.snapshot)
         })
         .await
@@ -544,30 +592,53 @@ impl MountBridge {
         bound(length as usize <= MAX_BLOCK_BYTES)?;
         let inner = self.inner.clone();
         let item = inner.item(native_id)?;
-        self.owned(async move {
-            let mut io = item.io.lock().await;
-            if io.reclaimed {
-                return Err(stale());
+        let entry_close_epoch = item.close_epoch.load(Ordering::Acquire);
+        self.owned_cancellable(Lane::Read, move |cancel| {
+            async move {
+                let mut io = tokio::select! {
+                    biased;
+                    _ = cancel.cancelled() => return Err(cancelled()),
+                    guard = item.io.lock() => guard,
+                };
+                if io.reclaimed {
+                    return Err(stale());
+                }
+                if io.closed || item.close_epoch.load(Ordering::Acquire) != entry_close_epoch {
+                    return Err(handle_closed());
+                }
+                let handle_id = if let Some(write) = io.write.as_ref().and_then(HandleSlot::open_id)
+                {
+                    write.to_owned()
+                } else if let Some(read) = io.read.as_ref().and_then(HandleSlot::open_id) {
+                    read.to_owned()
+                } else {
+                    if cancel.is_cancelled() {
+                        return Err(cancelled());
+                    }
+                    // Lazy open for direct callers that did not call open_item first;
+                    // never runs after close_item because io.closed / close_epoch block it.
+                    inner
+                        .open_handle(&item, &mut io, OpenMode::Read)
+                        .await?
+                        .handle_id
+                };
+                // Release item.io before awaiting data I/O so concurrent reads on the
+                // same file run in parallel and close_item never blocks behind slow reads.
+                drop(io);
+                let result = tokio::select! {
+                    biased;
+                    _ = cancel.cancelled() => return Err(cancelled()),
+                    result = inner.client.read(ReadRequest {
+                        handle: inner.handle(handle_id),
+                        offset,
+                        length,
+                    }) => result?,
+                };
+                bound(result.data.len() <= length as usize)?;
+                item.check(&result.snapshot)?;
+                Ok(result)
             }
-            let handle_id = if let Some(write) = io.write.as_ref().and_then(HandleSlot::open_id) {
-                write.to_owned()
-            } else {
-                inner
-                    .open_handle(&item, &mut io, OpenMode::Read)
-                    .await?
-                    .handle_id
-            };
-            let result = inner
-                .client
-                .read(ReadRequest {
-                    handle: inner.handle(handle_id),
-                    offset,
-                    length,
-                })
-                .await?;
-            bound(result.data.len() <= length as usize)?;
-            item.check(&result.snapshot)?;
-            Ok(result)
+            .boxed()
         })
         .await
     }
@@ -582,6 +653,7 @@ impl MountBridge {
         let item = inner.item(native_id)?;
         self.owned(async move {
             let mut io = item.io.lock().await;
+            io.closed = false;
             let handle = inner.open_handle(&item, &mut io, OpenMode::Write).await?;
             let length = data.len();
             let result = inner
@@ -604,6 +676,7 @@ impl MountBridge {
         let item = inner.item(native_id)?;
         self.owned(async move {
             let mut io = item.io.lock().await;
+            io.closed = false;
             let handle = inner.open_handle(&item, &mut io, OpenMode::Write).await?;
             let snapshot = inner
                 .client
@@ -642,7 +715,8 @@ impl MountBridge {
         .await
     }
     /// FSKit closes all kernel references to the item in one callback, without
-    /// an FD or mode. Close every Rust-owned mode, retaining any failed handle.
+    /// an FD or mode. Close every Rust-owned mode on the dedicated cleanup lane,
+    /// retaining any failed handle and invalidating racing reads.
     pub async fn close_item(&self, native_id: u64) -> Result<()> {
         if self.after_detach().await? {
             let item = self.inner.item(native_id)?;
@@ -651,7 +725,13 @@ impl MountBridge {
         }
         let inner = self.inner.clone();
         let item = inner.item(native_id)?;
-        self.owned(async move { inner.close_handles(&mut *item.io.lock().await).await })
+        item.close_epoch.fetch_add(1, Ordering::AcqRel);
+        self.inner
+            .owned_cleanup(async move {
+                let mut io = item.io.lock().await;
+                io.closed = true;
+                inner.close_handles(&mut io).await
+            })?
             .await
     }
     pub async fn reclaim_item(&self, native_id: u64) -> Result<()> {
@@ -671,12 +751,14 @@ impl MountBridge {
             // Native IDs never recycle; an already completed reclaim is safe.
             Err(_) => return Ok(()),
         };
+        item.close_epoch.fetch_add(1, Ordering::AcqRel);
         self.inner
             .owned_cleanup(async move {
                 let mut io = item.io.lock().await;
                 if io.reclaimed {
                     return Ok(());
                 }
+                io.closed = true;
                 inner.close_handles(&mut io).await?;
                 {
                     let mut state = lock(&inner.state);

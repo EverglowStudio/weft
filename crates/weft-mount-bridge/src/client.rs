@@ -139,7 +139,7 @@ impl MountClient {
     method!(write, WriteRequest, WriteResult, false);
     method!(truncate, TruncateRequest, Snapshot, false);
     method!(flush, HandleRequest, Snapshot, false);
-    method!(close, HandleRequest, (), false);
+    method!(close, HandleRequest, (), true);
     method!(reclaim, ReclaimRequest, (), true);
     method!(create, CreateRequest, MutationResult, false);
     method!(rename, RenameRequest, MutationResult, false);

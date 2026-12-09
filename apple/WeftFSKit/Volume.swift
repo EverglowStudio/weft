@@ -193,6 +193,7 @@ final class WeftVolume: FSVolume, FSVolume.Handler, FSVolume.ReadWriteHandler,
             var completion = NativeReplyCompletion()
             var stage: StaticString = "lookup.operand"
             do {
+                if Task.isCancelled { throw fsError(ECANCELED) }
                 let parent = try id(directory)
                 let component = try nativeName(name)
                 stage = "lookup.bridge"
@@ -204,7 +205,12 @@ final class WeftVolume: FSVolume, FSVolume.Handler, FSVolume.ReadWriteHandler,
                     // WeftItems already mapped the delivery failure.
                     replyHandler(result, error.map { self.directoryRejection($0, stage: "lookup.deliver") })
                 })
-            } catch { replyHandler(nil, directoryRejection(nativeError(error), stage: stage)) }
+            } catch is CancellationError {
+                replyHandler(nil, directoryRejection(fsError(ECANCELED), stage: stage))
+            } catch {
+                let mapped = Task.isCancelled ? fsError(ECANCELED) : nativeError(error)
+                replyHandler(nil, directoryRejection(mapped, stage: stage))
+            }
             await finishNativeReply(completion)
         }
     }
@@ -213,17 +219,24 @@ final class WeftVolume: FSVolume, FSVolume.Handler, FSVolume.ReadWriteHandler,
                     context: FSContext) async throws -> FSGetAttributesResult {
         var stage: StaticString = "getattr.admit"
         do {
+            if Task.isCancelled { throw fsError(ECANCELED) }
             let lease = try callbacks.admit()
             defer { lease.finish() }
             stage = "getattr.operand"
             let nativeID = try id(item)
             stage = "getattr.bridge"
             let snapshot = try await bridge.getItem(nativeId: nativeID)
+            if Task.isCancelled { throw fsError(ECANCELED) }
             stage = "getattr.select"
             let attributes = try items.attributes(snapshot)
             stage = "getattr.result"
             return try required(FSGetAttributesResult(attributes: attributes))
-        } catch { throw directoryRejection(nativeError(error), stage: stage) }
+        } catch is CancellationError {
+            throw directoryRejection(fsError(ECANCELED), stage: stage)
+        } catch {
+            let mapped = Task.isCancelled ? fsError(ECANCELED) : nativeError(error)
+            throw directoryRejection(mapped, stage: stage)
+        }
     }
 
     func setAttributes(_ request: FSItem.SetAttributesRequest, on item: FSItem,
@@ -258,14 +271,21 @@ final class WeftVolume: FSVolume, FSVolume.Handler, FSVolume.ReadWriteHandler,
 
     func readSymbolicLink(_ item: FSItem, context: FSContext) async throws -> FSReadSymlinkResult {
         do {
+            if Task.isCancelled { throw fsError(ECANCELED) }
             let lease = try callbacks.admit()
             defer { lease.finish() }
             let nativeID = try id(item)
             let contents = try await bridge.readlinkItem(nativeId: nativeID)
+            if Task.isCancelled { throw fsError(ECANCELED) }
             let snapshot = try await bridge.getItem(nativeId: nativeID)
             return try required(FSReadSymlinkResult(contents: FSFileName(string: contents),
                                                     symlinkAttributes: items.attributes(snapshot)))
-        } catch { throw nativeError(error) }
+        } catch is CancellationError {
+            throw fsError(ECANCELED)
+        } catch {
+            if Task.isCancelled { throw fsError(ECANCELED) }
+            throw nativeError(error)
+        }
     }
 
     func enumerateDirectory(_ directory: FSItem, startingAt cookie: FSDirectoryCookie, verifier: FSDirectoryVerifier,
@@ -280,6 +300,7 @@ final class WeftVolume: FSVolume, FSVolume.Handler, FSVolume.ReadWriteHandler,
     func enumerateDirectory(_ directory: FSItem, startingAt cookie: FSDirectoryCookie, verifier: FSDirectoryVerifier,
                             attributes request: FSItem.GetAttributesRequest?,
                             packEntry: PackEntry) async throws -> FSEnumerateDirectoryResult {
+        if Task.isCancelled { throw directoryRejection(fsError(ECANCELED), stage: "enumerate.admit") }
         let lease: NativeCallbackLease
         do { lease = try callbacks.admit() }
         catch { throw directoryRejection(nativeError(error), stage: "enumerate.admit") }
@@ -291,24 +312,30 @@ final class WeftVolume: FSVolume, FSVolume.Handler, FSVolume.ReadWriteHandler,
         }
         var stage: StaticString = "enumerate.operand"
         do {
+            if Task.isCancelled { throw fsError(ECANCELED) }
             let nativeID = try id(directory)
             stage = "enumerate.begin"
             let generationLease = try await bridge.beginDirectory(nativeId: nativeID, cookie: cookie.rawValue,
                                                                   verifier: verifier.rawValue)
+            let bridge = self.bridge
             do {
                 let result = try await enumeratePages(nativeID: nativeID, generationLease: generationLease,
                     cookie: cookie, verifier: verifier, stage: &stage, packEntry: packEntry)
                 stage = "enumerate.end"
-                try await bridge.endDirectory(leaseId: generationLease)
+                try await Task { try await bridge.endDirectory(leaseId: generationLease) }.value
                 return result
             } catch {
                 let primary = error
                 // Rust retains cleanup failure independently of the primary error.
-                do { try await bridge.endDirectory(leaseId: generationLease) } catch { }
+                // Detach endDirectory from caller cancellation so the host lease always drains.
+                do { try await Task { try await bridge.endDirectory(leaseId: generationLease) }.value } catch { }
                 throw primary
             }
+        } catch is CancellationError {
+            throw directoryRejection(fsError(ECANCELED), stage: stage)
         } catch {
-            throw directoryRejection(nativeError(error, enumeratingDirectory: true), stage: stage)
+            let mapped = Task.isCancelled ? fsError(ECANCELED) : nativeError(error, enumeratingDirectory: true)
+            throw directoryRejection(mapped, stage: stage)
         }
     }
 
@@ -318,13 +345,16 @@ final class WeftVolume: FSVolume, FSVolume.Handler, FSVolume.ReadWriteHandler,
         var next = cookie.rawValue
         var current = verifier.rawValue
         while true {
+            if Task.isCancelled { throw fsError(ECANCELED) }
             stage = "enumerate.page"
             let page = try await bridge.enumerateItem(nativeId: nativeID, leaseId: generationLease, cookie: next,
                                                       verifier: current, includeDots: true)
+            if Task.isCancelled { throw fsError(ECANCELED) }
             stage = "enumerate.pack"
             guard page.entries.count <= 128, page.verifier != 0 else { throw fsError(EIO) }
             current = page.verifier
             for entry in page.entries {
+                if Task.isCancelled { throw fsError(ECANCELED) }
                 guard entry.nextCookie != next else { throw fsError(EIO) }
                 let row = entry.snapshot.entry
                 // Names have no attribute delivery, native owner or high-water update.

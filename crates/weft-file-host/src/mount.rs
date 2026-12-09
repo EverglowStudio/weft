@@ -51,9 +51,17 @@ type TestDerivedSwitch = Arc<
         + Send
         + Sync,
 >;
-pub const MAX_HANDLES: usize = 128;
-pub const MAX_OPERATIONS: usize = weft_mount_bridge::MAX_PENDING_OPERATIONS;
+pub const MAX_HANDLES: usize = 1024;
+pub const MAX_METADATA_OPERATIONS: usize = weft_mount_bridge::MAX_METADATA_OPERATIONS;
+pub const MAX_READ_OPERATIONS: usize = weft_mount_bridge::MAX_READ_OPERATIONS;
+pub const MAX_OPERATIONS: usize = MAX_METADATA_OPERATIONS;
 pub const MAX_REPLIES: usize = 128;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum OperationLane {
+    Metadata,
+    Read,
+}
 
 // This target is safe to aggregate independently of ordinary host logs.
 fn resource_failure(source: &'static str, error: &Error, a: usize, b: usize) {
@@ -148,7 +156,9 @@ struct Inner {
     active: ActiveEntries,
     admission: Mutex<Admission>,
     requests: TaskTracker,
+    cleanup_requests: TaskTracker,
     slots: Arc<Semaphore>,
+    read_slots: Arc<Semaphore>,
     callbacks: callbacks::Registry,
     handles: Mutex<BTreeMap<String, Arc<handles::Handle>>>,
     items: Mutex<native_items::NativeItems>,
@@ -334,7 +344,9 @@ impl MountHost {
                 session: None,
             }),
             requests: TaskTracker::new(),
-            slots: Arc::new(Semaphore::new(MAX_OPERATIONS)),
+            cleanup_requests: TaskTracker::new(),
+            slots: Arc::new(Semaphore::new(MAX_METADATA_OPERATIONS)),
+            read_slots: Arc::new(Semaphore::new(MAX_READ_OPERATIONS)),
             callbacks: callbacks::Registry::new(),
             handles: Mutex::new(BTreeMap::new()),
             items: Mutex::default(),
@@ -481,12 +493,130 @@ impl Inner {
                 .slots
                 .clone()
                 .try_acquire_owned()
-                .map_err(|_| capacity("host_operations", MAX_OPERATIONS, MAX_OPERATIONS))?;
+                .map_err(|_| {
+                    capacity(
+                        "host_operations",
+                        MAX_METADATA_OPERATIONS,
+                        MAX_METADATA_OPERATIONS,
+                    )
+                })?;
             let inner = self.clone();
             let operation = self.clone();
             let worker = tokio::spawn(async move { work(operation).await });
             self.requests.spawn(async move {
                 let _permit = permit;
+                let result = worker.await.map_err(Error::from).and_then(|result| result);
+                if let Err(error) = &result {
+                    inner.retain_if_fatal(error);
+                }
+                result
+            })
+        };
+        task.await?
+    }
+
+    /// Pure read-only operations run on a lane-specific semaphore and cancel
+    /// immediately when the RPC observer future is dropped, while remaining
+    /// tracked in `requests` so `MountHost::close` joins every worker cleanly.
+    async fn owned_cancellable<T, F>(
+        self: &Arc<Self>,
+        session: Option<MountSession>,
+        lane: OperationLane,
+        work: F,
+    ) -> Result<T>
+    where
+        T: Send + 'static,
+        F: FnOnce(Arc<Self>, weft_core::CancellationToken) -> BoxFuture<'static, Result<T>>
+            + Send
+            + 'static,
+    {
+        struct CancelOnDrop {
+            cancel: weft_core::CancellationToken,
+            armed: bool,
+        }
+        impl Drop for CancelOnDrop {
+            fn drop(&mut self) {
+                if self.armed {
+                    self.cancel.cancel();
+                }
+            }
+        }
+        let (task, cancel) = {
+            let gate = self.admission.lock().expect("mount admission");
+            if let Some(session) = session {
+                let native = gate.session.as_ref().ok_or(Error::Stale)?;
+                if native.session != session || native.drained {
+                    return Err(Error::Stale);
+                }
+            }
+            if gate.closing {
+                return Err(Error::Closed);
+            }
+            let permit = match lane {
+                OperationLane::Metadata => {
+                    self.slots.clone().try_acquire_owned().map_err(|_| {
+                        capacity(
+                            "host_operations",
+                            MAX_METADATA_OPERATIONS,
+                            MAX_METADATA_OPERATIONS,
+                        )
+                    })?
+                }
+                OperationLane::Read => {
+                    self.read_slots.clone().try_acquire_owned().map_err(|_| {
+                        capacity(
+                            "host_read_operations",
+                            MAX_READ_OPERATIONS,
+                            MAX_READ_OPERATIONS,
+                        )
+                    })?
+                }
+            };
+            let cancel = weft_core::CancellationToken::new();
+            let worker_cancel = cancel.clone();
+            let inner = self.clone();
+            let operation = self.clone();
+            let worker = tokio::spawn(async move { work(operation, worker_cancel).await });
+            let task = self.requests.spawn(async move {
+                let _permit = permit;
+                let result = worker.await.map_err(Error::from).and_then(|result| result);
+                if let Err(error) = &result {
+                    inner.retain_if_fatal(error);
+                }
+                result
+            });
+            (task, cancel)
+        };
+        let mut guard = CancelOnDrop {
+            cancel,
+            armed: true,
+        };
+        let result = task.await?;
+        guard.armed = false;
+        result
+    }
+
+    /// Dedicated non-starving cleanup lane for handle close. Never contends
+    /// with ordinary metadata or read semaphores and stays admitted until the
+    /// native session detaches or exits.
+    async fn owned_cleanup<T, F>(self: &Arc<Self>, session: MountSession, work: F) -> Result<T>
+    where
+        T: Send + 'static,
+        F: FnOnce(Arc<Self>) -> BoxFuture<'static, Result<T>> + Send + 'static,
+    {
+        let task = {
+            let gate = self.admission.lock().expect("mount admission");
+            let native = gate.session.as_ref().ok_or(Error::Stale)?;
+            if native.session != session || native.drained || native.detaching {
+                return Err(Error::Stale);
+            }
+            if self.cleanup_requests.is_closed() {
+                return Err(Error::Closed);
+            }
+            let inner = self.clone();
+            let operation = self.clone();
+            let worker = tokio::spawn(async move { work(operation).await });
+            self.cleanup_requests.spawn(async move {
                 let result = worker.await.map_err(Error::from).and_then(|result| result);
                 if let Err(error) = &result {
                     inner.retain_if_fatal(error);
@@ -524,6 +654,7 @@ impl Inner {
         if !matches!(
             error,
             Error::Closed
+                | Error::Cancelled
                 | Error::Capacity
                 | Error::Conflict
                 | Error::Stale
@@ -768,6 +899,11 @@ impl Inner {
             changed.await;
         }
         self.callbacks.drain().await;
+        {
+            let _admission = self.admission.lock().expect("mount admission");
+            self.cleanup_requests.close();
+        }
+        self.cleanup_requests.wait().await;
         self.process_stop.cancel();
         self.supervisor.close();
         self.supervisor.wait().await;

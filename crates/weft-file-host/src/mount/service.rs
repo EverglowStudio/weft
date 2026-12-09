@@ -1,4 +1,4 @@
-use super::{Inner, MountHost, NativeSession, process, refresh, snapshot};
+use super::{Inner, MountHost, NativeSession, OperationLane, process, refresh, snapshot};
 use crate::{Error, Result};
 use futures::{FutureExt, future::BoxFuture};
 use std::{
@@ -36,6 +36,32 @@ fn retry_catalog_acquire(op: &'static str, started: Instant, error: Error) -> Er
     }
 }
 
+fn observe_result<T>(op: &'static str, read_only: bool, started: Instant, result: Result<T>) -> Result<T> {
+    let result = result.map_err(|error| {
+        if read_only {
+            retry_catalog_acquire(op, started, error)
+        } else {
+            error
+        }
+    });
+    if let Err(error) = &result {
+        if matches!(
+            error,
+            Error::Cache(weft_file_cache::CacheError::Busy)
+                | Error::Writeback(weft_writeback::Error::Capacity | weft_writeback::Error::Busy)
+                | Error::Publisher(weft_mount_publisher::Error::Capacity)
+                | Error::Catalog(
+                    catalog::CatalogError::Capacity
+                        | catalog::CatalogError::Item(weft_storage::items::ItemError::Capacity)
+                )
+        ) {
+            super::resource_failure(op, error, 0, 0);
+        }
+        super::database_failure("native", op, "native_work", started.elapsed(), error);
+    }
+    result
+}
+
 fn call<T, F>(
     inner: Arc<Inner>,
     session: Option<wire::MountSession>,
@@ -56,40 +82,65 @@ where
                 async move {
                     // Start inside the owned worker, before snapshot/CAS gates.
                     let started = Instant::now();
-                    let result = work(inner).await.map_err(|error| {
-                        if read_only {
-                            retry_catalog_acquire(op, started, error)
-                        } else {
-                            error
-                        }
-                    });
-                    if let Err(error) = &result {
-                        if matches!(
-                            error,
-                            Error::Cache(weft_file_cache::CacheError::Busy)
-                                | Error::Writeback(
-                                    weft_writeback::Error::Capacity | weft_writeback::Error::Busy
-                                )
-                                | Error::Publisher(weft_mount_publisher::Error::Capacity)
-                                | Error::Catalog(
-                                    catalog::CatalogError::Capacity
-                                        | catalog::CatalogError::Item(
-                                            weft_storage::items::ItemError::Capacity
-                                        )
-                                )
-                        ) {
-                            super::resource_failure(op, error, 0, 0);
-                        }
-                        super::database_failure(
-                            "native",
-                            op,
-                            "native_work",
-                            started.elapsed(),
-                            error,
-                        );
-                    }
                     // `owned` retains fatal errors only after this future returns.
-                    result
+                    observe_result(op, read_only, started, work(inner).await)
+                }
+                .boxed()
+            })
+            .await
+            .map_err(snapshot::error)
+    }
+    .boxed()
+}
+
+fn call_cancellable<T, F>(
+    inner: Arc<Inner>,
+    session: Option<wire::MountSession>,
+    lane: OperationLane,
+    operation: impl Into<NativeOperation>,
+    work: F,
+) -> MountFuture<'static, T>
+where
+    T: Send + 'static,
+    F: FnOnce(Arc<Inner>, weft_core::CancellationToken) -> BoxFuture<'static, Result<T>>
+        + Send
+        + 'static,
+{
+    let (op, read_only) = match operation.into() {
+        NativeOperation::ReadOnly(name) => (name, true),
+        NativeOperation::Other(name) => (name, false),
+    };
+    async move {
+        inner
+            .owned_cancellable(session, lane, move |inner, cancel| {
+                async move {
+                    let started = Instant::now();
+                    observe_result(op, read_only, started, work(inner, cancel).await)
+                }
+                .boxed()
+            })
+            .await
+            .map_err(snapshot::error)
+    }
+    .boxed()
+}
+
+fn call_cleanup<T, F>(
+    inner: Arc<Inner>,
+    session: wire::MountSession,
+    op: &'static str,
+    work: F,
+) -> MountFuture<'static, T>
+where
+    T: Send + 'static,
+    F: FnOnce(Arc<Inner>) -> BoxFuture<'static, Result<T>> + Send + 'static,
+{
+    async move {
+        inner
+            .owned_cleanup(session, move |inner| {
+                async move {
+                    let started = Instant::now();
+                    observe_result(op, false, started, work(inner).await)
                 }
                 .boxed()
             })
@@ -468,15 +519,18 @@ impl MountService for MountHost {
         &self,
         request: wire::WatchLiveDirectoriesRequest,
     ) -> MountFuture<'_, wire::LiveDirectoryChanges> {
-        call(
+        call_cancellable(
             self.inner.clone(),
             Some(request.session),
+            OperationLane::Metadata,
             "watch_live_directories",
-            move |inner| {
+            move |inner, cancel| {
                 async move {
                     let mut changes = inner.directory_changes.subscribe();
                     if changes.borrow_and_update().revision == request.after {
                         tokio::select! {
+                            biased;
+                            _ = cancel.cancelled() => return Err(Error::Cancelled),
                             _ = inner.scheduler_stop.cancelled() => return Err(Error::Closed),
                             _ = tokio::time::sleep(std::time::Duration::from_secs(1)) => {}
                             _ = changes.changed() => {}
@@ -492,84 +546,102 @@ impl MountService for MountHost {
 
     fn lookup(&self, request: wire::LookupRequest) -> MountFuture<'_, wire::Snapshot> {
         let op = "lookup";
-        call(
+        call_cancellable(
             self.inner.clone(),
             Some(request.target.session.clone()),
+            OperationLane::Metadata,
             op,
-            move |inner| {
+            move |inner, cancel| {
                 async move {
                     let started = Instant::now();
                     let retry = |error| retry_catalog_acquire(op, started, error);
                     let inner = inner.as_ref();
                     let request = &request;
-                    let stale_guard = match inner.authorize_directory(&request.target).await {
-                        Err(Error::Catalog(catalog::CatalogError::StaleDirectory)) => true,
-                        result => {
-                            result.map_err(retry)?;
-                            false
-                        }
+                    let stale_guard = tokio::select! {
+                        biased;
+                        _ = cancel.cancelled() => return Err(Error::Cancelled),
+                        result = inner.authorize_directory(&request.target) => match result {
+                            Err(Error::Catalog(catalog::CatalogError::StaleDirectory)) => true,
+                            result => {
+                                result.map_err(retry)?;
+                                false
+                            }
+                        },
                     };
-                    let snapshot = inner
-                        .read_snapshot(None, |order, file_use| async move {
-                            let staged = inner
-                                .live_publications
-                                .staged_lookup(&request.target, &request.name);
-                            let observed = if let Some(staged) = staged {
-                                let parent = inner
-                                    .native_attributes(&request.target)
-                                    .await
-                                    .map_err(retry)?;
-                                if parent.entry.kind != catalog::EntryKind::Directory
-                                    || !inner.holds_native(&request.target, &parent.entry)
-                                {
-                                    return Err(Error::Stale);
+                    let snapshot = tokio::select! {
+                        biased;
+                        _ = cancel.cancelled() => return Err(Error::Cancelled),
+                        result = inner.read_snapshot(None, |order, file_use| {
+                            let cancel = cancel.clone();
+                            async move {
+                                let staged = inner
+                                    .live_publications
+                                    .staged_lookup(&request.target, &request.name);
+                                let observed = if let Some(staged) = staged {
+                                    let parent = inner
+                                        .native_attributes(&request.target)
+                                        .await
+                                        .map_err(retry)?;
+                                    if parent.entry.kind != catalog::EntryKind::Directory
+                                        || !inner.holds_native(&request.target, &parent.entry)
+                                    {
+                                        return Err(Error::Stale);
+                                    }
+                                    staged
+                                } else {
+                                    inner
+                                        .catalog
+                                        .lookup_native(
+                                            &inner.options.catalog.mount_id,
+                                            Inner::native_occurrence(&request.target)?,
+                                            request.target.native_incarnation,
+                                            &request.name,
+                                            |entry| {
+                                                inner.admit_native(&request.target, entry)?;
+                                                Ok(entry.kind == catalog::EntryKind::Directory
+                                                    && inner.holds_native(&request.target, entry))
+                                            },
+                                        )
+                                        .await
+                                        .map_err(|error| retry(error.into()))?
+                                };
+                                let entry = observed.entry.clone();
+                                let Some(mut snapshot) = inner
+                                    .try_read_snapshot(observed, &order, file_use.as_ref())
+                                    .await?
+                                else {
+                                    return Ok(None);
+                                };
+                                if cancel.is_cancelled() {
+                                    return Err(Error::Cancelled);
                                 }
-                                staged
-                            } else {
-                                inner
-                                    .catalog
-                                    .lookup_native(
-                                        &inner.options.catalog.mount_id,
-                                        Inner::native_occurrence(&request.target)?,
-                                        request.target.native_incarnation,
-                                        &request.name,
-                                        |entry| {
-                                            inner.admit_native(&request.target, entry)?;
-                                            Ok(entry.kind == catalog::EntryKind::Directory
-                                                && inner.holds_native(&request.target, entry))
-                                        },
-                                    )
-                                    .await
-                                    .map_err(|error| retry(error.into()))?
-                            };
-                            let entry = observed.entry.clone();
-                            let Some(mut snapshot) = inner
-                                .try_read_snapshot(observed, &order, file_use.as_ref())
-                                .await?
-                            else {
-                                return Ok(None);
-                            };
-                            snapshot.retain_id = Some(inner.retain_item(entry)?);
-                            Ok(Some(snapshot))
-                        })
-                        .await?;
+                                snapshot.retain_id = Some(inner.retain_item(entry)?);
+                                Ok(Some(snapshot))
+                            }
+                        }) => result?,
+                    };
                     // A refresh of another recovery item can obsolete the directory
                     // revision while this selected file is still recoverable.
-                    if stale_guard
-                        && let Err(error) = inner.authorize_guarded_lookup(&snapshot).await
-                    {
-                        let target = wire::ItemRequest {
-                            session: request.target.session.clone(),
-                            item: snapshot.entry.identity(),
-                            native_incarnation: snapshot.native_incarnation,
+                    if stale_guard {
+                        let guarded = tokio::select! {
+                            biased;
+                            _ = cancel.cancelled() => Err(Error::Cancelled),
+                            result = inner.authorize_guarded_lookup(&snapshot) => result,
                         };
-                        let retain_id = snapshot.retain_id.ok_or(Error::Conflict)?;
-                        // Retry this read only once reclaim has settled the retain.
-                        return Error::combine(
-                            Err(error),
-                            inner.reclaim(wire::ReclaimRequest { target, retain_id }),
-                        )
-                        .map_err(retry);
+                        if let Err(error) = guarded {
+                            let target = wire::ItemRequest {
+                                session: request.target.session.clone(),
+                                item: snapshot.entry.identity(),
+                                native_incarnation: snapshot.native_incarnation,
+                            };
+                            let retain_id = snapshot.retain_id.ok_or(Error::Conflict)?;
+                            // Retry this read only once reclaim has settled the retain.
+                            return Error::combine(
+                                Err(error),
+                                inner.reclaim(wire::ReclaimRequest { target, retain_id }),
+                            )
+                            .map_err(retry);
+                        }
                     }
                     Ok(snapshot)
                 }
@@ -579,22 +651,25 @@ impl MountService for MountHost {
     }
 
     fn get(&self, request: wire::ItemRequest) -> MountFuture<'_, wire::Snapshot> {
-        call(
+        call_cancellable(
             self.inner.clone(),
             Some(request.session.clone()),
+            OperationLane::Metadata,
             NativeOperation::ReadOnly("get"),
-            |inner| {
+            |inner, cancel| {
                 async move {
                     let inner = inner.as_ref();
                     let request = &request;
-                    inner
-                        .read_snapshot(Some(request), |order, file_use| async move {
+                    tokio::select! {
+                        biased;
+                        _ = cancel.cancelled() => Err(Error::Cancelled),
+                        result = inner.read_snapshot(Some(request), |order, file_use| async move {
                             let observed = inner.native_attributes(request).await?;
                             inner
                                 .try_read_snapshot(observed, &order, file_use.as_ref())
                                 .await
-                        })
-                        .await
+                        }) => result,
+                    }
                 }
                 .boxed()
             },
@@ -603,11 +678,12 @@ impl MountService for MountHost {
 
     fn page(&self, request: wire::PageRequest) -> MountFuture<'_, wire::DirectoryPage> {
         let op = "page";
-        call(
+        call_cancellable(
             self.inner.clone(),
             Some(request.target.session.clone()),
+            OperationLane::Metadata,
             op,
-            move |inner| {
+            move |inner, cancel| {
                 async move {
                     let started = Instant::now();
                     let retry = |error| retry_catalog_acquire(op, started, error);
@@ -616,14 +692,19 @@ impl MountService for MountHost {
                         .ok_or(Error::Invalid("directory page limit"))?;
                     let inner = inner.as_ref();
                     let request = &request;
-                    inner
-                        .authorize_directory(&request.target)
-                        .await
-                        .map_err(retry)?;
+                    tokio::select! {
+                        biased;
+                        _ = cancel.cancelled() => return Err(Error::Cancelled),
+                        result = inner.authorize_directory(&request.target) => {
+                            result.map_err(retry)?;
+                        }
+                    }
                     // Page observations leave FSItem retains and the caller's
                     // existing directory lease untouched.
-                    inner
-                        .read_snapshot(None, |order, file_use| async move {
+                    tokio::select! {
+                        biased;
+                        _ = cancel.cancelled() => Err(Error::Cancelled),
+                        result = inner.read_snapshot(None, |order, file_use| async move {
                             let directory = Inner::native_occurrence(&request.target)?;
                             let mount = &inner.options.catalog.mount_id;
                             let mut wake_publisher = false;
@@ -745,9 +826,8 @@ impl MountService for MountHost {
                                 has_more,
                                 dots,
                             }))
-                        })
-                        .await
-                        .map_err(retry)
+                        }) => result.map_err(retry),
+                    }
                 }
                 .boxed()
             },
@@ -787,17 +867,20 @@ impl MountService for MountHost {
     }
 
     fn readlink(&self, request: wire::ItemRequest) -> MountFuture<'_, String> {
-        call(
+        call_cancellable(
             self.inner.clone(),
             Some(request.session.clone()),
+            OperationLane::Metadata,
             NativeOperation::ReadOnly("readlink"),
-            |inner| {
+            |inner, cancel| {
                 async move {
-                    inner
-                        .checked(&request)
-                        .await?
-                        .link_target
-                        .ok_or(Error::Invalid("not a symbolic link"))
+                    tokio::select! {
+                        biased;
+                        _ = cancel.cancelled() => Err(Error::Cancelled),
+                        result = inner.checked(&request) => result?
+                            .link_target
+                            .ok_or(Error::Invalid("not a symbolic link")),
+                    }
                 }
                 .boxed()
             },
@@ -856,22 +939,24 @@ impl MountService for MountHost {
     }
 
     fn get_xattr(&self, request: wire::XattrRequest) -> MountFuture<'_, Vec<u8>> {
-        call(
+        call_cancellable(
             self.inner.clone(),
             Some(request.target.session.clone()),
+            OperationLane::Metadata,
             NativeOperation::ReadOnly("get_xattr"),
-            |inner| {
+            |inner, cancel| {
                 async move {
-                    Ok(inner
-                        .catalog
-                        .get_xattr_native_admitted(
+                    tokio::select! {
+                        biased;
+                        _ = cancel.cancelled() => Err(Error::Cancelled),
+                        result = inner.catalog.get_xattr_native_admitted(
                             &inner.options.catalog.mount_id,
                             Inner::native_occurrence(&request.target)?,
                             request.target.native_incarnation,
                             &request.name,
                             |entry| inner.admit_native(&request.target, entry),
-                        )
-                        .await?)
+                        ) => Ok(result?),
+                    }
                 }
                 .boxed()
             },
@@ -879,21 +964,23 @@ impl MountService for MountHost {
     }
 
     fn list_xattrs(&self, request: wire::ItemRequest) -> MountFuture<'_, Vec<String>> {
-        call(
+        call_cancellable(
             self.inner.clone(),
             Some(request.session.clone()),
+            OperationLane::Metadata,
             NativeOperation::ReadOnly("list_xattrs"),
-            |inner| {
+            |inner, cancel| {
                 async move {
-                    Ok(inner
-                        .catalog
-                        .list_xattrs_native_admitted(
+                    tokio::select! {
+                        biased;
+                        _ = cancel.cancelled() => Err(Error::Cancelled),
+                        result = inner.catalog.list_xattrs_native_admitted(
                             &inner.options.catalog.mount_id,
                             Inner::native_occurrence(&request)?,
                             request.native_incarnation,
                             |entry| inner.admit_native(&request, entry),
-                        )
-                        .await?)
+                        ) => Ok(result?),
+                    }
                 }
                 .boxed()
             },
@@ -952,11 +1039,12 @@ impl MountService for MountHost {
         )
     }
     fn read(&self, request: wire::ReadRequest) -> MountFuture<'_, wire::ReadResult> {
-        call(
+        call_cancellable(
             self.inner.clone(),
             Some(request.handle.session.clone()),
+            OperationLane::Read,
             "read",
-            |inner| async move { inner.read_handle(request).await }.boxed(),
+            |inner, cancel| async move { inner.read_handle(request, cancel).await }.boxed(),
         )
     }
     fn write(&self, request: wire::WriteRequest) -> MountFuture<'_, wire::WriteResult> {
@@ -984,9 +1072,9 @@ impl MountService for MountHost {
         )
     }
     fn close(&self, request: wire::HandleRequest) -> MountFuture<'_, ()> {
-        call(
+        call_cleanup(
             self.inner.clone(),
-            Some(request.session.clone()),
+            request.session.clone(),
             "close",
             |inner| async move { inner.close_handle(request).await }.boxed(),
         )
