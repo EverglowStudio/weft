@@ -124,7 +124,7 @@ impl Store {
                 // up to 2,048 dirty pages before spilling and revisiting the same page.
                 let options = options
                     .journal_mode(sqlx::sqlite::SqliteJournalMode::Wal)
-                    .pragma("wal_autocheckpoint", "16384")
+                    .pragma("wal_autocheckpoint", "4096")
                     .pragma("cache_spill", "2048");
                 if create_sqlite {
                     options

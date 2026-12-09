@@ -933,12 +933,17 @@ async fn db_failure_native_read_pool_timeout_is_retryable_in_the_same_session() 
         .await
         .unwrap()
         .unwrap();
-    let (attr, metadata, child, list) = tokio::time::timeout(WAIT, async {
+    let begin_dir = wire::BeginDirectoryRequest {
+        target: parent.clone(),
+        lease_id: id(),
+    };
+    let (attr, metadata, child, list, begin_err) = tokio::time::timeout(WAIT, async {
         tokio::join!(
             f.mount.get_xattr(xattr.clone()),
             f.mount.get(request.clone()),
             f.mount.lookup(lookup.clone()),
             f.mount.page(page.clone()),
+            f.mount.begin_directory(begin_dir.clone()),
         )
     })
     .await
@@ -948,6 +953,7 @@ async fn db_failure_native_read_pool_timeout_is_retryable_in_the_same_session() 
         metadata.unwrap_err(),
         child.unwrap_err(),
         list.unwrap_err(),
+        begin_err.unwrap_err(),
     ] {
         assert!(matches!(
             error,
@@ -963,6 +969,14 @@ async fn db_failure_native_read_pool_timeout_is_retryable_in_the_same_session() 
     assert_eq!(inner.items.lock().unwrap().len(), items);
     drop(held);
 
+    let retried_dir = f.mount.begin_directory(begin_dir).await.unwrap();
+    f.mount
+        .end_directory(wire::EndDirectoryRequest {
+            session: f.session.clone(),
+            lease_id: retried_dir.lease_id,
+        })
+        .await
+        .unwrap();
     assert_eq!(f.mount.get_xattr(xattr).await.unwrap(), value);
     let snapshot = f.mount.get(request).await.unwrap();
     assert_eq!(snapshot.entry.identity(), f.first.entry.identity());
@@ -1007,6 +1021,7 @@ async fn db_failure_native_read_pool_timeout_is_retryable_in_the_same_session() 
             ["native", "get", "platform", "native_work"],
             ["native", "lookup", "platform", "native_work"],
             ["native", "page", "platform", "native_work"],
+            ["native", "begin_directory", "platform", "native_work"],
         ],
     );
 }

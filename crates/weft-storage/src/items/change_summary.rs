@@ -39,6 +39,15 @@ pub struct ItemChangeSummary {
     pub sets_overflow: bool,
     pub touched_types: BTreeSet<String>,
     pub membership_types: BTreeSet<String>,
+    /// Types removed from an existing item (present in old types, absent in new
+    /// types). Exact only when `removed_membership_types_unknown` is `false`.
+    #[serde(default)]
+    pub removed_membership_types: BTreeSet<String>,
+    /// True when `removed_membership_types` was not recorded (such as pre-existing
+    /// summaries deserialized without this field), so consumers must fall back
+    /// conservatively to `membership_types`.
+    #[serde(default = "default_true")]
+    pub removed_membership_types_unknown: bool,
     pub untyped_membership: bool,
     /// True when `membership_item_ids` may include an item creation, deletion,
     /// revival, `kind` change, or typed/untyped transition. When `false`,
@@ -210,6 +219,16 @@ impl ItemChangeSummary {
         let new_type_set: BTreeSet<&str> = item.types.iter().map(String::as_str).collect();
         if lifecycle_changed || old_type_set != new_type_set {
             self.membership_item_ids.insert(id.clone());
+            if old.is_some() {
+                for ty in old_type_set.difference(&new_type_set) {
+                    add(
+                        &mut self.removed_membership_types,
+                        (*ty).to_owned(),
+                        MAX_CHANGE_SUMMARY_NAMES,
+                        &mut self.sets_overflow,
+                    );
+                }
+            }
             if lifecycle_changed || untyped_changed {
                 self.lifecycle_membership = true;
                 self.untyped_membership |= untyped;
@@ -324,6 +343,7 @@ impl ItemChangeSummary {
     }
     fn merge(&mut self, other: Self) {
         self.definitions_changed |= other.definitions_changed;
+        self.removed_membership_types_unknown |= other.removed_membership_types_unknown;
         self.untyped_membership |= other.untyped_membership;
         self.lifecycle_membership |= other.lifecycle_membership;
         self.untyped_titles |= other.untyped_titles;
@@ -357,6 +377,7 @@ impl ItemChangeSummary {
             sets_overflow,
             touched_types,
             membership_types,
+            removed_membership_types,
             title_types,
             properties,
             property_paths,
@@ -859,5 +880,88 @@ mod tests {
         let mut merged = same_parent.clone();
         merged.merge(reparented);
         assert!(merged.edge_reparented);
+    }
+
+    #[test]
+    fn removed_membership_types_distinguishes_type_drop_from_add_and_fails_closed_on_legacy() {
+        let existing_id = uuid::Uuid::now_v7();
+        let make_model = |types: &str| item::Model {
+            local_id: 1,
+            space_id: 1,
+            item_id: existing_id.into_bytes().to_vec(),
+            shuffle_key: 0,
+            doc_id: String::new(),
+            created_by: String::new(),
+            kind: "file".into(),
+            types: types.into(),
+            alive: true,
+            file_hash: None,
+            file_size: None,
+            media_type: None,
+            projected_bytes: 0,
+            valid_from: 0,
+            title: String::new(),
+            title_sort: Vec::new(),
+            properties: "{}".into(),
+            body_ref: None,
+        };
+        let make_item = |types: Vec<&str>| Item {
+            summary: ItemSummary {
+                id: existing_id.to_string(),
+                kind: ItemContentKind::File,
+                types: types.into_iter().map(str::to_owned).collect(),
+                title: String::new(),
+                file: None,
+                alive: true,
+            },
+            properties: ItemProperties::new(),
+            body_ref: None,
+        };
+
+        // Promoting an untyped file to `trove:file` while creating a `trove:work` must NOT mark `trove:work` as removed.
+        let mut promote = ItemChangeSummary::default();
+        promote
+            .record_item(
+                Some(&make_model("[]")),
+                &make_item(vec!["trove:file"]),
+                false,
+            )
+            .unwrap();
+        let new_work = Item {
+            summary: ItemSummary {
+                id: uuid::Uuid::now_v7().to_string(),
+                kind: ItemContentKind::Metadata,
+                types: vec!["trove:work".into()],
+                title: String::new(),
+                file: None,
+                alive: true,
+            },
+            properties: ItemProperties::new(),
+            body_ref: None,
+        };
+        promote.record_item(None, &new_work, false).unwrap();
+        assert!(!promote.removed_membership_types_unknown);
+        assert!(promote.membership_types.contains("trove:work"));
+        assert!(promote.removed_membership_types.is_empty());
+
+        // Removing `trove:work` from an existing item records `trove:work` in `removed_membership_types`.
+        let mut dropped = ItemChangeSummary::default();
+        dropped
+            .record_item(
+                Some(&make_model(r#"["trove:work"]"#)),
+                &make_item(vec!["trove:catalog"]),
+                false,
+            )
+            .unwrap();
+        assert!(!dropped.removed_membership_types_unknown);
+        assert!(dropped.removed_membership_types.contains("trove:work"));
+
+        // Legacy persisted JSON omitting the new fields deserializes fail-closed.
+        let legacy_json = r#"{"definitions_changed":false,"items_overflow":false,"edges_overflow":false,"sets_overflow":false,"touched_types":[],"membership_types":["trove:work"],"untyped_membership":false,"title_types":[],"untyped_titles":false,"properties":[],"property_paths":[],"relations":[],"files_changed":false,"touched_item_ids":[],"created_item_ids":[],"membership_item_ids":[],"title_item_ids":[],"untyped_item_ids":[],"file_item_ids":[],"edge_endpoint_ids":[],"existing_edges_changed":false,"added_edges":[]}"#;
+        let legacy: ItemChangeSummary = serde_json::from_str(legacy_json).unwrap();
+        assert!(legacy.removed_membership_types_unknown);
+        let mut merged = promote.clone();
+        merged.merge(legacy);
+        assert!(merged.removed_membership_types_unknown);
     }
 }

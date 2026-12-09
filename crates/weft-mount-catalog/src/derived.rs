@@ -34,7 +34,7 @@ const MAX_PLAN_RECORD_BYTES: usize =
 pub(crate) const MAX_KEY_RECORD_BYTES: usize = 4 * crate::MAX_DERIVED_KEY_BYTES + 256;
 
 #[cfg(test)]
-pub(crate) use realize::encode_directory_identity_key;
+pub(crate) use realize::{MAX_BATCH_ENTRIES, encode_directory_identity_key};
 
 fn encode_bounded(value: &impl serde::Serialize, max: usize) -> CatalogResult<String> {
     let encoded = serde_json::to_string(value).map_err(|_| CatalogError::Invalid)?;
@@ -1135,7 +1135,7 @@ impl CatalogStore {
     }
 }
 
-const PRUNE_BATCH: u64 = 4096;
+const PRUNE_BATCH: u64 = 1024;
 
 async fn release_outgoing_subtree_edges(
     tx: &DatabaseTransaction,

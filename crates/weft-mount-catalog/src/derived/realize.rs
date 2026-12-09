@@ -316,9 +316,9 @@ pub(super) struct CompileResult {
     pub shared_targets: BTreeSet<(i64, i64)>,
 }
 
-const MAX_BATCH_PAGES: usize = 512;
-const MAX_BATCH_ENTRIES: usize = 16_384;
-const MAX_BATCH_BYTES: usize = 16 * 1024 * 1024;
+pub(crate) const MAX_BATCH_PAGES: usize = 128;
+pub(crate) const MAX_BATCH_ENTRIES: usize = 2_048;
+const MAX_BATCH_BYTES: usize = 4 * 1024 * 1024;
 
 fn add_descendants(
     dir_parent: &BTreeMap<i64, i64>,
@@ -538,6 +538,8 @@ pub(super) async fn compile(
             .await;
             let (batch_children, batch_shared_nodes, batch_shared, batch_dir_parents, batch_deltas) =
                 sql::finish(tx, result).await?;
+            // Let waiting native FSKit/management tasks acquire the single SQLite pool connection.
+            tokio::task::yield_now().await;
             shared_slices.extend_from(batch_shared);
             for (child_inode, parent_inode) in batch_dir_parents {
                 dir_parent.insert(child_inode, parent_inode);

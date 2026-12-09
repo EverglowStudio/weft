@@ -761,7 +761,7 @@ impl MountService for MountHost {
         call(
             self.inner.clone(),
             Some(request.target.session.clone()),
-            "begin_directory",
+            NativeOperation::ReadOnly("begin_directory"),
             move |inner| {
                 async move {
                     inner.begin_directory(request).await.inspect_err(|e| {

@@ -663,9 +663,9 @@ async fn multi_batch_compile_mid_batch_abort_and_reopen_keeps_catalog_consistent
         assert_eq!(attr.attributes.link_count, 520);
     }
 
-    // 6. Single directory with 16,500 entries (> MAX_BATCH_ENTRIES = 16,384) spans continuation
-    // pages across two batches; aborting on batch 2 + reopen + retire + fresh compile must preserve
-    // exact contiguous sort_order and all 16,500 entries.
+    // 6. Single directory with 16,500 entries (> MAX_BATCH_ENTRIES) spans continuation
+    // pages across multiple batches; aborting on batch 2 + reopen + retire + fresh compile must
+    // preserve exact contiguous sort_order and all 16,500 entries.
     let wide_count = 16_500usize;
     let build_single_wide_dir = || {
         let mut dirs = BTreeMap::new();
@@ -683,9 +683,11 @@ async fn multi_batch_compile_mid_batch_abort_and_reopen_keeps_catalog_consistent
         dirs.insert(request.plan.root.key.clone(), entries);
         dirs
     };
-    // MAX_PAGE is 128 => 16,384 / 128 = 128 pages in batch 1; page 129 starts batch 2.
+    // MAX_PAGE is 128 => MAX_BATCH_ENTRIES / 128 pages in batch 1; the next page starts batch 2.
+    let batch1_pages = crate::derived::MAX_BATCH_ENTRIES / 128;
+    let fail_page = batch1_pages + 1;
     let (ns_cont_abort, cont_calls) =
-        PagedMapNamespace::failing_on_call(build_single_wide_dir(), 129);
+        PagedMapNamespace::failing_on_call(build_single_wide_dir(), fail_page);
     f.catalog = f
         .catalog
         .clone()
@@ -707,7 +709,7 @@ async fn multi_batch_compile_mid_batch_abort_and_reopen_keeps_catalog_consistent
             .await,
         Err(CatalogError::Conflict)
     ));
-    assert_eq!(cont_calls.load(Ordering::SeqCst), 129);
+    assert_eq!(cont_calls.load(Ordering::SeqCst), fail_page);
     let batch1_committed = vfs_entry::Entity::find()
         .filter(vfs_entry::Column::MountId.eq(&mount))
         .filter(vfs_entry::Column::GenerationSequence.eq(wide_abort_header.gen_seq))
@@ -715,8 +717,9 @@ async fn multi_batch_compile_mid_batch_abort_and_reopen_keeps_catalog_consistent
         .await
         .unwrap();
     assert_eq!(
-        batch1_committed, 16_384,
-        "batch 1 must commit exactly 16,384 continuation entries before batch 2 aborts"
+        batch1_committed,
+        crate::derived::MAX_BATCH_ENTRIES as u64,
+        "batch 1 must commit exactly MAX_BATCH_ENTRIES continuation entries before batch 2 aborts"
     );
     let mut f = f.reopen().await;
     f.retire(&wide_abort_id).await;
