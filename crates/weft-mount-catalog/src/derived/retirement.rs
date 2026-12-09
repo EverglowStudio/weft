@@ -7,7 +7,8 @@ use crate::{CatalogError, CatalogResult, CatalogStore, OccurrenceId};
 use sea_orm::{ColumnTrait, ConnectionTrait, EntityTrait, QueryFilter, QueryOrder, QuerySelect};
 use std::collections::BTreeMap;
 
-const BATCH: usize = 4096;
+pub const RETIRING_BATCH_LIMIT: usize = 1024;
+const BATCH: usize = RETIRING_BATCH_LIMIT;
 
 async fn is_parent_protected(
     db: &impl ConnectionTrait,

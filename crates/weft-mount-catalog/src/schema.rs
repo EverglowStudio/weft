@@ -6,11 +6,42 @@ use sea_orm::{
 
 pub(crate) const VERSION: i32 = 13;
 
+/// Only classify missing-table/column/type SQLite schema errors as `Schema`.
+/// Transient database failures (`PoolTimeout`, `PoolClosed`, `SQLITE_BUSY`,
+/// I/O errors) must surface as `CatalogError::Database`.
+fn map_validate_error(error: sea_orm::DbErr) -> CatalogError {
+    let is_sqlx_column_decode = matches!(
+        &error,
+        sea_orm::DbErr::Query(sea_orm::RuntimeErr::SqlxError(inner))
+            | sea_orm::DbErr::Exec(sea_orm::RuntimeErr::SqlxError(inner))
+            if matches!(
+                inner.as_ref(),
+                sea_orm::SqlxError::ColumnDecode { .. }
+                    | sea_orm::SqlxError::ColumnNotFound(_)
+                    | sea_orm::SqlxError::Decode(_)
+            )
+    );
+    let safe = weft_storage::DatabaseError::from(error.clone());
+    let is_schema_error = is_sqlx_column_decode
+        || matches!(safe.category(), weft_storage::DatabaseCategory::Conversion)
+        || (matches!(
+            safe.category(),
+            weft_storage::DatabaseCategory::Query | weft_storage::DatabaseCategory::Execution
+        ) && safe.code().is_some_and(|code| {
+            code.backend() == weft_storage::DatabaseBackend::Sqlite && code.value() == "1"
+        }));
+    if is_schema_error {
+        CatalogError::Schema
+    } else {
+        CatalogError::from(error)
+    }
+}
+
 pub(crate) async fn validate(db: &impl ConnectionTrait) -> CatalogResult<()> {
     let row = metadata::Entity::find_by_id(1)
         .one(db)
         .await
-        .map_err(|_| CatalogError::Schema)?
+        .map_err(map_validate_error)?
         .ok_or(CatalogError::Schema)?;
     if row.schema_version != VERSION || row.revision < 0 {
         return Err(CatalogError::Schema);
@@ -23,7 +54,8 @@ pub(crate) async fn validate(db: &impl ConnectionTrait) -> CatalogResult<()> {
                 .and_where(Expr::col(Alias::new("type")).eq("table"))
                 .and_where(Expr::col(Alias::new("name")).eq("weft_mount_derived_node")),
         )
-        .await?
+        .await
+        .map_err(map_validate_error)?
         .is_some()
     {
         return Err(CatalogError::Schema);
@@ -32,107 +64,107 @@ pub(crate) async fn validate(db: &impl ConnectionTrait) -> CatalogResult<()> {
         .limit(1)
         .all(db)
         .await
-        .map_err(|_| CatalogError::Schema)?;
+        .map_err(map_validate_error)?;
     entry::Entity::find()
         .limit(1)
         .all(db)
         .await
-        .map_err(|_| CatalogError::Schema)?;
+        .map_err(map_validate_error)?;
     object::Entity::find()
         .limit(1)
         .all(db)
         .await
-        .map_err(|_| CatalogError::Schema)?;
+        .map_err(map_validate_error)?;
     intent::Entity::find()
         .limit(1)
         .all(db)
         .await
-        .map_err(|_| CatalogError::Schema)?;
+        .map_err(map_validate_error)?;
     receipt::Entity::find()
         .limit(1)
         .all(db)
         .await
-        .map_err(|_| CatalogError::Schema)?;
+        .map_err(map_validate_error)?;
     name_binding::Entity::find()
         .limit(1)
         .all(db)
         .await
-        .map_err(|_| CatalogError::Schema)?;
+        .map_err(map_validate_error)?;
     stage::Entity::find()
         .limit(1)
         .all(db)
         .await
-        .map_err(|_| CatalogError::Schema)?;
+        .map_err(map_validate_error)?;
     native_mount::Entity::find()
         .limit(1)
         .all(db)
         .await
-        .map_err(|_| CatalogError::Schema)?;
+        .map_err(map_validate_error)?;
     attributes::Entity::find()
         .limit(1)
         .all(db)
         .await
-        .map_err(|_| CatalogError::Schema)?;
+        .map_err(map_validate_error)?;
     xattr::Entity::find()
         .limit(1)
         .all(db)
         .await
-        .map_err(|_| CatalogError::Schema)?;
+        .map_err(map_validate_error)?;
     incarnation::Entity::find()
         .limit(1)
         .all(db)
         .await
-        .map_err(|_| CatalogError::Schema)?;
+        .map_err(map_validate_error)?;
     native_entry::Entity::find()
         .limit(1)
         .all(db)
         .await
-        .map_err(|_| CatalogError::Schema)?;
+        .map_err(map_validate_error)?;
     generation::Entity::find()
         .limit(1)
         .all(db)
         .await
-        .map_err(|_| CatalogError::Schema)?;
+        .map_err(map_validate_error)?;
     generation_publication::Entity::find()
         .limit(1)
         .all(db)
         .await
-        .map_err(|_| CatalogError::Schema)?;
+        .map_err(map_validate_error)?;
     derived::Entity::find()
         .limit(1)
         .all(db)
         .await
-        .map_err(|_| CatalogError::Schema)?;
+        .map_err(map_validate_error)?;
     vfs_entry::Entity::find()
         .limit(1)
         .all(db)
         .await
-        .map_err(|_| CatalogError::Schema)?;
+        .map_err(map_validate_error)?;
     vfs_subtree::Entity::find()
         .limit(1)
         .all(db)
         .await
-        .map_err(|_| CatalogError::Schema)?;
+        .map_err(map_validate_error)?;
     vfs_slab::Entity::find()
         .limit(1)
         .all(db)
         .await
-        .map_err(|_| CatalogError::Schema)?;
+        .map_err(map_validate_error)?;
     vfs_reclaim::Entity::find()
         .limit(1)
         .all(db)
         .await
-        .map_err(|_| CatalogError::Schema)?;
+        .map_err(map_validate_error)?;
     vfs_link_override::Entity::find()
         .limit(1)
         .all(db)
         .await
-        .map_err(|_| CatalogError::Schema)?;
+        .map_err(map_validate_error)?;
     derived_identity::Entity::find()
         .limit(1)
         .all(db)
         .await
-        .map_err(|_| CatalogError::Schema)?;
+        .map_err(map_validate_error)?;
     for (name, index) in indexes() {
         let query = Query::select()
             .column(Alias::new("sql"))
@@ -143,7 +175,7 @@ pub(crate) async fn validate(db: &impl ConnectionTrait) -> CatalogResult<()> {
         let row = db
             .query_one(&query)
             .await
-            .map_err(|_| CatalogError::Schema)?
+            .map_err(map_validate_error)?
             .ok_or(CatalogError::Schema)?;
         let actual: String = row.try_get("", "sql").map_err(|_| CatalogError::Schema)?;
         if actual != index.to_string(SqliteQueryBuilder) {

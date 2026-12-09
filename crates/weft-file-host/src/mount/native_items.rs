@@ -108,7 +108,9 @@ impl NativeItems {
         let Some(changes) = self.changed.get_mut(id) else {
             return Vec::new();
         };
-        let batch = (0..4096).map_while(|_| changes.pop_first()).collect();
+        let batch = (0..weft_mount_catalog::RETIRING_BATCH_LIMIT)
+            .map_while(|_| changes.pop_first())
+            .collect();
         if changes.is_empty() {
             self.changed.remove(id);
         }

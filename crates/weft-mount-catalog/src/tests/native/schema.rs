@@ -205,3 +205,75 @@ async fn a_platform_without_a_mount_catalog_has_no_materialized_file_obligations
     tx.commit().await.unwrap();
     store.close().await.unwrap();
 }
+
+#[tokio::test]
+async fn open_preserves_pool_errors_instead_of_misreporting_schema_mismatch() {
+    tokio::time::timeout(WAIT, async {
+        let f = configured(100).await;
+        // Exhaust the single-connection SQLite pool so `CatalogStore::open` hits PoolTimedOut.
+        let held = f.catalog.begin().await.unwrap();
+        let err = CatalogStore::open(&f.store).await.err().unwrap();
+        assert!(
+            matches!(err, CatalogError::Database(_)),
+            "pool timeout must report CatalogError::Database, not CatalogError::Schema: {err:?}"
+        );
+        held.rollback().await.unwrap();
+        // Corrupting an integer column with non-numeric text surfaces ColumnDecode as Schema.
+        f.store
+            .connection()
+            .execute_raw(sea_orm::Statement::from_string(
+                sea_orm::DbBackend::Sqlite,
+                "UPDATE weft_mount_metadata SET schema_version = 'corrupt' WHERE id = 1",
+            ))
+            .await
+            .unwrap();
+        let err = CatalogStore::open(&f.store).await.err().unwrap();
+        assert!(
+            matches!(err, CatalogError::Schema),
+            "column decode mismatch must report CatalogError::Schema, got: {err:?}"
+        );
+        // Also verify a closed pool surfaces Database rather than Schema.
+        f.store.connection().clone().close().await.unwrap();
+        let err = CatalogStore::open(&f.store).await.err().unwrap();
+        assert!(
+            matches!(err, CatalogError::Database(_)),
+            "closed pool must report CatalogError::Database, not CatalogError::Schema: {err:?}"
+        );
+        let _ = f.store.close().await;
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn reclaim_parent_slice_uses_readdir_index_without_scanning_generation() {
+    use sea_orm::{DbBackend, QueryTrait, Statement};
+    tokio::time::timeout(WAIT, async {
+        let f = configured(100).await;
+        let sql = crate::derived::reclaim_parent_slice_query(&f.config.mount_id, 42, 99, 1024)
+            .build(DbBackend::Sqlite);
+        let plan_rows = f
+            .store
+            .connection()
+            .query_all_raw(Statement::from_sql_and_values(
+                DbBackend::Sqlite,
+                format!("EXPLAIN QUERY PLAN {}", sql.sql),
+                sql.values.map(|v| v.0).unwrap_or_default(),
+            ))
+            .await
+            .unwrap();
+        let details: Vec<String> = plan_rows
+            .iter()
+            .map(|row| row.try_get::<String>("", "detail").unwrap())
+            .collect();
+        assert!(
+            details
+                .iter()
+                .any(|d| d.contains("weft_mount_vfs_readdir") && d.contains("parent_inode=?")),
+            "reclaim_parent_slice must seek weft_mount_vfs_readdir by parent_inode, got: {details:?}"
+        );
+        f.close().await;
+    })
+    .await
+    .unwrap();
+}

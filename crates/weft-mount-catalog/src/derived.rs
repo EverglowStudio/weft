@@ -3,7 +3,7 @@ mod equivalent;
 pub(crate) mod live;
 pub(crate) mod read;
 mod realize;
-mod retirement;
+pub(crate) mod retirement;
 pub(crate) mod shared;
 
 use crate::{
@@ -1135,7 +1135,7 @@ impl CatalogStore {
     }
 }
 
-const PRUNE_BATCH: u64 = 1024;
+pub(crate) const PRUNE_BATCH: u64 = 1024;
 
 async fn release_outgoing_subtree_edges(
     tx: &DatabaseTransaction,
@@ -1158,14 +1158,16 @@ async fn release_outgoing_subtree_edges(
     Ok(())
 }
 
-async fn reclaim_parent_slice(
-    tx: &DatabaseTransaction,
+pub(crate) fn reclaim_parent_slice_query(
     mount: &str,
     gen_seq: i64,
     parent_inode: i64,
     limit: u64,
-) -> CatalogResult<u64> {
-    let rows: Vec<(i64, i32, i64, i64)> = vfs_entry::Entity::find()
+) -> sea_orm::Select<vfs_entry::Entity> {
+    // Lead with `SortOrder` so SQLite seeks `weft_mount_vfs_readdir
+    // (mount_id, gen, parent_inode, sort_order, child_inode)` directly instead
+    // of scanning the whole generation via `weft_mount_vfs_gen`.
+    vfs_entry::Entity::find()
         .select_only()
         .columns([
             vfs_entry::Column::ChildInode,
@@ -1176,11 +1178,23 @@ async fn reclaim_parent_slice(
         .filter(vfs_entry::Column::MountId.eq(mount))
         .filter(vfs_entry::Column::GenerationSequence.eq(gen_seq))
         .filter(vfs_entry::Column::ParentInode.eq(parent_inode))
+        .order_by_asc(vfs_entry::Column::SortOrder)
         .order_by_asc(vfs_entry::Column::ChildInode)
         .limit(limit)
-        .into_tuple()
-        .all(tx)
-        .await?;
+}
+
+async fn reclaim_parent_slice(
+    tx: &DatabaseTransaction,
+    mount: &str,
+    gen_seq: i64,
+    parent_inode: i64,
+    limit: u64,
+) -> CatalogResult<u64> {
+    let rows: Vec<(i64, i32, i64, i64)> =
+        reclaim_parent_slice_query(mount, gen_seq, parent_inode, limit)
+            .into_tuple()
+            .all(tx)
+            .await?;
     if rows.is_empty() {
         return Ok(0);
     }
@@ -1403,7 +1417,7 @@ async fn prune_reclaim(tx: &DatabaseTransaction, mount: &str) -> CatalogResult<b
     let mut touched_slabs = BTreeSet::new();
     let mut did_work = false;
     let mut steps = 0usize;
-    while remaining > 0 && steps < 256 {
+    while remaining > 0 && steps < 64 {
         steps += 1;
         let Some((gen_seq, parent_inode)) = eligible_reclaim_query(mount)
             .select_only()

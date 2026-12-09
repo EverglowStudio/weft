@@ -447,13 +447,14 @@ async fn released_files_protect_gc_until_the_last_bounded_prune() {
     let mut f = Materialized::open().await;
     let mount = &f.config.mount_id;
     let request = f.request(&id(), false);
+    let batch = crate::derived::PRUNE_BATCH;
     f.catalog = f
         .catalog
         .clone()
         .with_derived_namespace(Some(Arc::new(ManyAliases {
             canonical: f.items["old"].clone(),
             file: f.old.clone(),
-            count: 4097,
+            count: batch as u32 + 1,
         })));
     let before = crate::sql::mount(f.store.connection(), mount)
         .await
@@ -470,7 +471,10 @@ async fn released_files_protect_gc_until_the_last_bounded_prune() {
     let prep = crate::sql::mount(f.store.connection(), mount)
         .await
         .unwrap();
-    assert_eq!(prep.realized_entries - before.realized_entries, 4098);
+    assert_eq!(
+        prep.realized_entries - before.realized_entries,
+        (batch + 2) as i64
+    );
     for expected_left in [2, 0] {
         let tx = f.catalog.begin().await.unwrap();
         assert!(
