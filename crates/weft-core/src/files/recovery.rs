@@ -2,7 +2,7 @@
 use super::{
     FileError, FileResult, FileStore, MAX_MANIFEST_PAGE_CHUNKS, Manifest, check_cancelled,
     disk::{check_source, verify_file},
-    layout::{lock_result, sharded_path},
+    layout::{FileLock, lock_file_result, sharded_path},
     manifest::ManifestFile,
     release::{ExactFileState, ReleaseStage},
 };
@@ -62,8 +62,8 @@ pub struct HeldRecoveryGuard {
     #[cfg(test)]
     fault: Option<Fault>,
     // Close object and directory descriptors before releasing writer, then use.
-    _writer: File,
-    _use: File,
+    _writer: FileLock,
+    _use: FileLock,
 }
 
 #[derive(Debug)]
@@ -110,8 +110,7 @@ impl FileStore {
     ) -> FileResult<HeldRecoveryGuard> {
         expected.validate()?;
         check_cancelled(stop)?;
-        let use_lock = self.open_use_lock()?;
-        lock_result(use_lock.try_lock())?;
+        let use_lock = lock_file_result(FileLock::try_exclusive(self.open_use_lock()?))?;
         let writer = self.writer()?;
         let blob_name = self.object_path(&expected.hash)?;
         let table_name = self.manifest_path(&expected.hash)?;

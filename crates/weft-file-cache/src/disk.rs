@@ -11,7 +11,7 @@ use std::{
         atomic::{AtomicUsize, Ordering},
     },
 };
-use weft_core::files::CHUNK_SIZE;
+use weft_core::files::{CHUNK_SIZE, FileLock};
 
 const FORMAT: &[u8; 8] = b"WEFTRC01";
 const BLOCK: &[u8; 8] = b"WFCBLK01";
@@ -34,7 +34,7 @@ struct Record {
 /// The map is bounded by limits.blocks; opening reads record headers, never object payloads.
 pub(crate) struct Disk {
     root: PathBuf,
-    lock: Option<File>,
+    lock: Option<FileLock>,
     records: BTreeMap<Key, Record>,
     pins: HashMap<String, Weak<PinEntry>>,
     limits: CacheLimits,
@@ -65,11 +65,11 @@ impl Disk {
             .create(true)
             .truncate(false)
             .open(root.join("cache.lock"))?;
-        match lock.try_lock() {
-            Ok(()) => {}
+        let lock = match FileLock::try_exclusive(lock) {
+            Ok(lock) => lock,
             Err(fs::TryLockError::WouldBlock) => return Err(CacheError::Busy),
             Err(fs::TryLockError::Error(error)) => return Err(error.into()),
-        }
+        };
         let format = root.join("format");
         if regular_or_missing(&format)? {
             let mut file = File::open(&format)?;

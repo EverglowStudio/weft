@@ -4,6 +4,7 @@ use std::{
     path::{Path, PathBuf},
     sync::Arc,
 };
+use weft_core::files::FileLock;
 
 pub const ACTIVE_FILE: &str = "host.jsonl";
 pub const MAX_FILE_BYTES: u64 = 20 * 1024 * 1024;
@@ -42,7 +43,7 @@ pub(crate) struct FileSink {
     directory: PathBuf,
     file: Option<File>,
     size: u64,
-    _lock: File,
+    _lock: FileLock,
 }
 
 impl FileSink {
@@ -60,13 +61,13 @@ impl FileSink {
             .write(true)
             .open(&lock_path)
             .map_err(|error| OutputError::new("open lock", &lock_path, error))?;
-        match lock.try_lock() {
-            Ok(()) => {}
+        let lock = match FileLock::try_exclusive(lock) {
+            Ok(lock) => lock,
             Err(TryLockError::WouldBlock) => return Err(crate::InitError::AlreadyOwned),
             Err(TryLockError::Error(error)) => {
                 return Err(OutputError::new("lock", &lock_path, error).into());
             }
-        }
+        };
         for index in 0..=HISTORY_FILES {
             let path = log_path(&directory, index);
             regular_or_missing(&path)?;

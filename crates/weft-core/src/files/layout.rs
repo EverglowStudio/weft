@@ -6,6 +6,73 @@ use std::{
 };
 use uniffi_core::async_runtime::CancellationToken;
 
+/// RAII guard for a process-local advisory file lock (`flock`) that is never
+/// inherited by a child process.
+///
+/// Explicitly unlocks the open file description before closing its descriptor
+/// when dropped in the acquiring process. On macOS/Unix, a concurrent
+/// `posix_spawn` or `fork` in another thread can momentarily duplicate
+/// `O_CLOEXEC` descriptors before `exec` closes them; closing alone leaves the
+/// open-file-description refcount above zero and keeps the `flock` held until
+/// the spawning child completes `exec`. Checking the acquiring PID ensures a
+/// forked child dropping its duplicated guard only closes its own descriptor
+/// and never issues `LOCK_UN` against the parent's live lock.
+#[derive(Debug)]
+#[must_use = "dropping the guard releases the advisory file lock"]
+pub struct FileLock {
+    file: File,
+    #[cfg(unix)]
+    owner_pid: u32,
+}
+
+impl FileLock {
+    /// Acquire a non-blocking exclusive advisory lock on `file`.
+    pub fn try_exclusive(file: File) -> Result<Self, fs::TryLockError> {
+        file.try_lock()?;
+        Ok(Self::from_locked(file))
+    }
+
+    /// Acquire a non-blocking shared advisory lock on `file`.
+    pub fn try_shared(file: File) -> Result<Self, fs::TryLockError> {
+        file.try_lock_shared()?;
+        Ok(Self::from_locked(file))
+    }
+
+    pub(super) fn from_locked(file: File) -> Self {
+        Self {
+            file,
+            #[cfg(unix)]
+            owner_pid: std::process::id(),
+        }
+    }
+
+    #[cfg(all(test, unix))]
+    pub(super) fn clone_for_other_pid(&self) -> io::Result<Self> {
+        Ok(Self {
+            file: self.file.try_clone()?,
+            owner_pid: self.owner_pid.wrapping_add(1),
+        })
+    }
+}
+
+impl Drop for FileLock {
+    fn drop(&mut self) {
+        #[cfg(unix)]
+        if std::process::id() != self.owner_pid {
+            return;
+        }
+        unlock_before_close(&self.file);
+    }
+}
+
+pub(super) fn unlock_before_close(file: &File) {
+    while let Err(error) = file.unlock() {
+        if error.kind() != io::ErrorKind::Interrupted {
+            break;
+        }
+    }
+}
+
 impl FileStore {
     pub(super) fn object_path(&self, hash: &str) -> FileResult<PathBuf> {
         self.sharded_path("objects", hash, "")
@@ -28,10 +95,9 @@ impl FileStore {
     }
 
     // Retain the lock file: unlinking it would allow processes to lock different inodes.
-    pub(super) fn writer(&self) -> FileResult<File> {
+    pub(super) fn writer(&self) -> FileResult<FileLock> {
         let file = self.open_lock("writer.lock")?;
-        lock_result(file.try_lock())?;
-        Ok(file)
+        lock_file_result(FileLock::try_exclusive(file))
     }
 
     // Release and recovery still exclude cooperative publishers. Distinct objects
@@ -40,9 +106,8 @@ impl FileStore {
         &self,
         hash: &str,
         wait: Option<&CancellationToken>,
-    ) -> FileResult<(File, File)> {
-        let gate = self.open_lock("writer.lock")?;
-        lock_result(gate.try_lock_shared())?;
+    ) -> FileResult<(FileLock, FileLock)> {
+        let gate = lock_file_result(FileLock::try_shared(self.open_lock("writer.lock")?))?;
         let path = self.sharded_path("locks", hash, "lock")?;
         // Keep the lock inode for all live processes. After a power loss there are
         // no surviving lock holders, so this coordination namespace can be recreated.
@@ -55,7 +120,7 @@ impl FileStore {
             .open(path)?;
         loop {
             match object.try_lock() {
-                Ok(()) => return Ok((gate, object)),
+                Ok(()) => return Ok((gate, FileLock::from_locked(object))),
                 Err(fs::TryLockError::WouldBlock) => {
                     let stop = wait.ok_or(FileError::Busy)?;
                     check_cancelled(stop)?;
@@ -156,6 +221,14 @@ impl FileStore {
 pub(super) fn lock_result(result: Result<(), fs::TryLockError>) -> FileResult<()> {
     match result {
         Ok(()) => Ok(()),
+        Err(fs::TryLockError::WouldBlock) => Err(FileError::Busy),
+        Err(fs::TryLockError::Error(error)) => Err(error.into()),
+    }
+}
+
+pub(super) fn lock_file_result(result: Result<FileLock, fs::TryLockError>) -> FileResult<FileLock> {
+    match result {
+        Ok(lock) => Ok(lock),
         Err(fs::TryLockError::WouldBlock) => Err(FileError::Busy),
         Err(fs::TryLockError::Error(error)) => Err(error.into()),
     }

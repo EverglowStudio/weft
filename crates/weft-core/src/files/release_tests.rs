@@ -667,3 +667,121 @@ async fn independent_process_reader_shares_use_and_blocks_exact_release() {
     drop(cas.store.try_release_exact(&cas.manifest).unwrap());
     cas.assert_present();
 }
+
+#[cfg(unix)]
+#[test]
+fn forked_child_drop_preserves_parent_file_lock_and_file_use() {
+    let cas = Cas::new();
+    let lock_path = cas.directory.path().join("owner-pid.lock");
+    let open = || {
+        OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(&lock_path)
+            .unwrap()
+    };
+
+    let parent_lock = FileLock::try_exclusive(open()).unwrap();
+    let child_lock = parent_lock.clone_for_other_pid().unwrap();
+    drop(child_lock);
+    assert!(matches!(
+        FileLock::try_exclusive(open()),
+        Err(fs::TryLockError::WouldBlock)
+    ));
+    drop(parent_lock);
+    drop(FileLock::try_exclusive(open()).unwrap());
+
+    let parent_use = cas.store.acquire_use().unwrap();
+    let child_use = parent_use.clone_for_other_pid().unwrap();
+    drop(child_use);
+    assert_busy(&cas.reopen(), &cas.manifest);
+    drop(parent_use);
+    drop(cas.store.try_release_exact(&cas.manifest).unwrap());
+}
+
+#[cfg(unix)]
+#[test]
+fn unborrowed_release_and_use_guards_unlock_immediately_during_concurrent_spawn() {
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+    struct StopOnDrop<'a>(&'a AtomicBool);
+    impl Drop for StopOnDrop<'_> {
+        fn drop(&mut self) {
+            self.0.store(true, Ordering::Release);
+        }
+    }
+
+    let cas = Cas::new();
+    let exe = std::env::current_exe().unwrap();
+    let stop = AtomicBool::new(false);
+    let spawns = AtomicUsize::new(0);
+    let (ready_tx, ready_rx) = std::sync::mpsc::channel::<Result<(), String>>();
+
+    std::thread::scope(|scope| {
+        let _stop_on_exit = StopOnDrop(&stop);
+        for _ in 0..2 {
+            let exe = &exe;
+            let stop = &stop;
+            let spawns = &spawns;
+            let mut ready_tx = Some(ready_tx.clone());
+            scope.spawn(move || {
+                while !stop.load(Ordering::Acquire) {
+                    let result = std::process::Command::new(exe)
+                        .arg("--list")
+                        .stdin(Stdio::null())
+                        .stdout(Stdio::null())
+                        .stderr(Stdio::null())
+                        .status()
+                        .map_err(|error| format!("spawn failed: {error}"))
+                        .and_then(|status| {
+                            if status.success() {
+                                Ok(())
+                            } else {
+                                Err(format!("child exited with {status}"))
+                            }
+                        });
+                    match result {
+                        Ok(()) => {
+                            spawns.fetch_add(1, Ordering::Release);
+                            if let Some(tx) = ready_tx.take() {
+                                let _ = tx.send(Ok(()));
+                            }
+                        }
+                        Err(message) => {
+                            if let Some(tx) = ready_tx.take() {
+                                let _ = tx.send(Err(message));
+                                return;
+                            }
+                            panic!("{message}");
+                        }
+                    }
+                }
+                if let Some(tx) = ready_tx.take() {
+                    let _ = tx.send(Err("spawner stopped before first spawn".into()));
+                }
+            });
+        }
+        drop(ready_tx);
+        for _ in 0..2 {
+            ready_rx
+                .recv()
+                .expect("spawner worker exited without reporting startup")
+                .expect("spawner worker failed during startup");
+        }
+
+        for _ in 0..200 {
+            let guard = cas.store.try_release_exact(&cas.manifest).unwrap();
+            assert!(matches!(cas.store.acquire_use(), Err(FileError::Busy)));
+            drop(guard);
+
+            let usage = cas.store.acquire_use().unwrap();
+            assert_busy(&cas.store, &cas.manifest);
+            drop(usage);
+        }
+    });
+
+    assert!(spawns.load(Ordering::Acquire) > 0);
+    cas.assert_present();
+}

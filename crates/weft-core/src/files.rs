@@ -25,6 +25,7 @@ mod release_tests;
 
 pub use activity::FileActivity;
 pub use disk::FileStore;
+pub use layout::FileLock;
 pub use manifest::{Manifest, ManifestPage};
 pub use network::{
     FileClient, FileHandler, FileRemote, fixed_file_remote, service, service_with_http,

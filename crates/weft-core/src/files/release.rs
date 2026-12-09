@@ -3,9 +3,11 @@
 use super::{
     FileError, FileResult, FileStore, Manifest,
     disk::{check_source, verify_file},
-    layout::{lock_result, sync_parent},
+    layout::{FileLock, lock_file_result, lock_result, sync_parent, unlock_before_close},
     manifest::ManifestFile,
 };
+#[cfg(unix)]
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::{
     fs::{self, File},
     io,
@@ -14,14 +16,44 @@ use std::{
 use uniffi_core::async_runtime::CancellationToken;
 
 /// A shared use of this entire CAS, including activity on unrelated hashes.
-/// Each acquisition independently opens the permanent lock file. Drop only closes its
-/// descriptor; it never explicitly unlocks descriptors inherited by an owned child.
+/// Each acquisition independently opens the permanent lock file. Drop explicitly
+/// unlocks an unborrowed descriptor in the acquiring process before closing it
+/// so transient `O_CLOEXEC` duplication during concurrent process spawn cannot
+/// delay lock release; once borrowed via `AsFd` for child inheritance, or when
+/// dropped in a forked child with a different PID, drop only closes this
+/// descriptor without issuing `LOCK_UN` against the shared open file description.
 /// Keep this guard through actual I/O/child completion, not just path validation.
 #[derive(Debug)]
 #[must_use = "the guard must outlive the protected work"]
 pub struct FileUse {
     _file: File,
     _activity: Option<super::activity::ActiveUse>,
+    #[cfg(unix)]
+    owner_pid: u32,
+    #[cfg(unix)]
+    borrowed_fd: AtomicBool,
+}
+
+impl Drop for FileUse {
+    fn drop(&mut self) {
+        #[cfg(unix)]
+        if *self.borrowed_fd.get_mut() || std::process::id() != self.owner_pid {
+            return;
+        }
+        unlock_before_close(&self._file);
+    }
+}
+
+#[cfg(all(test, unix))]
+impl FileUse {
+    pub(super) fn clone_for_other_pid(&self) -> io::Result<Self> {
+        Ok(Self {
+            _file: self._file.try_clone()?,
+            _activity: None,
+            owner_pid: self.owner_pid.wrapping_add(1),
+            borrowed_fd: AtomicBool::new(false),
+        })
+    }
 }
 
 #[cfg(unix)]
@@ -58,6 +90,7 @@ impl std::os::fd::AsFd for FileUse {
     /// Borrow for explicit child inheritance. Duplication is not a new lock acquisition;
     /// do not unlock the borrowed/duplicated descriptor or change its lock mode.
     fn as_fd(&self) -> std::os::fd::BorrowedFd<'_> {
+        self.borrowed_fd.store(true, Ordering::Release);
         std::os::fd::AsFd::as_fd(&self._file)
     }
 }
@@ -108,8 +141,8 @@ pub struct ExactReleaseGuard {
     table_before: fs::Metadata,
     attempted: bool,
     // Fields drop in declaration order: close object descriptors before releasing locks.
-    _writer: File,
-    _use: File,
+    _writer: FileLock,
+    _use: FileLock,
 }
 
 impl FileStore {
@@ -134,6 +167,10 @@ impl FileStore {
         Ok(FileUse {
             _file: file,
             _activity: activity,
+            #[cfg(unix)]
+            owner_pid: std::process::id(),
+            #[cfg(unix)]
+            borrowed_fd: AtomicBool::new(false),
         })
     }
 
@@ -143,8 +180,7 @@ impl FileStore {
     /// automatically completed from an old recovery record. No business checks run here.
     pub fn try_release_exact(&self, expected: &Manifest) -> FileResult<ExactReleaseGuard> {
         expected.validate()?;
-        let gate = self.open_use_lock()?;
-        lock_result(gate.try_lock())?;
+        let gate = lock_file_result(FileLock::try_exclusive(self.open_use_lock()?))?;
         let writer = self.writer()?;
         let names = Names {
             blob: self.object_path(&expected.hash)?,

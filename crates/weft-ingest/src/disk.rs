@@ -12,7 +12,7 @@ use std::{
 use tokio::{sync::mpsc, task::JoinHandle};
 use weft_core::{
     diagnostics::file_io::{self, Phase, WaitReason},
-    files::{CHECKPOINT_BYTES, FileError, OwnedFile},
+    files::{CHECKPOINT_BYTES, FileError, FileLock, OwnedFile},
     managed_files::{ManagedFileError, ManagedFiles},
 };
 use weft_plugin_sdk::CancellationToken;
@@ -24,7 +24,7 @@ const MAX_STAGE_FILES: usize = crate::jobs::MAX_JOBS as usize * 2;
 pub(crate) struct Staging {
     root: PathBuf,
     pub worker_id: String,
-    lock: Mutex<Option<File>>,
+    lock: Mutex<Option<FileLock>>,
     limit: u64,
     reservations: Mutex<BTreeMap<String, u64>>,
     files: Arc<ManagedFiles>,
@@ -59,13 +59,13 @@ impl Staging {
                 .create(true)
                 .truncate(false)
                 .open(path)?;
-            match lock.try_lock() {
-                Ok(()) => {}
+            let lock = match FileLock::try_exclusive(lock) {
+                Ok(lock) => lock,
                 Err(fs::TryLockError::WouldBlock) => {
                     return Err(Error::Invalid("staging directory already owned"));
                 }
                 Err(fs::TryLockError::Error(error)) => return Err(error.into()),
-            }
+            };
             // The process lock identifies this exact staging owner across restarts.
             // Persist the identity before any claim can reference it.
             let identity = root.join("owner-id");

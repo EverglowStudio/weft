@@ -9,6 +9,7 @@ use std::{
     os::unix::fs::FileExt,
     path::{Path, PathBuf},
 };
+use weft_core::files::FileLock;
 
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -23,7 +24,7 @@ struct Owner {
 pub(crate) struct Disk {
     root: PathBuf,
     pub root_id: String,
-    _lock: File,
+    _lock: FileLock,
     #[cfg(test)]
     sync_faults: crate::fault::Faults,
 }
@@ -65,11 +66,11 @@ impl Disk {
             .create(true)
             .truncate(false)
             .open(&lock_path)?;
-        match lock.try_lock() {
-            Ok(()) => {}
+        let lock = match FileLock::try_exclusive(lock) {
+            Ok(lock) => lock,
             Err(fs::TryLockError::WouldBlock) => return Err(Error::Busy),
             Err(fs::TryLockError::Error(error)) => return Err(error.into()),
-        }
+        };
         let (owner, owner_file): (Owner, File) = if owner_path.exists() {
             regular_or_missing(&owner_path)?;
             let mut bytes = Vec::new();

@@ -1,6 +1,6 @@
 use std::{
     collections::BTreeMap,
-    fs::{self, File, OpenOptions},
+    fs::{self, OpenOptions},
     io,
     os::unix::ffi::OsStrExt,
     os::unix::fs::{DirBuilderExt, FileTypeExt, MetadataExt, OpenOptionsExt, PermissionsExt},
@@ -11,6 +11,7 @@ use tokio::{
     net::UnixListener,
     signal::unix::{Signal, SignalKind, signal},
 };
+use weft_core::files::FileLock;
 
 pub struct Signals {
     interrupt: Signal,
@@ -43,7 +44,7 @@ pub fn private_directory(path: &Path) -> io::Result<()> {
     Ok(())
 }
 
-fn lock_file(path: &Path, create: bool) -> io::Result<File> {
+fn lock_file(path: &Path, create: bool) -> io::Result<FileLock> {
     let file = OpenOptions::new()
         .read(true)
         .write(true)
@@ -54,13 +55,12 @@ fn lock_file(path: &Path, create: bool) -> io::Result<File> {
     if !file.metadata()?.is_file() {
         return Err(invalid("expected a regular lock file"));
     }
-    file.try_lock().map_err(|e| match e {
+    FileLock::try_exclusive(file).map_err(|e| match e {
         fs::TryLockError::WouldBlock => {
             io::Error::new(io::ErrorKind::AddrInUse, "host lock is held")
         }
         fs::TryLockError::Error(error) => error,
-    })?;
-    Ok(file)
+    })
 }
 
 /// Removes only a socket bearing this binding's filesystem identity.
@@ -149,7 +149,7 @@ fn remove_socket(path: &Path, identity: (u64, u64)) -> io::Result<()> {
 
 struct RootState {
     sockets: BTreeMap<String, BoundSocket>,
-    _lock: File,
+    _lock: FileLock,
 }
 pub struct RootLease {
     pub root: PathBuf,
@@ -211,8 +211,8 @@ pub struct DatabaseLease {
     pub database: PathBuf,
     pub socket: PathBuf,
     bound: Option<BoundSocket>,
-    _database_lock: File,
-    _socket_lock: File,
+    _database_lock: FileLock,
+    _socket_lock: FileLock,
 }
 impl DatabaseLease {
     pub fn acquire(
@@ -290,4 +290,116 @@ fn absolute_file(path: &Path, access: ParentAccess) -> io::Result<PathBuf> {
         private_directory(&parent)?;
     }
     Ok(parent.join(name))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::{
+        process::{Command, Stdio},
+        sync::atomic::{AtomicBool, AtomicUsize, Ordering},
+    };
+
+    struct TempRoot(PathBuf);
+    impl TempRoot {
+        fn new() -> Self {
+            static COUNTER: AtomicUsize = AtomicUsize::new(0);
+            let base = std::env::temp_dir();
+            loop {
+                let seq = COUNTER.fetch_add(1, Ordering::Relaxed);
+                let path = base.join(format!("weft-host-lease-{}-{seq}", std::process::id()));
+                match fs::DirBuilder::new().mode(0o700).create(&path) {
+                    Ok(()) => return Self(path),
+                    Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
+                    Err(error) => panic!("failed to create temporary lease parent: {error}"),
+                }
+            }
+        }
+    }
+    impl Drop for TempRoot {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn root_lease_release_unlocks_immediately_during_concurrent_spawn() {
+        struct StopOnDrop<'a>(&'a AtomicBool);
+        impl Drop for StopOnDrop<'_> {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::Release);
+            }
+        }
+
+        let parent = TempRoot::new();
+        let root = parent.0.join("host");
+        let exe = std::env::current_exe().unwrap();
+        let stop = AtomicBool::new(false);
+        let spawns = AtomicUsize::new(0);
+        let (ready_tx, ready_rx) = std::sync::mpsc::channel::<Result<(), String>>();
+
+        std::thread::scope(|scope| {
+            let _stop_on_exit = StopOnDrop(&stop);
+            for _ in 0..2 {
+                let exe = &exe;
+                let stop = &stop;
+                let spawns = &spawns;
+                let mut ready_tx = Some(ready_tx.clone());
+                scope.spawn(move || {
+                    while !stop.load(Ordering::Acquire) {
+                        let result = Command::new(exe)
+                            .arg("--list")
+                            .stdin(Stdio::null())
+                            .stdout(Stdio::null())
+                            .stderr(Stdio::null())
+                            .status()
+                            .map_err(|error| format!("spawn failed: {error}"))
+                            .and_then(|status| {
+                                if status.success() {
+                                    Ok(())
+                                } else {
+                                    Err(format!("child exited with {status}"))
+                                }
+                            });
+                        match result {
+                            Ok(()) => {
+                                spawns.fetch_add(1, Ordering::Release);
+                                if let Some(tx) = ready_tx.take() {
+                                    let _ = tx.send(Ok(()));
+                                }
+                            }
+                            Err(message) => {
+                                if let Some(tx) = ready_tx.take() {
+                                    let _ = tx.send(Err(message));
+                                    return;
+                                }
+                                panic!("{message}");
+                            }
+                        }
+                    }
+                    if let Some(tx) = ready_tx.take() {
+                        let _ = tx.send(Err("spawner stopped before first spawn".into()));
+                    }
+                });
+            }
+            drop(ready_tx);
+            for _ in 0..2 {
+                ready_rx
+                    .recv()
+                    .expect("spawner worker exited without reporting startup")
+                    .expect("spawner worker failed during startup");
+            }
+
+            for index in 0..200 {
+                let lease = RootLease::open(&root, index == 0).unwrap();
+                assert_eq!(
+                    RootLease::open(&root, false).err().unwrap().kind(),
+                    io::ErrorKind::AddrInUse
+                );
+                lease.release();
+            }
+        });
+
+        assert!(spawns.load(Ordering::Acquire) > 0);
+    }
 }
