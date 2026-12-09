@@ -399,7 +399,8 @@ pub async fn publish_job_placement(
             .object;
         let state = publication_state(&tx, &request.space).await?;
         let source_member = source_member_key(claim, &target)?;
-        if let (Some(policy), Some(member)) = (claim.exclusion, source_member.as_deref())
+        if request.incremental.is_some()
+            && let (Some(policy), Some(member)) = (claim.exclusion, source_member.as_deref())
             && (policy.excluded)(&tx, request, member).await?
         {
             // SQL NULL means pending. JSON null records a settled exclusion.
@@ -591,7 +592,7 @@ async fn plan_target(
     if let Some(receipt) = value.publication {
         return Ok(Some(Planned::Existing(Box::new(receipt))));
     }
-    if JobStore::exclude_in_transaction(tx, claim, &value).await? {
+    if JobStore::exclude_for_publish_in_transaction(tx, claim, &value).await? {
         return Ok(None);
     }
     let intent = value

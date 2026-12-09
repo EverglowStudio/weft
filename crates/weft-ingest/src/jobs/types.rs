@@ -265,6 +265,14 @@ pub struct JobTransfer {
     pub directories_pending: u64,
 }
 
+#[cfg(not(target_arch = "wasm32"))]
+pub type TargetPublishHook = for<'a> fn(
+    &'a sea_orm::DatabaseTransaction,
+    &'a SubmitJob,
+    &'a SourceTarget,
+    &'a str,
+) -> futures::future::BoxFuture<'a, JobResult<bool>>;
+
 /// The host checks its durable exclusion record on the publisher's transaction.
 /// Only incremental discovery jobs use this decision; their root is a directory.
 #[cfg(not(target_arch = "wasm32"))]
@@ -272,11 +280,19 @@ pub struct JobTransfer {
 pub struct TargetExclusion {
     /// Stable host identity. Delivery replay retains only this key after compaction.
     pub identity: fn(&SubmitJob, &SourceTarget) -> JobResult<Option<String>>,
+    /// Pure read-only exclusion check suitable for deferred pre-download transactions
+    /// and post-publication placement checks.
     pub excluded: for<'a> fn(
         &'a sea_orm::DatabaseTransaction,
         &'a SubmitJob,
         &'a str,
     ) -> futures::future::BoxFuture<'a, JobResult<bool>>,
+    /// Optional write-phase check and ownership reservation executed inside
+    /// `publish_in_transaction` under the ledger write fence right before
+    /// `weft_publication_object` / `SetFile` commits. Returning `Ok(true)` marks
+    /// the target excluded without writing ledger state; returning `Err(_)` rolls
+    /// back the entire publication transaction.
+    pub before_publish: Option<TargetPublishHook>,
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -289,6 +305,25 @@ impl TargetExclusion {
     ) -> JobResult<bool> {
         match (self.identity)(request, source)? {
             Some(key) => (self.excluded)(tx, request, &key).await,
+            None => Ok(false),
+        }
+    }
+
+    pub(super) async fn check_for_publish(
+        self,
+        tx: &sea_orm::DatabaseTransaction,
+        request: &SubmitJob,
+        source: &SourceTarget,
+    ) -> JobResult<bool> {
+        match (self.identity)(request, source)? {
+            Some(key) => match self.before_publish {
+                Some(hook) => {
+                    let excluded = hook(tx, request, source, &key).await?;
+                    Ok(request.incremental.is_some() && excluded)
+                }
+                None if request.incremental.is_some() => (self.excluded)(tx, request, &key).await,
+                None => Ok(false),
+            },
             None => Ok(false),
         }
     }
@@ -316,12 +351,9 @@ pub struct JobLeaseProof {
 #[cfg(not(target_arch = "wasm32"))]
 impl JobClaim {
     pub fn with_target_exclusion(mut self, exclusion: TargetExclusion) -> Self {
-        self.exclusion = self
-            .snapshot
-            .request
-            .incremental
-            .is_some()
-            .then_some(exclusion);
+        self.exclusion = (self.snapshot.request.incremental.is_some()
+            || exclusion.before_publish.is_some())
+        .then_some(exclusion);
         self
     }
 

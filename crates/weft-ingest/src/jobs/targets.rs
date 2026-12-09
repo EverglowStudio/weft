@@ -57,7 +57,11 @@ impl JobStore {
         let Some(check) = claim.exclusion else {
             return Ok(target.excluded);
         };
-        if target.excluded || target.source.directory || target.publication.is_some() {
+        if claim.snapshot.request.incremental.is_none()
+            || target.excluded
+            || target.source.directory
+            || target.publication.is_some()
+        {
             return Ok(target.excluded);
         }
         // Admitting an ordinary transfer only needs a read. The final publication
@@ -85,14 +89,40 @@ impl JobStore {
         claim: &JobClaim,
         target: &TargetSnapshot,
     ) -> JobResult<bool> {
+        Self::exclude_in_transaction_inner(tx, claim, target, false).await
+    }
+
+    pub(super) async fn exclude_for_publish_in_transaction(
+        tx: &DatabaseTransaction,
+        claim: &JobClaim,
+        target: &TargetSnapshot,
+    ) -> JobResult<bool> {
+        Self::exclude_in_transaction_inner(tx, claim, target, true).await
+    }
+
+    async fn exclude_in_transaction_inner(
+        tx: &DatabaseTransaction,
+        claim: &JobClaim,
+        target: &TargetSnapshot,
+        for_publish: bool,
+    ) -> JobResult<bool> {
         let Some(check) = claim.exclusion else {
             return Ok(target.excluded);
         };
         let request = &claim.snapshot.request;
-        if target.excluded || target.source.directory || target.publication.is_some() {
+        if (!for_publish && request.incremental.is_none())
+            || target.excluded
+            || target.source.directory
+            || target.publication.is_some()
+        {
             return Ok(target.excluded);
         }
-        if !check.check(tx, request, &target.source).await? {
+        let excluded = if for_publish {
+            check.check_for_publish(tx, request, &target.source).await?
+        } else {
+            check.check(tx, request, &target.source).await?
+        };
+        if !excluded {
             return Ok(false);
         }
         E::update_many()
