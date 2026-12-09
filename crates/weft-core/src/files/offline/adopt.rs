@@ -91,9 +91,15 @@ impl FileStore {
         write_manifest_from_object(&mut input, &mut table, expected, stop)?;
         check_source(source, &input, &pinned)?;
         if let Some(file) = &mut existing {
-            // Reject a corrupt pre-existing object before installing a missing table.
-            check_manifest_read_only(file, &mut table, expected, stop)?;
-            check_source(&destination, file, &file.metadata()?)?;
+            let existing_meta = file.metadata()?;
+            if (existing_meta.dev(), existing_meta.ino()) == (pinned.dev(), pinned.ino()) {
+                // `write_manifest_from_object` already hashed and verified this exact inode.
+                check_source(&destination, file, &pinned)?;
+            } else {
+                // Reject a corrupt pre-existing object before installing a missing table.
+                check_manifest_read_only(file, &mut table, expected, stop)?;
+                check_source(&destination, file, &file.metadata()?)?;
+            }
             file.sync_all()?;
         } else {
             input.sync_all()?;

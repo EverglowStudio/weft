@@ -186,3 +186,47 @@ fn empty_files_and_parallel_claims_use_the_same_inode() {
     assert_eq!(identity(&source).2, 2);
     check_ready_read_only(&root, &manifest.hash, 0).unwrap();
 }
+
+#[test]
+fn prelinked_same_inode_object_publishes_missing_manifest_and_rejects_corrupt_source() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("cas");
+    let source = temp.path().join("prelinked");
+    let data = vec![91; CHUNK_SIZE + 37];
+    let manifest = expected(&data);
+    fs::write(&source, &data).unwrap();
+    let stop = CancellationToken::new();
+    let store = FileStore::open(&root).unwrap();
+
+    // Simulate an object already hard-linked into `objects/` before manifest backfill.
+    let obj_path = root
+        .join("objects")
+        .join(&manifest.hash[..2])
+        .join(&manifest.hash[2..4])
+        .join(&manifest.hash);
+    fs::create_dir_all(obj_path.parent().unwrap()).unwrap();
+    fs::hard_link(&source, &obj_path).unwrap();
+    assert_eq!(identity(&source), identity(&obj_path));
+
+    assert_eq!(
+        store
+            .adopt_immutable_object(&source, &manifest, &stop)
+            .unwrap(),
+        Adoption::Reused
+    );
+    assert_eq!(identity(&source), identity(&obj_path));
+    assert_eq!(identity(&source).2, 2);
+    check_ready_read_only(&root, &manifest.hash, manifest.size).unwrap();
+
+    // Corrupting the shared inode when manifest is absent must still fail integrity verification.
+    let published_table = table(&root, &manifest.hash);
+    fs::remove_file(&published_table).unwrap();
+    let mut bad = data.clone();
+    bad[0] ^= 0xff;
+    fs::write(&source, &bad).unwrap();
+    assert!(matches!(
+        store.adopt_immutable_object(&source, &manifest, &stop),
+        Err(FileError::Integrity(_))
+    ));
+    assert!(!published_table.exists());
+}

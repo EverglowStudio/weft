@@ -495,7 +495,7 @@ async fn resolve_type_ids(
     Ok(ids)
 }
 
-fn build_candidates_query(
+pub(super) fn build_candidates_query(
     space: &ItemSpaceKey,
     space_id: i64,
     type_ids: Option<&[i64]>,
@@ -518,8 +518,35 @@ fn build_candidates_query(
             Alias::new("body_applied_version"),
         );
     }
+    if let Some(ids) = type_ids {
+        if ids.is_empty() {
+            query
+                .from_as(Alias::new("weft_item"), Alias::new("i"))
+                .and_where(Expr::val(false));
+        } else {
+            let matched = Query::select()
+                .distinct()
+                .expr_as(col("t", "owner_key"), Alias::new("local_id"))
+                .from_as(Alias::new("weft_item_type"), Alias::new("t"))
+                .and_where(col("t", "space_id").eq(space_id))
+                .and_where(col("t", "owner_kind").eq(OwnerKind::Item.as_i64()))
+                .and_where(col("t", "type_id").is_in(ids.iter().copied()))
+                .to_owned();
+            query.from_subquery(matched, Alias::new("matched")).join_as(
+                JoinType::InnerJoin,
+                Alias::new("weft_item"),
+                Alias::new("i"),
+                Cond::all()
+                    .add(col("i", "space_id").eq(space_id))
+                    .add(col("i", "local_id").eq(col("matched", "local_id"))),
+            );
+        }
+    } else {
+        query
+            .from_as(Alias::new("weft_item"), Alias::new("i"))
+            .and_where(col("i", "space_id").eq(space_id));
+    }
     query
-        .from_as(Alias::new("weft_item"), Alias::new("i"))
         .join_as(
             JoinType::LeftJoin,
             Alias::new("weft_item_body_state"),
@@ -529,23 +556,11 @@ fn build_candidates_query(
                 .add(col("bs", "workspace_id").eq(&space.workspace_id))
                 .add(col("bs", "item_id").eq(col("i", "body_ref"))),
         )
-        .and_where(col("i", "space_id").eq(space_id))
         .and_where(col("i", "alive").eq(true))
         .and_where(col("i", "body_ref").is_not_null())
         .and_where(col("i", "kind").is_in(["text", "structured"]));
     if let Some(after) = after_bytes {
         query.and_where(col("i", "item_id").gt(after));
-    }
-    if let Some(ids) = type_ids {
-        let typed = Query::select()
-            .expr(Expr::val(1))
-            .from_as(Alias::new("weft_item_type"), Alias::new("t"))
-            .and_where(col("t", "space_id").eq(col("i", "space_id")))
-            .and_where(col("t", "owner_kind").eq(OwnerKind::Item.as_i64()))
-            .and_where(col("t", "owner_key").eq(col("i", "local_id")))
-            .and_where(col("t", "type_id").is_in(ids.iter().copied()))
-            .to_owned();
-        query.and_where(Expr::exists(typed));
     }
     query
         .order_by((Alias::new("i"), Alias::new("item_id")), Order::Asc)

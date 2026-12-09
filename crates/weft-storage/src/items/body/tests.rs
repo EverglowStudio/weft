@@ -897,3 +897,121 @@ async fn item_body_select_batch_rechecks_semantic_types_restored_items_and_rebui
 
     store.close().await.unwrap();
 }
+
+#[tokio::test]
+async fn semantic_type_filtered_candidates_dedup_paginate_and_drive_from_type_index() {
+    use sea_orm::{ConnectionTrait, DatabaseBackend, Statement, TransactionTrait};
+
+    let store = Store::open("sqlite::memory:").await.unwrap();
+    let space = ItemSpaceKey {
+        app_id: "trove".into(),
+        workspace_id: "body-type-plan".into(),
+    };
+    let mut mutations = Vec::new();
+    for idx in 0..32 {
+        mutations.push(ItemMutation::Create {
+            temp_id: format!("other-{idx}"),
+            kind: ItemContentKind::Structured,
+            types: vec!["test:other".into()],
+            title: format!("Other {idx}"),
+            properties: Default::default(),
+            file: None,
+        });
+    }
+    mutations.push(ItemMutation::Create {
+        temp_id: "t1".into(),
+        kind: ItemContentKind::Text,
+        types: vec!["test:body_a".into(), "test:body_b".into()],
+        title: "Dual".into(),
+        properties: Default::default(),
+        file: None,
+    });
+    mutations.push(ItemMutation::Create {
+        temp_id: "t2".into(),
+        kind: ItemContentKind::Text,
+        types: vec!["test:body_b".into()],
+        title: "SingleB".into(),
+        properties: Default::default(),
+        file: None,
+    });
+    let created = store
+        .item_mutate(&space, &uuid::Uuid::now_v7().to_string(), None, &mutations)
+        .await
+        .unwrap();
+    let mut expected = [
+        created.created_items["t1"].clone(),
+        created.created_items["t2"].clone(),
+    ];
+    expected.sort();
+
+    let filter = ["test:body_a".to_owned(), "test:body_b".to_owned()];
+    let p1 = store
+        .item_body_candidates(&space, Some(&filter), None, 1)
+        .await
+        .unwrap();
+    assert_eq!(p1.entries.len(), 1);
+    assert_eq!(p1.entries[0].item_id, expected[0]);
+    assert!(p1.has_more);
+    assert!(p1.through.is_some());
+
+    let p2 = store
+        .item_body_candidates(&space, Some(&filter), p1.through.as_deref(), 4)
+        .await
+        .unwrap();
+    assert_eq!(p2.entries.len(), 1);
+    assert_eq!(p2.entries[0].item_id, expected[1]);
+    assert!(!p2.has_more);
+
+    let readiness = store
+        .item_body_sync_readiness(&space, Some(&filter))
+        .await
+        .unwrap();
+    assert_eq!(readiness.total_alive_bodies, 2);
+
+    // Verify SQLite plans the typed candidate query via weft_item_type_lookup, not weft_item_visible.
+    let tx = store.connection().begin().await.unwrap();
+    let space_id = super::super::physical_keys::find_space(&tx, &space)
+        .await
+        .unwrap()
+        .unwrap();
+    let type_id = super::super::physical_keys::find_name(&tx, space_id, "test:body_a")
+        .await
+        .unwrap()
+        .unwrap();
+    let query = super::queries::build_candidates_query(
+        &space,
+        space_id,
+        Some(&[type_id]),
+        None,
+        true,
+        1000,
+    );
+    let (sql, values) = query.build(sea_orm::sea_query::SqliteQueryBuilder);
+    let plan_rows = tx
+        .query_all_raw(Statement::from_sql_and_values(
+            DatabaseBackend::Sqlite,
+            format!("EXPLAIN QUERY PLAN {sql}"),
+            values.0,
+        ))
+        .await
+        .unwrap();
+    tx.rollback().await.unwrap();
+    let details: Vec<String> = plan_rows
+        .iter()
+        .map(|row| row.try_get::<String>("", "detail").unwrap())
+        .collect();
+    assert!(
+        details
+            .iter()
+            .any(|line| line.contains("weft_item_type_lookup")),
+        "typed body query must drive from weft_item_type_lookup, got: {details:?}"
+    );
+    assert!(
+        !details
+            .iter()
+            .any(|line| line.contains("weft_item_visible")),
+        "typed body query must not scan weft_item_visible, got: {details:?}"
+    );
+
+    store.close().await.unwrap();
+}
