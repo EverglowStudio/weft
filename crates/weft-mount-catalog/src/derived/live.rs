@@ -112,6 +112,21 @@ impl Boundaries {
         Ok(())
     }
 
+    pub(super) fn remove_root(&self, mount: &str, boundary: &str) {
+        let mut aliases = self.0.lock().expect("live directory aliases");
+        if let Some(anchor) = aliases
+            .active_roots
+            .remove(&(mount.to_owned(), boundary.to_owned()))
+        {
+            aliases
+                .directories
+                .retain(|(m, _), dir| !(m == mount && dir.boundary == boundary));
+            aliases
+                .occurrences
+                .retain(|(m, a, _), _| !(m == mount && *a == anchor));
+        }
+    }
+
     fn deferred(&self, mount: &str, parent: OccurrenceId, name: Option<&str>) -> Option<String> {
         self.0
             .lock()

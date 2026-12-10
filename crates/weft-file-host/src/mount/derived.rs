@@ -176,6 +176,37 @@ impl MountHost {
             .await
     }
 
+    /// Unpublish an active derived view boundary, removing its public anchor
+    /// entry and marking its generation `retiring` for background reclamation.
+    pub async fn unpublish_derived(&self, boundary_id: String) -> Result<bool> {
+        self.inner
+            .owned(None, move |inner| {
+                async move {
+                    let _serial = inner.derived_boundary(&boundary_id).lock_owned().await;
+                    let removed = {
+                        let _order = inner.snapshots.write().await;
+                        inner
+                            .catalog
+                            .unpublish_derived_boundary(&inner.options.catalog.mount_id, &boundary_id)
+                            .await?
+                    };
+                    if removed {
+                        inner
+                            .derived_blocked
+                            .lock()
+                            .expect("derived blocked")
+                            .remove(&boundary_id);
+                        inner.clear_derived_failure_if_unblocked();
+                        inner.retire_derived().await?;
+                        inner.wake.notify_one();
+                    }
+                    Ok(removed)
+                }
+                .boxed()
+            })
+            .await
+    }
+
     /// Captures an actual Store input before any product count/page work. The
     /// returned root names a complete generation ready for GenerationSwitch.
     pub async fn prepare_derived(&self, request: DerivedMount) -> Result<GenerationRootRef> {
@@ -270,14 +301,23 @@ impl Inner {
             }
             let mut candidate = None;
             let result = async {
-                let snapshot = namespace
-                    .pin(&request.plan, &self.options.catalog.space)
-                    .await?;
+                // Only pin a SQLite read snapshot during incremental refreshes
+                // (`current.is_some()`). Holding a single WAL read-mark across
+                // a full view build (`current.is_none()` or `DerivedRefresh::Full`)
+                // blocks SQLite WAL auto-checkpointing across hundreds of thousands
+                // of VFS writes and can bloat `library.sqlite-wal` by tens of GiB.
+                let mut snapshot = if current.is_some() {
+                    namespace
+                        .pin(&request.plan, &self.options.catalog.space)
+                        .await?
+                } else {
+                    None
+                };
                 check()?;
-                let reader = snapshot
-                    .as_ref()
-                    .map_or(namespace.as_ref(), |source| source.reader.as_ref());
                 let planned = if let Some(old) = current {
+                    let reader = snapshot
+                        .as_ref()
+                        .map_or(namespace.as_ref(), |source| source.reader.as_ref());
                     let target = match &snapshot {
                         Some(source) => source.input.clone(),
                         None => self.catalog.derived_input(&old.input.space).await?,
@@ -305,7 +345,12 @@ impl Inner {
                             plan,
                             Some((old, dirty_directories, dirty_subtrees, root_append)),
                         )),
-                        DerivedRefresh::Full(plan) => Some((target, plan, None)),
+                        DerivedRefresh::Full(plan) => {
+                            // Release the pinned read snapshot before a full
+                            // rebuild so SQLite can auto-checkpoint WAL pages.
+                            snapshot = None;
+                            Some((target, plan, None))
+                        }
                     }
                 } else {
                     None
@@ -315,6 +360,9 @@ impl Inner {
                     .begin_derived_using(mount, request, snapshot.as_ref())
                     .await?;
                 candidate = Some(next.binding.generation_id.clone());
+                let reader = snapshot
+                    .as_ref()
+                    .map_or(namespace.as_ref(), |source| source.reader.as_ref());
                 let (plan, reuse) = match planned {
                     Some((target, plan, reuse)) if target == next.binding.input => (plan, reuse),
                     Some(_) => return Err(CatalogError::StaleDirectory),
@@ -2922,6 +2970,126 @@ mod tests {
             mount.publish_derived(op_a, wrong_a, None).await,
             Err(Error::Catalog(CatalogError::Conflict))
         ));
+        host.close().await.unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn unpublish_derived_removes_anchor_retires_generation_and_full_publish_skips_pin() {
+        struct PinCountingNs {
+            pin_calls: AtomicUsize,
+        }
+        impl DerivedNamespace for PinCountingNs {
+            fn pin<'a>(
+                &'a self,
+                _encoded: &'a DerivedPlan,
+                _space: &'a weft_storage::items::ItemSpaceKey,
+            ) -> DerivedFuture<'a, Option<weft_mount_catalog::DerivedSnapshot<'a>>> {
+                self.pin_calls.fetch_add(1, Ordering::SeqCst);
+                Box::pin(async { Ok(None) })
+            }
+            fn plan_refresh<'a>(
+                &'a self,
+                current: &'a DerivedBinding,
+                _target: &'a DerivedInputVersion,
+            ) -> DerivedFuture<'a, DerivedRefresh> {
+                Box::pin(async move { Ok(DerivedRefresh::Full(current.plan.clone())) })
+            }
+            fn prepare<'a>(
+                &'a self,
+                plan: &'a DerivedPlan,
+                _input: &'a DerivedInputVersion,
+            ) -> DerivedFuture<'a, DerivedPlan> {
+                Box::pin(async move { Ok(plan.clone()) })
+            }
+            fn page<'a>(
+                &'a self,
+                _binding: &'a DerivedBinding,
+                _directory: &'a DerivedDirectory,
+                _after: &'a str,
+                _limit: u32,
+            ) -> DerivedFuture<'a, DerivedPage> {
+                Box::pin(async move {
+                    Ok(DerivedPage {
+                        entries: Vec::new(),
+                        through: String::new(),
+                        has_more: false,
+                    })
+                })
+            }
+        }
+
+        let ns = Arc::new(PinCountingNs {
+            pin_calls: AtomicUsize::new(0),
+        });
+        let (_temporary, host, mount) = open_derived_mount(ns.clone()).await;
+        *mount
+            .inner
+            .test_derived_switch
+            .lock()
+            .expect("test derived switch") = Some(Arc::new(|catalog, switch| {
+            settle_switch(catalog, switch).boxed()
+        }));
+        let mount_id = mount.inner.options.catalog.mount_id.clone();
+        let boundary_id = id();
+        let req = DerivedMount {
+            boundary_id: boundary_id.clone(),
+            parent: OccurrenceId::ROOT,
+            name: "obsolete-view".into(),
+            plan: DerivedPlan {
+                format: 1,
+                bytes: b"plan-obsolete".to_vec(),
+                digest: "7".repeat(64),
+                root: DerivedDirectory {
+                    key: b"obsolete-root".to_vec(),
+                },
+            },
+        };
+        let published = mount
+            .publish_derived(id(), req, None)
+            .await
+            .unwrap();
+        assert_eq!(published.phase, GenerationPublicationPhase::Settled);
+        assert_eq!(
+            ns.pin_calls.load(Ordering::SeqCst),
+            0,
+            "initial full publish must not hold a pinned SQLite read transaction"
+        );
+        assert!(
+            mount
+                .inner
+                .catalog
+                .applied_lookup(&mount_id, OccurrenceId::ROOT, "obsolete-view")
+                .await
+                .unwrap()
+                .is_some()
+        );
+
+        assert!(mount.unpublish_derived(boundary_id.clone()).await.unwrap());
+        assert!(
+            !mount.unpublish_derived(boundary_id.clone()).await.unwrap(),
+            "second unpublish must be an idempotent no-op"
+        );
+        assert!(
+            mount
+                .inner
+                .catalog
+                .applied_lookup(&mount_id, OccurrenceId::ROOT, "obsolete-view")
+                .await
+                .unwrap()
+                .is_none(),
+            "public anchor directory entry must be removed"
+        );
+        while mount.inner.retire_derived().await.unwrap() {}
+        assert!(
+            mount
+                .inner
+                .catalog
+                .derived_generations(&mount_id)
+                .await
+                .unwrap()
+                .is_empty(),
+            "retired unpublished generation must drain completely"
+        );
         host.close().await.unwrap();
     }
 }

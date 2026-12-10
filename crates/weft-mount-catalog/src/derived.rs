@@ -906,6 +906,78 @@ impl CatalogStore {
         Ok(current.binding.plan.digest != desired.plan.digest)
     }
 
+    /// Unpublish an active derived view boundary, removing its public anchor
+    /// directory entry and marking the generation `retiring` for background
+    /// reclamation. Returns `Ok(false)` if no `Current` generation exists.
+    pub async fn unpublish_derived_boundary(
+        &self,
+        mount: &str,
+        boundary_id: &str,
+    ) -> CatalogResult<bool> {
+        sql::uuid(mount)?;
+        sql::uuid(boundary_id)?;
+        let tx = self.begin().await?;
+        let result = async {
+            let Some(current) = derived::Entity::find()
+                .filter(derived::Column::MountId.eq(mount))
+                .filter(derived::Column::BoundaryId.eq(boundary_id))
+                .filter(derived::Column::Phase.eq("current"))
+                .one(&tx)
+                .await?
+            else {
+                return Ok(false);
+            };
+            if generation_publication::Entity::find()
+                .filter(generation_publication::Column::MountId.eq(mount))
+                .filter(generation_publication::Column::BoundaryId.eq(boundary_id))
+                .filter(generation_publication::Column::Phase.ne("settled"))
+                .one(&tx)
+                .await?
+                .is_some()
+            {
+                return Err(CatalogError::Conflict);
+            }
+            if let Some(anchor_id) = current.public_inode {
+                let anchor = entry::Entity::find_by_id((mount.to_owned(), anchor_id))
+                    .one(&tx)
+                    .await?
+                    .ok_or(CatalogError::Conflict)?;
+                if anchor.kind != crate::generation::DIRECTORY
+                    || anchor.bound_entry_id.as_deref() != Some(boundary_id)
+                {
+                    return Err(CatalogError::Conflict);
+                }
+                let parent = sql::entry(&tx, mount, OccurrenceId(current.parent as u64)).await?;
+                let parent_snapshot = sql::snapshot(&parent)?;
+                let removed = entry::Entity::delete_by_id((mount.to_owned(), anchor_id))
+                    .exec(&tx)
+                    .await?
+                    .rows_affected;
+                if removed > 0 {
+                    subtract_entries(&tx, mount, removed).await?;
+                }
+                crate::native::namespace_changed(
+                    &tx,
+                    mount,
+                    &parent_snapshot,
+                    &[parent_snapshot.occurrence_id],
+                )
+                .await?;
+            }
+            let mut retiring = current.into_active_model();
+            retiring.phase = Set("retiring".into());
+            retiring.public_inode = Set(None);
+            derived::Entity::update(retiring).exec(&tx).await?;
+            Ok(true)
+        }
+        .await;
+        let unpublished = sql::finish(tx, result).await?;
+        if unpublished {
+            self.live_derived.remove_root(mount, boundary_id);
+        }
+        Ok(unpublished)
+    }
+
     /// Check whether any derived generation needs refresh or candidate cleanup
     /// without loading or deserializing persisted plan blobs.
     pub async fn has_derived_refresh_work(&self, mount: &str) -> CatalogResult<bool> {
