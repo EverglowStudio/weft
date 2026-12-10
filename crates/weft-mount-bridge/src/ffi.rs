@@ -14,7 +14,7 @@ use std::{
         atomic::{AtomicU64, Ordering},
     },
 };
-use tokio::sync::{Mutex as AsyncMutex, Notify};
+use tokio::sync::{Mutex as AsyncMutex, Notify, Semaphore};
 use weft_core::task::Owned;
 
 mod completion;
@@ -24,6 +24,10 @@ mod items;
 mod resource_tests;
 
 use completion::{FailureStage, ReplyFailures};
+
+const MAX_CLOSE_CONCURRENCY: usize = 64;
+const MAX_RECLAIM_CONCURRENCY: usize = 16;
+const MAX_DIRECTORY_CLEANUP_CONCURRENCY: usize = MAX_DIRECTORY_LEASES;
 
 type Completion = Owned<Result<()>>;
 type NativeKey = (u64, u64);
@@ -152,7 +156,9 @@ impl HandleSlot {
 struct ItemIo {
     read: Option<HandleSlot>,
     write: Option<HandleSlot>,
+    pending_read_open: Option<Owned<Result<String>>>,
     closed: bool,
+    reclaiming: bool,
     reclaimed: bool,
 }
 
@@ -215,6 +221,9 @@ struct Inner {
     info: Mutex<MountInfo>,
     state: Mutex<State>,
     changed: Notify,
+    close_slots: Arc<Semaphore>,
+    reclaim_slots: Arc<Semaphore>,
+    directory_cleanup_slots: Arc<Semaphore>,
 }
 
 fn lock<T>(value: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -282,6 +291,13 @@ enum Lane {
     Metadata,
     Read,
     Cleanup,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CleanupLane {
+    Close,
+    Reclaim,
+    Directory,
 }
 
 struct Work {
@@ -374,33 +390,42 @@ impl Inner {
             changed.await;
         }
     }
-    fn owned_cleanup<F>(self: &Arc<Self>, work: F) -> Result<Completion>
+    fn admit_cleanup_work(self: &Arc<Self>) -> Work {
+        lock(&self.state).cleanup_pending += 1;
+        Work {
+            inner: self.clone(),
+            lane: Lane::Cleanup,
+        }
+    }
+    fn spawn_retain_drain(self: &Arc<Self>) {
+        let guard = self.admit_cleanup_work();
+        let inner = self.clone();
+        let _ = weft_core::spawn(async move {
+            let _guard = guard;
+            let _ = inner.drain_retains().await;
+        });
+    }
+    /// Cleanup work admitted by the native layer (final close, retired reclaim,
+    /// directory lease end) never rejects with `Capacity`; each cleanup lane
+    /// queues asynchronously behind bounded HTTP/2 concurrency and drains
+    /// cleanly before detach.
+    fn owned_cleanup<F>(self: &Arc<Self>, lane: CleanupLane, work: F) -> Completion
     where
         F: Future<Output = Result<()>> + Send + 'static,
     {
-        let guard = {
-            let mut state = lock(&self.state);
-            if state.cleanup_pending >= MAX_CLEANUP_OPERATIONS {
-                let error = resource_error(
-                    FailureCode::Capacity,
-                    "bridge_cleanup",
-                    state.cleanup_pending,
-                    MAX_CLEANUP_OPERATIONS,
-                );
-                state
-                    .reply_failure
-                    .record(FailureStage::BridgeCleanup, error.clone());
-                return Err(error);
-            }
-            state.cleanup_pending += 1;
-            Work {
-                inner: self.clone(),
-                lane: Lane::Cleanup,
-            }
+        let guard = self.admit_cleanup_work();
+        let semaphore = match lane {
+            CleanupLane::Close => self.close_slots.clone(),
+            CleanupLane::Reclaim => self.reclaim_slots.clone(),
+            CleanupLane::Directory => self.directory_cleanup_slots.clone(),
         };
         let inner = self.clone();
         let task = weft_core::spawn(async move {
             let _guard = guard;
+            let _permit = semaphore
+                .acquire_owned()
+                .await
+                .expect("cleanup concurrency semaphore open");
             let result = AssertUnwindSafe(work)
                 .catch_unwind()
                 .await
@@ -410,10 +435,10 @@ impl Inner {
             }
             result
         });
-        Ok(Owned::observe(
+        Owned::observe(
             async move { task.wait().await.map_err(|_| task_error())? },
             || Err(task_error()),
-        ))
+        )
     }
     fn owned<T, F>(
         self: &Arc<Self>,
@@ -503,6 +528,9 @@ impl MountBridge {
                 info: Mutex::new(info),
                 state: Mutex::new(State::default()),
                 changed: Notify::new(),
+                close_slots: Arc::new(Semaphore::new(MAX_CLOSE_CONCURRENCY)),
+                reclaim_slots: Arc::new(Semaphore::new(MAX_RECLAIM_CONCURRENCY)),
+                directory_cleanup_slots: Arc::new(Semaphore::new(MAX_DIRECTORY_CLEANUP_CONCURRENCY)),
             }),
         })
     }
@@ -723,6 +751,7 @@ impl MountBridge {
                             item.close_epoch.fetch_add(1, Ordering::AcqRel);
                             let mut io = item.io.lock().await;
                             io.closed = true;
+                            io.pending_read_open = None;
                             io.read = None;
                             io.write = None;
                         }

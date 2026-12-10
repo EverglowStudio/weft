@@ -17,6 +17,30 @@ enum Resource {
     Write(WriteHandle),
 }
 
+pub(super) struct PendingOpen {
+    request: wire::OpenRequest,
+    done: tokio::sync::watch::Sender<bool>,
+}
+
+struct PendingOpenGuard<'a> {
+    inner: &'a Inner,
+    handle_id: String,
+}
+
+impl Drop for PendingOpenGuard<'_> {
+    fn drop(&mut self) {
+        if let Some(entry) = self
+            .inner
+            .pending_opens
+            .lock()
+            .expect("pending opens")
+            .remove(&self.handle_id)
+        {
+            entry.done.send_replace(true);
+        }
+    }
+}
+
 pub(super) struct Handle {
     pub(super) request: wire::OpenRequest,
     opened: wire::OpenedHandle,
@@ -34,6 +58,10 @@ impl Handle {
             .expect("handle resource")
             .clone()
             .ok_or(Error::Closed)
+    }
+    fn is_closing_or_closed(&self) -> bool {
+        self.resource.lock().expect("handle resource").is_none()
+            || self.closed.lock().expect("handle close").is_some()
     }
     fn writer(&self) -> Option<WriteHandle> {
         match self.resource.lock().expect("handle resource").as_ref() {
@@ -54,6 +82,7 @@ impl Handle {
 // both bounds again under the registry mutex immediately before installing it.
 fn admit_handle(
     handles: &mut std::collections::BTreeMap<String, Arc<Handle>>,
+    pending_count: usize,
     request: &wire::OpenRequest,
 ) -> Result<Option<wire::OpenedHandle>> {
     if let Some(handle) = handles.get(&request.handle_id) {
@@ -66,8 +95,9 @@ fn admit_handle(
         .values()
         .filter(|handle| handle.closed.lock().expect("handle close").is_none())
         .count();
-    if open >= MAX_HANDLES {
-        return Err(super::capacity("host_open_handles", open, MAX_HANDLES));
+    let active = open.saturating_add(pending_count);
+    if active >= MAX_HANDLES {
+        return Err(super::capacity("host_open_handles", active, MAX_HANDLES));
     }
     if handles.len() - open >= MAX_HANDLES {
         let key = handles
@@ -172,11 +202,37 @@ impl Inner {
         request: wire::OpenRequest,
     ) -> Result<wire::OpenedHandle> {
         snapshot::uuid(&request.handle_id)?;
-        if let Some(opened) =
-            admit_handle(&mut self.handles.lock().expect("mount handles"), &request)?
-        {
-            return Ok(opened);
-        }
+        // Register this UUID in `pending_opens` under lock order `handles -> pending_opens`
+        // so a racing `Close` or duplicate `Open` for the same UUID fences against it.
+        let _pending = loop {
+            let mut wait = {
+                let mut handles = self.handles.lock().expect("mount handles");
+                let mut pending = self.pending_opens.lock().expect("pending opens");
+                if let Some(opened) = admit_handle(&mut handles, pending.len(), &request)? {
+                    return Ok(opened);
+                }
+                if let Some(in_flight) = pending.get(&request.handle_id) {
+                    if in_flight.request != request {
+                        return Err(Error::Conflict);
+                    }
+                    in_flight.done.subscribe()
+                } else {
+                    let (done, _) = tokio::sync::watch::channel(false);
+                    pending.insert(
+                        request.handle_id.clone(),
+                        PendingOpen {
+                            request: request.clone(),
+                            done,
+                        },
+                    );
+                    break PendingOpenGuard {
+                        inner: self,
+                        handle_id: request.handle_id.clone(),
+                    };
+                }
+            };
+            let _ = wait.wait_for(|done| *done).await;
+        };
         if request.mode == wire::OpenMode::Read
             && let Some(key) = self
                 .catalog
@@ -229,10 +285,14 @@ impl Inner {
         barrier: &impl snapshot::SnapshotBarrier,
         file_use: Option<&Arc<FileUse>>,
     ) -> Result<Option<wire::OpenedHandle>> {
-        if let Some(opened) =
-            admit_handle(&mut self.handles.lock().expect("mount handles"), request)?
         {
-            return Ok(Some(opened));
+            let mut handles = self.handles.lock().expect("mount handles");
+            let pending = self.pending_opens.lock().expect("pending opens");
+            if let Some(opened) =
+                admit_handle(&mut handles, pending.len().saturating_sub(1), request)?
+            {
+                return Ok(Some(opened));
+            }
         }
         let value = self.native_attributes(&request.target).await?;
         if request.mode == wire::OpenMode::Write {
@@ -289,7 +349,10 @@ impl Inner {
             snapshot,
         };
         let mut handles = self.handles.lock().expect("mount handles");
-        if let Some(existing) = admit_handle(&mut handles, request)? {
+        let mut pending = self.pending_opens.lock().expect("pending opens");
+        if let Some(existing) =
+            admit_handle(&mut handles, pending.len().saturating_sub(1), request)?
+        {
             return Ok(Some(existing));
         }
         let is_writer = matches!(resource, Resource::Write(_));
@@ -305,6 +368,9 @@ impl Inner {
                 closed: Mutex::new(None),
             }),
         );
+        if let Some(entry) = pending.remove(&request.handle_id) {
+            entry.done.send_replace(true);
+        }
         Ok(Some(opened))
     }
 
@@ -344,6 +410,22 @@ impl Inner {
         (order, handle, file_use)
     }
 
+    pub(super) fn map_reader_error(
+        &self,
+        handle: &Handle,
+        error: weft_file_cache::CacheError,
+    ) -> Error {
+        // A racing per-handle close drains only that handle's CacheReader while
+        // the mount cache remains open; treat it as handle-local, never fatal.
+        if matches!(error, weft_file_cache::CacheError::Closed)
+            && handle.is_closing_or_closed()
+            && !self.cache.snapshot().closing
+        {
+            return Error::Closed;
+        }
+        Error::from(error)
+    }
+
     pub(super) async fn read_handle(
         &self,
         request: wire::ReadRequest,
@@ -371,13 +453,15 @@ impl Inner {
                 if cancel.is_cancelled() {
                     return Err(Error::Cache(weft_file_cache::CacheError::Cancelled));
                 }
-                let task = reader.read_at(at, end, Priority::Foreground, cancel.clone())?;
+                let task = reader
+                    .read_at(at, end, Priority::Foreground, cancel.clone())
+                    .map_err(|error| self.map_reader_error(&handle, error))?;
                 let buffer = tokio::select! {
                     biased;
                     _ = cancel.cancelled() => {
                         return Err(Error::Cache(weft_file_cache::CacheError::Cancelled));
                     }
-                    result = task.wait() => result?,
+                    result = task.wait() => result.map_err(|error| self.map_reader_error(&handle, error))?,
                 };
                 if buffer.is_empty() {
                     return Err(Error::Invalid("reader made no progress"));
@@ -406,26 +490,38 @@ impl Inner {
             Resource::Read(_) => Err(Error::Closed),
             Resource::Write(writer) => {
                 let file_use = file_use.expect("active writer acquired writeback use");
-                let status = self
+                let snapshot_task = self
                     .writeback
-                    .snapshot(writer.request().session_id.clone(), file_use.clone())?
-                    .wait()
-                    .await?;
+                    .snapshot(writer.request().session_id.clone(), file_use.clone())?;
+                let status = tokio::select! {
+                    biased;
+                    _ = cancel.cancelled() => {
+                        return Err(Error::Cache(weft_file_cache::CacheError::Cancelled));
+                    }
+                    result = snapshot_task.wait() => result?,
+                };
                 let start = request.offset.min(status.size);
                 let length = u64::from(request.length).min(status.size - start) as usize;
-                let data = writer
-                    .read_at(start, length, file_use.clone())?
-                    .wait()
-                    .await?
-                    .to_vec();
-                let snapshot = self
-                    .snapshot_at(
+                let read_task = writer.read_at(start, length, file_use.clone())?;
+                let data = tokio::select! {
+                    biased;
+                    _ = cancel.cancelled() => {
+                        return Err(Error::Cache(weft_file_cache::CacheError::Cancelled));
+                    }
+                    result = read_task.wait() => result?.to_vec(),
+                };
+                let snapshot = tokio::select! {
+                    biased;
+                    _ = cancel.cancelled() => {
+                        return Err(Error::Cache(weft_file_cache::CacheError::Cancelled));
+                    }
+                    result = self.snapshot_at(
                         handle.request.target.item.occurrence_id,
                         handle.request.target.native_incarnation,
                         &order,
                         &file_use,
-                    )
-                    .await?;
+                    ) => result?,
+                };
                 Ok(wire::ReadResult { data, snapshot })
             }
         }
@@ -561,15 +657,26 @@ impl Inner {
 
     pub(super) async fn close_handle(&self, request: wire::HandleRequest) -> Result<()> {
         snapshot::uuid(&request.handle_id)?;
-        let handle = self
-            .handles
-            .lock()
-            .expect("mount handles")
-            .get(&request.handle_id)
-            .cloned();
-        // An uncertain Open keeps its client UUID even when no resource was made.
-        let Some(handle) = handle else {
-            return Ok(());
+        // Fence against any in-flight Open for the same UUID so Close never
+        // returns Ok(()) before the worker installs its handle.
+        let handle = loop {
+            let mut wait = {
+                let handles = self.handles.lock().expect("mount handles");
+                let pending = self.pending_opens.lock().expect("pending opens");
+                if let Some(handle) = handles.get(&request.handle_id).cloned() {
+                    break handle;
+                }
+                if let Some(in_flight) = pending.get(&request.handle_id) {
+                    if in_flight.request.target.session != request.session {
+                        return Err(Error::Stale);
+                    }
+                    in_flight.done.subscribe()
+                } else {
+                    // An uncertain Open keeps its client UUID even when no resource was made.
+                    return Ok(());
+                }
+            };
+            let _ = wait.wait_for(|done| *done).await;
         };
         if handle.request.target.session != request.session {
             return Err(Error::Stale);
@@ -631,11 +738,15 @@ impl Inner {
             None => Err(Error::Closed),
         };
         // Join accepted reader work before releasing the `weft-mount-catalog` lease.
-        handle.lease.lock().expect("handle lease").take();
-        self.items
-            .lock()
-            .expect("native items")
-            .file_released(OccurrenceId(handle.request.target.item.occurrence_id));
+        // Synchronize clearing the handle lease and firing `file_released` under
+        // `self.items` so `trim_retired` cannot install a watch after notification.
+        let released_lease = {
+            let mut items = self.items.lock().expect("native items");
+            let lease = handle.lease.lock().expect("handle lease").take();
+            items.file_released(OccurrenceId(handle.request.target.item.occurrence_id));
+            lease
+        };
+        drop(released_lease);
         *handle.closed.lock().expect("handle close") = Some(result.clone());
         if let Err(error) = &result {
             self.retain_if_fatal(error);
@@ -690,11 +801,13 @@ impl Inner {
         };
         // Join accepted work before releasing the `weft-mount-catalog` lease. An acquisition
         // error still completes the original cleanup and is stored as failure.
-        handle.lease.lock().expect("handle lease").take();
-        self.items
-            .lock()
-            .expect("native items")
-            .file_released(OccurrenceId(handle.request.target.item.occurrence_id));
+        let released_lease = {
+            let mut items = self.items.lock().expect("native items");
+            let lease = handle.lease.lock().expect("handle lease").take();
+            items.file_released(OccurrenceId(handle.request.target.item.occurrence_id));
+            lease
+        };
+        drop(released_lease);
         *handle.closed.lock().expect("handle close") = Some(result.clone());
         if let Err(error) = &result {
             self.retain_if_fatal(error);

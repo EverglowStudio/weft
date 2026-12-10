@@ -926,13 +926,19 @@ async fn db_failure_native_read_pool_timeout_is_retryable_in_the_same_session() 
     inner.background.close();
     inner.background.wait().await;
     let items = inner.items.lock().unwrap().len();
-    let pool = inner.store.connection().get_sqlite_connection_pool();
-    assert_eq!(pool.options().get_max_connections(), 1);
+    let pool = inner.store.read_connection().get_sqlite_connection_pool();
+    let max_connections = pool.options().get_max_connections() as usize;
+    assert!(max_connections >= 1);
     assert_eq!(pool.options().get_acquire_timeout(), Duration::from_secs(5));
-    let held = tokio::time::timeout(WAIT, pool.acquire())
-        .await
-        .unwrap()
-        .unwrap();
+    let mut held = Vec::with_capacity(max_connections);
+    for _ in 0..max_connections {
+        held.push(
+            tokio::time::timeout(WAIT, pool.acquire())
+                .await
+                .unwrap()
+                .unwrap(),
+        );
+    }
     let begin_dir = wire::BeginDirectoryRequest {
         target: parent.clone(),
         lease_id: id(),
@@ -1239,13 +1245,19 @@ async fn db_failure_callback_delivery_precedes_complete_and_survives_observer_dr
         work.completion.finish(result);
     });
     let retained = tokio::time::timeout(WAIT, ready).await.unwrap().unwrap();
-    let pool = inner.store.connection().get_sqlite_connection_pool();
-    assert_eq!(pool.options().get_max_connections(), 1);
+    let pool = inner.store.read_connection().get_sqlite_connection_pool();
+    let max_connections = pool.options().get_max_connections() as usize;
+    assert!(max_connections >= 1);
     assert_eq!(pool.options().get_acquire_timeout(), Duration::from_secs(5));
-    let held = tokio::time::timeout(WAIT, pool.acquire())
-        .await
-        .unwrap()
-        .unwrap();
+    let mut held = Vec::with_capacity(max_connections);
+    for _ in 0..max_connections {
+        held.push(
+            tokio::time::timeout(WAIT, pool.acquire())
+                .await
+                .unwrap()
+                .unwrap(),
+        );
+    }
     resume.send(()).unwrap();
     tokio::time::timeout(WAIT, async {
         while delivered.borrow_and_update().is_none() {

@@ -11,7 +11,6 @@ pub const MAX_DIRECTORY_LEASES: usize = 64;
 pub const MAX_PENDING_OPERATIONS: usize = 64;
 pub const MAX_METADATA_OPERATIONS: usize = 128;
 pub const MAX_READ_OPERATIONS: usize = 64;
-pub const MAX_CLEANUP_OPERATIONS: usize = 1024;
 pub const MAX_MESSAGE_BYTES: usize = 1024 * 1024;
 
 #[derive(Clone, Debug, PartialEq, Eq, uniffi::Enum)]

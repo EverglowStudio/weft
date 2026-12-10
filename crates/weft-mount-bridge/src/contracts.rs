@@ -325,7 +325,21 @@ impl MountService for Fixture {
     fn lookup(&self, request: LookupRequest) -> MountFuture<'_, Snapshot> {
         async move {
             assert_eq!(request.target.session, self.info.session);
-            let hold = self.io.lock().unwrap().lookup_hold.take();
+            let gate = self.io.lock().unwrap().lookup_gate.take();
+            if let Some((entered, release)) = gate {
+                let _ = entered.send(());
+                let _ = release.await;
+            }
+            if request.name == ".." {
+                return Ok(self.pin(self.info.root.clone()));
+            }
+            Ok(self.pin(snapshot(10, 11, 2)))
+        }
+        .boxed()
+    }
+    fn get(&self, request: ItemRequest) -> MountFuture<'_, Snapshot> {
+        async move {
+            let hold = self.io.lock().unwrap().get_hold.take();
             if let Some((entered, dropped)) = hold {
                 struct DropNotify(Option<oneshot::Sender<()>>);
                 impl Drop for DropNotify {
@@ -339,15 +353,6 @@ impl MountService for Fixture {
                 let _ = entered.send(());
                 futures::future::pending::<()>().await;
             }
-            if request.name == ".." {
-                return Ok(self.pin(self.info.root.clone()));
-            }
-            Ok(self.pin(snapshot(10, 11, 2)))
-        }
-        .boxed()
-    }
-    fn get(&self, request: ItemRequest) -> MountFuture<'_, Snapshot> {
-        async move {
             if request.item == self.info.root.entry.identity()
                 && request.native_incarnation == self.info.root.native_incarnation
             {
@@ -439,7 +444,7 @@ impl MountService for Fixture {
     unsupported!(list_xattrs, ItemRequest, Vec<String>);
     unsupported!(set_xattr, SetXattrRequest, Snapshot);
     fn open(&self, request: OpenRequest) -> MountFuture<'_, OpenedHandle> {
-        async move { self.fixture_open(request) }.boxed()
+        async move { self.fixture_open_async(request).await }.boxed()
     }
     fn read(&self, request: ReadRequest) -> MountFuture<'_, ReadResult> {
         async move { self.fixture_read_async(request).await }.boxed()

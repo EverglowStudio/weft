@@ -469,6 +469,9 @@ pub(super) fn error(error: Error) -> wire::MountError {
             return wire::MountError::new(code, "remote read peer unavailable");
         }
     }
+    if super::is_fd_exhausted(&error) {
+        return wire::MountError::new(F::Capacity, "mount operation failed");
+    }
     let code = match &error {
         Error::Invalid(_) | Error::Catalog(C::Invalid | C::Item(I::InvalidVersion)) => {
             F::InvalidArgument

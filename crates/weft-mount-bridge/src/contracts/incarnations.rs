@@ -13,13 +13,20 @@ pub(super) struct FixtureIo {
     closes: Vec<String>,
     creates: VecDeque<Snapshot>,
     wrong_incarnation: Option<u64>,
+    fail_read_open: Option<MountError>,
     fail_write_open: Option<MountError>,
+    open_gate: Option<(oneshot::Sender<()>, oneshot::Receiver<()>)>,
     read_hold_offset: Option<u64>,
     read_gate: Option<Arc<Notify>>,
     read_entered: Option<tokio::sync::mpsc::UnboundedSender<u64>>,
     read_dropped: Option<tokio::sync::mpsc::UnboundedSender<u64>>,
     close_gate: Option<(oneshot::Sender<()>, oneshot::Receiver<()>)>,
-    pub(super) lookup_hold: Option<(oneshot::Sender<()>, oneshot::Sender<()>)>,
+    close_release: Option<tokio::sync::watch::Receiver<bool>>,
+    close_entered: Option<tokio::sync::mpsc::UnboundedSender<String>>,
+    active_closes: usize,
+    peak_closes: usize,
+    pub(super) lookup_gate: Option<(oneshot::Sender<()>, oneshot::Receiver<()>)>,
+    pub(super) get_hold: Option<(oneshot::Sender<()>, oneshot::Sender<()>)>,
 }
 
 fn stale_fixture() -> MountError {
@@ -56,10 +63,25 @@ impl Fixture {
         Ok(snapshot)
     }
 
+    pub(super) async fn fixture_open_async(&self, request: OpenRequest) -> Result<OpenedHandle> {
+        let gate = self.io.lock().unwrap().open_gate.take();
+        if let Some((entered, release)) = gate {
+            let _ = entered.send(());
+            let _ = release.await;
+        }
+        self.fixture_open(request)
+    }
+
     pub(super) fn fixture_open(&self, request: OpenRequest) -> Result<OpenedHandle> {
         self.binding(&request.target)?;
         let mut io = self.io.lock().unwrap();
         io.open_calls += 1;
+        if request.mode == OpenMode::Read
+            && let Some(error) = io.fail_read_open.clone()
+        {
+            io.opens.push(request);
+            return Err(error);
+        }
         if request.mode == OpenMode::Write
             && let Some(error) = io.fail_write_open.clone()
         {
@@ -174,11 +196,27 @@ impl Fixture {
     }
 
     pub(super) async fn fixture_close_async(&self, request: HandleRequest) -> Result<()> {
-        let gate = self.io.lock().unwrap().close_gate.take();
-        if let Some((entered, release)) = gate {
-            let _ = entered.send(());
+        let (gate, release, entered) = {
+            let mut io = self.io.lock().unwrap();
+            io.active_closes += 1;
+            io.peak_closes = io.peak_closes.max(io.active_closes);
+            (
+                io.close_gate.take(),
+                io.close_release.clone(),
+                io.close_entered.clone(),
+            )
+        };
+        if let Some((entered_tx, release)) = gate {
+            let _ = entered_tx.send(());
             let _ = release.await;
         }
+        if let Some(mut release) = release {
+            if let Some(tx) = entered {
+                let _ = tx.send(request.handle_id.clone());
+            }
+            let _ = release.wait_for(|done| *done).await;
+        }
+        self.io.lock().unwrap().active_closes -= 1;
         self.fixture_close(request)
     }
 
@@ -971,9 +1009,6 @@ async fn dropping_readonly_bridge_futures_cancels_server_rpcs_and_frees_slots() 
     let fixture = Fixture::new(delivery());
     let server = Server::start(fixture.clone()).await;
     let bridge = MountBridge::new(server.client(), fixture.info.clone());
-    let root = bridge
-        .retain_item(bridge.root_item().await.unwrap())
-        .unwrap();
     let file = fixture.content(70, 51, 20, b"cancellable-bridge-read".to_vec());
     let native = bridge.retain_item(fixture.pin(file)).unwrap();
     bridge.open_item(native, OpenMode::Read).await.unwrap();
@@ -1011,28 +1046,511 @@ async fn dropping_readonly_bridge_futures_cancels_server_rpcs_and_frees_slots() 
         io.read_dropped = None;
     }
 
-    // Part B: Dropping lookup_item cancels the server RPC and releases retain reservation.
-    let (lookup_entered_tx, lookup_entered_rx) = oneshot::channel();
-    let (lookup_dropped_tx, lookup_dropped_rx) = oneshot::channel();
-    fixture.io.lock().unwrap().lookup_hold = Some((lookup_entered_tx, lookup_dropped_tx));
-    let mut looking = Box::pin(bridge.lookup_item(root, "entry".into()));
+    // Part B: Dropping pure read-only get_item cancels the server RPC and frees metadata slot.
+    let (get_entered_tx, get_entered_rx) = oneshot::channel();
+    let (get_dropped_tx, get_dropped_rx) = oneshot::channel();
+    fixture.io.lock().unwrap().get_hold = Some((get_entered_tx, get_dropped_tx));
+    let mut getting = Box::pin(bridge.get_item(native));
     tokio::time::timeout(Duration::from_secs(5), async {
         tokio::select! {
-            res = &mut looking => panic!("stalled lookup completed unexpectedly: {res:?}"),
-            res = lookup_entered_rx => res.unwrap(),
+            res = &mut getting => panic!("stalled get completed unexpectedly: {res:?}"),
+            res = get_entered_rx => res.unwrap(),
         }
     })
     .await
     .unwrap();
-    drop(looking);
-    tokio::time::timeout(Duration::from_secs(5), lookup_dropped_rx)
+    drop(getting);
+    tokio::time::timeout(Duration::from_secs(5), get_dropped_rx)
         .await
-        .expect("dropping lookup_item did not cancel server-side Connect RPC")
+        .expect("dropping get_item did not cancel server-side Connect RPC")
         .unwrap();
 
     // Detach succeeds cleanly only when pending, read_pending, cleanup_pending,
     // and retain_reservations have all drained to zero.
     bridge.close_item(native).await.unwrap();
+    bridge.detach().await.unwrap();
+    server.close().await;
+}
+
+#[tokio::test]
+async fn cancelling_lookup_item_preserves_and_reclaims_host_retain() {
+    let fixture = Fixture::new(delivery());
+    let server = Server::start(fixture.clone()).await;
+    let bridge = MountBridge::new(server.client(), fixture.info.clone());
+    let root = bridge
+        .retain_item(bridge.root_item().await.unwrap())
+        .unwrap();
+    let baseline_pins = fixture.native_pins.lock().unwrap().len();
+
+    // Subcase A: Caller drops lookup_item while server lookup is still in flight.
+    // The metadata lane slot frees immediately, and once the server allocates and
+    // returns its retain token, the owned handoff task automatically reclaims it.
+    let (entered_tx, entered_rx) = oneshot::channel();
+    let (release_tx, release_rx) = oneshot::channel();
+    fixture.io.lock().unwrap().lookup_gate = Some((entered_tx, release_rx));
+    let mut looking = Box::pin(bridge.lookup_item(root, "cancelled-inflight".into()));
+    tokio::time::timeout(Duration::from_secs(5), async {
+        tokio::select! {
+            res = &mut looking => panic!("stalled lookup completed unexpectedly: {res:?}"),
+            res = entered_rx => res.unwrap(),
+        }
+    })
+    .await
+    .unwrap();
+    drop(looking);
+
+    // Metadata lane slot is released immediately while lookup finishes in background.
+    assert_eq!(bridge.get_item(root).await.unwrap().entry.file_id, 2);
+
+    release_tx.send(()).unwrap();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let reclaimed = fixture.reclaimed.lock().unwrap().len();
+            let pins = fixture.native_pins.lock().unwrap().len();
+            if reclaimed == 1 && pins == baseline_pins {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("cancelled lookup leaked host retain token");
+
+    // Subcase B: Server replies and buffers LookupHandoff into the oneshot BEFORE
+    // the caller drops lookup_item without polling it again. LookupHandoff::drop
+    // must still trigger release_snapshot + retain drain cleanly.
+    let (entered_tx, entered_rx) = oneshot::channel();
+    let (release_tx, release_rx) = oneshot::channel();
+    fixture.io.lock().unwrap().lookup_gate = Some((entered_tx, release_rx));
+    let mut buffered = Box::pin(bridge.lookup_item(root, "cancelled-buffered".into()));
+    tokio::time::timeout(Duration::from_secs(5), async {
+        tokio::select! {
+            res = &mut buffered => panic!("stalled lookup completed unexpectedly: {res:?}"),
+            res = entered_rx => res.unwrap(),
+        }
+    })
+    .await
+    .unwrap();
+    release_tx.send(()).unwrap();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while fixture.native_pins.lock().unwrap().len() == baseline_pins {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    // Yield briefly so the handoff task pushes Ok(LookupHandoff) into `buffered`'s rx.
+    tokio::time::sleep(Duration::from_millis(25)).await;
+    drop(buffered);
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let reclaimed = fixture.reclaimed.lock().unwrap().len();
+            let pins = fixture.native_pins.lock().unwrap().len();
+            if reclaimed == 2 && pins == baseline_pins {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("dropping buffered LookupHandoff leaked host retain token");
+
+    bridge.detach().await.unwrap();
+    server.close().await;
+}
+
+#[tokio::test]
+async fn dirty_write_handle_reads_stay_serialized_per_item() {
+    let fixture = Fixture::new(delivery());
+    let server = Server::start(fixture.clone()).await;
+    let bridge = MountBridge::new(server.client(), fixture.info.clone());
+    let payload: Vec<u8> = (0..1024u32).map(|index| (index % 251) as u8).collect();
+    let file = fixture.content(70, 51, 20, payload.clone());
+    let native = bridge.retain_item(fixture.pin(file)).unwrap();
+    bridge.open_item(native, OpenMode::Write).await.unwrap();
+
+    let gate = Arc::new(Notify::new());
+    let (entered_tx, mut entered_rx) = tokio::sync::mpsc::unbounded_channel();
+    let (dropped_tx, mut dropped_rx) = tokio::sync::mpsc::unbounded_channel();
+    {
+        let mut io = fixture.io.lock().unwrap();
+        io.read_hold_offset = Some(0);
+        io.read_gate = Some(gate.clone());
+        io.read_entered = Some(entered_tx);
+        io.read_dropped = Some(dropped_tx);
+    }
+
+    let mut first = Box::pin(bridge.read_item(native, 0, 256));
+    tokio::time::timeout(Duration::from_secs(5), async {
+        tokio::select! {
+            res = &mut first => panic!("stalled dirty read completed unexpectedly: {res:?}"),
+            entered = entered_rx.recv() => assert_eq!(entered, Some(0)),
+        }
+    })
+    .await
+    .unwrap();
+
+    let second = {
+        let bridge = bridge.clone();
+        tokio::spawn(async move { bridge.read_item(native, 256, 256).await })
+    };
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert!(
+        entered_rx.try_recv().is_err(),
+        "second dirty read entered server concurrently with active writer-backed read"
+    );
+
+    // Cancelling the first dirty read drops item.io immediately, unblocking the second read.
+    drop(first);
+    assert_eq!(
+        tokio::time::timeout(Duration::from_secs(5), dropped_rx.recv())
+            .await
+            .unwrap(),
+        Some(0)
+    );
+    let second_result = tokio::time::timeout(Duration::from_secs(5), second)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert_eq!(second_result.data.as_slice(), &payload[256..512]);
+
+    {
+        let mut io = fixture.io.lock().unwrap();
+        io.read_hold_offset = None;
+        io.read_gate = None;
+        io.read_entered = None;
+        io.read_dropped = None;
+    }
+    bridge.close_item(native).await.unwrap();
+    bridge.detach().await.unwrap();
+    server.close().await;
+}
+
+#[tokio::test]
+async fn cleanup_burst_exceeding_1024_never_rejects_with_capacity_and_isolates_reclaims() {
+    const BURST: usize = 1100;
+    let fixture = Fixture::new(delivery());
+    let server = Server::start(fixture.clone()).await;
+    let bridge = MountBridge::new(server.client(), fixture.info.clone());
+    let root = bridge
+        .retain_item(bridge.root_item().await.unwrap())
+        .unwrap();
+    let lease = bridge.begin_directory(root, 0, 0).await.unwrap();
+
+    let mut close_targets = Vec::with_capacity(BURST);
+    for index in 0..BURST as u64 {
+        let file_id = 1000 + index;
+        let incarnation = 2000 + index;
+        let occurrence = 3000 + index;
+        let mut snap = snapshot(file_id, occurrence, 10 + index);
+        snap.native_incarnation = incarnation;
+        snap.attributes.size = 4;
+        fixture.io.lock().unwrap().contents.insert(
+            (file_id, incarnation),
+            ReadResult {
+                data: b"data".to_vec(),
+                snapshot: snap.clone(),
+            },
+        );
+        let native = bridge.retain_item(fixture.pin(snap)).unwrap();
+        bridge.open_item(native, OpenMode::Read).await.unwrap();
+        close_targets.push(native);
+    }
+    let reclaim_snap = {
+        let mut snap = snapshot(9999, 9999, 9999);
+        snap.native_incarnation = 9999;
+        snap
+    };
+    let reclaim_target = bridge.retain_item(fixture.pin(reclaim_snap)).unwrap();
+
+    let (release_tx, release_rx) = tokio::sync::watch::channel(false);
+    let (entered_tx, mut entered_rx) = tokio::sync::mpsc::unbounded_channel();
+    {
+        let mut io = fixture.io.lock().unwrap();
+        io.close_release = Some(release_rx);
+        io.close_entered = Some(entered_tx);
+    }
+
+    let mut closes = Vec::with_capacity(BURST);
+    for native in close_targets {
+        let bridge = bridge.clone();
+        closes.push(tokio::spawn(async move { bridge.close_item(native).await }));
+    }
+    // Wait until the full close concurrency lane (64) is saturated on the server.
+    for _ in 0..64 {
+        tokio::time::timeout(Duration::from_secs(5), entered_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+    }
+
+    // While 1,100 closes are admitted (64 active + 1,036 queued), reclaim_item and
+    // end_directory stay isolated on their own lanes and succeed immediately.
+    tokio::time::timeout(Duration::from_secs(5), bridge.reclaim_item(reclaim_target))
+        .await
+        .expect("reclaim_item blocked behind close burst")
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(5), bridge.end_directory(lease))
+        .await
+        .expect("end_directory blocked behind close burst")
+        .unwrap();
+
+    // Release the watch barrier so all 1,100 closes drain cleanly with zero Capacity errors.
+    fixture.io.lock().unwrap().close_release = None;
+    release_tx.send_replace(true);
+    for task in closes {
+        tokio::time::timeout(Duration::from_secs(10), task)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+    }
+    {
+        let io = fixture.io.lock().unwrap();
+        assert_eq!(io.closes.len(), BURST);
+        assert!(io.handles.is_empty());
+        assert!(
+            io.peak_closes <= 64,
+            "close concurrency exceeded bound: {}",
+            io.peak_closes
+        );
+    }
+
+    bridge.detach().await.unwrap();
+    server.close().await;
+}
+
+#[tokio::test]
+async fn cancelling_lazy_read_open_frees_item_io_and_reconciles_pending_handle() {
+    let fixture = Fixture::new(delivery());
+    let server = Server::start(fixture.clone()).await;
+    let bridge = MountBridge::new(server.client(), fixture.info.clone());
+
+    // Subcase A: Cancel lazy read Open while in flight, then verify the read-lane
+    // slot is freed immediately and close_item reconciles & closes the host handle.
+    let helper_snap = {
+        let mut snap = snapshot(49, 50, 19);
+        snap.native_incarnation = 69;
+        snap.attributes.size = 4;
+        fixture.io.lock().unwrap().contents.insert(
+            (49, 69),
+            ReadResult {
+                data: b"help".to_vec(),
+                snapshot: snap.clone(),
+            },
+        );
+        snap
+    };
+    let helper = bridge.retain_item(fixture.pin(helper_snap)).unwrap();
+    bridge.open_item(helper, OpenMode::Read).await.unwrap();
+    let helper_gate = Arc::new(Notify::new());
+    let (helper_entered_tx, mut helper_entered_rx) = tokio::sync::mpsc::unbounded_channel();
+    {
+        let mut io = fixture.io.lock().unwrap();
+        io.read_hold_offset = Some(0);
+        io.read_gate = Some(helper_gate.clone());
+        io.read_entered = Some(helper_entered_tx);
+    }
+    let mut held_reads = Vec::with_capacity(MAX_READ_OPERATIONS - 1);
+    for _ in 0..(MAX_READ_OPERATIONS - 1) {
+        let bridge = bridge.clone();
+        held_reads.push(tokio::spawn(async move { bridge.read_item(helper, 0, 4).await }));
+    }
+    for _ in 0..(MAX_READ_OPERATIONS - 1) {
+        tokio::time::timeout(Duration::from_secs(5), helper_entered_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+    }
+
+    let file_a = fixture.content(70, 51, 20, b"lazy-open-close-reconcile".to_vec());
+    let native_a = bridge.retain_item(fixture.pin(file_a)).unwrap();
+    let (open_entered_tx, open_entered_rx) = oneshot::channel();
+    let (open_release_tx, open_release_rx) = oneshot::channel();
+    fixture.io.lock().unwrap().open_gate = Some((open_entered_tx, open_release_rx));
+
+    // This lazy read takes the final (64th) read-lane slot.
+    let mut reading_a = Box::pin(bridge.read_item(native_a, 0, 16));
+    tokio::time::timeout(Duration::from_secs(5), async {
+        tokio::select! {
+            res = &mut reading_a => panic!("stalled lazy read open completed: {res:?}"),
+            res = open_entered_rx => res.unwrap(),
+        }
+    })
+    .await
+    .unwrap();
+    // Dropping reading_a must immediately wake and exit the read worker, freeing
+    // the 64th read-lane slot while Open is still stalled on the server.
+    drop(reading_a);
+    let freed_slot_read = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            match bridge.read_item(helper, 1, 3).await {
+                Ok(result) => return result,
+                Err(MountError::Failure {
+                    code: FailureCode::Capacity,
+                    ..
+                }) => tokio::task::yield_now().await,
+                Err(other) => panic!("unexpected error waiting for freed read slot: {other:?}"),
+            }
+        }
+    })
+    .await
+    .expect("read-lane slot was not released when cancelling lazy read Open");
+    assert_eq!(freed_slot_read.data, b"elp");
+
+    helper_gate.notify_waiters();
+    for reader in held_reads {
+        reader.await.unwrap().unwrap();
+    }
+    {
+        let mut io = fixture.io.lock().unwrap();
+        io.read_hold_offset = None;
+        io.read_gate = None;
+        io.read_entered = None;
+    }
+    bridge.close_item(helper).await.unwrap();
+    let closes_before_a = fixture.io.lock().unwrap().closes.len();
+
+    // Start close_item while Open is still in flight; it must wait for reconciliation
+    // and ensure the lazily opened host handle is closed with zero leak.
+    let closing_a = {
+        let bridge = bridge.clone();
+        tokio::spawn(async move { bridge.close_item(native_a).await })
+    };
+    tokio::time::sleep(Duration::from_millis(25)).await;
+    assert!(!closing_a.is_finished());
+    open_release_tx.send(()).unwrap();
+    tokio::time::timeout(Duration::from_secs(5), closing_a)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert!(
+        fixture.io.lock().unwrap().handles.is_empty(),
+        "cancelled lazy read Open leaked host handle after close_item"
+    );
+    assert_eq!(fixture.io.lock().unwrap().closes.len(), closes_before_a + 1);
+
+    // Subcase B: Cancel lazy read Open WITHOUT close_item; reconciler adopts the
+    // handle into io.read so a follow-up read reuses it without another Open RPC.
+    let mut snap_b = snapshot(51, 52, 21);
+    snap_b.native_incarnation = 71;
+    snap_b.attributes.size = 17;
+    fixture.io.lock().unwrap().contents.insert(
+        (51, 71),
+        ReadResult {
+            data: b"lazy-open-adopted".to_vec(),
+            snapshot: snap_b.clone(),
+        },
+    );
+    let native_b = bridge.retain_item(fixture.pin(snap_b)).unwrap();
+    let (open_entered_tx, open_entered_rx) = oneshot::channel();
+    let (open_release_tx, open_release_rx) = oneshot::channel();
+    fixture.io.lock().unwrap().open_gate = Some((open_entered_tx, open_release_rx));
+    let mut reading_b = Box::pin(bridge.read_item(native_b, 0, 17));
+    tokio::time::timeout(Duration::from_secs(5), async {
+        tokio::select! {
+            res = &mut reading_b => panic!("stalled lazy read open completed: {res:?}"),
+            res = open_entered_rx => res.unwrap(),
+        }
+    })
+    .await
+    .unwrap();
+    drop(reading_b);
+    open_release_tx.send(()).unwrap();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while fixture.io.lock().unwrap().handles.is_empty() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    let open_calls_before = fixture.io.lock().unwrap().open_calls;
+    let read_b = bridge.read_item(native_b, 0, 17).await.unwrap();
+    assert_eq!(read_b.data, b"lazy-open-adopted");
+    assert_eq!(
+        fixture.io.lock().unwrap().open_calls,
+        open_calls_before,
+        "reconciled lazy handle should be adopted and reused without extra Open"
+    );
+    bridge.close_item(native_b).await.unwrap();
+    assert!(fixture.io.lock().unwrap().handles.is_empty());
+
+    bridge.detach().await.unwrap();
+    server.close().await;
+}
+
+#[tokio::test]
+async fn failed_reopen_after_close_preserves_closed_state_and_blocks_lazy_read() {
+    let fixture = Fixture::new(delivery());
+    let server = Server::start(fixture.clone()).await;
+    let bridge = MountBridge::new(server.client(), fixture.info.clone());
+    let file = fixture.content(70, 51, 20, b"failed-reopen-stays-closed".to_vec());
+    let native = bridge.retain_item(fixture.pin(file)).unwrap();
+
+    bridge.open_item(native, OpenMode::Read).await.unwrap();
+    bridge.close_item(native).await.unwrap();
+
+    // Failed read reopen must keep io.closed = true.
+    fixture.io.lock().unwrap().fail_read_open = Some(MountError::new(
+        FailureCode::PermissionDenied,
+        "denied reopen",
+    ));
+    assert!(matches!(
+        bridge.open_item(native, OpenMode::Read).await,
+        Err(MountError::Failure {
+            code: FailureCode::PermissionDenied,
+            ..
+        })
+    ));
+    fixture.io.lock().unwrap().fail_read_open = None;
+
+    let open_calls = fixture.io.lock().unwrap().open_calls;
+    assert!(matches!(
+        bridge.read_item(native, 0, 16).await,
+        Err(MountError::Failure {
+            code: FailureCode::Conflict,
+            ..
+        })
+    ));
+    assert_eq!(
+        fixture.io.lock().unwrap().open_calls,
+        open_calls,
+        "read_item must not lazily reopen after a failed open_item"
+    );
+
+    // Failed write reopen must also keep io.closed = true.
+    fixture.io.lock().unwrap().fail_write_open = Some(MountError::new(
+        FailureCode::PermissionDenied,
+        "denied write reopen",
+    ));
+    assert!(matches!(
+        bridge.open_item(native, OpenMode::Write).await,
+        Err(MountError::Failure {
+            code: FailureCode::PermissionDenied,
+            ..
+        })
+    ));
+    fixture.io.lock().unwrap().fail_write_open = None;
+    let open_calls = fixture.io.lock().unwrap().open_calls;
+    assert!(matches!(
+        bridge.read_item(native, 0, 16).await,
+        Err(MountError::Failure {
+            code: FailureCode::Conflict,
+            ..
+        })
+    ));
+    assert_eq!(fixture.io.lock().unwrap().open_calls, open_calls);
+
+    // A subsequent successful open_item clears io.closed and re-enables reads.
+    bridge.open_item(native, OpenMode::Read).await.unwrap();
+    assert_eq!(
+        bridge.read_item(native, 0, 64).await.unwrap().data,
+        b"failed-reopen-stays-closed"
+    );
+    bridge.close_item(native).await.unwrap();
+    assert!(fixture.io.lock().unwrap().handles.is_empty());
     bridge.detach().await.unwrap();
     server.close().await;
 }

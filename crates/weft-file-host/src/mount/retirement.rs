@@ -47,8 +47,8 @@ impl Inner {
                 .filter_map(|lease| lease.input_generation.clone())
                 .collect();
             leased.extend(self.catalog.deferred_live_generations(mount));
-            let handles = self.held_handle_occurrences();
             let items = self.items.lock().expect("native items");
+            let handles = self.held_handle_occurrences();
             let mut pending = Vec::new();
             let mut directories = None;
             for id in retiring {
@@ -132,8 +132,8 @@ impl Inner {
             && let Some(ordinal) = self.catalog.retiring_generation_ordinal(mount, id).await?
         {
             let _order = self.snapshots.write().await;
-            let handles = self.held_handle_occurrences();
             let mut items = self.items.lock().expect("native items");
+            let handles = self.held_handle_occurrences();
             let mut held_shared: BTreeSet<OccurrenceId> = items
                 .shared_files_for_ordinal(ordinal)
                 .into_iter()
@@ -163,8 +163,8 @@ impl Inner {
         let next = after.and_then(|_| batch.last().copied());
         if !batch.is_empty() {
             let _order = self.snapshots.write().await;
-            let handles: BTreeSet<_> = self.held_handle_occurrences().into_iter().collect();
             let mut items = self.items.lock().expect("native items");
+            let handles: BTreeSet<_> = self.held_handle_occurrences().into_iter().collect();
             let generation = Arc::from(id);
             let count = batch.len();
             batch.retain(|&inode| {

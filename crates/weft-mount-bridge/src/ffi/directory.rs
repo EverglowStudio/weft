@@ -211,7 +211,7 @@ impl MountBridge {
     pub async fn end_directory(&self, lease_id: String) -> Result<()> {
         let inner = self.inner.clone();
         self.inner
-            .owned_cleanup(async move {
+            .owned_cleanup(CleanupLane::Directory, async move {
                 inner
                     .client
                     .end_directory(EndDirectoryRequest {
@@ -221,7 +221,7 @@ impl MountBridge {
                     .await?;
                 lock(&inner.state).directory_callbacks.remove(&lease_id);
                 Ok(())
-            })?
+            })
             .await
     }
 

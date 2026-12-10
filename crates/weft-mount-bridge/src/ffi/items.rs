@@ -3,6 +3,26 @@ use super::*;
 const MAX_RELEASED_RETAINS: usize = 128;
 const MAX_IDLE_ATTRIBUTES: usize = 4096;
 
+struct LookupHandoff {
+    inner: Arc<Inner>,
+    snapshot: Option<Snapshot>,
+}
+
+impl LookupHandoff {
+    fn take(&mut self) -> Snapshot {
+        self.snapshot.take().expect("lookup snapshot")
+    }
+}
+
+impl Drop for LookupHandoff {
+    fn drop(&mut self) {
+        if let Some(snapshot) = self.snapshot.take() {
+            self.inner.release_snapshot(&snapshot);
+            self.inner.spawn_retain_drain();
+        }
+    }
+}
+
 pub(super) struct RetainReservation {
     inner: Arc<Inner>,
     held: bool,
@@ -227,7 +247,7 @@ impl Inner {
         io: &mut ItemIo,
         mode: OpenMode,
     ) -> Result<OpenedHandle> {
-        if io.reclaimed {
+        if io.reclaimed || io.reclaiming {
             return Err(stale());
         }
         let slot = if mode == OpenMode::Write {
@@ -260,6 +280,135 @@ impl Inner {
             slot.opened = true;
         }
         Ok(opened)
+    }
+
+    fn start_lazy_read_open(
+        self: &Arc<Self>,
+        item: &Arc<NativeItem>,
+        io: &mut ItemIo,
+        start_close_epoch: u64,
+    ) -> Owned<Result<String>> {
+        if let Some(pending) = &io.pending_read_open {
+            return pending.clone();
+        }
+        let handle_id = io
+            .read
+            .get_or_insert_with(|| HandleSlot {
+                id: uuid(),
+                opened: false,
+            })
+            .id
+            .clone();
+        let cleanup_guard = self.admit_cleanup_work();
+        let inner = self.clone();
+        let item = item.clone();
+        let target = item.target(self.session());
+        let task = weft_core::spawn(async move {
+            let _guard = cleanup_guard;
+            let work_inner = inner.clone();
+            let work_item = item.clone();
+            let work_handle_id = handle_id.clone();
+            let outcome = AssertUnwindSafe(async move {
+                let opened = work_inner
+                    .client
+                    .open(OpenRequest {
+                        target,
+                        handle_id: work_handle_id.clone(),
+                        mode: OpenMode::Read,
+                    })
+                    .await;
+                let reconcile = {
+                    let mut io = work_item.io.lock().await;
+                    let invalidated = io.closed
+                        || io.reclaiming
+                        || io.reclaimed
+                        || work_item.close_epoch.load(Ordering::Acquire) != start_close_epoch;
+                    match &opened {
+                        Ok(opened)
+                            if !invalidated
+                                && opened.handle_id == work_handle_id
+                                && work_item.check(&opened.snapshot).is_ok()
+                                && io
+                                    .read
+                                    .as_ref()
+                                    .is_some_and(|slot| slot.id == work_handle_id) =>
+                        {
+                            if let Some(slot) = io.read.as_mut() {
+                                slot.opened = true;
+                            }
+                            io.pending_read_open = None;
+                            return Ok(work_handle_id);
+                        }
+                        Ok(_) => true,
+                        Err(_) => invalidated,
+                    }
+                };
+                if reconcile {
+                    match work_inner
+                        .client
+                        .close(work_inner.handle(work_handle_id.clone()))
+                        .await
+                    {
+                        Ok(()) => {
+                            let mut io = work_item.io.lock().await;
+                            if io
+                                .read
+                                .as_ref()
+                                .is_some_and(|slot| slot.id == work_handle_id)
+                            {
+                                io.read = None;
+                            }
+                            io.pending_read_open = None;
+                        }
+                        Err(error) => {
+                            work_inner.record_failure(FailureStage::BridgeCleanup, &error);
+                            work_item.io.lock().await.pending_read_open = None;
+                        }
+                    }
+                    return match opened {
+                        Ok(opened) if opened.handle_id != work_handle_id => Err(stale()),
+                        Ok(opened) => {
+                            work_item.check(&opened.snapshot)?;
+                            Err(handle_closed())
+                        }
+                        Err(error) => Err(error),
+                    };
+                }
+                work_item.io.lock().await.pending_read_open = None;
+                Err(opened.expect_err("non-reconciled lazy open failed"))
+            })
+            .catch_unwind()
+            .await;
+            match outcome {
+                Ok(result) => result,
+                Err(_) => {
+                    item.io.lock().await.pending_read_open = None;
+                    let error = task_error();
+                    inner.record_failure(FailureStage::BridgeCleanup, &error);
+                    Err(error)
+                }
+            }
+        });
+        let owned = Owned::observe(
+            async move { task.wait().await.map_err(|_| task_error())? },
+            || Err(task_error()),
+        );
+        io.pending_read_open = Some(owned.clone());
+        owned
+    }
+
+    async fn lock_io_after_pending_read_open(
+        item: &NativeItem,
+    ) -> tokio::sync::MutexGuard<'_, ItemIo> {
+        loop {
+            let io = item.io.lock().await;
+            if let Some(pending) = io.pending_read_open.clone() {
+                drop(io);
+                let _ = pending.wait().await;
+                continue;
+            }
+            return io;
+        }
     }
     async fn close_handles(&self, io: &mut ItemIo) -> Result<()> {
         let mut failure = None;
@@ -450,25 +599,46 @@ impl MountBridge {
     pub async fn lookup_item(&self, parent_native_id: u64, name: String) -> Result<Snapshot> {
         let inner = self.inner.clone();
         let target = inner.item(parent_native_id)?.target(inner.session());
-        self.owned_cancellable(Lane::Metadata, move |cancel| {
-            async move {
-                let reservation = inner.reserve_retain()?;
-                let snapshot = tokio::select! {
-                    biased;
-                    _ = cancel.cancelled() => return Err(cancelled()),
-                    result = inner.client.lookup(LookupRequest { target, name }) => result?,
-                };
+        // Declare `_meta_guard` before `rx` so dropping this future drops `rx`
+        // first (arming retain drain if a handoff is already buffered) before
+        // releasing the metadata lane slot.
+        let _meta_guard = inner.admit(Lane::Metadata, false)?;
+        let reservation = inner.reserve_retain()?;
+        let cleanup_guard = inner.admit_cleanup_work();
+        let (tx, rx) = tokio::sync::oneshot::channel::<Result<LookupHandoff>>();
+        let handoff_inner = inner.clone();
+        let _ = weft_core::spawn(async move {
+            let _guard = cleanup_guard;
+            let result = AssertUnwindSafe(async move {
+                let snapshot = handoff_inner
+                    .client
+                    .lookup(LookupRequest { target, name })
+                    .await?;
                 reservation.receive(&snapshot)?;
-                if cancel.is_cancelled() {
-                    inner.release_snapshot(&snapshot);
-                    let _ = inner.drain_retains().await;
-                    return Err(cancelled());
+                Ok(LookupHandoff {
+                    inner: handoff_inner.clone(),
+                    snapshot: Some(snapshot),
+                })
+            })
+            .catch_unwind()
+            .await
+            .unwrap_or_else(|_| Err(task_error()));
+            match result {
+                Ok(handoff) => {
+                    if let Err(Ok(mut returned)) = tx.send(Ok(handoff))
+                        && let Some(snapshot) = returned.snapshot.take()
+                    {
+                        inner.release_snapshot(&snapshot);
+                        let _ = inner.drain_retains().await;
+                    }
                 }
-                Ok(snapshot)
+                Err(error) => {
+                    let _ = tx.send(Err(error));
+                }
             }
-            .boxed()
-        })
-        .await
+        });
+        let mut handoff = rx.await.map_err(|_| task_error())??;
+        Ok(handoff.take())
     }
     pub async fn get_item(&self, native_id: u64) -> Result<Snapshot> {
         let inner = self.inner.clone();
@@ -582,9 +752,10 @@ impl MountBridge {
         let inner = self.inner.clone();
         let item = inner.item(native_id)?;
         self.owned(async move {
-            let mut io = item.io.lock().await;
+            let mut io = Inner::lock_io_after_pending_read_open(&item).await;
+            let snapshot = inner.open_handle(&item, &mut io, mode).await?.snapshot;
             io.closed = false;
-            Ok(inner.open_handle(&item, &mut io, mode).await?.snapshot)
+            Ok(snapshot)
         })
         .await
     }
@@ -595,36 +766,50 @@ impl MountBridge {
         let entry_close_epoch = item.close_epoch.load(Ordering::Acquire);
         self.owned_cancellable(Lane::Read, move |cancel| {
             async move {
-                let mut io = tokio::select! {
-                    biased;
-                    _ = cancel.cancelled() => return Err(cancelled()),
-                    guard = item.io.lock() => guard,
-                };
-                if io.reclaimed {
-                    return Err(stale());
-                }
-                if io.closed || item.close_epoch.load(Ordering::Acquire) != entry_close_epoch {
-                    return Err(handle_closed());
-                }
-                let handle_id = if let Some(write) = io.write.as_ref().and_then(HandleSlot::open_id)
-                {
-                    write.to_owned()
-                } else if let Some(read) = io.read.as_ref().and_then(HandleSlot::open_id) {
-                    read.to_owned()
-                } else {
-                    if cancel.is_cancelled() {
-                        return Err(cancelled());
+                let (handle_id, write_guard) = {
+                    let mut io = tokio::select! {
+                        biased;
+                        _ = cancel.cancelled() => return Err(cancelled()),
+                        guard = item.io.lock() => guard,
+                    };
+                    if io.reclaimed || io.reclaiming {
+                        return Err(stale());
                     }
-                    // Lazy open for direct callers that did not call open_item first;
-                    // never runs after close_item because io.closed / close_epoch block it.
-                    inner
-                        .open_handle(&item, &mut io, OpenMode::Read)
-                        .await?
-                        .handle_id
+                    if io.closed || item.close_epoch.load(Ordering::Acquire) != entry_close_epoch {
+                        return Err(handle_closed());
+                    }
+                    if let Some(write) = io.write.as_ref().and_then(HandleSlot::open_id) {
+                        // Keep item.io held for writer-backed reads so same-file dirty
+                        // reads stay serialized per item and cannot starve write sealing.
+                        (write.to_owned(), Some(io))
+                    } else if let Some(read) = io.read.as_ref().and_then(HandleSlot::open_id) {
+                        // Release item.io before read-only I/O so concurrent reads on an
+                        // immutable file run in parallel and close_item never blocks.
+                        let id = read.to_owned();
+                        drop(io);
+                        (id, None)
+                    } else {
+                        if cancel.is_cancelled() {
+                            return Err(cancelled());
+                        }
+                        // Run lazy read Open in an owned task and release item.io immediately
+                        // so caller cancellation frees item.io and the read lane right away
+                        // while the owned task reconciles the pending UUID.
+                        let pending =
+                            inner.start_lazy_read_open(&item, &mut io, entry_close_epoch);
+                        drop(io);
+                        let handle_id = tokio::select! {
+                            biased;
+                            _ = cancel.cancelled() => return Err(cancelled()),
+                            result = pending.wait() => result?,
+                        };
+                        if item.close_epoch.load(Ordering::Acquire) != entry_close_epoch {
+                            return Err(handle_closed());
+                        }
+                        (handle_id, None)
+                    }
                 };
-                // Release item.io before awaiting data I/O so concurrent reads on the
-                // same file run in parallel and close_item never blocks behind slow reads.
-                drop(io);
+                let _write_guard = write_guard;
                 let result = tokio::select! {
                     biased;
                     _ = cancel.cancelled() => return Err(cancelled()),
@@ -652,9 +837,9 @@ impl MountBridge {
         let inner = self.inner.clone();
         let item = inner.item(native_id)?;
         self.owned(async move {
-            let mut io = item.io.lock().await;
-            io.closed = false;
+            let mut io = Inner::lock_io_after_pending_read_open(&item).await;
             let handle = inner.open_handle(&item, &mut io, OpenMode::Write).await?;
+            io.closed = false;
             let length = data.len();
             let result = inner
                 .client
@@ -675,9 +860,9 @@ impl MountBridge {
         let inner = self.inner.clone();
         let item = inner.item(native_id)?;
         self.owned(async move {
-            let mut io = item.io.lock().await;
-            io.closed = false;
+            let mut io = Inner::lock_io_after_pending_read_open(&item).await;
             let handle = inner.open_handle(&item, &mut io, OpenMode::Write).await?;
+            io.closed = false;
             let snapshot = inner
                 .client
                 .truncate(TruncateRequest {
@@ -696,7 +881,7 @@ impl MountBridge {
         let item = inner.item(native_id)?;
         self.owned(async move {
             let io = item.io.lock().await;
-            if io.reclaimed {
+            if io.reclaimed || io.reclaiming {
                 return Err(stale());
             }
             let snapshot = if let Some(id) = io
@@ -727,11 +912,19 @@ impl MountBridge {
         let item = inner.item(native_id)?;
         item.close_epoch.fetch_add(1, Ordering::AcqRel);
         self.inner
-            .owned_cleanup(async move {
-                let mut io = item.io.lock().await;
-                io.closed = true;
+            .owned_cleanup(CleanupLane::Close, async move {
+                let mut io = loop {
+                    let mut io = item.io.lock().await;
+                    io.closed = true;
+                    if let Some(pending) = io.pending_read_open.clone() {
+                        drop(io);
+                        let _ = pending.wait().await;
+                        continue;
+                    }
+                    break io;
+                };
                 inner.close_handles(&mut io).await
-            })?
+            })
             .await
     }
     pub async fn reclaim_item(&self, native_id: u64) -> Result<()> {
@@ -753,12 +946,21 @@ impl MountBridge {
         };
         item.close_epoch.fetch_add(1, Ordering::AcqRel);
         self.inner
-            .owned_cleanup(async move {
-                let mut io = item.io.lock().await;
-                if io.reclaimed {
-                    return Ok(());
-                }
-                io.closed = true;
+            .owned_cleanup(CleanupLane::Reclaim, async move {
+                let mut io = loop {
+                    let mut io = item.io.lock().await;
+                    if io.reclaimed {
+                        return Ok(());
+                    }
+                    io.reclaiming = true;
+                    io.closed = true;
+                    if let Some(pending) = io.pending_read_open.clone() {
+                        drop(io);
+                        let _ = pending.wait().await;
+                        continue;
+                    }
+                    break io;
+                };
                 inner.close_handles(&mut io).await?;
                 {
                     let mut state = lock(&inner.state);
@@ -775,7 +977,7 @@ impl MountBridge {
                 state.release_native_item(native_id);
                 // Keep the bounded attribute watermark for aliases/new native owners.
                 Ok(())
-            })?
+            })
             .await
     }
 

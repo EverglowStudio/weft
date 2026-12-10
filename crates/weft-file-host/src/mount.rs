@@ -110,6 +110,39 @@ fn cache_failure(error: &Error) -> Option<&CacheError> {
     }
 }
 
+fn is_fd_exhausted_io(io: &std::io::Error) -> bool {
+    matches!(
+        io.raw_os_error(),
+        Some(nix::libc::EMFILE | nix::libc::ENFILE)
+    )
+}
+
+fn is_fd_exhausted_cache(cache: &CacheError) -> bool {
+    match cache {
+        CacheError::Io(io) => is_fd_exhausted_io(io),
+        CacheError::Source(source) => matches!(
+            source.as_ref(),
+            weft_core::files::FileError::Io(io) if is_fd_exhausted_io(io)
+        ),
+        _ => false,
+    }
+}
+
+pub(super) fn is_fd_exhausted(error: &Error) -> bool {
+    match error {
+        Error::Io(io) => is_fd_exhausted_io(io),
+        Error::Files(managed) => matches!(
+            managed.as_ref(),
+            weft_core::managed_files::ManagedFileError::File(
+                weft_core::files::FileError::Io(io)
+            ) if is_fd_exhausted_io(io)
+        ),
+        Error::Cache(cache) => is_fd_exhausted_cache(cache),
+        Error::Writeback(weft_writeback::Error::Cache(cache)) => is_fd_exhausted_cache(cache),
+        _ => false,
+    }
+}
+
 /// Explicit node-local configuration. The catalog root Item must already exist.
 #[derive(Clone)]
 pub struct MountOptions {
@@ -161,6 +194,7 @@ struct Inner {
     read_slots: Arc<Semaphore>,
     callbacks: callbacks::Registry,
     handles: Mutex<BTreeMap<String, Arc<handles::Handle>>>,
+    pending_opens: Mutex<BTreeMap<String, handles::PendingOpen>>,
     items: Mutex<native_items::NativeItems>,
     retirements: tokio::sync::Mutex<BTreeMap<String, retirement::Progress>>,
     root_pin: Mutex<Option<EntryLease>>,
@@ -349,6 +383,7 @@ impl MountHost {
             read_slots: Arc::new(Semaphore::new(MAX_READ_OPERATIONS)),
             callbacks: callbacks::Registry::new(),
             handles: Mutex::new(BTreeMap::new()),
+            pending_opens: Mutex::new(BTreeMap::new()),
             items: Mutex::default(),
             root_pin: Mutex::new(None),
             directory_leases: Mutex::new(BTreeMap::new()),
@@ -644,6 +679,9 @@ impl Inner {
     }
 
     fn retain_if_fatal(&self, error: &Error) {
+        if is_fd_exhausted(error) {
+            return;
+        }
         if cache_failure(error).is_some_and(|cache| {
             cache.remote_file_missing()
                 || cache.remote_unavailable()

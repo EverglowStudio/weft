@@ -152,11 +152,17 @@ async fn db_failure_publisher_pool_timeout_is_owner_once() {
         let pool = inner
             .owner
             .storage(|store| {
-                Box::pin(async move { Ok(store.connection().get_sqlite_connection_pool().clone()) })
+                Box::pin(async move {
+                    Ok(store
+                        .read_connection()
+                        .get_sqlite_connection_pool()
+                        .clone())
+                })
             })
             .await
             .unwrap();
-        assert_eq!(pool.options().get_max_connections(), 1);
+        let max_connections = pool.options().get_max_connections() as usize;
+        assert!(max_connections >= 1);
         assert_eq!(pool.options().get_acquire_timeout(), Duration::from_secs(5));
         let progress = inner.publisher.reconcile().unwrap().wait().await.unwrap();
         assert!(
@@ -181,7 +187,10 @@ async fn db_failure_publisher_pool_timeout_is_owner_once() {
         let _guard = tracing::dispatcher::set_default(&logging.dispatch());
         // Acquire outside Owner.storage: the actor must reach Catalog work,
         // where the unchanged five-second pool acquire timeout actually fails.
-        let checkout = pool.acquire().await.unwrap();
+        let mut checkout = Vec::with_capacity(max_connections);
+        for _ in 0..max_connections {
+            checkout.push(pool.acquire().await.unwrap());
+        }
         let error = inner
             .publisher
             .reconcile()
