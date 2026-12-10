@@ -2,12 +2,25 @@
 use super::{Inner, MountHost};
 use crate::{Error, Result};
 use futures::FutureExt;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
+use tokio_util::sync::CancellationToken;
 use weft_mount_catalog::{
-    CatalogCursor, CatalogError, DerivedBinding, DerivedGeneration, DerivedMount, DerivedPhase,
-    DerivedPlanIdentity, DerivedRefresh, DerivedReuse, EntryStamp, GenerationPublication,
-    GenerationPublicationPhase, GenerationRootRef, GenerationSwitch, MAX_DERIVED_GENERATIONS,
+    CatalogCursor, CatalogError, DerivedBinding, DerivedGeneration, DerivedInputVersion,
+    DerivedMount, DerivedPhase, DerivedPlanIdentity, DerivedRefresh, DerivedReuse, EntryStamp,
+    GenerationPublication, GenerationPublicationPhase, GenerationRootRef, GenerationSwitch,
+    MAX_DERIVED_GENERATIONS,
 };
+
+/// Verified copy-on-write reuse sets for a cross-digest rule switch bound to
+/// one exact input version. If the live input advances before preparation
+/// begins, `prepare_derived_rule_switch` rejects with `StaleDirectory` so the
+/// caller can recompute data-dirty directories against the new head.
+#[derive(Clone, Debug)]
+pub struct DerivedRuleSwitchReuse {
+    pub expected_input: DerivedInputVersion,
+    pub dirty_directories: BTreeSet<Vec<u8>>,
+    pub dirty_subtrees: BTreeSet<Vec<u8>>,
+}
 
 pub(super) enum DerivedRefreshStep {
     Idle,
@@ -218,6 +231,249 @@ impl MountHost {
                         .lock_owned()
                         .await;
                     inner.prepare_derived(request).await
+                }
+                .boxed()
+            })
+            .await
+    }
+
+    /// Prepare a replacement generation for an existing boundary whose compiled
+    /// plan digest changed (rule hot-switch), serialized under the mount host's
+    /// per-boundary lock so background refresh neither races nor reclaims the
+    /// preparation as unowned.
+    ///
+    /// Pins a SQLite read snapshot only when `reuse` is `Some` (bounded CoW
+    /// partial build); full rule switches stay unpinned so SQLite WAL can
+    /// auto-checkpoint throughout materialization.
+    pub async fn prepare_derived_rule_switch(
+        &self,
+        desired: DerivedMount,
+        reuse: Option<DerivedRuleSwitchReuse>,
+        stop: CancellationToken,
+    ) -> Result<Option<GenerationRootRef>> {
+        self.inner
+            .owned(None, move |inner| {
+                async move {
+                    let _serial = inner
+                        .derived_boundary(&desired.boundary_id)
+                        .lock_owned()
+                        .await;
+                    let _use = inner.acquire_writeback_use().await?;
+                    let mount = &inner.options.catalog.mount_id;
+                    if !inner
+                        .catalog
+                        .derived_rule_switch_needed(mount, &desired)
+                        .await?
+                    {
+                        return Ok(None);
+                    }
+                    let rows = inner.catalog.derived_generations(mount).await?;
+                    let Some(current) = rows.iter().find(|row| {
+                        row.boundary_id == desired.boundary_id
+                            && row.phase == DerivedPhase::Current
+                    }) else {
+                        return Ok(None);
+                    };
+                    if let Some(candidate) = publication_candidate(&rows, current) {
+                        match candidate.phase {
+                            DerivedPhase::Ready
+                                if candidate.binding.plan.digest == desired.plan.digest =>
+                            {
+                                let root = inner
+                                    .catalog
+                                    .generation_root(mount, &candidate.binding.generation_id)
+                                    .await?;
+                                inner
+                                    .derived_blocked
+                                    .lock()
+                                    .expect("derived blocked")
+                                    .remove(&desired.boundary_id);
+                                inner.wake.notify_one();
+                                return Ok(Some(root));
+                            }
+                            DerivedPhase::Ready => {
+                                let pending = inner.catalog.pending_generations(mount).await?;
+                                if pending.iter().any(|item| {
+                                    item.request.next.boundary_id == desired.boundary_id
+                                }) {
+                                    return Err(CatalogError::Conflict.into());
+                                }
+                                inner
+                                    .catalog
+                                    .release_derived(mount, &candidate.binding.generation_id)
+                                    .await?;
+                                while !inner.scheduler_stop.is_cancelled()
+                                    && inner.catalog.prune_derived(mount).await?
+                                {}
+                            }
+                            DerivedPhase::Preparing => {
+                                // Holding `_serial` proves no active compiler on this
+                                // mount host owns this preparation.
+                                if inner
+                                    .catalog
+                                    .release_unowned_preparation(mount, candidate)
+                                    .await?
+                                {
+                                    while !inner.scheduler_stop.is_cancelled()
+                                        && inner.catalog.prune_derived(mount).await?
+                                    {}
+                                }
+                            }
+                            DerivedPhase::Current
+                            | DerivedPhase::Retiring
+                            | DerivedPhase::Released => {}
+                        }
+                    }
+                    let namespace = inner
+                        .options
+                        .derived_namespace
+                        .as_ref()
+                        .ok_or(CatalogError::Unsupported)?;
+                    let check = || {
+                        if stop.is_cancelled() || inner.scheduler_stop.is_cancelled() {
+                            Err(CatalogError::Closed)
+                        } else {
+                            Ok(())
+                        }
+                    };
+                    let map_err = |error: CatalogError| match error {
+                        CatalogError::Closed
+                            if stop.is_cancelled() || inner.scheduler_stop.is_cancelled() =>
+                        {
+                            Error::Closed
+                        }
+                        error => error.into(),
+                    };
+                    check().map_err(map_err)?;
+                    let snapshot = if reuse.is_some() {
+                        namespace
+                            .pin(&desired.plan, &current.binding.input.space)
+                            .await
+                            .map_err(map_err)?
+                    } else {
+                        None
+                    };
+                    check().map_err(map_err)?;
+                    let preparing = inner
+                        .catalog
+                        .begin_derived_using(mount, &desired, snapshot.as_ref())
+                        .await
+                        .map_err(map_err)?;
+                    let gen_id = preparing.binding.generation_id.clone();
+                    let result = async {
+                        if let Some(reuse) = reuse.as_ref()
+                            && preparing.binding.input != reuse.expected_input
+                        {
+                            return Err(CatalogError::StaleDirectory);
+                        }
+                        let reader = snapshot
+                            .as_ref()
+                            .map_or(namespace.as_ref(), |source| source.reader.as_ref());
+                        let prepared_plan = reader
+                            .prepare(&preparing.binding.plan, &preparing.binding.input)
+                            .await?;
+                        check()?;
+                        let derived_reuse = reuse.as_ref().map(|sets| DerivedReuse {
+                            previous: &current.binding,
+                            dirty_directories: &sets.dirty_directories,
+                            dirty_subtrees: &sets.dirty_subtrees,
+                            root_append: None,
+                        });
+                        inner
+                            .catalog
+                            .complete_derived_rule_switch(
+                                mount,
+                                &preparing.binding,
+                                &prepared_plan,
+                                derived_reuse,
+                                snapshot.as_ref(),
+                                &check,
+                            )
+                            .await
+                    }
+                    .await;
+                    drop(snapshot);
+                    match result {
+                        Ok(root_ref) => {
+                            inner
+                                .derived_blocked
+                                .lock()
+                                .expect("derived blocked")
+                                .remove(&desired.boundary_id);
+                            inner.clear_derived_failure_if_unblocked();
+                            inner.wake.notify_one();
+                            Ok(Some(root_ref))
+                        }
+                        Err(error) => {
+                            let cleanup = async {
+                                inner.catalog.release_derived(mount, &gen_id).await?;
+                                while !inner.scheduler_stop.is_cancelled()
+                                    && inner.catalog.prune_derived(mount).await?
+                                {}
+                                Ok(())
+                            }
+                            .await;
+                            inner.wake.notify_one();
+                            let mapped: Error = map_err(error);
+                            if cleanup.is_err() {
+                                return Error::combine(Err(mapped), cleanup);
+                            }
+                            Err(mapped)
+                        }
+                    }
+                }
+                .boxed()
+            })
+            .await
+    }
+
+    /// Release and prune orphaned `phase='preparing'` generations scoped to one
+    /// boundary while holding the mount host's per-boundary lock non-blockingly.
+    /// Returns `Ok(0)` immediately if the boundary is currently compiling.
+    pub async fn cleanup_orphan_derived_preparations(
+        &self,
+        boundary_id: String,
+        expected_generation_id: Option<String>,
+    ) -> Result<usize> {
+        self.inner
+            .owned(None, move |inner| {
+                async move {
+                    let boundary = inner.derived_boundary(&boundary_id);
+                    let Ok(_serial) = boundary.try_lock_owned() else {
+                        return Ok(0);
+                    };
+                    let mount = &inner.options.catalog.mount_id;
+                    let rows = inner.catalog.derived_generations(mount).await?;
+                    let mut cleaned = 0usize;
+                    let mut writeback_use = None;
+                    for row in rows.into_iter().filter(|row| {
+                        row.phase == DerivedPhase::Preparing
+                            && row.boundary_id == boundary_id
+                            && expected_generation_id
+                                .as_deref()
+                                .is_none_or(|expected| row.binding.generation_id == expected)
+                    }) {
+                        if writeback_use.is_none() {
+                            writeback_use = Some(inner.acquire_writeback_use().await?);
+                        }
+                        match inner.catalog.release_unowned_preparation(mount, &row).await {
+                            Ok(true) => cleaned += 1,
+                            Ok(false) | Err(CatalogError::StaleDirectory) => {}
+                            Err(error) => return Err(error.into()),
+                        }
+                    }
+                    if cleaned > 0 {
+                        while !inner.scheduler_stop.is_cancelled()
+                            && inner.catalog.prune_derived(mount).await?
+                        {}
+                        inner
+                            .derived_blocked
+                            .lock()
+                            .expect("derived blocked")
+                            .remove(&boundary_id);
+                        inner.wake.notify_one();
+                    }
+                    Ok(cleaned)
                 }
                 .boxed()
             })
@@ -3090,6 +3346,172 @@ mod tests {
                 .is_empty(),
             "retired unpublished generation must drain completely"
         );
+        host.close().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn prepare_derived_rule_switch_holds_boundary_lock_against_refresh_and_cleans_orphans() {
+        struct SlowRuleSwitchNs {
+            pin_calls: AtomicUsize,
+            entered_page: Arc<tokio::sync::Notify>,
+            release_page: Arc<tokio::sync::Notify>,
+            gate_digest: String,
+        }
+        impl DerivedNamespace for SlowRuleSwitchNs {
+            fn foreground_refresh(&self, _: &DerivedPlan) -> bool {
+                true
+            }
+            fn pin<'a>(
+                &'a self,
+                _: &'a DerivedPlan,
+                _: &'a weft_storage::items::ItemSpaceKey,
+            ) -> DerivedFuture<'a, Option<weft_mount_catalog::DerivedSnapshot<'a>>> {
+                self.pin_calls.fetch_add(1, Ordering::SeqCst);
+                Box::pin(async { Ok(None) })
+            }
+            fn prepare<'a>(
+                &'a self,
+                plan: &'a DerivedPlan,
+                _: &'a DerivedInputVersion,
+            ) -> DerivedFuture<'a, DerivedPlan> {
+                let plan = plan.clone();
+                Box::pin(async move { Ok(plan) })
+            }
+            fn page<'a>(
+                &'a self,
+                binding: &'a DerivedBinding,
+                _: &'a DerivedDirectory,
+                _: &'a str,
+                _: u32,
+            ) -> DerivedFuture<'a, DerivedPage> {
+                let gate = binding.plan.digest == self.gate_digest;
+                let entered = self.entered_page.clone();
+                let release = self.release_page.clone();
+                Box::pin(async move {
+                    if gate {
+                        entered.notify_one();
+                        release.notified().await;
+                    }
+                    Ok(DerivedPage {
+                        entries: Vec::new(),
+                        through: String::new(),
+                        has_more: false,
+                    })
+                })
+            }
+        }
+
+        let digest_v1 = "1".repeat(64);
+        let digest_v2 = "2".repeat(64);
+        let digest_v3 = "3".repeat(64);
+        let entered = Arc::new(tokio::sync::Notify::new());
+        let release = Arc::new(tokio::sync::Notify::new());
+        let ns = Arc::new(SlowRuleSwitchNs {
+            pin_calls: AtomicUsize::new(0),
+            entered_page: entered.clone(),
+            release_page: release.clone(),
+            gate_digest: digest_v2.clone(),
+        });
+        let (_temporary, host, mount) = open_derived_mount(ns.clone()).await;
+        *mount
+            .inner
+            .test_derived_switch
+            .lock()
+            .expect("test derived switch") = Some(Arc::new(|catalog, switch| {
+            settle_switch(catalog, switch).boxed()
+        }));
+        let mount_id = mount.inner.options.catalog.mount_id.clone();
+        let boundary_id = id();
+        let make_req = |digest: &str| DerivedMount {
+            boundary_id: boundary_id.clone(),
+            parent: OccurrenceId::ROOT,
+            name: "rule-view".into(),
+            plan: DerivedPlan {
+                format: 1,
+                bytes: format!("plan-{digest}").into_bytes(),
+                digest: digest.to_owned(),
+                root: DerivedDirectory {
+                    key: b"rule-root".to_vec(),
+                },
+            },
+        };
+        mount
+            .publish_derived(id(), make_req(&digest_v1), None)
+            .await
+            .unwrap();
+
+        // Seed an orphaned `preparing` row alongside the live `current` row.
+        let orphan = mount
+            .inner
+            .catalog
+            .begin_derived_using(&mount_id, &make_req(&digest_v2), None)
+            .await
+            .unwrap();
+        assert_eq!(orphan.phase, DerivedPhase::Preparing);
+
+        // Start rule switch in the background; it must reclaim the orphan, stay
+        // unpinned for `reuse = None`, and hold the boundary lock so concurrent
+        // `refresh_derived` and `cleanup_orphan_derived_preparations` do NOT kill it.
+        let switch_mount = mount.clone();
+        let req_v2 = make_req(&digest_v2);
+        let switch_task = tokio::spawn(async move {
+            switch_mount
+                .prepare_derived_rule_switch(req_v2, None, CancellationToken::new())
+                .await
+        });
+        entered.notified().await;
+
+        assert_eq!(
+            mount
+                .cleanup_orphan_derived_preparations(boundary_id.clone(), None)
+                .await
+                .unwrap(),
+            0,
+            "active rule-switch preparation must never be reclaimed while locked"
+        );
+        assert!(
+            !mount.refresh_derived().await.unwrap(),
+            "refresh_derived must skip boundary locked by prepare_derived_rule_switch"
+        );
+
+        release.notify_one();
+        let ready = switch_task
+            .await
+            .unwrap()
+            .unwrap()
+            .expect("rule switch must produce Ready candidate");
+        assert_eq!(
+            ns.pin_calls.load(Ordering::SeqCst),
+            0,
+            "full rule switch (reuse = None) must not pin a SQLite read snapshot"
+        );
+        assert!(mount.refresh_derived().await.unwrap());
+        let current = mount
+            .inner
+            .catalog
+            .current_derived_generation(&mount_id, &boundary_id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(current.binding.generation_id, ready.generation_id);
+        assert_eq!(current.binding.plan.digest, digest_v2);
+
+        // Cancelled rule switch must leave zero preparing rows behind.
+        let cancelled = CancellationToken::new();
+        cancelled.cancel();
+        let err = mount
+            .prepare_derived_rule_switch(make_req(&digest_v3), None, cancelled)
+            .await
+            .unwrap_err();
+        assert!(matches!(err, Error::Closed));
+        let rows = mount
+            .inner
+            .catalog
+            .derived_generations(&mount_id)
+            .await
+            .unwrap();
+        assert!(!rows.iter().any(|row| row.phase == DerivedPhase::Preparing));
+
         host.close().await.unwrap();
     }
 }

@@ -18,6 +18,7 @@ mod snapshot;
 mod writeback;
 #[cfg(target_os = "macos")]
 pub use inventory::{is_owned_mount, require_unmounted};
+pub use derived::DerivedRuleSwitchReuse;
 pub use process::identity as extension_process_identity;
 pub use writeback::WritebackPage;
 
