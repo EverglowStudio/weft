@@ -140,8 +140,8 @@ supports only these actual format markers:
 
 For `dir/movie.mp4`, the only sibling candidates are `dir/movie.json` and
 `dir/movie.info.json`. Two candidates that can be opened are ambiguous; a refused
-candidate reports `unreadable`. Neither wins. An entry with the
-case-sensitive extension `.json` is parsed as its own observation and stays an
+candidate reports `unreadable`. Neither wins. An entry with the extension
+`.json` (ASCII case-insensitive) is parsed as its own observation and stays an
 independently discoverable/readable file. Selecting a single JSON file permits
 parsing that file alone. No cover, subtitle, archive, third-party site export,
 or legacy normalized `downie.v1` format is interpreted. Unknown fields do not
@@ -150,10 +150,19 @@ become product properties, and URLs are not fetched.
 Within a directory selection, an independently readable subtitle with a matching
 audio or video sibling publishes `{"companion":"subtitle"}` in
 `Target.public_metadata`. A final language suffix on the subtitle is allowed.
-An `.info.json` file or a recognized plain JSON sidecar with a matching media
-sibling publishes `{"companion":"metadata"}`. The sibling must be a regular
-file reachable within the selected root. The public field carries only the
-role. All files remain independently discoverable and readable.
+Generic companion metadata files with a readable regular media sibling inside
+the selected root publish `"companion":"metadata"` alongside an allowlisted,
+bounded `local_observation` sub-object (`schema_version: 1`, `<= 4 KiB` serialized
+JSON) covering `.nfo` (`"nfo"`), `ComicInfo.xml` (`"comic_info"`), `info.txt`
+(`"gallery_info_txt"`), `.info.json` / `info.json` (`"info_json"`), and
+`.meta.json` or recognized `<stem>.json` (`"json_sidecar"`). Paired media files
+and (on macOS) files carrying allowlisted extended attributes (`kMDItemWhereFroms`,
+`com.apple.quarantine`, `kMDItemAuthors`, `kMDItemDescription`, `kMDItemTitle`,
+`kMDItemPixelWidth`, `kMDItemPixelHeight`) also publish `local_observation` bound
+to `sidecar_blake3` (for sidecars `<= 64 KiB`) and `media_revision` (`Target.version`),
+with credentials, ephemeral query tokens, quarantine flags/UUIDs, raw binary blobs,
+and absolute paths stripped. Directories never emit `public_metadata`. All files
+remain independently discoverable and readable.
 
 `Target.metadata` is UTF-8 JSON with the exported `LocalMetadata` schema:
 
@@ -207,7 +216,8 @@ does not claim EAV or ingest support.
 | Raw root-relative path / filename component | 1536 / 255 bytes |
 | Discovery | 128 records; 512 KiB conservative record budget |
 | Per-target serialized metadata | 12 KiB |
-| Sidecar input | 64 KiB, with at most one extra byte to detect growth |
+| Per-target serialized `public_metadata` (`local_observation`) | 4 KiB (`<= 8` sanitized URLs) |
+| Sidecar / xattr probe input | 64 KiB, with at most one extra byte on sidecars to detect growth |
 | Serialized parsed fields | 8 KiB |
 | Title / description / source URL | 1024 / 2048 / 2048 UTF-8 bytes |
 | Authors / tags | 16 × 256 / 32 × 128 UTF-8 bytes |

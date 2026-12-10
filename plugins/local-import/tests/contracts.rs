@@ -11,7 +11,8 @@ use std::{
     time::{Duration, UNIX_EPOCH},
 };
 use weft_local_import::{
-    LocalImport, LocalMetadata, MAX_CONTEXT_BYTES, MAX_METADATA_BYTES, MAX_SIDECAR_BYTES,
+    LOCAL_OBSERVATION_SCHEMA_VERSION, LocalImport, LocalMetadata, LocalObservation,
+    MAX_CONTEXT_BYTES, MAX_METADATA_BYTES, MAX_PUBLIC_OBSERVATION_BYTES, MAX_SIDECAR_BYTES,
     SidecarStatus, SourceIssue,
 };
 use weft_plugin_sdk::*;
@@ -780,10 +781,38 @@ async fn downie4_and_yt_dlp_sidecars_offer_fields_without_consuming_sources() {
     assert_eq!(fields.tags, ["one", "two"]);
     assert_eq!(fields.published_at.as_deref(), Some("20260920"));
     let json_target = named(&provider, dir.path(), "downie.json").await;
+    let json_public: serde_json::Value =
+        serde_json::from_slice(&json_target.public_metadata).unwrap();
+    assert_eq!(json_public["companion"], "metadata");
+    let json_obs: LocalObservation =
+        serde_json::from_value(json_public["local_observation"].clone()).unwrap();
+    let expected_downie_blake3 = blake3::hash(&downie_bytes).to_hex().to_string();
+    assert_eq!(json_obs.schema_version, LOCAL_OBSERVATION_SCHEMA_VERSION);
+    assert_eq!(json_obs.sidecar_format.as_deref(), Some("json_sidecar"));
     assert_eq!(
-        serde_json::from_slice::<serde_json::Value>(&json_target.public_metadata).unwrap(),
-        json!({"companion": "metadata"})
+        json_obs.sidecar_blake3.as_deref(),
+        Some(expected_downie_blake3.as_str())
     );
+    assert_eq!(json_obs.source_urls, ["https://example.test/watch/1"]);
+    assert_eq!(json_obs.title.as_deref(), Some("A title"));
+    assert_eq!(json_obs.description.as_deref(), Some("A description"));
+    assert_eq!(json_obs.authors, ["Author"]);
+    // Paired media target also carries revision-bound local_observation without a companion role.
+    let downie_public: serde_json::Value =
+        serde_json::from_slice(&downie_target.public_metadata).unwrap();
+    assert!(downie_public.get("companion").is_none());
+    let downie_obs: LocalObservation =
+        serde_json::from_value(downie_public["local_observation"].clone()).unwrap();
+    assert_eq!(downie_obs.sidecar_format.as_deref(), Some("json_sidecar"));
+    assert_eq!(
+        downie_obs.sidecar_blake3.as_deref(),
+        Some(expected_downie_blake3.as_str())
+    );
+    assert_eq!(
+        downie_obs.media_revision.as_deref(),
+        Some(downie_target.version.as_str())
+    );
+    assert_eq!(downie_obs.source_urls, ["https://example.test/watch/1"]);
     assert_eq!(
         bytes(&provider, read_request(dir.path(), json_target, 0, None)).await,
         downie_bytes
@@ -849,10 +878,28 @@ async fn companion_roles_require_a_readable_media_sibling_inside_the_selection()
             .find(|target| target.display_name == name)
             .unwrap();
         match role {
-            Some(role) => assert_eq!(
+            Some("subtitle") => assert_eq!(
                 serde_json::from_slice::<serde_json::Value>(&target.public_metadata).unwrap(),
-                json!({"companion": role})
+                json!({"companion": "subtitle"})
             ),
+            Some("metadata") => {
+                let parsed: serde_json::Value =
+                    serde_json::from_slice(&target.public_metadata).unwrap();
+                assert_eq!(parsed["companion"], "metadata", "{name}");
+                let obs: LocalObservation =
+                    serde_json::from_value(parsed["local_observation"].clone()).unwrap();
+                assert_eq!(obs.schema_version, LOCAL_OBSERVATION_SCHEMA_VERSION);
+                assert_eq!(obs.sidecar_format.as_deref(), Some("info_json"), "{name}");
+                let expected_hash = blake3::hash(&fs::read(dir.path().join(name)).unwrap())
+                    .to_hex()
+                    .to_string();
+                assert_eq!(
+                    obs.sidecar_blake3.as_deref(),
+                    Some(expected_hash.as_str()),
+                    "{name}"
+                );
+            }
+            Some(other) => panic!("unexpected role {other}"),
             None => assert!(target.public_metadata.is_empty(), "{name}"),
         }
         assert_eq!(
@@ -997,5 +1044,518 @@ async fn metadata_byte_budget_can_shorten_pages_without_losing_entries() {
         cursor = response.cursor;
     }
     assert_eq!(ids.len(), 128);
+    provider.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn all_five_generic_sidecar_formats_emit_companion_role_and_blake3_bound_local_observation() {
+    let dir = tempfile::tempdir().unwrap();
+    let provider = LocalImport::new().unwrap();
+
+    // 1. Stem-paired `.nfo` + directory-level `movie.nfo`
+    let nfo_dir = dir.path().join("nfo_stem");
+    fs::create_dir(&nfo_dir).unwrap();
+    fs::write(nfo_dir.join("clip.mp4"), b"video-bytes").unwrap();
+    let nfo_bytes = b"<movie><title>Clip Title</title></movie>";
+    fs::write(nfo_dir.join("clip.nfo"), nfo_bytes).unwrap();
+    let nfo_target = named(&provider, &nfo_dir, "clip.nfo").await;
+    let nfo_pub: serde_json::Value = serde_json::from_slice(&nfo_target.public_metadata).unwrap();
+    assert_eq!(nfo_pub["companion"], "metadata");
+    let nfo_obs: LocalObservation =
+        serde_json::from_value(nfo_pub["local_observation"].clone()).unwrap();
+    let nfo_hash = blake3::hash(nfo_bytes).to_hex().to_string();
+    assert_eq!(nfo_obs.sidecar_format.as_deref(), Some("nfo"));
+    assert_eq!(nfo_obs.sidecar_blake3.as_deref(), Some(nfo_hash.as_str()));
+
+    let clip_target = named(&provider, &nfo_dir, "clip.mp4").await;
+    let clip_pub: serde_json::Value = serde_json::from_slice(&clip_target.public_metadata).unwrap();
+    assert!(clip_pub.get("companion").is_none());
+    let clip_obs: LocalObservation =
+        serde_json::from_value(clip_pub["local_observation"].clone()).unwrap();
+    assert_eq!(clip_obs.sidecar_format.as_deref(), Some("nfo"));
+    assert_eq!(clip_obs.sidecar_blake3.as_deref(), Some(nfo_hash.as_str()));
+    assert_eq!(
+        clip_obs.media_revision.as_deref(),
+        Some(clip_target.version.as_str())
+    );
+
+    // Mutating the sidecar updates `sidecar_blake3`; mutating media updates `media_revision`.
+    let nfo_bytes_v2 = b"<movie><title>Updated Clip Title</title></movie>";
+    fs::write(nfo_dir.join("clip.nfo"), nfo_bytes_v2).unwrap();
+    let nfo_hash_v2 = blake3::hash(nfo_bytes_v2).to_hex().to_string();
+    let nfo_updated = resolve(&provider, &nfo_dir, &nfo_target.id).await;
+    let nfo_obs_v2: LocalObservation = serde_json::from_value(
+        serde_json::from_slice::<serde_json::Value>(&nfo_updated.public_metadata).unwrap()
+            ["local_observation"]
+            .clone(),
+    )
+    .unwrap();
+    assert_eq!(
+        nfo_obs_v2.sidecar_blake3.as_deref(),
+        Some(nfo_hash_v2.as_str())
+    );
+    assert_ne!(nfo_obs_v2.sidecar_blake3, nfo_obs.sidecar_blake3);
+
+    fs::write(nfo_dir.join("clip.mp4"), b"video-bytes-changed").unwrap();
+    let clip_updated = resolve(&provider, &nfo_dir, &clip_target.id).await;
+    let clip_obs_v2: LocalObservation = serde_json::from_value(
+        serde_json::from_slice::<serde_json::Value>(&clip_updated.public_metadata).unwrap()
+            ["local_observation"]
+            .clone(),
+    )
+    .unwrap();
+    assert_eq!(
+        clip_obs_v2.media_revision.as_deref(),
+        Some(clip_updated.version.as_str())
+    );
+    assert_ne!(clip_obs_v2.media_revision, clip_obs.media_revision);
+
+    // Directory-level `movie.nfo` paired with differently named media file.
+    let movie_nfo_dir = dir.path().join("nfo_dir");
+    fs::create_dir(&movie_nfo_dir).unwrap();
+    fs::write(movie_nfo_dir.join("Feature Film (2025).mkv"), b"mkv").unwrap();
+    let movie_nfo_bytes = b"<movie><title>Feature</title></movie>";
+    fs::write(movie_nfo_dir.join("movie.nfo"), movie_nfo_bytes).unwrap();
+    let movie_nfo = named(&provider, &movie_nfo_dir, "movie.nfo").await;
+    let movie_nfo_pub: serde_json::Value =
+        serde_json::from_slice(&movie_nfo.public_metadata).unwrap();
+    assert_eq!(movie_nfo_pub["companion"], "metadata");
+    assert_eq!(movie_nfo_pub["local_observation"]["sidecar_format"], "nfo");
+    assert_eq!(
+        movie_nfo_pub["local_observation"]["sidecar_blake3"],
+        blake3::hash(movie_nfo_bytes).to_hex().as_str()
+    );
+
+    // 2. `ComicInfo.xml` (`comic_info`) paired with comic pages
+    let comic_dir = dir.path().join("comic");
+    fs::create_dir(&comic_dir).unwrap();
+    fs::write(comic_dir.join("001.jpg"), b"jpeg-page").unwrap();
+    let comic_xml = b"<ComicInfo><Title>Issue 1</Title></ComicInfo>";
+    fs::write(comic_dir.join("ComicInfo.xml"), comic_xml).unwrap();
+    let comic_meta = named(&provider, &comic_dir, "ComicInfo.xml").await;
+    let comic_pub: serde_json::Value = serde_json::from_slice(&comic_meta.public_metadata).unwrap();
+    assert_eq!(comic_pub["companion"], "metadata");
+    assert_eq!(
+        comic_pub["local_observation"]["sidecar_format"],
+        "comic_info"
+    );
+    assert_eq!(
+        comic_pub["local_observation"]["sidecar_blake3"],
+        blake3::hash(comic_xml).to_hex().as_str()
+    );
+    let page_target = named(&provider, &comic_dir, "001.jpg").await;
+    let page_pub: serde_json::Value = serde_json::from_slice(&page_target.public_metadata).unwrap();
+    assert!(page_pub.get("companion").is_none());
+    assert_eq!(
+        page_pub["local_observation"]["sidecar_format"],
+        "comic_info"
+    );
+    assert_eq!(
+        page_pub["local_observation"]["sidecar_blake3"],
+        blake3::hash(comic_xml).to_hex().as_str()
+    );
+
+    // 3. `info.txt` (`gallery_info_txt`) paired with gallery images
+    let gallery_dir = dir.path().join("gallery");
+    fs::create_dir(&gallery_dir).unwrap();
+    fs::write(gallery_dir.join("image01.png"), b"png-page").unwrap();
+    let info_txt = b"Gallery Title\nTags: art, sketch\n";
+    fs::write(gallery_dir.join("info.txt"), info_txt).unwrap();
+    let txt_target = named(&provider, &gallery_dir, "info.txt").await;
+    let txt_pub: serde_json::Value = serde_json::from_slice(&txt_target.public_metadata).unwrap();
+    assert_eq!(txt_pub["companion"], "metadata");
+    assert_eq!(
+        txt_pub["local_observation"]["sidecar_format"],
+        "gallery_info_txt"
+    );
+    assert_eq!(
+        txt_pub["local_observation"]["sidecar_blake3"],
+        blake3::hash(info_txt).to_hex().as_str()
+    );
+
+    // 4. `.info.json` (`info_json`) including full-name `<name>.info.json` and oversized > 64 KiB
+    let info_json_dir = dir.path().join("info_json");
+    fs::create_dir(&info_json_dir).unwrap();
+    fs::write(info_json_dir.join("photo.jpg"), b"jpg").unwrap();
+    let photo_info = br#"{"extractor":"Generic","title":"Photo","webpage_url":"https://user:pass@example.test/p/1?token=secret&id=1"}"#;
+    fs::write(info_json_dir.join("photo.jpg.info.json"), photo_info).unwrap();
+    let photo_info_target = named(&provider, &info_json_dir, "photo.jpg.info.json").await;
+    let photo_info_pub: serde_json::Value =
+        serde_json::from_slice(&photo_info_target.public_metadata).unwrap();
+    assert_eq!(photo_info_pub["companion"], "metadata");
+    let photo_info_obs: LocalObservation =
+        serde_json::from_value(photo_info_pub["local_observation"].clone()).unwrap();
+    assert_eq!(photo_info_obs.sidecar_format.as_deref(), Some("info_json"));
+    assert_eq!(
+        photo_info_obs.sidecar_blake3.as_deref(),
+        Some(blake3::hash(photo_info).to_hex().as_str())
+    );
+    assert_eq!(photo_info_obs.source_urls, ["https://example.test/p/1?id=1"]);
+
+    // Oversized companion (> 64 KiB) keeps format classification without partial blake3 hash.
+    let big_dir = dir.path().join("big_sidecar");
+    fs::create_dir(&big_dir).unwrap();
+    fs::write(big_dir.join("episode.mp4"), b"mp4").unwrap();
+    fs::write(big_dir.join("episode.nfo"), vec![b'x'; MAX_SIDECAR_BYTES + 128]).unwrap();
+    let big_nfo = named(&provider, &big_dir, "episode.nfo").await;
+    let big_pub: serde_json::Value = serde_json::from_slice(&big_nfo.public_metadata).unwrap();
+    assert_eq!(big_pub["companion"], "metadata");
+    let big_obs: LocalObservation =
+        serde_json::from_value(big_pub["local_observation"].clone()).unwrap();
+    assert_eq!(big_obs.sidecar_format.as_deref(), Some("nfo"));
+    assert_eq!(big_obs.sidecar_blake3, None);
+
+    // 5. `.meta.json` (`json_sidecar`) and orphan non-companion guard
+    let meta_dir = dir.path().join("meta_json");
+    fs::create_dir(&meta_dir).unwrap();
+    fs::write(meta_dir.join("track.flac"), b"audio").unwrap();
+    let meta_bytes = br#"{"title":"Track One","custom":true}"#;
+    fs::write(meta_dir.join("track.meta.json"), meta_bytes).unwrap();
+    fs::write(meta_dir.join("orphan.meta.json"), meta_bytes).unwrap();
+    fs::write(meta_dir.join("orphan.nfo"), b"<movie/>").unwrap();
+    let meta_target = named(&provider, &meta_dir, "track.meta.json").await;
+    let meta_pub: serde_json::Value = serde_json::from_slice(&meta_target.public_metadata).unwrap();
+    assert_eq!(meta_pub["companion"], "metadata");
+    assert_eq!(
+        meta_pub["local_observation"]["sidecar_format"],
+        "json_sidecar"
+    );
+    assert_eq!(
+        meta_pub["local_observation"]["sidecar_blake3"],
+        blake3::hash(meta_bytes).to_hex().as_str()
+    );
+    let track_target = named(&provider, &meta_dir, "track.flac").await;
+    let track_pub: serde_json::Value = serde_json::from_slice(&track_target.public_metadata).unwrap();
+    assert_eq!(
+        track_pub["local_observation"]["sidecar_format"],
+        "json_sidecar"
+    );
+    assert_eq!(
+        track_pub["local_observation"]["sidecar_blake3"],
+        blake3::hash(meta_bytes).to_hex().as_str()
+    );
+    assert!(
+        named(&provider, &meta_dir, "orphan.meta.json")
+            .await
+            .public_metadata
+            .is_empty()
+    );
+    assert!(
+        named(&provider, &meta_dir, "orphan.nfo")
+            .await
+            .public_metadata
+            .is_empty()
+    );
+
+    // Orphan `ComicInfo.xml` and `info.txt` in a directory without media stay primary.
+    let docs_dir = dir.path().join("docs_only");
+    fs::create_dir(&docs_dir).unwrap();
+    fs::write(docs_dir.join("notes.txt"), b"plain text").unwrap();
+    fs::write(docs_dir.join("info.txt"), b"not a gallery").unwrap();
+    fs::write(docs_dir.join("ComicInfo.xml"), b"<ComicInfo/>").unwrap();
+    assert!(
+        named(&provider, &docs_dir, "info.txt")
+            .await
+            .public_metadata
+            .is_empty()
+    );
+    assert!(
+        named(&provider, &docs_dir, "ComicInfo.xml")
+            .await
+            .public_metadata
+            .is_empty()
+    );
+
+    // Uppercase `.JSON` companion alongside `.info.json` and media parses its own bytes
+    // instead of falling through to sibling lookup (including on case-insensitive APFS).
+    let upper_dir = dir.path().join("upper_json");
+    fs::create_dir(&upper_dir).unwrap();
+    fs::write(upper_dir.join("clip.mp4"), b"media").unwrap();
+    let upper_json_bytes = br#"{"__type":"com.charliemonroe.Downie.4.metadata","title":"Upper JSON","url":"https://example.test/upper"}"#;
+    let info_json_bytes = br#"{"extractor":"Generic","title":"Info JSON","webpage_url":"https://example.test/info"}"#;
+    fs::write(upper_dir.join("clip.JSON"), upper_json_bytes).unwrap();
+    fs::write(upper_dir.join("clip.info.json"), info_json_bytes).unwrap();
+    let upper_target = named(&provider, &upper_dir, "clip.JSON").await;
+    assert_eq!(
+        metadata(&upper_target).sidecar.unwrap().status,
+        SidecarStatus::Parsed
+    );
+    let upper_pub: serde_json::Value =
+        serde_json::from_slice(&upper_target.public_metadata).unwrap();
+    assert_eq!(upper_pub["companion"], "metadata");
+    let upper_obs: LocalObservation =
+        serde_json::from_value(upper_pub["local_observation"].clone()).unwrap();
+    assert_eq!(upper_obs.sidecar_format.as_deref(), Some("json_sidecar"));
+    assert_eq!(
+        upper_obs.sidecar_blake3.as_deref(),
+        Some(blake3::hash(upper_json_bytes).to_hex().as_str())
+    );
+    assert_eq!(upper_obs.title.as_deref(), Some("Upper JSON"));
+    assert_eq!(upper_obs.source_urls, ["https://example.test/upper"]);
+
+    let companion_info = named(&provider, &upper_dir, "clip.info.json").await;
+    let companion_info_pub: serde_json::Value =
+        serde_json::from_slice(&companion_info.public_metadata).unwrap();
+    assert_eq!(companion_info_pub["companion"], "metadata");
+    assert_eq!(
+        companion_info_pub["local_observation"]["sidecar_format"],
+        "info_json"
+    );
+    assert_eq!(
+        companion_info_pub["local_observation"]["sidecar_blake3"],
+        blake3::hash(info_json_bytes).to_hex().as_str()
+    );
+
+    // Sidecar descriptions containing embedded local paths or signed URLs are redacted from
+    // `local_observation` while safe fields remain intact.
+    let redact_dir = dir.path().join("redact_sidecar");
+    fs::create_dir(&redact_dir).unwrap();
+    fs::write(redact_dir.join("leak.mp4"), b"media").unwrap();
+    let leak_path_sidecar = br#"{"extractor":"Generic","title":"Safe Title","description":"Saved in /Users/alice/Downloads/leak.mp4","webpage_url":"https://example.test/safe?id=1&%74%6f%6b%65%6e=drop"}"#;
+    fs::write(redact_dir.join("leak.info.json"), leak_path_sidecar).unwrap();
+    let leak_media = named(&provider, &redact_dir, "leak.mp4").await;
+    let leak_obs: LocalObservation = serde_json::from_value(
+        serde_json::from_slice::<serde_json::Value>(&leak_media.public_metadata).unwrap()
+            ["local_observation"]
+            .clone(),
+    )
+    .unwrap();
+    assert_eq!(leak_obs.title.as_deref(), Some("Safe Title"));
+    assert_eq!(leak_obs.description, None);
+    assert_eq!(leak_obs.source_urls, ["https://example.test/safe?id=1"]);
+
+    fs::write(redact_dir.join("signed.mp4"), b"media").unwrap();
+    let leak_url_sidecar = br#"{"extractor":"Generic","title":"Signed Desc","description":"Mirror: https://user:secret@example.test/dl?token=abc","webpage_url":"https://example.test/ok"}"#;
+    fs::write(redact_dir.join("signed.info.json"), leak_url_sidecar).unwrap();
+    let signed_media = named(&provider, &redact_dir, "signed.mp4").await;
+    let signed_obs: LocalObservation = serde_json::from_value(
+        serde_json::from_slice::<serde_json::Value>(&signed_media.public_metadata).unwrap()
+            ["local_observation"]
+            .clone(),
+    )
+    .unwrap();
+    assert_eq!(signed_obs.title.as_deref(), Some("Signed Desc"));
+    assert_eq!(signed_obs.description, None);
+    assert_eq!(signed_obs.source_urls, ["https://example.test/ok"]);
+
+    provider.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn generic_sidecar_symlinks_are_refused_without_following_outside_root() {
+    let dir = tempfile::tempdir().unwrap();
+    let outside = tempfile::tempdir().unwrap();
+    fs::write(outside.path().join("secret.nfo"), b"<movie><title>Secret</title></movie>").unwrap();
+    fs::write(outside.path().join("secret.xml"), b"<ComicInfo/>").unwrap();
+    fs::write(outside.path().join("outside.mp4"), b"outside-media").unwrap();
+
+    fs::write(dir.path().join("movie.mp4"), b"inside-media").unwrap();
+    symlink(outside.path().join("secret.nfo"), dir.path().join("movie.nfo")).unwrap();
+    symlink(outside.path().join("secret.xml"), dir.path().join("ComicInfo.xml")).unwrap();
+    symlink(outside.path().join("outside.mp4"), dir.path().join("linked.mp4")).unwrap();
+    fs::write(dir.path().join("linked.nfo"), b"<movie/>").unwrap();
+
+    let provider = LocalImport::new().unwrap();
+    for symlink_name in ["movie.nfo", "ComicInfo.xml", "linked.mp4"] {
+        let target = named(&provider, dir.path(), symlink_name).await;
+        assert_eq!(metadata(&target).issue, Some(SourceIssue::Unreadable));
+        assert!(target.version.is_empty());
+        assert!(target.public_metadata.is_empty());
+    }
+    // `movie.mp4` must never follow the symlinked `movie.nfo` or `ComicInfo.xml`.
+    let movie = named(&provider, dir.path(), "movie.mp4").await;
+    assert!(movie.public_metadata.is_empty());
+    // `linked.nfo` has only a symlinked media sibling, so it must NOT become a companion.
+    let linked_nfo = named(&provider, dir.path(), "linked.nfo").await;
+    assert!(linked_nfo.public_metadata.is_empty());
+
+    provider.close().await.unwrap();
+}
+
+#[cfg(target_os = "macos")]
+#[tokio::test]
+async fn macos_allowlisted_xattrs_emit_sanitized_local_observation_without_leaking_secrets() {
+    use rustix::fs::{XattrFlags, fsetxattr};
+
+    let dir = tempfile::tempdir().unwrap();
+    let media_path = dir.path().join("downloaded.mp4");
+    fs::write(&media_path, b"media-content").unwrap();
+    let subdir = dir.path().join("sub");
+    fs::create_dir(&subdir).unwrap();
+
+    // Real Apple binary plist (`bplist00`) for `kMDItemWhereFroms` with userinfo and signed tokens.
+    let where_froms_hex = "62706c6973743030a201025f103a68747470733a2f2f757365723a70617373406578616d706c652e746573742f6d656469613f69643d3126746f6b656e3d64726f70267369673d785f102f68747470733a2f2f6578616d706c652e746573742f7265663f5f5f63665f63686c5f746b3d61626326706167653d32080b48000000000000010100000000000000030000000000000000000000000000007a";
+    let where_froms_bytes: Vec<u8> = where_froms_hex
+        .as_bytes()
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|pair| u8::from_str_radix(std::str::from_utf8(pair).unwrap(), 16).unwrap())
+        .collect();
+    let quarantine_uuid = "99999999-AAAA-BBBB-CCCC-DDDDDDDDDDDD";
+    let quarantine = format!("0083;65a1b2c3;Safari;{quarantine_uuid}");
+    let authors_xml = br#"<?xml version="1.0" encoding="UTF-8"?>
+<plist version="1.0"><array><string>Creator One</string></array></plist>"#;
+    let desc_xml = br#"<plist version="1.0"><string>Captured description</string></plist>"#;
+    let title_xml = br#"<plist version="1.0"><string>Captured Title</string></plist>"#;
+    let width_xml = br#"<plist version="1.0"><integer>1920</integer></plist>"#;
+    let height_xml = br#"<plist version="1.0"><integer>1080</integer></plist>"#;
+
+    let file = File::options().read(true).write(true).open(&media_path).unwrap();
+    fsetxattr(
+        &file,
+        "com.apple.metadata:kMDItemWhereFroms",
+        &where_froms_bytes,
+        XattrFlags::empty(),
+    )
+    .unwrap();
+    fsetxattr(
+        &file,
+        "com.apple.quarantine",
+        quarantine.as_bytes(),
+        XattrFlags::empty(),
+    )
+    .unwrap();
+    fsetxattr(
+        &file,
+        "com.apple.metadata:kMDItemAuthors",
+        authors_xml,
+        XattrFlags::empty(),
+    )
+    .unwrap();
+    fsetxattr(
+        &file,
+        "com.apple.metadata:kMDItemDescription",
+        desc_xml,
+        XattrFlags::empty(),
+    )
+    .unwrap();
+    fsetxattr(
+        &file,
+        "com.apple.metadata:kMDItemTitle",
+        title_xml,
+        XattrFlags::empty(),
+    )
+    .unwrap();
+    fsetxattr(
+        &file,
+        "com.apple.metadata:kMDItemPixelWidth",
+        width_xml,
+        XattrFlags::empty(),
+    )
+    .unwrap();
+    fsetxattr(
+        &file,
+        "com.apple.metadata:kMDItemPixelHeight",
+        height_xml,
+        XattrFlags::empty(),
+    )
+    .unwrap();
+    // Non-allowlisted xattr must never be read or emitted.
+    fsetxattr(
+        &file,
+        "com.example.private_blob",
+        b"TOP_SECRET_RAW_BLOB",
+        XattrFlags::empty(),
+    )
+    .unwrap();
+    drop(file);
+
+    // Attach xattr to a directory as well: directories MUST NEVER emit `public_metadata`
+    // (otherwise `weft-ingest` would misclassify them as projectable pure-work directories).
+    let dir_fd = File::open(&subdir).unwrap();
+    fsetxattr(
+        &dir_fd,
+        "com.apple.metadata:kMDItemWhereFroms",
+        &where_froms_bytes,
+        XattrFlags::empty(),
+    )
+    .unwrap();
+    drop(dir_fd);
+
+    let provider = LocalImport::new().unwrap();
+    let media_target = named(&provider, dir.path(), "downloaded.mp4").await;
+    assert!(media_target.public_metadata.len() <= MAX_PUBLIC_OBSERVATION_BYTES);
+    let raw_json = std::str::from_utf8(&media_target.public_metadata).unwrap();
+    assert!(!raw_json.contains("user:pass"));
+    assert!(!raw_json.contains("token=drop"));
+    assert!(!raw_json.contains("__cf_chl_tk"));
+    assert!(!raw_json.contains(quarantine_uuid));
+    assert!(!raw_json.contains("0083"));
+    assert!(!raw_json.contains("TOP_SECRET_RAW_BLOB"));
+
+    let parsed: serde_json::Value = serde_json::from_str(raw_json).unwrap();
+    assert!(parsed.get("companion").is_none());
+    let obs: LocalObservation = serde_json::from_value(parsed["local_observation"].clone()).unwrap();
+    assert_eq!(obs.schema_version, LOCAL_OBSERVATION_SCHEMA_VERSION);
+    assert_eq!(
+        obs.media_revision.as_deref(),
+        Some(media_target.version.as_str())
+    );
+    assert_eq!(
+        obs.source_urls,
+        vec![
+            "https://example.test/media?id=1",
+            "https://example.test/ref?page=2",
+        ]
+    );
+    assert_eq!(obs.download_client.as_deref(), Some("Safari"));
+    assert_eq!(obs.downloaded_ms, Some(0x65a1_b2c3_i64 * 1000));
+    assert_eq!(obs.title.as_deref(), Some("Captured Title"));
+    assert_eq!(obs.description.as_deref(), Some("Captured description"));
+    assert_eq!(obs.authors, vec!["Creator One"]);
+    assert_eq!(obs.width, Some(1920));
+    assert_eq!(obs.height, Some(1080));
+
+    // Listing and single-target `describe_only` produce identical `public_metadata`.
+    assert_eq!(
+        resolve(&provider, dir.path(), &media_target.id)
+            .await
+            .public_metadata,
+        media_target.public_metadata
+    );
+
+    // Single-file root selection also emits xattr `local_observation` (no sibling access needed).
+    let single_file = resolve(&provider, &media_path, "").await;
+    assert_eq!(single_file.public_metadata, media_target.public_metadata);
+
+    // Directories NEVER emit `public_metadata` even when xattrs are set on them.
+    let sub_target = named(&provider, dir.path(), "sub").await;
+    assert!(sub_target.directory);
+    assert!(sub_target.public_metadata.is_empty());
+
+    // Pairing a sidecar with the same xattr-bearing media file merges both cleanly:
+    // sidecar supplies title/sidecar_format/sidecar_blake3 and first source_url, while xattrs
+    // add WhereFroms URLs, quarantine download_client/downloaded_ms, description, and dimensions.
+    let sidecar_bytes = br#"{"extractor":"Generic","title":"Sidecar Title","webpage_url":"https://example.test/sidecar?token=drop&id=7"}"#;
+    fs::write(dir.path().join("downloaded.info.json"), sidecar_bytes).unwrap();
+    let merged = named(&provider, dir.path(), "downloaded.mp4").await;
+    assert!(merged.public_metadata.len() <= MAX_PUBLIC_OBSERVATION_BYTES);
+    let merged_pub: serde_json::Value = serde_json::from_slice(&merged.public_metadata).unwrap();
+    let merged_obs: LocalObservation =
+        serde_json::from_value(merged_pub["local_observation"].clone()).unwrap();
+    assert_eq!(merged_obs.sidecar_format.as_deref(), Some("info_json"));
+    assert_eq!(
+        merged_obs.sidecar_blake3.as_deref(),
+        Some(blake3::hash(sidecar_bytes).to_hex().as_str())
+    );
+    assert_eq!(merged_obs.title.as_deref(), Some("Sidecar Title"));
+    assert_eq!(
+        merged_obs.description.as_deref(),
+        Some("Captured description")
+    );
+    assert_eq!(merged_obs.download_client.as_deref(), Some("Safari"));
+    assert_eq!(merged_obs.downloaded_ms, Some(0x65a1_b2c3_i64 * 1000));
+    assert_eq!(merged_obs.width, Some(1920));
+    assert_eq!(merged_obs.height, Some(1080));
+    assert_eq!(
+        merged_obs.source_urls,
+        vec![
+            "https://example.test/sidecar?id=7",
+            "https://example.test/media?id=1",
+            "https://example.test/ref?page=2",
+        ]
+    );
+
     provider.close().await.unwrap();
 }

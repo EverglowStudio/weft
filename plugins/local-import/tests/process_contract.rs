@@ -6,7 +6,10 @@ use std::{
     path::Path,
     time::Duration,
 };
-use weft_local_import::{ARTIFACT, LocalMetadata, PLUGIN_ID, SidecarStatus};
+use weft_local_import::{
+    ARTIFACT, LOCAL_OBSERVATION_SCHEMA_VERSION, LocalMetadata, LocalObservation, PLUGIN_ID,
+    SidecarStatus,
+};
 use weft_plugin_host::{Attempt, Error, Host, PluginHandle, Registration};
 use weft_plugin_sdk::*;
 
@@ -117,8 +120,31 @@ async fn public_host_process_discovers_sidecars_and_reads_an_exact_large_range()
         sidecar.fields.unwrap().title.as_deref(),
         Some("Real local media")
     );
+    let media_public: serde_json::Value =
+        serde_json::from_slice(&media.public_metadata).unwrap();
+    let media_obs: LocalObservation =
+        serde_json::from_value(media_public["local_observation"].clone()).unwrap();
+    assert_eq!(media_obs.schema_version, LOCAL_OBSERVATION_SCHEMA_VERSION);
+    assert_eq!(media_obs.sidecar_format.as_deref(), Some("info_json"));
+    assert_eq!(
+        media_obs.sidecar_blake3.as_deref(),
+        Some(
+            blake3::hash(
+                br#"{"extractor":"Generic","title":"Real local media","webpage_url":"https://example.test/media"}"#
+            )
+            .to_hex()
+            .as_str()
+        )
+    );
+    assert_eq!(
+        media_obs.media_revision.as_deref(),
+        Some(media.version.as_str())
+    );
+    assert_eq!(media_obs.source_urls, ["https://example.test/media"]);
+    assert_eq!(media_obs.title.as_deref(), Some("Real local media"));
     let target = resolved(&plugin, dir.path(), &media.id, "resolve-media").await;
     assert_eq!(target.version, media.version);
+    assert_eq!(target.public_metadata, media.public_metadata);
     let offset = 193;
     let length = size - offset - 7;
     let mut stream = plugin

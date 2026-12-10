@@ -3,13 +3,15 @@
 
 mod discover;
 mod metadata;
+mod plist;
 mod source;
 mod work;
+mod xattr;
 
 pub use discover::{MAX_CURSOR_BYTES, MAX_PAGE_BYTES};
 pub use metadata::{
-    Fields, LocalMetadata, MAX_METADATA_BYTES, MAX_SIDECAR_BYTES, Sidecar, SidecarStatus,
-    SourceIssue,
+    Fields, LOCAL_OBSERVATION_SCHEMA_VERSION, LocalMetadata, LocalObservation, MAX_METADATA_BYTES,
+    MAX_PUBLIC_OBSERVATION_BYTES, MAX_SIDECAR_BYTES, Sidecar, SidecarStatus, SourceIssue,
 };
 pub use source::{MAX_CONTEXT_BYTES, MAX_RELATIVE_BYTES};
 use source::{ReadState, Root};

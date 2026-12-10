@@ -10,6 +10,8 @@ fn main() {
         "src/source.rs",
         "src/discover.rs",
         "src/metadata.rs",
+        "src/plist.rs",
+        "src/xattr.rs",
     ] {
         println!("cargo:rerun-if-changed={path}");
         hash.update(path.as_bytes());
