@@ -32,21 +32,6 @@ const METADATA_ID: i32 = 1;
 #[cfg(not(target_arch = "wasm32"))]
 const SQLITE_READ_POOL_MAX_CONNECTIONS: u32 = 4;
 
-#[cfg(not(target_arch = "wasm32"))]
-fn is_file_backed_sqlite_url(url: &str) -> bool {
-    let Some(rest) = url.strip_prefix("sqlite:") else {
-        return false;
-    };
-    let (path, query) = rest.split_once('?').unwrap_or((rest, ""));
-    let path = path.strip_prefix("//").unwrap_or(path);
-    if path.is_empty() || path == ":memory:" || path.ends_with(":memory:") {
-        return false;
-    }
-    !query
-        .split('&')
-        .any(|param| param.eq_ignore_ascii_case("mode=memory"))
-}
-
 #[derive(Clone, Debug, thiserror::Error)]
 pub enum StoreError {
     #[error("unsupported database URL")]
@@ -233,11 +218,32 @@ impl Store {
 
     #[cfg(not(target_arch = "wasm32"))]
     async fn open_sqlite_read_pool(&mut self) -> Result<(), StoreError> {
+        if self.connection.get_database_backend() != DbBackend::Sqlite {
+            return Ok(());
+        }
         let pool = self.connection.get_sqlite_connection_pool();
-        let options = (*pool.connect_options())
+        let primary_options = pool.connect_options();
+        if primary_options.get_filename().as_os_str().is_empty() {
+            return Ok(());
+        }
+        // Ask SQLite itself whether `main` is backed by a real file rather than parsing
+        // raw URLs (which misses percent-encoded `mode=%6demory` and other URI forms).
+        // SQLite reports an empty `file` string for all in-memory and temporary databases.
+        let main_file: Option<String> =
+            sqlx::query_scalar("SELECT file FROM pragma_database_list WHERE name = 'main'")
+                .fetch_optional(pool)
+                .await
+                .map_err(|error| DbErr::Query(sea_orm::RuntimeErr::SqlxError(error.into())))?;
+        if main_file.as_deref().unwrap_or("").is_empty() {
+            return Ok(());
+        }
+        // Always use a private SQLite cache on WAL readers so a `?cache=shared` primary
+        // write transaction never table-locks concurrent read-only snapshots.
+        let options = (*primary_options)
             .clone()
             .create_if_missing(false)
             .read_only(true)
+            .shared_cache(false)
             .pragma("query_only", "ON");
         let reads = sqlx::sqlite::SqlitePoolOptions::new()
             .max_connections(SQLITE_READ_POOL_MAX_CONNECTIONS)
@@ -261,9 +267,7 @@ impl Store {
             }
             store.validate().await?;
             #[cfg(not(target_arch = "wasm32"))]
-            if is_file_backed_sqlite_url(url) {
-                store.open_sqlite_read_pool().await?;
-            }
+            store.open_sqlite_read_pool().await?;
             Ok(())
         }
         .await;
@@ -277,9 +281,7 @@ impl Store {
         let mut store = Self::connect(url, false).await?;
         let result = async {
             store.validate().await?;
-            if is_file_backed_sqlite_url(url) {
-                store.open_sqlite_read_pool().await?;
-            }
+            store.open_sqlite_read_pool().await?;
             Ok(())
         }
         .await;

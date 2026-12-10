@@ -490,11 +490,12 @@ impl CatalogStore {
     }
 
     pub async fn generation_root(&self, mount: &str, id: &str) -> CatalogResult<GenerationRootRef> {
+        let db = self.read_connection()?;
         let row = generation::Entity::find_by_id((mount.to_owned(), id.to_owned()))
-            .one(&self.connection)
+            .one(db)
             .await?
             .ok_or(CatalogError::NotFound)?;
-        root_ref(&self.connection, row).await
+        root_ref(db, row).await
     }
 
     pub async fn prepare_generation_switch(
@@ -642,7 +643,7 @@ impl CatalogStore {
         mount: &str,
         operation: &str,
     ) -> CatalogResult<GenerationPublication> {
-        load(&self.connection, mount, operation).await
+        load(self.read_connection()?, mount, operation).await
     }
 
     /// Persist the ticket before issuing rename. A callback must match it exactly.
@@ -758,7 +759,7 @@ impl CatalogStore {
             .filter(generation_publication::Column::Phase.ne("settled"))
             .order_by_asc(generation_publication::Column::OperationId)
             .limit(crate::MAX_PAGE as u64)
-            .all(&self.connection)
+            .all(self.read_connection()?)
             .await?
             .iter()
             .map(|row| sql::decode(&row.state))
@@ -993,6 +994,7 @@ impl CatalogStore {
         use derived::Column as D;
         use vfs_entry::Column as V;
 
+        let db = self.read_connection()?;
         let mut generations = BTreeMap::new();
         for chunk in ids.chunks(crate::MAX_PAGE as usize) {
             let mut raw_ids = Vec::new();
@@ -1012,7 +1014,7 @@ impl CatalogStore {
                     .filter(D::MountId.eq(mount))
                     .filter(D::GenOrdinal.is_in(ordinals))
                     .into_tuple()
-                    .all(&self.connection)
+                    .all(db)
                     .await?;
                 for (gen_id, ordinal) in rows {
                     if let Some(&witness) = shared_by_ordinal.get(&ordinal) {
@@ -1039,7 +1041,7 @@ impl CatalogStore {
                         .eq(Expr::col(V::GenerationSequence.as_column_ref())),
                 )
                 .to_owned();
-            for row in self.connection.query_all(&query).await? {
+            for row in db.query_all(&query).await? {
                 let inode: i64 = row.try_get_by_index(1)?;
                 generations.insert(row.try_get_by_index(0)?, OccurrenceId(inode as u64));
             }
@@ -1051,7 +1053,7 @@ impl CatalogStore {
                 .filter(entry::Column::Kind.is_in(["directory", DIRECTORY, frozen::DIRECTORY]))
                 .filter(entry::Column::GenerationId.is_not_null())
                 .into_tuple()
-                .all(&self.connection)
+                .all(db)
                 .await?;
             for (id, inode) in rows {
                 generations.insert(id, OccurrenceId(inode as u64));
@@ -1094,7 +1096,7 @@ impl CatalogStore {
             .filter(entry::Column::OccurrenceId.gt(sql::number(after.0)?))
             .order_by_asc(entry::Column::OccurrenceId)
             .limit(crate::MAX_PAGE as u64)
-            .all(&self.connection)
+            .all(self.read_connection()?)
             .await?
             .iter()
             .map(sql::snapshot)

@@ -365,7 +365,7 @@ impl CatalogStore {
         let rows = derived::Entity::find()
             .filter(derived::Column::MountId.eq(mount))
             .filter(derived::Column::Phase.eq("current"))
-            .all(&self.connection)
+            .all(self.read_connection()?)
             .await?;
         for row in rows {
             if namespace.live_directories(&decode(&row)?.binding.plan) {

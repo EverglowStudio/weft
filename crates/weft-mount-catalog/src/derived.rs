@@ -182,7 +182,7 @@ impl CatalogStore {
             .select_only()
             .column(derived::Column::RootAccessKey)
             .into_tuple::<Vec<u8>>()
-            .one(&self.connection)
+            .one(self.read_connection()?)
             .await?)
     }
 
@@ -192,7 +192,7 @@ impl CatalogStore {
         mount: &str,
         file_id: crate::FileId,
     ) -> CatalogResult<Option<Vec<u8>>> {
-        guarded_file_key(&self.connection, mount, sql::number(file_id.0)?).await
+        guarded_file_key(self.read_connection()?, mount, sql::number(file_id.0)?).await
     }
 
     /// Resolve a current, exact product selection before contacting its owner.
@@ -534,7 +534,8 @@ impl CatalogStore {
         check: &(dyn Fn() -> CatalogResult<()> + Sync),
     ) -> CatalogResult<bool> {
         let mount = &candidate.mount_id;
-        let next = load(&self.connection, mount, &candidate.generation_id).await?;
+        let db = self.read_connection()?;
+        let next = load(db, mount, &candidate.generation_id).await?;
         let proposed = decode(&next)?.binding;
         if proposed.input.version.epoch != previous.input.version.epoch
             || proposed.input.version.change_head <= previous.input.version.change_head
@@ -542,7 +543,7 @@ impl CatalogStore {
         {
             return Ok(false);
         }
-        let current = checked_previous(&self.connection, &next, previous, false).await?;
+        let current = checked_previous(db, &next, previous, false).await?;
         let current_root = self.generation_root(mount, &current.generation_id).await?;
         let namespace = self
             .derived_namespace
@@ -704,7 +705,8 @@ impl CatalogStore {
         {
             return Err(CatalogError::Conflict);
         }
-        let header = load(&self.connection, mount, &binding.generation_id).await?;
+        let db = self.read_connection()?;
+        let header = load(db, mount, &binding.generation_id).await?;
         if header.phase != "preparing" || decode(&header)?.binding != *binding {
             return Err(CatalogError::Conflict);
         }
@@ -718,15 +720,9 @@ impl CatalogStore {
             {
                 return Err(CatalogError::Invalid);
             }
-            let src = checked_previous(
-                &self.connection,
-                &header,
-                reuse.previous,
-                allow_digest_change,
-            )
-            .await?;
+            let src = checked_previous(db, &header, reuse.previous, allow_digest_change).await?;
             realize::validate_dirty_ancestor_coverage(
-                &self.connection,
+                db,
                 mount,
                 src.gen_seq,
                 src.root_inode,
@@ -757,7 +753,7 @@ impl CatalogStore {
                 .filter(derived::Column::BoundaryId.eq(&header.boundary_id))
                 .filter(derived::Column::Phase.eq("current"))
                 .into_tuple()
-                .one(&self.connection)
+                .one(db)
                 .await?;
             (None, current)
         };
@@ -857,7 +853,7 @@ impl CatalogStore {
             .order_by_asc(derived::Column::BoundaryId)
             .order_by_asc(derived::Column::GenerationId)
             .limit(MAX_DERIVED_GENERATIONS + 1)
-            .all(&self.connection)
+            .all(self.read_connection()?)
             .await?;
         if rows.len() as u64 > MAX_DERIVED_GENERATIONS {
             return Err(CatalogError::Schema);
@@ -876,7 +872,7 @@ impl CatalogStore {
             .filter(derived::Column::MountId.eq(mount))
             .filter(derived::Column::BoundaryId.eq(boundary_id))
             .filter(derived::Column::Phase.eq("current"))
-            .one(&self.connection)
+            .one(self.read_connection()?)
             .await?;
         row.as_ref().map(decode).transpose()
     }

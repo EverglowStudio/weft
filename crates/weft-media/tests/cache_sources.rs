@@ -11,7 +11,7 @@ use std::{
     time::Duration,
 };
 use weft_core::{client::Client, files::CHUNK_SIZE};
-use weft_file_cache::{CacheError, FileCache, READ_RESERVATION};
+use weft_file_cache::{CacheError, FileCache, MAX_FOREGROUND_REQUESTS, READ_RESERVATION};
 use weft_media::*;
 use weft_storage::Store;
 
@@ -680,15 +680,15 @@ async fn media_adapter_preserves_real_cache_admission_backpressure() {
     )
     .await;
     let mut readers = Vec::new();
-    // `weft-file-cache`'s existing foreground lane admits at most 32 owned requests.
-    for _ in 0..32 {
+    // `weft-file-cache`'s foreground lane admits at most MAX_FOREGROUND_REQUESTS owned requests.
+    for _ in 0..MAX_FOREGROUND_REQUESTS {
         let mut reading = source.read_at(0, 1, CancellationToken::new());
         assert!(poll!(reading.as_mut()).is_pending());
         readers.push(reading);
     }
     gate.entered().await;
     assert_eq!(read(&source, 0, 1).await.err(), Some(MediaError::Busy));
-    assert_eq!(cache.snapshot().requests, 32);
+    assert_eq!(cache.snapshot().requests, MAX_FOREGROUND_REQUESTS);
     assert_eq!(cache.snapshot().resident_bytes, READ_RESERVATION);
     assert_eq!(server.probe.ranges.lock().unwrap().len(), 1);
     drop(readers);

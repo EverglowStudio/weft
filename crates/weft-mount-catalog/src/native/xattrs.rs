@@ -21,7 +21,7 @@ impl CatalogStore {
         key: &str,
     ) -> CatalogResult<Vec<u8>> {
         name(key)?;
-        let tx = self.begin().await?;
+        let tx = self.attribute_read_snapshot().await?;
         let result = async {
             let value = fixed_entry(&tx, mount, occurrence).await?;
             config(&tx, mount).await?;
@@ -49,7 +49,7 @@ impl CatalogStore {
         mount: &str,
         occurrence: OccurrenceId,
     ) -> CatalogResult<Vec<String>> {
-        let tx = self.begin().await?;
+        let tx = self.attribute_read_snapshot().await?;
         let result = async {
             let value = fixed_entry(&tx, mount, occurrence).await?;
             config(&tx, mount).await?;

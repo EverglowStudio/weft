@@ -494,7 +494,7 @@ impl CatalogStore {
         sql::uuid(mount)?;
         sql::uuid(operation)?;
         intent::Entity::find_by_id((mount.to_owned(), operation.to_owned()))
-            .one(&self.connection)
+            .one(self.read_connection()?)
             .await?
             .map(pending)
             .transpose()
@@ -520,7 +520,7 @@ impl CatalogStore {
             .filter(intent::Column::OperationId.gt(after))
             .order_by_asc(intent::Column::OperationId)
             .limit(u64::from(limit))
-            .all(&self.connection)
+            .all(self.read_connection()?)
             .await?
             .into_iter()
             .map(pending)

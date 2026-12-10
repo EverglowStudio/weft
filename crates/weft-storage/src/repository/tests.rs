@@ -34,92 +34,124 @@ async fn sqlite_initialization_preserves_memory_identity_and_pool_wait_budget() 
 
 #[tokio::test]
 async fn sqlite_file_read_pool_serves_concurrent_reads_while_primary_writer_is_active() {
-    assert!(!is_file_backed_sqlite_url("sqlite::memory:"));
-    assert!(!is_file_backed_sqlite_url("sqlite://:memory:"));
-    assert!(!is_file_backed_sqlite_url("sqlite:"));
-    assert!(!is_file_backed_sqlite_url(
-        "sqlite:file:memdb?mode=memory&cache=shared"
-    ));
-    assert!(!is_file_backed_sqlite_url("postgres://localhost/weft"));
-    assert!(is_file_backed_sqlite_url("sqlite:/tmp/example.db"));
-    assert!(is_file_backed_sqlite_url(
-        "sqlite:///tmp/example.db?mode=rwc"
-    ));
+    // All in-memory URI forms (including percent-encoded `mode=%6demory&cache=private`)
+    // must be detected via SQLite itself and fall back to the primary connection.
+    for url in [
+        "sqlite::memory:",
+        "sqlite:memdb?mode=%6demory&cache=private",
+        "sqlite:file:memdb_shared?mode=memory&cache=shared",
+    ] {
+        let store = Store::open(url)
+            .await
+            .unwrap_or_else(|err| panic!("failed to open {url}: {err:?}"));
+        assert!(
+            store.read_connection.is_none(),
+            "in-memory database must not open a separate read pool: {url}"
+        );
+        let identity = store.identity().await.unwrap();
+        assert_eq!(
+            Store::identity_in(store.read_connection()).await.unwrap(),
+            identity
+        );
+        store.close().await.unwrap();
+    }
 
-    let directory = tempfile::tempdir().unwrap();
-    let url = format!("sqlite:{}", directory.path().join("wal_reads.db").display());
-    let store = Store::open(&url).await.unwrap();
-    let identity = store.identity().await.unwrap();
-    let write_pool = store.connection().get_sqlite_connection_pool().clone();
-    let read_pool = store.read_connection().get_sqlite_connection_pool().clone();
-    assert_eq!(write_pool.options().get_max_connections(), 1);
-    assert_eq!(
-        read_pool.options().get_max_connections(),
-        SQLITE_READ_POOL_MAX_CONNECTIONS
-    );
+    // Exercise both ordinary and `?mode=rwc&cache=shared` file-backed URLs.
+    // Reader connections must always use a private cache so shared-cache table locking
+    // cannot block concurrent WAL reads during an active primary write transaction.
+    for (name, suffix) in [
+        ("wal_reads.db", ""),
+        ("shared_cache.db", "?mode=rwc&cache=shared"),
+    ] {
+        let directory = tempfile::tempdir().unwrap();
+        let url = format!("sqlite:{}{suffix}", directory.path().join(name).display());
+        let store = Store::open(&url).await.unwrap();
+        let identity = store.identity().await.unwrap();
+        let write_pool = store.connection().get_sqlite_connection_pool().clone();
+        let read_pool = store.read_connection().get_sqlite_connection_pool().clone();
+        assert_eq!(write_pool.options().get_max_connections(), 1);
+        assert_eq!(
+            read_pool.options().get_max_connections(),
+            SQLITE_READ_POOL_MAX_CONNECTIONS
+        );
+        {
+            use sqlx::ConnectOptions as _;
+            assert!(
+                read_pool
+                    .connect_options()
+                    .to_url_lossy()
+                    .query_pairs()
+                    .any(|(k, v)| k == "cache" && v == "private"),
+                "read pool must always use cache=private ({url})"
+            );
+        }
 
-    // Read-only pool must reject writes.
-    let write_attempt = store
-        .read_connection()
-        .execute(
+        // Read-only pool must reject writes.
+        let write_attempt = store
+            .read_connection()
+            .execute(
+                Query::update()
+                    .table(Alias::new("weft_metadata"))
+                    .value(Alias::new("owner_id"), "mutated")
+                    .and_where(Expr::col(Alias::new("id")).eq(METADATA_ID)),
+            )
+            .await;
+        assert!(write_attempt.is_err(), "read pool must reject writes");
+
+        // Hold the single primary writer connection inside an active BEGIN IMMEDIATE transaction
+        // with an uncommitted write, then verify all 4 read pool connections serve concurrently.
+        let tx = store
+            .connection()
+            .begin_with_options(sea_orm::TransactionOptions {
+                sqlite_transaction_mode: Some(sea_orm::SqliteTransactionMode::Immediate),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        tx.execute(
             Query::update()
                 .table(Alias::new("weft_metadata"))
-                .value(Alias::new("owner_id"), "mutated")
+                .value(Alias::new("owner_id"), "uncommitted-owner")
                 .and_where(Expr::col(Alias::new("id")).eq(METADATA_ID)),
         )
-        .await;
-    assert!(write_attempt.is_err(), "read pool must reject writes");
-
-    // Hold the single primary writer connection inside an active BEGIN IMMEDIATE transaction
-    // with an uncommitted write, then verify all 4 read pool connections serve concurrently.
-    let tx = store
-        .connection()
-        .begin_with_options(sea_orm::TransactionOptions {
-            sqlite_transaction_mode: Some(sea_orm::SqliteTransactionMode::Immediate),
-            ..Default::default()
-        })
         .await
         .unwrap();
-    tx.execute(
-        Query::update()
-            .table(Alias::new("weft_metadata"))
-            .value(Alias::new("owner_id"), "uncommitted-owner")
-            .and_where(Expr::col(Alias::new("id")).eq(METADATA_ID)),
-    )
-    .await
-    .unwrap();
 
-    // Hold 4 simultaneous read transactions to force all 4 connections in the read pool open
-    // and active while the primary writer holds its uncommitted write lock.
-    let mut read_txs = Vec::new();
-    for _ in 0..SQLITE_READ_POOL_MAX_CONNECTIONS {
-        let rtx = tokio::time::timeout(
-            Duration::from_secs(1),
-            store.read_connection().begin_with_config(None, None),
-        )
-        .await
-        .expect("read pool must not block on primary writer")
-        .unwrap();
-        let seen = Store::identity_in(&rtx).await.unwrap();
-        assert_eq!(seen, identity, "read pool sees committed WAL snapshot");
-        read_txs.push(rtx);
+        // Hold 4 simultaneous read transactions to force all 4 connections in the read pool open
+        // and active while the primary writer holds its uncommitted write lock.
+        let mut read_txs = Vec::new();
+        for _ in 0..SQLITE_READ_POOL_MAX_CONNECTIONS {
+            let rtx = tokio::time::timeout(
+                Duration::from_secs(1),
+                store.read_connection().begin_with_config(None, None),
+            )
+            .await
+            .expect("read pool must not block on primary writer")
+            .unwrap();
+            let seen = Store::identity_in(&rtx).await.unwrap();
+            assert_eq!(
+                seen, identity,
+                "read pool sees committed WAL snapshot ({url})"
+            );
+            read_txs.push(rtx);
+        }
+        for rtx in read_txs {
+            rtx.commit().await.unwrap();
+        }
+
+        tx.commit().await.unwrap();
+        assert_eq!(
+            Store::identity_in(store.read_connection()).await.unwrap(),
+            "uncommitted-owner",
+            "committed write becomes immediately visible on read pool"
+        );
+
+        store.close().await.unwrap();
+        assert!(read_pool.is_closed());
+        assert_eq!(read_pool.size(), 0);
+        assert!(write_pool.is_closed());
+        assert_eq!(write_pool.size(), 0);
     }
-    for rtx in read_txs {
-        rtx.commit().await.unwrap();
-    }
-
-    tx.commit().await.unwrap();
-    assert_eq!(
-        Store::identity_in(store.read_connection()).await.unwrap(),
-        "uncommitted-owner",
-        "committed write becomes immediately visible on read pool"
-    );
-
-    store.close().await.unwrap();
-    assert!(read_pool.is_closed());
-    assert_eq!(read_pool.size(), 0);
-    assert!(write_pool.is_closed());
-    assert_eq!(write_pool.size(), 0);
 }
 
 #[tokio::test]

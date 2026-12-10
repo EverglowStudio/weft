@@ -79,6 +79,7 @@ async fn retiring_header(
 impl CatalogStore {
     /// Only identities are needed for admission, never product plans or snapshots.
     pub async fn derived_retirement(&self, mount: &str) -> CatalogResult<(bool, Vec<String>)> {
+        let db = self.read_connection()?;
         let rows = derived::Entity::find()
             .select_only()
             .columns([derived::Column::GenerationId, derived::Column::Phase])
@@ -86,7 +87,7 @@ impl CatalogStore {
             .filter(derived::Column::Phase.is_in(["retiring", "released"]))
             .order_by_asc(derived::Column::GenSeq)
             .into_tuple::<(String, String)>()
-            .all(&self.connection)
+            .all(db)
             .await?;
         let mut released = false;
         let mut retiring = Vec::new();
@@ -102,7 +103,7 @@ impl CatalogStore {
                 .select_only()
                 .column(crate::entities::vfs_reclaim::Column::ParentInode)
                 .into_tuple::<i64>()
-                .one(&self.connection)
+                .one(db)
                 .await?
                 .is_some();
         }
@@ -122,7 +123,7 @@ impl CatalogStore {
                 .column(derived::Column::GenOrdinal)
                 .filter(derived::Column::Phase.eq("retiring"))
                 .into_tuple::<i64>()
-                .one(&self.connection)
+                .one(self.read_connection()?)
                 .await?,
         )
     }
@@ -137,7 +138,8 @@ impl CatalogStore {
         id: &str,
         after: OccurrenceId,
     ) -> CatalogResult<Vec<OccurrenceId>> {
-        let (sequence, _, _) = retiring_header(&self.connection, mount, id).await?;
+        let db = self.read_connection()?;
+        let (sequence, _, _) = retiring_header(db, mount, id).await?;
         let rows = vfs_entry::Entity::find()
             .select_only()
             .column(vfs_entry::Column::ChildInode)
@@ -147,7 +149,7 @@ impl CatalogStore {
             .order_by_asc(vfs_entry::Column::ChildInode)
             .limit(BATCH as u64)
             .into_tuple::<i64>()
-            .all(&self.connection)
+            .all(db)
             .await?;
         Ok(rows
             .into_iter()

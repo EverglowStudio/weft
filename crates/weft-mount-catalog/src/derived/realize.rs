@@ -372,19 +372,11 @@ pub(super) async fn compile(
     namespace: &dyn crate::DerivedNamespace,
     check: &(dyn Fn() -> CatalogResult<()> + Sync),
 ) -> CatalogResult<CompileResult> {
-    let root = sql::entry(
-        &catalog.connection,
-        &header.mount_id,
-        OccurrenceId(header.root_inode as u64),
-    )
-    .await?;
-    let depth = graph::ancestors(
-        &catalog.connection,
-        &header.mount_id,
-        OccurrenceId(header.parent as u64),
-    )
-    .await?
-    .len();
+    let db = catalog.read_connection()?;
+    let root = sql::entry(db, &header.mount_id, OccurrenceId(header.root_inode as u64)).await?;
+    let depth = graph::ancestors(db, &header.mount_id, OccurrenceId(header.parent as u64))
+        .await?
+        .len();
     let mut stack = vec![DirectoryWork {
         directory: binding.plan.root.clone(),
         inode: root.occurrence_id,
@@ -584,7 +576,7 @@ async fn merge_root(
         .filter(vfs_entry::Column::GenerationSequence.eq(source.generation))
         .filter(vfs_entry::Column::ParentInode.eq(source.root_inode))
         .into_tuple::<(i32, String, Vec<u8>, i64, bool)>()
-        .all(&catalog.connection)
+        .all(catalog.read_connection()?)
         .await?;
     let mut children = BTreeMap::new();
     for (kind, name, key, mtime_ns, semantic_mtime) in rows {

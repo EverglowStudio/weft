@@ -338,15 +338,10 @@ fn complete_requests(requests: Vec<Request>, result: CacheResult<Arc<Chunk>>) {
                 Err(error)
             }
             Ok(chunk) => {
-                let pending_delivery = chunk._memory.as_ref().map(|memory| memory.priority);
-                if let Some(priority) = pending_delivery {
-                    operation.shared.mark_undelivered(priority);
-                }
                 let _ = reply.send(Ok(ReadBuffer {
                     chunk: chunk.clone(),
                     from,
                     len,
-                    pending_delivery,
                     _operation: operation,
                 }));
                 continue;
@@ -400,7 +395,9 @@ async fn work(
             let hit = tokio::task::spawn_blocking(move || {
                 let _allocation = allocation;
                 check(&cancelled)?;
-                let result = state.disk.read(&expected, index)?;
+                let result = state.disk.read(&expected, index, |bytes, blocks| {
+                    state.update_disk_stats(bytes, blocks);
+                })?;
                 check(&cancelled)?;
                 Ok::<_, CacheError>(result)
             })

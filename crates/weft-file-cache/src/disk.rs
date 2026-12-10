@@ -35,6 +35,7 @@ struct Record {
 
 struct DetachedVictim {
     key: Key,
+    record: Record,
     path: PathBuf,
     cost: u64,
 }
@@ -71,7 +72,12 @@ impl DiskCache {
             .unwrap_or_else(|poison| poison.into_inner())
     }
 
-    pub fn read(&self, manifest: &Manifest, index: u64) -> CacheResult<Option<Vec<u8>>> {
+    pub fn read(
+        &self,
+        manifest: &Manifest,
+        index: u64,
+        on_stats: impl Fn(u64, usize),
+    ) -> CacheResult<Option<Vec<u8>>> {
         let key = (manifest.hash.clone(), index);
         let (path, digest, len) = {
             let mut disk = lock(&self.inner);
@@ -89,9 +95,14 @@ impl DiskCache {
             cache: &'a DiskCache,
             key: Key,
             succeeded: bool,
+            released: bool,
         }
-        impl Drop for ReadGuard<'_> {
-            fn drop(&mut self) {
+        impl ReadGuard<'_> {
+            fn release(&mut self) {
+                if self.released {
+                    return;
+                }
+                self.released = true;
                 let mut disk = lock(&self.cache.inner);
                 if let Some(count) = disk.active_reads.get_mut(&self.key) {
                     if *count <= 1 {
@@ -110,23 +121,59 @@ impl DiskCache {
                 self.cache.changed.notify_all();
             }
         }
+        impl Drop for ReadGuard<'_> {
+            fn drop(&mut self) {
+                self.release();
+            }
+        }
         let mut guard = ReadGuard {
             cache: self,
             key: key.clone(),
             succeeded: false,
+            released: false,
         };
-        let mut file = File::open(path)?;
-        let header = read_header(&mut file, &key)?;
-        if header.manifest != *manifest || header.digest != digest {
-            return Err(CacheError::Integrity("cached header changed"));
+        let read_result = (|| {
+            let mut file = File::open(&path)?;
+            let header = read_header(&mut file, &key)?;
+            if header.manifest != *manifest || header.digest != digest {
+                return Err(CacheError::Integrity("cached header changed"));
+            }
+            let mut bytes = vec![0; len];
+            file.read_exact(&mut bytes)?;
+            if blake3::hash(&bytes).as_bytes() != &digest {
+                return Err(CacheError::Integrity("cached chunk hash"));
+            }
+            Ok(bytes)
+        })();
+        match read_result {
+            Ok(bytes) => {
+                guard.succeeded = true;
+                Ok(Some(bytes))
+            }
+            Err(error) if is_recoverable_block_error(&error) => {
+                // Without per-block fsync, power loss can leave a torn rebuildable block.
+                // Remove it from the index and disk, then fall back to a cache miss.
+                guard.release();
+                let victim = {
+                    let mut disk = lock(&self.inner);
+                    let victim = disk.detach_key(&key, digest);
+                    if victim.is_some() {
+                        on_stats(disk.bytes, disk.blocks());
+                    }
+                    victim
+                };
+                if let Some(victim) = victim {
+                    let unlink = fs::remove_file(&victim.path);
+                    let mut disk = lock(&self.inner);
+                    let finish = disk.finish_detached_eviction(victim, unlink);
+                    on_stats(disk.bytes, disk.blocks());
+                    self.changed.notify_all();
+                    finish?;
+                }
+                Ok(None)
+            }
+            Err(error) => Err(error),
         }
-        let mut bytes = vec![0; len];
-        file.read_exact(&mut bytes)?;
-        if blake3::hash(&bytes).as_bytes() != &digest {
-            return Err(CacheError::Integrity("cached chunk hash"));
-        }
-        guard.succeeded = true;
-        Ok(Some(bytes))
     }
 
     pub fn insert(
@@ -428,12 +475,27 @@ impl Disk {
                 name.strip_suffix(".block")
                     .ok_or(CacheError::Invalid("cache record name"))?,
             )?;
+            let path = entry.path();
+            let mut file = File::open(&path)?;
+            let record = match read_header(&mut file, &key) {
+                Ok(record) => record,
+                Err(error) if is_recoverable_block_error(&error) => {
+                    // Interrupted non-fsynced publications can leave short/corrupt `.block`
+                    // files; remove them cleanly on reopen while keeping foreign names fatal.
+                    drop(file);
+                    fs::remove_file(&path)?;
+                    continue;
+                }
+                Err(error) => return Err(error),
+            };
+            if disk.check_identity(&record.manifest).is_err() {
+                drop(file);
+                fs::remove_file(&path)?;
+                continue;
+            }
             if disk.records.len() == limits.blocks {
                 return Err(CacheError::Busy);
             }
-            let mut file = File::open(entry.path())?;
-            let record = read_header(&mut file, &key)?;
-            disk.check_identity(&record.manifest)?;
             disk.bytes = disk
                 .bytes
                 .checked_add(HEADER + record.len as u64)
@@ -524,7 +586,33 @@ impl Disk {
         let cost = HEADER + record.len as u64;
         self.retiring += 1;
         self.in_flight_evictions.insert(key.clone());
-        Some(DetachedVictim { key, path, cost })
+        Some(DetachedVictim {
+            key,
+            record,
+            path,
+            cost,
+        })
+    }
+
+    fn detach_key(&mut self, key: &Key, expected_digest: [u8; 32]) -> Option<DetachedVictim> {
+        if self
+            .records
+            .get(key)
+            .is_none_or(|record| record.digest != expected_digest)
+        {
+            return None;
+        }
+        let record = self.records.remove(key)?;
+        let path = self.path(key, "block");
+        let cost = HEADER + record.len as u64;
+        self.retiring += 1;
+        self.in_flight_evictions.insert(key.clone());
+        Some(DetachedVictim {
+            key: key.clone(),
+            record,
+            path,
+            cost,
+        })
     }
 
     fn finish_detached_eviction(
@@ -533,10 +621,22 @@ impl Disk {
         unlink: std::io::Result<()>,
     ) -> CacheResult<u64> {
         self.in_flight_evictions.remove(&victim.key);
-        unlink?;
         self.retiring -= 1;
-        self.bytes -= victim.cost;
-        Ok(victim.cost)
+        match unlink {
+            Ok(()) => {
+                self.bytes -= victim.cost;
+                Ok(victim.cost)
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                self.bytes -= victim.cost;
+                Ok(victim.cost)
+            }
+            Err(error) => {
+                // Keep the still-present file indexed and evictable once permissions recover.
+                self.records.insert(victim.key, victim.record);
+                Err(error.into())
+            }
+        }
     }
 
     fn path(&self, key: &Key, suffix: &str) -> PathBuf {
@@ -549,6 +649,17 @@ impl Disk {
         let result = File::open(self.root.join("blocks")).and_then(|file| file.sync_all());
         self.lock.take();
         result.map_err(Into::into)
+    }
+}
+
+fn is_recoverable_block_error(error: &CacheError) -> bool {
+    match error {
+        CacheError::Integrity(_) | CacheError::Invalid(_) => true,
+        CacheError::Io(io) => matches!(
+            io.kind(),
+            std::io::ErrorKind::UnexpectedEof | std::io::ErrorKind::NotFound
+        ),
+        _ => false,
     }
 }
 
@@ -725,7 +836,7 @@ mod tests {
                 let manifest = manifest_a.clone();
                 let expected = blocks_a[0].0.clone();
                 thread::spawn(move || {
-                    let hit = reader_cache.read(&manifest, 0).unwrap().unwrap();
+                    let hit = reader_cache.read(&manifest, 0, |_, _| {}).unwrap().unwrap();
                     assert_eq!(hit, expected);
                     let coverage = reader_cache.lock().coverage(&manifest).unwrap();
                     assert_eq!(coverage.cached_blocks, 1);
@@ -751,8 +862,14 @@ mod tests {
                 "on-disk block count must match exact cap"
             );
         }
-        assert_eq!(cache.read(&manifest_a, 0).unwrap().unwrap(), blocks_a[0].0);
-        assert_eq!(cache.read(&manifest_b, 3).unwrap().unwrap(), blocks_b[3].0);
+        assert_eq!(
+            cache.read(&manifest_a, 0, |_, _| {}).unwrap().unwrap(),
+            blocks_a[0].0
+        );
+        assert_eq!(
+            cache.read(&manifest_b, 3, |_, _| {}).unwrap().unwrap(),
+            blocks_b[3].0
+        );
         // Unpin and verify remaining evictions drain to zero cleanly.
         pin_a.count.fetch_sub(1, Ordering::AcqRel);
         let evicted = cache.evict(u64::MAX, |_, _| {}).unwrap();
@@ -763,5 +880,80 @@ mod tests {
             assert_eq!(guard.bytes, 0);
             guard.close().unwrap();
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn failed_eviction_unlink_restores_index_so_eviction_and_reinsertion_recover() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("cache");
+        let block_cost = HEADER + CHUNK_SIZE as u64;
+        let limits = CacheLimits {
+            blocks: 1,
+            ..CacheLimits::default()
+        };
+        let cache = DiskCache::open(&root, limits).unwrap();
+        let (manifest, blocks) = synthetic_manifest(0x33, 2);
+        let stop = CancellationToken::new();
+        cache
+            .insert(&manifest, 0, blocks[0].1, &blocks[0].0, &stop, |_, _| {})
+            .unwrap();
+
+        let blocks_dir = root.join("blocks");
+        struct RestorePerms(PathBuf);
+        impl Drop for RestorePerms {
+            fn drop(&mut self) {
+                let _ = fs::set_permissions(&self.0, fs::Permissions::from_mode(0o755));
+            }
+        }
+        fs::set_permissions(&blocks_dir, fs::Permissions::from_mode(0o555)).unwrap();
+        let restore = RestorePerms(blocks_dir.clone());
+
+        // Trigger capacity eviction during insert; unlink must fail with PermissionDenied
+        // and restore the victim's index entry without leaking `retiring` or `bytes`.
+        let err = cache
+            .insert(&manifest, 1, blocks[1].1, &blocks[1].0, &stop, |_, _| {})
+            .unwrap_err();
+        assert!(
+            matches!(&err, CacheError::Io(io) if io.kind() == std::io::ErrorKind::PermissionDenied),
+            "{err:?}"
+        );
+        {
+            let guard = cache.lock();
+            assert_eq!(guard.blocks(), 1);
+            assert_eq!(guard.retiring, 0);
+            assert_eq!(guard.bytes, block_cost);
+        }
+
+        // Restore directory permissions and verify both exact eviction and reinsertion succeed.
+        drop(restore);
+        let operation = [7; 32];
+        let evicted = cache
+            .lock()
+            .evict_exact(&manifest, operation, 0, 1)
+            .unwrap();
+        assert_eq!((evicted.blocks, evicted.bytes), (1, block_cost));
+        cache.lock().acknowledge_exact(operation, 1).unwrap();
+        {
+            let guard = cache.lock();
+            assert_eq!(guard.blocks(), 0);
+            assert_eq!(guard.retiring, 0);
+            assert_eq!(guard.bytes, 0);
+        }
+
+        cache
+            .insert(&manifest, 0, blocks[0].1, &blocks[0].0, &stop, |_, _| {})
+            .unwrap();
+        cache
+            .insert(&manifest, 1, blocks[1].1, &blocks[1].0, &stop, |_, _| {})
+            .unwrap();
+        assert_eq!(
+            cache.read(&manifest, 1, |_, _| {}).unwrap().unwrap(),
+            blocks[1].0
+        );
+        assert!(cache.read(&manifest, 0, |_, _| {}).unwrap().is_none());
+        cache.lock().close().unwrap();
     }
 }

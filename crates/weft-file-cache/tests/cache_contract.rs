@@ -1186,7 +1186,7 @@ fn queued_local_io_keeps_its_pin_and_budget_until_the_blocking_worker_drains() {
 }
 
 #[tokio::test]
-async fn disk_hit_rehashes_payload_and_keeps_corruption_error() {
+async fn disk_hit_rehashes_torn_payload_and_refetches_from_remote() {
     let fixture = Fixture::new(CHUNK_SIZE);
     let server = Server::start(fixture.store.clone()).await;
     let cache = cache(&fixture);
@@ -1203,23 +1203,90 @@ async fn disk_hit_rehashes_payload_and_keeps_corruption_error() {
     drop(file);
     let reopened = FileCache::open(fixture.cache_root(), CacheLimits::default()).unwrap();
     let reader = remote(&reopened, &fixture, &server);
-    assert!(matches!(
-        read(&reader, 0, 1, Priority::Foreground).await,
-        Err(CacheError::Integrity(_))
-    ));
+    let buffer = read(&reader, 0, 16, Priority::Foreground).await.unwrap();
+    assert_eq!(buffer.as_slice(), pattern(0, 16));
+    drop(buffer);
     assert_eq!(
         server.probe.count(),
-        1,
-        "corruption is explicit, not silently repaired from remote"
+        2,
+        "full-length torn block must be unlinked and refetched from remote"
     );
-    assert!(matches!(
-        reader.close().await,
-        Err(CacheError::Integrity(_))
-    ));
-    assert!(matches!(
-        reopened.close().await,
-        Err(CacheError::Integrity(_))
-    ));
+    // Subsequent read must hit the newly written clean block without another GET.
+    let cached = read(&reader, 0, 16, Priority::Foreground).await.unwrap();
+    assert_eq!(cached.as_slice(), pattern(0, 16));
+    drop(cached);
+    assert_eq!(server.probe.count(), 2);
+    assert_eq!(
+        reopened.coverage(&fixture.manifest).unwrap().cached_blocks,
+        1
+    );
+    close(&reopened, &reader).await;
+    server.close().await;
+}
+
+#[tokio::test]
+async fn reopen_discards_short_and_corrupt_block_files_from_interrupted_publication() {
+    let fixture = Fixture::new(4 * CHUNK_SIZE);
+    let server = Server::start(fixture.store.clone()).await;
+    let cache = cache(&fixture);
+    let reader = remote(&cache, &fixture, &server);
+    for chunk in 0..4 {
+        drop(
+            read(
+                &reader,
+                chunk * CHUNK_SIZE,
+                chunk * CHUNK_SIZE + 8,
+                Priority::Foreground,
+            )
+            .await
+            .unwrap(),
+        );
+    }
+    close(&cache, &reader).await;
+    assert_eq!(fixture.record_count(), 4);
+
+    // Simulate power-loss interrupted publications across valid `.block` names:
+    // chunk 0 stays healthy, chunk 1 is 0-byte, chunk 2 has a short header, chunk 3 is truncated.
+    fs::write(fixture.block(1), b"").unwrap();
+    fs::write(fixture.block(2), b"WFCBLK01short").unwrap();
+    let truncated = OpenOptions::new()
+        .write(true)
+        .open(fixture.block(3))
+        .unwrap();
+    truncated.set_len(120 + 64).unwrap();
+    drop(truncated);
+
+    let reopened = FileCache::open(fixture.cache_root(), CacheLimits::default()).unwrap();
+    assert!(fixture.block(0).exists());
+    assert!(!fixture.block(1).exists());
+    assert!(!fixture.block(2).exists());
+    assert!(!fixture.block(3).exists());
+    assert_eq!(
+        reopened.coverage(&fixture.manifest).unwrap().cached_blocks,
+        1
+    );
+    assert_eq!(fixture.record_count(), 1);
+
+    let reader = remote(&reopened, &fixture, &server);
+    let hit = read(&reader, 0, 16, Priority::Foreground).await.unwrap();
+    assert_eq!(hit.as_slice(), pattern(0, 16));
+    drop(hit);
+    assert_eq!(server.probe.count(), 4, "healthy block 0 still hits disk");
+
+    for chunk in 1..4 {
+        let start = chunk * CHUNK_SIZE + 3;
+        let fetched = read(&reader, start, start + 16, Priority::Foreground)
+            .await
+            .unwrap();
+        assert_eq!(fetched.as_slice(), pattern(start, start + 16));
+        drop(fetched);
+    }
+    assert_eq!(server.probe.count(), 7);
+    assert_eq!(
+        reopened.coverage(&fixture.manifest).unwrap().cached_blocks,
+        4
+    );
+    close(&reopened, &reader).await;
     server.close().await;
 }
 
@@ -1502,7 +1569,7 @@ async fn queued_and_in_flight_cancellation_frees_slots_immediately() {
 
 #[tokio::test]
 async fn foreground_burst_waits_for_in_flight_resident_budget_instead_of_spurious_busy() {
-    let fixture = Fixture::new(8 * CHUNK_SIZE);
+    let fixture = Fixture::new(5 * CHUNK_SIZE);
     let server = Server::start(fixture.store.clone()).await;
     let cache = FileCache::open(
         fixture.cache_root(),
@@ -1513,31 +1580,132 @@ async fn foreground_burst_waits_for_in_flight_resident_budget_instead_of_spuriou
     )
     .unwrap();
     let reader = remote(&cache, &fixture, &server);
-    let tasks: Vec<_> = (0..8_usize)
+    let gates: Vec<_> = (0..4_u64).map(|i| server.probe.gate(i)).collect();
+    let mut tasks: Vec<_> = (0..4_usize)
         .map(|chunk| {
             let start = chunk * CHUNK_SIZE + 3;
-            (
-                start,
-                reader
-                    .read_at(
-                        start as u64,
-                        (start + 11) as u64,
-                        Priority::Foreground,
-                        CancellationToken::new(),
-                    )
-                    .unwrap(),
-            )
+            reader
+                .read_at(
+                    start as u64,
+                    (start + 11) as u64,
+                    Priority::Foreground,
+                    CancellationToken::new(),
+                )
+                .unwrap()
         })
         .collect();
-    for (start, task) in tasks {
-        let buffer = tokio::time::timeout(DEADLINE, task.wait())
+    for gate in &gates {
+        gate.entered().await;
+    }
+    assert_eq!(cache.snapshot().in_flight, 4);
+    assert_eq!(cache.snapshot().resident_bytes, 4 * READ_RESERVATION);
+
+    // Queue a 5th distinct chunk while 4 jobs are actively in flight; it must wait rather
+    // than immediately failing with Busy.
+    let fifth_start = 4 * CHUNK_SIZE + 3;
+    let fifth = reader
+        .read_at(
+            fifth_start as u64,
+            (fifth_start + 11) as u64,
+            Priority::Foreground,
+            CancellationToken::new(),
+        )
+        .unwrap();
+
+    // Release and consume chunk 0 while chunks 1..3 remain in flight; chunk 4 must launch.
+    gates[0].release.cancel();
+    let first = tokio::time::timeout(DEADLINE, tasks.remove(0).wait())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(first.as_slice(), pattern(3, 14));
+    drop(first);
+
+    let fifth_buf = tokio::time::timeout(DEADLINE, fifth.wait())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(fifth_buf.as_slice(), pattern(fifth_start, fifth_start + 11));
+    drop(fifth_buf);
+
+    for gate in gates.iter().skip(1) {
+        gate.release.cancel();
+    }
+    for task in tasks {
+        drop(
+            tokio::time::timeout(DEADLINE, task.wait())
+                .await
+                .unwrap()
+                .unwrap(),
+        );
+    }
+    assert_eq!(server.probe.count(), 5);
+    close(&cache, &reader).await;
+    server.close().await;
+}
+
+#[tokio::test]
+async fn unconsumed_read_tasks_do_not_deadlock_next_read_at_resident_cap() {
+    let fixture = Fixture::new(5 * CHUNK_SIZE);
+    let server = Server::start(fixture.store.clone()).await;
+    let cache = FileCache::open(
+        fixture.cache_root(),
+        CacheLimits {
+            resident_bytes: 4 * READ_RESERVATION,
+            ..CacheLimits::default()
+        },
+    )
+    .unwrap();
+    let reader = remote(&cache, &fixture, &server);
+
+    // Submit 5 distinct foreground chunks and await the 5th BEFORE consuming the first 4.
+    // Once the first 4 complete into their ReadTask channels, no scheduler-owned work remains
+    // to free resident memory, so the 5th must return Busy instead of deadlocking.
+    let mut tasks: Vec<_> = (0..5_usize)
+        .map(|chunk| {
+            let start = chunk * CHUNK_SIZE;
+            reader
+                .read_at(
+                    start as u64,
+                    (start + 16) as u64,
+                    Priority::Foreground,
+                    CancellationToken::new(),
+                )
+                .unwrap()
+        })
+        .collect();
+    let fifth = tasks.pop().unwrap();
+    assert!(matches!(
+        tokio::time::timeout(DEADLINE, fifth.wait()).await.unwrap(),
+        Err(CacheError::Busy)
+    ));
+
+    // Consuming and dropping the first 4 buffers frees resident budget for chunk 4.
+    for (chunk, task) in tasks.into_iter().enumerate() {
+        let buf = tokio::time::timeout(DEADLINE, task.wait())
             .await
             .unwrap()
             .unwrap();
-        assert_eq!(buffer.as_slice(), pattern(start, start + 11));
-        drop(buffer);
+        assert_eq!(
+            buf.as_slice(),
+            pattern(chunk * CHUNK_SIZE, chunk * CHUNK_SIZE + 16)
+        );
+        drop(buf);
     }
-    assert_eq!(server.probe.count(), 8);
+    let retry = read(
+        &reader,
+        4 * CHUNK_SIZE,
+        4 * CHUNK_SIZE + 16,
+        Priority::Foreground,
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        retry.as_slice(),
+        pattern(4 * CHUNK_SIZE, 4 * CHUNK_SIZE + 16)
+    );
+    drop(retry);
+
     close(&cache, &reader).await;
     server.close().await;
 }

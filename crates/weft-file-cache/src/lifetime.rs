@@ -30,8 +30,6 @@ pub(crate) struct Shared {
     pub wake: Notify,
     pub resident: AtomicU64,
     pub low_resident: AtomicU64,
-    pub pending_delivery: AtomicUsize,
-    pub pending_low_delivery: AtomicUsize,
     pub pins: AtomicUsize,
     pub in_flight: AtomicUsize,
     pub maintenance: AtomicUsize,
@@ -102,21 +100,6 @@ impl Shared {
         })
     }
 
-    pub fn mark_undelivered(&self, priority: Priority) {
-        self.pending_delivery.fetch_add(1, Ordering::AcqRel);
-        if priority != Priority::Foreground {
-            self.pending_low_delivery.fetch_add(1, Ordering::AcqRel);
-        }
-    }
-
-    pub fn mark_delivered(&self, priority: Priority) {
-        self.pending_delivery.fetch_sub(1, Ordering::AcqRel);
-        if priority != Priority::Foreground {
-            self.pending_low_delivery.fetch_sub(1, Ordering::AcqRel);
-        }
-        self.wake.notify_one();
-    }
-
     pub fn try_reserve(
         self: &Arc<Self>,
         priority: Priority,
@@ -126,20 +109,20 @@ impl Shared {
         let _gate = lock(&self.gate);
         let resident = self.resident.load(Ordering::Acquire);
         let low = self.low_resident.load(Ordering::Acquire);
-        let pending_total = self.pending_delivery.load(Ordering::Acquire);
-        let pending_low = self.pending_low_delivery.load(Ordering::Acquire);
         let total_full = resident.saturating_add(READ_RESERVATION) > self.limits.resident_bytes;
         let low_full = priority != Priority::Foreground
             && low.saturating_add(READ_RESERVATION) > self.limits.resident_bytes / 2;
+        // Wait only while scheduler-owned in-flight work can still release budget;
+        // never wait on buffers already handed off to caller ReadTask channels.
         if total_full {
-            return if running_total > 0 || pending_total > 0 {
+            return if running_total > 0 {
                 ReserveOutcome::Wait
             } else {
                 ReserveOutcome::Busy
             };
         }
         if low_full {
-            return if running_low > 0 || pending_low > 0 {
+            return if running_low > 0 {
                 ReserveOutcome::Wait
             } else {
                 ReserveOutcome::Busy
@@ -275,7 +258,7 @@ impl Drop for Operation {
 
 pub(crate) struct Memory {
     shared: Arc<Shared>,
-    pub(crate) priority: Priority,
+    priority: Priority,
 }
 
 impl Drop for Memory {

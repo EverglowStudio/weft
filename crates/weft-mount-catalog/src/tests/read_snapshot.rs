@@ -449,6 +449,35 @@ async fn same_store_catalog_reads_do_not_block_while_primary_sqlite_connection_h
             .attributes_native(mount, file.occurrence_id, file.native_incarnation)
             .await
             .unwrap();
+        let expected_access_key = b"root-access-rule".to_vec();
+        let derived_root_inode = 9_999_i64;
+        entities::derived::Entity::insert(
+            entities::derived::Model {
+                mount_id: mount.clone(),
+                generation_id: id(),
+                boundary_id: id(),
+                parent: OccurrenceId::ROOT.0 as i64,
+                name: "Derived".into(),
+                phase: "current".into(),
+                gen_seq: 1,
+                gen_ordinal: 1,
+                root_inode: derived_root_inode,
+                public_inode: Some(derived_root_inode),
+                public_snapshot: None,
+                root_access_key: Some(expected_access_key.clone()),
+                app_id: f.config.space.app_id.clone(),
+                workspace_id: f.config.space.workspace_id.clone(),
+                input_epoch: "epoch".into(),
+                input_head: 0,
+                plan: "{}".into(),
+                dirty_epoch: "epoch".into(),
+                dirty_head: 0,
+            }
+            .into_active_model(),
+        )
+        .exec(f.store.connection())
+        .await
+        .unwrap();
 
         // Hold the SAME Store's single primary connection inside an active write transaction.
         let writer_tx = f
@@ -470,33 +499,47 @@ async fn same_store_catalog_reads_do_not_block_while_primary_sqlite_connection_h
             .await
             .unwrap();
 
-        // Read-only catalog queries on the SAME Store must complete immediately via the WAL read pool.
+        // Read-only catalog queries (including namespace authorization) on the SAME Store
+        // must complete immediately via the WAL read pool.
         let requested = [key(&parent), key(&file)];
-        let (looked_up, attrs, page_attrs, xattrs) = tokio::time::timeout(READ_WAIT, async {
-            tokio::try_join!(
-                f.catalog.lookup_native(
-                    mount,
-                    parent.occurrence_id,
-                    parent.native_incarnation,
-                    "alias.bin",
-                    |_| Ok(false),
-                ),
-                f.catalog
-                    .attributes_native(mount, file.occurrence_id, file.native_incarnation),
-                f.catalog.attributes_native_page(mount, &requested),
-                f.catalog
-                    .list_xattrs_native(mount, file.occurrence_id, file.native_incarnation),
-            )
-        })
-        .await
-        .expect("same-Store catalog reads must not block behind primary writer transaction")
-        .unwrap();
+        let (root_key, file_key, looked_up, attrs, page_attrs, xattrs_native, xattrs, cursor) =
+            tokio::time::timeout(READ_WAIT, async {
+                tokio::try_join!(
+                    f.catalog
+                        .derived_root_access_key(mount, OccurrenceId(derived_root_inode as u64)),
+                    f.catalog.derived_access_key(mount, file.file_id),
+                    f.catalog.lookup_native(
+                        mount,
+                        parent.occurrence_id,
+                        parent.native_incarnation,
+                        "alias.bin",
+                        |_| Ok(false),
+                    ),
+                    f.catalog
+                        .attributes_native(mount, file.occurrence_id, file.native_incarnation),
+                    f.catalog.attributes_native_page(mount, &requested),
+                    f.catalog.list_xattrs_native(
+                        mount,
+                        file.occurrence_id,
+                        file.native_incarnation
+                    ),
+                    f.catalog.list_xattrs(mount, file.occurrence_id),
+                    f.catalog.cursor(mount),
+                )
+            })
+            .await
+            .expect("same-Store catalog reads must not block behind primary writer transaction")
+            .unwrap();
 
+        assert_eq!(root_key.as_deref(), Some(expected_access_key.as_slice()));
+        assert_eq!(file_key, None);
         assert_eq!(looked_up, expected_attrs);
         assert_eq!(attrs, expected_attrs);
         assert_eq!(page_attrs.len(), 2);
         assert_eq!(page_attrs[1], expected_attrs);
+        assert!(xattrs_native.is_empty());
         assert!(xattrs.is_empty());
+        assert!(!cursor.epoch.is_empty());
 
         writer_tx.commit().await.unwrap();
         let after = f

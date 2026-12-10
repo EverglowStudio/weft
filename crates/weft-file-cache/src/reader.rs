@@ -51,8 +51,6 @@ impl FileCache {
             wake: Notify::new(),
             resident: AtomicU64::new(0),
             low_resident: AtomicU64::new(0),
-            pending_delivery: AtomicUsize::new(0),
-            pending_low_delivery: AtomicUsize::new(0),
             pins: AtomicUsize::new(0),
             in_flight: AtomicUsize::new(0),
             maintenance: AtomicUsize::new(0),
@@ -307,7 +305,6 @@ impl CacheReader {
                 }),
                 from: 0,
                 len: 0,
-                pending_delivery: None,
                 _operation: operation,
             };
             drop(source);
@@ -377,16 +374,8 @@ impl ReadTask {
             .await
             .map_err(|_| CacheError::Worker)?;
         match result {
-            Ok(mut buffer) => {
-                if self.cancel.is_cancelled() {
-                    drop(buffer);
-                    Err(CacheError::Cancelled)
-                } else {
-                    buffer.mark_delivered();
-                    Ok(buffer)
-                }
-            }
-            Err(error) => Err(error),
+            Ok(_) if self.cancel.is_cancelled() => Err(CacheError::Cancelled),
+            result => result,
         }
     }
 }
@@ -407,15 +396,9 @@ pub struct ReadBuffer {
     pub(crate) chunk: Arc<Chunk>,
     pub(crate) from: usize,
     pub(crate) len: usize,
-    pub(crate) pending_delivery: Option<Priority>,
     pub(crate) _operation: Operation,
 }
 impl ReadBuffer {
-    pub(crate) fn mark_delivered(&mut self) {
-        if let Some(priority) = self.pending_delivery.take() {
-            self._operation.shared.mark_delivered(priority);
-        }
-    }
     pub fn as_slice(&self) -> &[u8] {
         &self.chunk.bytes[self.from..self.from + self.len]
     }
@@ -424,11 +407,6 @@ impl ReadBuffer {
     }
     pub fn is_empty(&self) -> bool {
         self.len == 0
-    }
-}
-impl Drop for ReadBuffer {
-    fn drop(&mut self) {
-        self.mark_delivered();
     }
 }
 impl AsRef<[u8]> for ReadBuffer {
