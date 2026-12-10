@@ -313,6 +313,17 @@ pub struct PrivatePairBinding {
     pub revision: u64,
 }
 
+/// Host-verified fixed route identity used when admitting a private pair binding
+/// for a `RouteSession::open_fixed_with_item_sync` peer that is intentionally
+/// absent from `weft_pairing`. Deliberately does not implement `Deserialize` so
+/// untrusted RPC input cannot supply a trusted route.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TrustedFixedRoute {
+    pub pair_space: ItemSpaceKey,
+    pub pairing_id: String,
+    pub expected_remote_node: String,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum PrivateSyncStatus {

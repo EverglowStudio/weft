@@ -18,6 +18,17 @@ use tokio::sync::watch;
 use uniffi_core::async_runtime::{CancellationToken, TaskHandle};
 use weft_storage::pairings::PairingRecord;
 
+/// Provenance of the peer transport that started a sync round extension.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SyncPeerOrigin {
+    /// Ordinary stored `weft_pairing` peer (`ItemPeerSession`).
+    StoredPairing,
+    /// Verified `RouteSession::open_with_item_sync` backed by stored `weft_pairing`.
+    StoredRoute,
+    /// Verified `RouteSession::open_fixed_with_item_sync` backed by host-supplied HTTPS credentials.
+    FixedRoute,
+}
+
 /// An optional domain joins the existing authenticated organization connection.
 pub trait SyncRoundExtension: std::any::Any + Send + Sync {
     fn start(
@@ -25,6 +36,7 @@ pub trait SyncRoundExtension: std::any::Any + Send + Sync {
         space: &ItemSpaceKey,
         pairing: &str,
         actual_node: Option<&str>,
+        origin: SyncPeerOrigin,
     ) -> Box<dyn SyncRoundParticipant>;
 }
 
@@ -154,6 +166,7 @@ pub(crate) async fn sync_client(
     stop: CancellationToken,
     pairing_id: String,
     actual_node: String,
+    origin: SyncPeerOrigin,
 ) -> Result<(), ConnectError> {
     let (organization, _) = watch::channel(PeerStatus::default());
     let (bodies, _) = watch::channel(PeerStatus::default());
@@ -161,7 +174,7 @@ pub(crate) async fn sync_client(
         _ = stop.cancelled() => Ok(()),
         _ = access.stop.cancelled() => Ok(()),
         _ = remote.stop.cancelled() => Ok(()),
-        result = cycle_client(access.clone(), &remote, &space, &organization, &stop, (&pairing_id, Some(&actual_node))) => result,
+        result = cycle_client(access.clone(), &remote, &space, &organization, &stop, (&pairing_id, Some(&actual_node), origin)) => result,
         result = crate::item_body_sync::cycle_client(access.clone(), &remote, &space, &bodies, &stop) => result,
     }
 }

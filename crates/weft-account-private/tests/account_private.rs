@@ -876,3 +876,289 @@ async fn capacity_in_later_merge_rolls_back_earlier_row_and_checkpoint() {
     a.close().await.unwrap();
     b.close().await.unwrap();
 }
+
+#[tokio::test]
+async fn trusted_fixed_route_admits_syncs_and_rejects_mismatched_or_unverified_callers() {
+    use weft_core::peer::{CloudRoute, PeerScope, RouteConfig};
+    use weft_storage::{
+        items::ItemSpaceKey,
+        pairings::{PairingRecord, PairingRoute},
+    };
+
+    let (_ad, _au, issuer) = sqlite().await;
+    let (_bd, bu, replica) = sqlite().await;
+    let scope = scope();
+    let key = key(&scope);
+    ensure(&issuer, &scope, ScopeInitialization::Original).await;
+    ensure(&replica, &scope, ScopeInitialization::Bootstrap).await;
+    write(
+        &issuer,
+        &key,
+        0,
+        PrivateIntent::Put(br#"{"v":"from-issuer"}"#.to_vec()),
+    )
+    .await;
+    let issuer_node = issuer.identity().await.unwrap();
+    let replica_node = replica.identity().await.unwrap();
+    let auth = grant(&issuer, &scope, &replica_node, &["credentials"]).await;
+    let pair_space = ItemSpaceKey {
+        app_id: "trove".into(),
+        workspace_id: "fixed-mount".into(),
+    };
+    let pairing_id = "nas-fixed-route".to_owned();
+    let route_config = RouteConfig {
+        scope: PeerScope {
+            app_id: pair_space.app_id.clone(),
+            workspace_id: pair_space.workspace_id.clone(),
+        },
+        target_node_id: issuer_node.clone(),
+        lan_pairing_id: pairing_id.clone(),
+        cloud: None,
+        cached_lan_origins: vec![],
+    };
+    let trusted = TrustedFixedRoute::from_route_config(&route_config).unwrap();
+    let mut with_cloud = route_config.clone();
+    with_cloud.cloud = Some(CloudRoute {
+        pairing_id: "cloud-route".into(),
+        node_id: "cloud-node".into(),
+    });
+    assert_eq!(
+        TrustedFixedRoute::from_route_config(&with_cloud).unwrap_err(),
+        PrivateError::Invalid
+    );
+
+    assert!(replica.pairing_restore().await.unwrap().is_empty());
+
+    let mut fixed = PrivatePairBinding {
+        binding_id: uuid::Uuid::now_v7().to_string(),
+        pair_space: pair_space.clone(),
+        pairing_id: pairing_id.clone(),
+        scope: scope.clone(),
+        binding: binding(),
+        expected_remote_node: issuer_node.clone(),
+        authorization: auth.clone(),
+        resources: vec!["credentials".into()],
+        enabled: true,
+        revision: 0,
+    };
+
+    // Unverified private_pair_put_in remains strict and fails with NotFound when weft_pairing has no row.
+    let tx = begin(&replica).await;
+    assert_eq!(
+        private_pair_put_in(&tx, &fixed).await.unwrap_err(),
+        PrivateError::NotFound
+    );
+    // Mismatched trusted route space, pairing_id, or expected_remote_node is rejected for both enabled and disabled inputs.
+    for enabled in [true, false] {
+        let mut candidate = fixed.clone();
+        candidate.enabled = enabled;
+        let mut wrong_space = trusted.clone();
+        wrong_space.pair_space.workspace_id = "other-space".into();
+        assert_eq!(
+            private_pair_put_trusted_route_in(&tx, &candidate, &wrong_space)
+                .await
+                .unwrap_err(),
+            PrivateError::BindingMismatch
+        );
+        let mut wrong_pairing = trusted.clone();
+        wrong_pairing.pairing_id = "other-pairing".into();
+        assert_eq!(
+            private_pair_put_trusted_route_in(&tx, &candidate, &wrong_pairing)
+                .await
+                .unwrap_err(),
+            PrivateError::BindingMismatch
+        );
+        let mut wrong_node = trusted.clone();
+        wrong_node.expected_remote_node = "other-node".into();
+        assert_eq!(
+            private_pair_put_trusted_route_in(&tx, &candidate, &wrong_node)
+                .await
+                .unwrap_err(),
+            PrivateError::BindingMismatch
+        );
+    }
+    tx.rollback().await.unwrap();
+
+    // Host-verified admission succeeds with zero rows in weft_pairing.
+    let tx = begin(&replica).await;
+    fixed.revision = private_pair_put_trusted_route_in(&tx, &fixed, &trusted)
+        .await
+        .unwrap();
+    assert_eq!(fixed.revision, 1);
+    assert!(
+        private_pair_checkpoint_in(&tx, &fixed)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    tx.commit().await.unwrap();
+    assert!(replica.pairing_restore().await.unwrap().is_empty());
+
+    // Full storage round-trip (pull -> ack -> local update -> push -> push-ack) with zero rows in weft_pairing.
+    let first_page = page(&issuer, &auth, None, 16).await;
+    let receipt = pull(&replica, &fixed, &first_page).await;
+    assert_eq!(
+        read(&replica, &key).await.ready_payload(),
+        Some(br#"{"v":"from-issuer"}"#.as_slice())
+    );
+    assert_eq!(
+        ack(&issuer, &auth, &receipt).await,
+        vec![AckOutcome::Confirmed]
+    );
+    let tx = begin(&issuer).await;
+    assert_eq!(
+        private_progress_in(&tx, &key).await.unwrap()[0].status,
+        PrivateSyncStatus::Synced
+    );
+    tx.commit().await.unwrap();
+
+    let replica_rev = read(&replica, &key).await.revision;
+    write(
+        &replica,
+        &key,
+        replica_rev,
+        PrivateIntent::Put(br#"{"v":"from-replica"}"#.to_vec()),
+    )
+    .await;
+    let tx = begin(&replica).await;
+    let push = private_push_page_in(&tx, &fixed, None, 16).await.unwrap();
+    tx.commit().await.unwrap();
+    assert_eq!(push.entries.len(), 1);
+    let tx = begin(&issuer).await;
+    let principal = private_authenticate_in(&tx, &auth).await.unwrap();
+    let push_receipt = private_receive_in(&tx, &principal, &push).await.unwrap();
+    tx.commit().await.unwrap();
+    assert_eq!(
+        read(&issuer, &key).await.ready_payload(),
+        Some(br#"{"v":"from-replica"}"#.as_slice())
+    );
+    let tx = begin(&replica).await;
+    assert_eq!(
+        private_push_ack_in(&tx, &fixed, &push_receipt)
+            .await
+            .unwrap(),
+        vec![AckOutcome::Confirmed]
+    );
+    assert_eq!(
+        private_progress_in(&tx, &key).await.unwrap()[0].status,
+        PrivateSyncStatus::Synced
+    );
+    tx.commit().await.unwrap();
+
+    // Unverified private_pair_put_in cannot mutate or hijack an existing fixed-route binding, even if a pairing row is added later.
+    let tx = begin(&replica).await;
+    assert_eq!(
+        private_pair_put_in(&tx, &fixed).await.unwrap_err(),
+        PrivateError::BindingMismatch
+    );
+    let mut disable_via_unverified = fixed.clone();
+    disable_via_unverified.enabled = false;
+    assert_eq!(
+        private_pair_put_in(&tx, &disable_via_unverified)
+            .await
+            .unwrap_err(),
+        PrivateError::BindingMismatch
+    );
+    // Disable and re-enable the fixed-route binding cleanly through the trusted route API.
+    let mut disabled = fixed.clone();
+    disabled.enabled = false;
+    disabled.revision = private_pair_put_trusted_route_in(&tx, &disabled, &trusted)
+        .await
+        .unwrap();
+    assert_eq!(disabled.revision, 2);
+    assert_eq!(
+        private_pair_checkpoint_in(&tx, &disabled)
+            .await
+            .unwrap_err(),
+        PrivateError::PermissionDenied
+    );
+    assert!(private_progress_in(&tx, &key).await.unwrap().is_empty());
+    let mut reenabled = disabled.clone();
+    reenabled.enabled = true;
+    reenabled.revision = private_pair_put_trusted_route_in(&tx, &reenabled, &trusted)
+        .await
+        .unwrap();
+    assert_eq!(reenabled.revision, 3);
+    assert!(
+        private_pair_checkpoint_in(&tx, &reenabled)
+            .await
+            .unwrap()
+            .is_some()
+    );
+    // Denial persists across reopen and clears only through trusted-route revision update.
+    private_pair_denied_in(&tx, &reenabled).await.unwrap();
+    tx.commit().await.unwrap();
+    replica.close().await.unwrap();
+
+    let replica = Store::open_existing(&bu).await.unwrap();
+    let tx = begin(&replica).await;
+    assert_eq!(
+        private_pair_checkpoint_in(&tx, &reenabled)
+            .await
+            .unwrap_err(),
+        PrivateError::PermissionDenied
+    );
+    assert_eq!(
+        private_progress_in(&tx, &key).await.unwrap()[0].status,
+        PrivateSyncStatus::PermissionDenied
+    );
+    reenabled.revision = private_pair_put_trusted_route_in(&tx, &reenabled, &trusted)
+        .await
+        .unwrap();
+    assert_eq!(reenabled.revision, 4);
+    assert!(
+        private_pair_checkpoint_in(&tx, &reenabled)
+            .await
+            .unwrap()
+            .is_some()
+    );
+    tx.commit().await.unwrap();
+
+    // A stored-pairing binding cannot be converted into a fixed-route binding under the same binding_id,
+    // and disabling its weft_pairing row still revokes authorize_pair.
+    let stored_binding = pair(
+        &replica,
+        &scope,
+        &issuer_node,
+        auth.clone(),
+        &["credentials"],
+    )
+    .await;
+    let stored_as_fixed = TrustedFixedRoute {
+        pair_space: stored_binding.pair_space.clone(),
+        pairing_id: stored_binding.pairing_id.clone(),
+        expected_remote_node: stored_binding.expected_remote_node.clone(),
+    };
+    let tx = begin(&replica).await;
+    assert_eq!(
+        private_pair_put_trusted_route_in(&tx, &stored_binding, &stored_as_fixed)
+            .await
+            .unwrap_err(),
+        PrivateError::BindingMismatch
+    );
+    tx.rollback().await.unwrap();
+    replica
+        .pairing_save(PairingRecord {
+            id: stored_binding.pairing_id.clone(),
+            app_id: stored_binding.pair_space.app_id.clone(),
+            workspace_id: stored_binding.pair_space.workspace_id.clone(),
+            base_url: "https://fixture.invalid".into(),
+            trusted_cert_pem: String::new(),
+            bearer_token: "fixture-library-token".repeat(2),
+            route: PairingRoute::Https,
+            enabled: false,
+        })
+        .await
+        .unwrap();
+    let tx = begin(&replica).await;
+    assert_eq!(
+        private_pair_checkpoint_in(&tx, &stored_binding)
+            .await
+            .unwrap_err(),
+        PrivateError::PermissionDenied
+    );
+    tx.rollback().await.unwrap();
+
+    issuer.close().await.unwrap();
+    replica.close().await.unwrap();
+}

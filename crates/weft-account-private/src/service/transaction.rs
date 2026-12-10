@@ -153,6 +153,24 @@ pub async fn private_issue_grant(
     .await
 }
 
+impl TrustedFixedRoute {
+    /// Derive a trusted fixed route from a validated single-target `RouteConfig`.
+    /// Fixed routes must not configure a cloud fallback.
+    pub fn from_route_config(config: &weft_core::peer::RouteConfig) -> PrivateResult<Self> {
+        if config.validate().is_err() || config.cloud.is_some() {
+            return Err(PrivateError::Invalid);
+        }
+        Ok(Self {
+            pair_space: weft_storage::items::ItemSpaceKey {
+                app_id: config.scope.app_id.clone(),
+                workspace_id: config.scope.workspace_id.clone(),
+            },
+            pairing_id: config.lan_pairing_id.clone(),
+            expected_remote_node: config.target_node_id.clone(),
+        })
+    }
+}
+
 /// Bind private state to an existing Pair address and a pinned actual node.
 /// Replacing this local binding is the only way to resume a denied scope.
 pub async fn private_pair_put(
@@ -161,6 +179,33 @@ pub async fn private_pair_put(
 ) -> Result<u64, ConnectError> {
     private_transaction(owner, move |tx| {
         Box::pin(async move { Ok((private_pair_put_in(tx, &binding).await?, true)) })
+    })
+    .await
+}
+
+/// Bind private state to a host-verified fixed route that is intentionally absent
+/// from `weft_pairing`. When `binding.enabled` is true, the Owner must have
+/// reserved the route's `(pair_space, pairing_id)` at open time.
+pub async fn private_pair_put_trusted_route(
+    owner: &Owner,
+    binding: PrivatePairBinding,
+    trusted_route: TrustedFixedRoute,
+) -> Result<u64, ConnectError> {
+    let route_reserved =
+        owner.has_route_pairing(&trusted_route.pair_space, &trusted_route.pairing_id);
+    private_transaction(owner, move |tx| {
+        Box::pin(async move {
+            Ok((
+                private_pair_put_trusted_route_checked_in(
+                    tx,
+                    &binding,
+                    &trusted_route,
+                    route_reserved,
+                )
+                .await?,
+                true,
+            ))
+        })
     })
     .await
 }

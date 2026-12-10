@@ -781,7 +781,15 @@ pub(super) async fn cycle(
         workspace_id: record.workspace_id.clone(),
     };
     let remote = crate::pairing::client(record)?;
-    let result = cycle_client(access, &remote, &key, publish, stop, (&record.id, None)).await;
+    let result = cycle_client(
+        access,
+        &remote,
+        &key,
+        publish,
+        stop,
+        (&record.id, None, super::SyncPeerOrigin::StoredPairing),
+    )
+    .await;
     remote.close().await;
     result
 }
@@ -793,7 +801,7 @@ pub(crate) async fn cycle_client(
     key: &ItemSpaceKey,
     publish: &watch::Sender<PeerStatus>,
     stop: &CancellationToken,
-    peer: (&str, Option<&str>),
+    peer: (&str, Option<&str>, super::SyncPeerOrigin),
 ) -> Result<(), ConnectError> {
     let mut incoming = remote.item_watch(key.clone());
     let mut outgoing = access.item_watch(key.clone());
@@ -826,7 +834,7 @@ pub(crate) async fn cycle_client(
             {
                 let registered = extensions.borrow_and_update();
                 for extension in &registered[participants.len()..] {
-                    participants.push(extension.start(key, peer.0, peer.1));
+                    participants.push(extension.start(key, peer.0, peer.1, peer.2));
                 }
             }
             for participant in &mut participants {

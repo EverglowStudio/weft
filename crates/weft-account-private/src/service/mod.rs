@@ -11,8 +11,8 @@ pub(crate) mod wire;
 use crate::storage::*;
 pub use client::PrivateClient;
 pub use transaction::{
-    PrivateRollbackError, private_issue_grant, private_pair_put, private_progress,
-    private_revoke_grant,
+    PrivateRollbackError, private_issue_grant, private_pair_put, private_pair_put_trusted_route,
+    private_progress, private_revoke_grant,
 };
 
 use connectrpc::RequestContext;

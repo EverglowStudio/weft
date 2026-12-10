@@ -43,10 +43,14 @@ the original default headers never acquire this capability.
 
 `PrivatePairBinding` is re-exported from `weft_account_private`; its
 authoritative declaration is in this crate’s `src/storage/types.rs`.
-`binding_id` is a stable local UUID. `pair_space` and `pairing_id` name an existing,
-enabled Library Pair; the private account `scope` is separate. Storage verifies
-the original Pair inside `private_pair_put_in`, so management callers do not need
-a separate pretransaction Core validation API. The expected remote node and
+`binding_id` is a stable local UUID. `pair_space` and `pairing_id` name either
+an existing, enabled Library Pair (`private_pair_put_in` / `private_pair_put`)
+or a host-verified fixed route peer intentionally absent from `weft_pairing`
+(`private_pair_put_trusted_route_in` / `private_pair_put_trusted_route` with
+`TrustedFixedRoute`). The private account `scope` is separate. Storage verifies
+the original Pair inside `private_pair_put_in`, and verifies the host-supplied
+`TrustedFixedRoute` inside `private_pair_put_trusted_route_in`, preserving the
+immutable route trust mode per `binding_id`. The expected remote node and
 immutable account binding must match the accepted grant's audience and scope.
 
 `src/service/transaction.rs` provides trusted local asynchronous functions:
@@ -54,6 +58,7 @@ immutable account binding must match the accepted grant's audience and scope.
 ```rust,ignore
 private_issue_grant(&Owner, PrivateGrantRequest) -> Result<IssuedPrivateGrant, ConnectError>
 private_pair_put(&Owner, PrivatePairBinding) -> Result<u64, ConnectError>
+private_pair_put_trusted_route(&Owner, PrivatePairBinding, TrustedFixedRoute) -> Result<u64, ConnectError>
 private_revoke_grant(&Owner, String) -> Result<(), ConnectError>
 private_progress(&Owner, PrivateKey) -> Result<Vec<PrivateProgress>, ConnectError>
 ```

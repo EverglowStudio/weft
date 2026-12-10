@@ -4,6 +4,7 @@ use sea_orm::{
     QuerySelect, Set,
     sea_query::{Expr, ExprTrait, OnConflict},
 };
+use serde::{Deserialize, Serialize};
 use subtle::ConstantTimeEq;
 use weft_storage::{Store, StoreError, db};
 
@@ -304,8 +305,30 @@ pub async fn private_revoke_grant_in(
     disable_member(tx, &grant.scope_id, &grant.peer_id).await
 }
 
-pub(super) fn decode_pair(row: &pair::Model) -> PrivateResult<PrivatePairBinding> {
-    let mut binding: PrivatePairBinding = decode(&row.configuration)?;
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum PairRouteTrust {
+    StoredPairing,
+    FixedRoute,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct StoredPairRecord {
+    binding: PrivatePairBinding,
+    route_trust: PairRouteTrust,
+}
+
+pub(crate) struct DecodedPair {
+    pub(crate) binding: PrivatePairBinding,
+    pub(crate) route_trust: PairRouteTrust,
+}
+
+pub(super) fn decode_pair_record(row: &pair::Model) -> PrivateResult<DecodedPair> {
+    let StoredPairRecord {
+        mut binding,
+        route_trust,
+    } = decode(&row.configuration)?;
     if binding.binding_id != row.id
         || scope_id(&binding.scope)? != row.scope_id
         || binding.expected_remote_node != row.peer_id
@@ -318,7 +341,14 @@ pub(super) fn decode_pair(row: &pair::Model) -> PrivateResult<PrivatePairBinding
     }
     binding.enabled = row.enabled;
     binding.revision = row.revision as u64;
-    Ok(binding)
+    Ok(DecodedPair {
+        binding,
+        route_trust,
+    })
+}
+
+pub(super) fn decode_pair(row: &pair::Model) -> PrivateResult<PrivatePairBinding> {
+    Ok(decode_pair_record(row)?.binding)
 }
 
 async fn original_pair(
@@ -334,9 +364,10 @@ async fn original_pair(
     }
 }
 
-pub async fn private_pair_put_in(
+async fn pair_put_in(
     tx: &DatabaseTransaction,
     binding: &PrivatePairBinding,
+    trusted_route: Option<(&TrustedFixedRoute, Option<bool>)>,
 ) -> PrivateResult<u64> {
     causal::uuid(&binding.binding_id)?;
     causal::uuid(&binding.authorization.grant_id)?;
@@ -347,6 +378,21 @@ pub async fn private_pair_put_in(
     causal::namespace(&binding.pairing_id)?;
     causal::resources(&binding.resources)?;
     causal::binding(&binding.binding)?;
+    let (route_trust, owner_reserved) = if let Some((trusted, owner_reserved)) = trusted_route {
+        causal::namespace(&trusted.pair_space.app_id)?;
+        causal::namespace(&trusted.pair_space.workspace_id)?;
+        causal::namespace(&trusted.pairing_id)?;
+        causal::namespace(&trusted.expected_remote_node)?;
+        if binding.pair_space != trusted.pair_space
+            || binding.pairing_id != trusted.pairing_id
+            || binding.expected_remote_node != trusted.expected_remote_node
+        {
+            return Err(PrivateError::BindingMismatch);
+        }
+        (PairRouteTrust::FixedRoute, owner_reserved)
+    } else {
+        (PairRouteTrust::StoredPairing, None)
+    };
     let scope = lock_scope(tx, &scope_id(&binding.scope)?).await?;
     if row_binding(&scope) != binding.binding {
         return Err(PrivateError::BindingMismatch);
@@ -356,16 +402,17 @@ pub async fn private_pair_put_in(
     }
     let old = db!(pair::Entity::find_by_id(binding.binding_id.clone()).one(tx))?;
     if let Some(old) = &old {
-        let previous = decode_pair(old)?;
-        if previous.scope != binding.scope
-            || previous.binding != binding.binding
-            || previous.expected_remote_node != binding.expected_remote_node
-            || previous.pair_space != binding.pair_space
-            || previous.pairing_id != binding.pairing_id
+        let previous = decode_pair_record(old)?;
+        if previous.route_trust != route_trust
+            || previous.binding.scope != binding.scope
+            || previous.binding.binding != binding.binding
+            || previous.binding.expected_remote_node != binding.expected_remote_node
+            || previous.binding.pair_space != binding.pair_space
+            || previous.binding.pairing_id != binding.pairing_id
         {
             return Err(PrivateError::BindingMismatch);
         }
-        if previous.revision != binding.revision {
+        if previous.binding.revision != binding.revision {
             return Err(PrivateError::Conflict);
         }
     } else if binding.revision != 0 {
@@ -378,7 +425,14 @@ pub async fn private_pair_put_in(
         old.revision.checked_add(1).ok_or(PrivateError::Capacity)
     })?;
     if binding.enabled {
-        original_pair(tx, binding).await?;
+        match route_trust {
+            PairRouteTrust::StoredPairing => original_pair(tx, binding).await?,
+            PairRouteTrust::FixedRoute => {
+                if owner_reserved == Some(false) {
+                    return Err(PrivateError::PermissionDenied);
+                }
+            }
+        }
         member(
             tx,
             &scope,
@@ -399,7 +453,10 @@ pub async fn private_pair_put_in(
         enabled: Set(binding.enabled),
         revision: Set(revision),
         denied: Set(false),
-        configuration: Set(encode(binding)?)
+        configuration: Set(encode(&StoredPairRecord {
+            binding: binding.clone(),
+            route_trust,
+        })?)
     })
     .on_conflict(
         OnConflict::column(pair::Column::Id)
@@ -416,11 +473,37 @@ pub async fn private_pair_put_in(
     Ok(revision as u64)
 }
 
-pub async fn private_pair_list_in(
+pub async fn private_pair_put_in(
+    tx: &DatabaseTransaction,
+    binding: &PrivatePairBinding,
+) -> PrivateResult<u64> {
+    pair_put_in(tx, binding, None).await
+}
+
+/// Admit or update a private pair binding against a host-verified fixed route
+/// that is intentionally absent from `weft_pairing`.
+pub async fn private_pair_put_trusted_route_in(
+    tx: &DatabaseTransaction,
+    binding: &PrivatePairBinding,
+    trusted_route: &TrustedFixedRoute,
+) -> PrivateResult<u64> {
+    pair_put_in(tx, binding, Some((trusted_route, None))).await
+}
+
+pub(crate) async fn private_pair_put_trusted_route_checked_in(
+    tx: &DatabaseTransaction,
+    binding: &PrivatePairBinding,
+    trusted_route: &TrustedFixedRoute,
+    owner_reserved: bool,
+) -> PrivateResult<u64> {
+    pair_put_in(tx, binding, Some((trusted_route, Some(owner_reserved)))).await
+}
+
+pub(crate) async fn private_pair_list_records_in(
     tx: &DatabaseTransaction,
     after: Option<&str>,
     limit: usize,
-) -> PrivateResult<Vec<PrivatePairBinding>> {
+) -> PrivateResult<Vec<DecodedPair>> {
     if limit == 0 || limit > MAX_MEMBERS {
         return Err(PrivateError::Capacity);
     }
@@ -434,8 +517,20 @@ pub async fn private_pair_list_in(
         .limit(limit as u64)
         .all(tx))?
     .iter()
-    .map(decode_pair)
+    .map(decode_pair_record)
     .collect()
+}
+
+pub async fn private_pair_list_in(
+    tx: &DatabaseTransaction,
+    after: Option<&str>,
+    limit: usize,
+) -> PrivateResult<Vec<PrivatePairBinding>> {
+    Ok(private_pair_list_records_in(tx, after, limit)
+        .await?
+        .into_iter()
+        .map(|decoded| decoded.binding)
+        .collect())
 }
 
 pub(super) async fn authorize_pair(
@@ -445,7 +540,8 @@ pub(super) async fn authorize_pair(
     let scope = lock_scope(tx, &scope_id(&binding.scope)?).await?;
     let row = db!(pair::Entity::find_by_id(binding.binding_id.clone()).one(tx))?
         .ok_or(PrivateError::PermissionDenied)?;
-    let current = decode_pair(&row)?;
+    let decoded = decode_pair_record(&row)?;
+    let current = decoded.binding;
     if !row.enabled
         || row.denied
         || current.revision != binding.revision
@@ -454,7 +550,9 @@ pub(super) async fn authorize_pair(
     {
         return Err(PrivateError::PermissionDenied);
     }
-    original_pair(tx, binding).await?;
+    if decoded.route_trust == PairRouteTrust::StoredPairing {
+        original_pair(tx, binding).await?;
+    }
     member_rows(
         tx,
         &scope,

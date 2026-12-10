@@ -16,9 +16,12 @@ mod sync;
 mod types;
 
 pub use causal::{canonical_payload, merge_states, state_digest};
+pub(crate) use grants::{
+    PairRouteTrust, private_pair_list_records_in, private_pair_put_trusted_route_checked_in,
+};
 pub use grants::{
     private_authenticate_in, private_issue_grant_in, private_pair_denied_in, private_pair_list_in,
-    private_pair_put_in, private_revoke_grant_in,
+    private_pair_put_in, private_pair_put_trusted_route_in, private_revoke_grant_in,
 };
 pub use persistence::{ensure_schema, validate_schema};
 pub use persistence::{

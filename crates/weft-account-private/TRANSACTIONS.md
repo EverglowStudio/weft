@@ -39,6 +39,8 @@ private_receive_in(tx, principal: &PrivatePrincipal,
 private_ack_in(tx, principal: &PrivatePrincipal,
     acknowledgements: &[PrivateAck]) -> Result<Vec<AckOutcome>>;
 private_pair_put_in(tx, binding: &PrivatePairBinding) -> Result<u64>;
+private_pair_put_trusted_route_in(tx, binding: &PrivatePairBinding,
+    trusted_route: &TrustedFixedRoute) -> Result<u64>;
 private_pair_list_in(tx, after: Option<&str>, limit: usize) -> Result<Vec<PrivatePairBinding>>;
 private_pull_in(tx, binding: &PrivatePairBinding,
     page: &PrivatePage) -> Result<PrivateReceiveReceipt>;
@@ -60,8 +62,15 @@ from the stored grant and checks its audience against this Store's identity.
 Authorized operations recheck the current grant revision. Pair operations recheck
 the persisted binding revision and use the pinned actual remote node.
 
-`PrivatePairBinding.pair_space` and `pairing_id` address the original Library
-Pair, independently of the private account scope. `binding_id` is a stable local
+`PrivatePairBinding.pair_space` and `pairing_id` address either an enabled
+Library Pair in `weft_pairing` (admitted via `private_pair_put_in`) or a
+host-verified fixed route absent from `weft_pairing` (admitted via
+`private_pair_put_trusted_route_in` with a non-deserializable
+`TrustedFixedRoute`), independently of the private account scope. The binding's
+route trust mode is immutable per `binding_id`. Fixed-route bindings only run
+on verified `RouteSession::open_fixed_with_item_sync` sessions whose
+`(pair_space, pairing_id)` is reserved on the `Owner` (never on stored-pairing
+`ItemPeerSession` or `RouteSession::open_with_item_sync` sessions). `binding_id` is a stable local
 UUID used as the enumeration cursor; a new binding has revision zero. Put returns
 the persisted revision. List returns both enabled and disabled bindings in UUID
 order. Permission denial is persisted; checkpoint, pull, push and push-ACK reject

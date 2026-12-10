@@ -4567,6 +4567,7 @@ dependencies = [
  "hyper",
  "hyper-util",
  "loro",
+ "rcgen",
  "sea-orm",
  "sea-orm-macros",
  "sea-orm-sync",

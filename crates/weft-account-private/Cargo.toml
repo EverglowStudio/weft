@@ -41,4 +41,5 @@ hyper = { version = "1", features = ["client", "http1"] }
 hyper-util = { version = "0.1", features = ["client-legacy", "server-auto", "service", "tokio"] }
 tower = { version = "0.5", features = ["util"] }
 tempfile = "3"
+rcgen = { version = "0.14", default-features = false, features = ["pem", "ring"] }
 tokio = { workspace = true, features = ["rt-multi-thread", "time", "net", "process", "io-util"] }

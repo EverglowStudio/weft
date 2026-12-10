@@ -3,7 +3,7 @@ use super::{transaction::private_transaction, *};
 use weft_core::{
     ErrorCode,
     client::Client,
-    item_sync::{SyncRoundExtension, SyncRoundParticipant},
+    item_sync::{SyncPeerOrigin, SyncRoundExtension, SyncRoundParticipant},
     items::ItemSpaceKey,
     peer::PeerScope,
 };
@@ -21,12 +21,15 @@ impl SyncRoundExtension for PrivateSyncExtension {
         space: &ItemSpaceKey,
         pairing: &str,
         actual: Option<&str>,
+        origin: SyncPeerOrigin,
     ) -> Box<dyn SyncRoundParticipant> {
         Box::new(PrivateSync {
             owner: self.0.clone(),
             pair_space: space.clone(),
             pairing_id: pairing.to_owned(),
             actual_node: actual.map(str::to_owned),
+            from_verified_route: actual.is_some(),
+            origin,
             after_binding: None,
         })
     }
@@ -37,6 +40,8 @@ struct PrivateSync {
     pair_space: ItemSpaceKey,
     pairing_id: String,
     actual_node: Option<String>,
+    from_verified_route: bool,
+    origin: SyncPeerOrigin,
     after_binding: Option<String>,
 }
 
@@ -61,22 +66,37 @@ impl PrivateSync {
     /// binding cursor contains no payload; checkpoints/outbox/denial are SQL.
     async fn sync(&mut self, remote: &Client) -> Result<bool, ConnectError> {
         let after = self.after_binding.clone();
-        let bindings = private_transaction(self.live_owner()?.as_ref(), move |tx| {
-            Box::pin(async move {
-                Ok((
-                    private_pair_list_in(tx, after.as_deref(), MAX_PAGE_ENTRIES).await?,
-                    false,
-                ))
+        // Drop the upgraded Owner before any remote I/O in `transfer`.
+        let (fixed_route_eligible, bindings) = {
+            let owner = self.live_owner()?;
+            let fixed_route_eligible = self.origin == SyncPeerOrigin::FixedRoute
+                && self.from_verified_route
+                && owner.has_route_pairing(&self.pair_space, &self.pairing_id);
+            let bindings = private_transaction(owner.as_ref(), move |tx| {
+                Box::pin(async move {
+                    Ok((
+                        private_pair_list_records_in(tx, after.as_deref(), MAX_PAGE_ENTRIES)
+                            .await?,
+                        false,
+                    ))
+                })
             })
-        })
-        .await?;
+            .await?;
+            (fixed_route_eligible, bindings)
+        };
         let end = bindings.len() < MAX_PAGE_ENTRIES;
         let count = bindings.len();
-        for (index, binding) in bindings.into_iter().enumerate() {
+        for (index, decoded) in bindings.into_iter().enumerate() {
+            let binding = decoded.binding;
             self.after_binding = Some(binding.binding_id.clone());
+            let trust_matches = match decoded.route_trust {
+                PairRouteTrust::StoredPairing => self.origin != SyncPeerOrigin::FixedRoute,
+                PairRouteTrust::FixedRoute => fixed_route_eligible,
+            };
             if !binding.enabled
                 || binding.pair_space != self.pair_space
                 || binding.pairing_id != self.pairing_id
+                || !trust_matches
             {
                 continue;
             }

@@ -79,7 +79,15 @@ impl RouteSession {
         owner: &Arc<Owner>,
         config: RouteConfig,
     ) -> Result<Self, RouteError> {
-        Self::open_inner(owner, config, Some(owner.item_access())).await
+        Self::open_inner(
+            owner,
+            config,
+            Some((
+                owner.item_access(),
+                crate::item_sync::SyncPeerOrigin::StoredRoute,
+            )),
+        )
+        .await
     }
 
     /// Replicate the credential's own workspace over a host-configured HTTPS peer.
@@ -109,26 +117,34 @@ impl RouteSession {
             lan: peer,
             cloud: None,
         };
-        Self::start(owner, config, credentials, Some(owner.item_access()))
+        Self::start(
+            owner,
+            config,
+            credentials,
+            Some((
+                owner.item_access(),
+                crate::item_sync::SyncPeerOrigin::FixedRoute,
+            )),
+        )
     }
 
     async fn open_inner(
         owner: &Arc<Owner>,
         config: RouteConfig,
-        sync_access: Option<ItemAccess>,
+        sync: Option<(ItemAccess, crate::item_sync::SyncPeerOrigin)>,
     ) -> Result<Self, RouteError> {
         if config.pairing_keys()? != owner.route_pairings {
             return Err(RouteError::PairingUnavailable);
         }
         let credentials = config.credentials(owner).await?;
-        Self::start(owner, config, credentials, sync_access)
+        Self::start(owner, config, credentials, sync)
     }
 
     fn start(
         owner: &Arc<Owner>,
         config: RouteConfig,
         credentials: Credentials,
-        sync_access: Option<ItemAccess>,
+        sync: Option<(ItemAccess, crate::item_sync::SyncPeerOrigin)>,
     ) -> Result<Self, RouteError> {
         owner.ensure_open().map_err(|_| RouteError::Closed)?;
         if owner.route_in_use.swap(true, Ordering::AcqRel) {
@@ -158,7 +174,7 @@ impl RouteSession {
             publish,
             stop.clone(),
             owner_stop.clone(),
-            sync_access,
+            sync,
         );
         let configuration = worker.configuration.clone();
         let completion = Owned::spawn(
@@ -326,7 +342,7 @@ struct Worker {
     route_generation: u64,
     attempt: Option<Attempt>,
     active: Option<Active>,
-    sync_access: Option<ItemAccess>,
+    sync: Option<(ItemAccess, crate::item_sync::SyncPeerOrigin)>,
     current: Arc<Mutex<Option<RouteLease>>>,
     configuration: Arc<Mutex<RouteConfig>>,
     publish: watch::Sender<RouteStatus>,
@@ -344,7 +360,7 @@ impl Worker {
         publish: watch::Sender<RouteStatus>,
         stop: CancellationToken,
         owner_stop: CancellationToken,
-        sync_access: Option<ItemAccess>,
+        sync: Option<(ItemAccess, crate::item_sync::SyncPeerOrigin)>,
     ) -> Self {
         let now = Instant::now();
         let mut origins = vec![credentials.lan.base_url.clone()];
@@ -388,7 +404,7 @@ impl Worker {
             route_generation: 0,
             attempt: None,
             active: None,
-            sync_access,
+            sync,
             current,
             publish,
             stop,
@@ -777,7 +793,7 @@ impl Worker {
                     self.current.lock().unwrap().take();
                     previous.lease.client.close().await;
                 }
-                let sync = self.sync_access.as_ref().map(|access| {
+                let sync = self.sync.as_ref().map(|(access, origin)| {
                     crate::item_sync::sync_client(
                         access.clone(),
                         lease.client(),
@@ -797,6 +813,7 @@ impl Worker {
                             self.config.lan_pairing_id.clone()
                         },
                         lease.identity.node_id.clone(),
+                        *origin,
                     )
                     .boxed()
                 });

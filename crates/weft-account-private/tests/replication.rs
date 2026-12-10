@@ -1017,3 +1017,877 @@ async fn a_new_authorized_pair_bootstraps_deleted_state_before_explicit_restore(
     third.close().await.unwrap();
     remote.close().await;
 }
+
+struct TlsNode {
+    owner: Arc<Owner>,
+    url: String,
+    cert_pem: String,
+    stop: CancellationToken,
+    task: JoinHandle<std::io::Result<()>>,
+}
+
+impl TlsNode {
+    async fn open(database: &str) -> Self {
+        let rcgen::CertifiedKey { cert, signing_key } =
+            rcgen::generate_simple_self_signed(vec!["127.0.0.1".into()]).unwrap();
+        let cert_pem = cert.pem();
+        let key_pem = signing_key.serialize_pem();
+        let owner = fixture_store::owner(database).await.unwrap();
+        let handler = Handler::Owner {
+            owner: owner.clone(),
+            allow_proxy: false,
+        };
+        let router = PrivateService::register(
+            owner.clone(),
+            Arc::new(move |ctx| {
+                let mut values = ctx.headers().get_all("authorization").iter();
+                let expected = format!("Bearer {TOKEN}");
+                if values.next().and_then(|v| v.to_str().ok()) == Some(expected.as_str())
+                    && values.next().is_none()
+                {
+                    Ok(())
+                } else {
+                    Err(weft_core::ConnectError::permission_denied(
+                        "transport denied",
+                    ))
+                }
+            }),
+            rpc::router(handler),
+        );
+        let key = space();
+        let peer = PeerService::new(
+            owner.clone(),
+            PeerScope {
+                app_id: key.app_id,
+                workspace_id: key.workspace_id,
+            },
+        )
+        .unwrap();
+        let service = rpc::configured_service(peer.register(router));
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("https://{}", listener.local_addr().unwrap());
+        let stop = CancellationToken::new();
+        let config =
+            lan::LanConfig::from_pem(cert_pem.as_bytes(), key_pem.as_bytes(), TOKEN).unwrap();
+        let task = tokio::spawn(lan::serve_lan_service(
+            listener,
+            service,
+            stop.clone(),
+            config,
+        ));
+        Self {
+            owner,
+            url,
+            cert_pem,
+            stop,
+            task,
+        }
+    }
+
+    fn pairing(&self, pairing_id: &str) -> weft_storage::pairings::PairingRecord {
+        weft_storage::pairings::PairingRecord {
+            id: pairing_id.into(),
+            app_id: space().app_id,
+            workspace_id: space().workspace_id,
+            base_url: self.url.clone(),
+            trusted_cert_pem: self.cert_pem.clone(),
+            bearer_token: TOKEN.into(),
+            route: weft_storage::pairings::PairingRoute::Https,
+            enabled: true,
+        }
+    }
+
+    async fn close(self) {
+        self.stop.cancel();
+        tokio::time::timeout(WAIT, self.task)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        tokio::time::timeout(WAIT, self.owner.close())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            self.owner
+                .stats
+                .watches
+                .load(std::sync::atomic::Ordering::Relaxed),
+            0
+        );
+    }
+}
+
+async fn wait_status(owner: &Owner, key: &PrivateKey, expected: PrivateSyncStatus) {
+    tokio::time::timeout(WAIT, async {
+        loop {
+            if weft_account_private::private_progress(owner, key.clone())
+                .await
+                .unwrap()
+                .iter()
+                .any(|p| p.status == expected)
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .expect("private sync status did not reach expected state");
+}
+
+async fn open_routed_owner(database: &str, route: &weft_core::peer::RouteConfig) -> Arc<Owner> {
+    let owner = Owner::open_with_route(database, route).await.unwrap();
+    owner
+        .storage(|store| {
+            Box::pin(async move {
+                fixture_store::initialize(store)
+                    .await
+                    .map_err(Owner::storage_error)
+            })
+        })
+        .await
+        .unwrap();
+    PrivateSyncExtension::attach(&owner).unwrap();
+    owner
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn fixed_route_bootstraps_acks_pushes_and_enforces_route_boundaries() {
+    use weft_core::peer::{RouteConfig, RouteSession};
+
+    let directory = tempfile::tempdir().unwrap();
+    let database = format!(
+        "sqlite://{}?mode=rwc",
+        directory.path().join("fixed-route.sqlite").display()
+    );
+    let nas = TlsNode::open("sqlite::memory:").await;
+    let route_config = RouteConfig {
+        scope: PeerScope {
+            app_id: space().app_id,
+            workspace_id: space().workspace_id,
+        },
+        target_node_id: nas.owner.identity().to_owned(),
+        lan_pairing_id: "fixed-nas".into(),
+        cloud: None,
+        cached_lan_origins: vec![],
+    };
+    let trusted = TrustedFixedRoute::from_route_config(&route_config).unwrap();
+    let local = open_routed_owner(&database, &route_config).await;
+    let unrouted = fixture_store::owner("sqlite::memory:").await.unwrap();
+    let scope = private_scope();
+    let key = key(&scope);
+    ensure(&nas.owner, &scope, ScopeInitialization::Original).await;
+    ensure(&local, &scope, ScopeInitialization::Bootstrap).await;
+    ensure(&unrouted, &scope, ScopeInitialization::Bootstrap).await;
+    write(
+        &nas.owner,
+        &key,
+        PrivateIntent::Put(br#"{"cookie":"from-nas"}"#.to_vec()),
+    )
+    .await
+    .unwrap();
+    let grant = weft_account_private::private_issue_grant(
+        &nas.owner,
+        PrivateGrantRequest {
+            scope: scope.clone(),
+            binding: account(),
+            peer_id: local.identity().to_owned(),
+            resources: vec!["credentials".into()],
+        },
+    )
+    .await
+    .unwrap();
+    let mut binding = PrivatePairBinding {
+        binding_id: uuid::Uuid::now_v7().to_string(),
+        pair_space: space(),
+        pairing_id: "fixed-nas".into(),
+        scope: scope.clone(),
+        binding: account(),
+        expected_remote_node: nas.owner.identity().to_owned(),
+        authorization: PrivateAuthorization {
+            grant_id: grant.grant_id.clone(),
+            token: grant.token.clone(),
+        },
+        resources: vec!["credentials".into()],
+        enabled: true,
+        revision: 0,
+    };
+
+    // Zero rows in weft_pairing: unverified private_pair_put stays strict.
+    let pairing_count = local
+        .storage(|store| {
+            Box::pin(async move {
+                store
+                    .pairing_restore()
+                    .await
+                    .map(|rows| rows.len())
+                    .map_err(|_| weft_core::ConnectError::unavailable("pairing restore"))
+            })
+        })
+        .await
+        .unwrap();
+    assert_eq!(pairing_count, 0);
+    assert_eq!(
+        weft_account_private::private_pair_put(&local, binding.clone())
+            .await
+            .unwrap_err()
+            .code,
+        ErrorCode::NotFound
+    );
+    // An Owner without the route reserved cannot admit an enabled fixed-route binding.
+    assert_eq!(
+        weft_account_private::private_pair_put_trusted_route(
+            &unrouted,
+            binding.clone(),
+            trusted.clone(),
+        )
+        .await
+        .unwrap_err()
+        .code,
+        ErrorCode::PermissionDenied
+    );
+    // Mismatched trusted route is strictly rejected.
+    let mut wrong_node = trusted.clone();
+    wrong_node.expected_remote_node = "wrong-node".into();
+    assert_eq!(
+        weft_account_private::private_pair_put_trusted_route(&local, binding.clone(), wrong_node)
+            .await
+            .unwrap_err()
+            .code,
+        ErrorCode::PermissionDenied
+    );
+
+    // Host-verified fixed route admission succeeds with zero rows in weft_pairing.
+    binding.revision = weft_account_private::private_pair_put_trusted_route(
+        &local,
+        binding.clone(),
+        trusted.clone(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(binding.revision, 1);
+
+    let route = RouteSession::open_fixed_with_item_sync(
+        &local,
+        route_config.clone(),
+        nas.pairing("fixed-nas"),
+    )
+    .await
+    .unwrap();
+
+    // 1. Pull bootstraps local (Bootstrapping -> Ready) and ACKs issuer (Synced).
+    wait_payload(&local, &key, br#"{"cookie":"from-nas"}"#).await;
+    assert_eq!(view(&local, &key).await.phase, PrivatePhase::Ready);
+    wait_status(&nas.owner, &key, PrivateSyncStatus::Synced).await;
+
+    // 2. Local update pushes back to issuer over the same fixed route.
+    write(
+        &local,
+        &key,
+        PrivateIntent::Put(br#"{"cookie":"from-mac"}"#.to_vec()),
+    )
+    .await
+    .unwrap();
+    wait_payload(&nas.owner, &key, br#"{"cookie":"from-mac"}"#).await;
+    wait_status(&local, &key, PrivateSyncStatus::Synced).await;
+
+    // 3. Issuer update propagates back to local.
+    write(
+        &nas.owner,
+        &key,
+        PrivateIntent::Put(br#"{"cookie":"from-nas-v2"}"#.to_vec()),
+    )
+    .await
+    .unwrap();
+    wait_payload(&local, &key, br#"{"cookie":"from-nas-v2"}"#).await;
+    wait_status(&nas.owner, &key, PrivateSyncStatus::Synced).await;
+
+    // 4. Disabling stops replication while ordinary Item sync continues; re-enabling resumes.
+    let mut disabled = binding.clone();
+    disabled.enabled = false;
+    disabled.revision = weft_account_private::private_pair_put_trusted_route(
+        &local,
+        disabled.clone(),
+        trusted.clone(),
+    )
+    .await
+    .unwrap();
+    write(
+        &local,
+        &key,
+        PrivateIntent::Put(br#"{"cookie":"while-disabled"}"#.to_vec()),
+    )
+    .await
+    .unwrap();
+    local
+        .item_apply(weft_core::items::ApplyItems {
+            space: space(),
+            command_id: "fixed-route-while-disabled".into(),
+            expected_version: None,
+            mutations: vec![weft_core::items::ItemMutation::Create {
+                temp_id: "doc-disabled".into(),
+                kind: weft_core::items::ItemContentKind::Text,
+                types: vec!["weft:document".into()],
+                title: "item while disabled".into(),
+                properties: Default::default(),
+                file: None,
+            }],
+        })
+        .await
+        .unwrap();
+    transport::converged(&local, &nas.owner, &space(), 1).await;
+    assert_eq!(
+        view(&nas.owner, &key).await.ready_payload(),
+        Some(br#"{"cookie":"from-nas-v2"}"#.as_slice())
+    );
+    binding = disabled;
+    binding.enabled = true;
+    binding.revision = weft_account_private::private_pair_put_trusted_route(
+        &local,
+        binding.clone(),
+        trusted.clone(),
+    )
+    .await
+    .unwrap();
+    wait_payload(&nas.owner, &key, br#"{"cookie":"while-disabled"}"#).await;
+
+    // 5. Remote grant revocation persists PermissionDenied without disrupting Items; renewal resumes.
+    weft_account_private::private_revoke_grant(&nas.owner, grant.grant_id)
+        .await
+        .unwrap();
+    write(
+        &local,
+        &key,
+        PrivateIntent::Put(br#"{"cookie":"after-revoke"}"#.to_vec()),
+    )
+    .await
+    .unwrap();
+    wait_status(&local, &key, PrivateSyncStatus::PermissionDenied).await;
+    local
+        .item_apply(weft_core::items::ApplyItems {
+            space: space(),
+            command_id: "fixed-route-after-revoke".into(),
+            expected_version: None,
+            mutations: vec![weft_core::items::ItemMutation::Create {
+                temp_id: "doc-revoked".into(),
+                kind: weft_core::items::ItemContentKind::Text,
+                types: vec!["weft:document".into()],
+                title: "item after revoke".into(),
+                properties: Default::default(),
+                file: None,
+            }],
+        })
+        .await
+        .unwrap();
+    transport::converged(&local, &nas.owner, &space(), 2).await;
+    assert_eq!(
+        view(&nas.owner, &key).await.ready_payload(),
+        Some(br#"{"cookie":"while-disabled"}"#.as_slice())
+    );
+    let renewed = weft_account_private::private_issue_grant(
+        &nas.owner,
+        PrivateGrantRequest {
+            scope: scope.clone(),
+            binding: account(),
+            peer_id: local.identity().to_owned(),
+            resources: vec!["credentials".into()],
+        },
+    )
+    .await
+    .unwrap();
+    binding.authorization = PrivateAuthorization {
+        grant_id: renewed.grant_id,
+        token: renewed.token,
+    };
+    binding.revision = weft_account_private::private_pair_put_trusted_route(
+        &local,
+        binding.clone(),
+        trusted.clone(),
+    )
+    .await
+    .unwrap();
+    wait_payload(&nas.owner, &key, br#"{"cookie":"after-revoke"}"#).await;
+
+    // Confirm weft_pairing remained completely empty throughout.
+    let pairing_count = local
+        .storage(|store| {
+            Box::pin(async move {
+                store
+                    .pairing_restore()
+                    .await
+                    .map(|rows| rows.len())
+                    .map_err(|_| weft_core::ConnectError::unavailable("pairing restore"))
+            })
+        })
+        .await
+        .unwrap();
+    assert_eq!(pairing_count, 0);
+
+    route.close().await.unwrap();
+    unrouted.close().await.unwrap();
+    local.close().await.unwrap();
+    assert_eq!(
+        local
+            .stats
+            .watches
+            .load(std::sync::atomic::Ordering::Relaxed),
+        0
+    );
+    nas.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn fixed_route_binding_never_activates_on_unrouted_owner_item_pair() {
+    use weft_core::peer::RouteConfig;
+
+    let directory = tempfile::tempdir().unwrap();
+    let database = format!(
+        "sqlite://{}?mode=rwc",
+        directory.path().join("unrouted-isolation.sqlite").display()
+    );
+    let remote = Node::open("sqlite::memory:", true).await;
+    let route_config = RouteConfig {
+        scope: PeerScope {
+            app_id: space().app_id,
+            workspace_id: space().workspace_id,
+        },
+        target_node_id: remote.owner.identity().to_owned(),
+        lan_pairing_id: "private".into(),
+        cloud: None,
+        cached_lan_origins: vec![],
+    };
+    let trusted = TrustedFixedRoute::from_route_config(&route_config).unwrap();
+    let scope = private_scope();
+    let key = key(&scope);
+    ensure(&remote.owner, &scope, ScopeInitialization::Original).await;
+    write(
+        &remote.owner,
+        &key,
+        PrivateIntent::Put(br#"{"cookie":"must-not-sync-on-unrouted"}"#.to_vec()),
+    )
+    .await
+    .unwrap();
+
+    let routed = open_routed_owner(&database, &route_config).await;
+    ensure(&routed, &scope, ScopeInitialization::Bootstrap).await;
+    let grant = weft_account_private::private_issue_grant(
+        &remote.owner,
+        PrivateGrantRequest {
+            scope: scope.clone(),
+            binding: account(),
+            peer_id: routed.identity().to_owned(),
+            resources: vec!["credentials".into()],
+        },
+    )
+    .await
+    .unwrap();
+    let mut binding = PrivatePairBinding {
+        binding_id: uuid::Uuid::now_v7().to_string(),
+        pair_space: space(),
+        pairing_id: "private".into(),
+        scope: scope.clone(),
+        binding: account(),
+        expected_remote_node: remote.owner.identity().to_owned(),
+        authorization: PrivateAuthorization {
+            grant_id: grant.grant_id,
+            token: grant.token,
+        },
+        resources: vec!["credentials".into()],
+        enabled: true,
+        revision: 0,
+    };
+    binding.revision = weft_account_private::private_pair_put_trusted_route(
+        &routed,
+        binding.clone(),
+        trusted.clone(),
+    )
+    .await
+    .unwrap();
+    routed.close().await.unwrap();
+    drop(routed);
+
+    // Reopen WITHOUT route_config and attach an ordinary ItemPeerSession with the same pairing_id.
+    let unrouted = fixture_store::owner(&database).await.unwrap();
+    unrouted.item_pair(pair_request(&remote.url)).await.unwrap();
+    unrouted
+        .item_apply(weft_core::items::ApplyItems {
+            space: space(),
+            command_id: "ordinary-item-on-unrouted".into(),
+            expected_version: None,
+            mutations: vec![weft_core::items::ItemMutation::Create {
+                temp_id: "doc".into(),
+                kind: weft_core::items::ItemContentKind::Text,
+                types: vec!["weft:document".into()],
+                title: "item converges without activating fixed route private binding".into(),
+                properties: Default::default(),
+                file: None,
+            }],
+        })
+        .await
+        .unwrap();
+    transport::converged(&unrouted, &remote.owner, &space(), 1).await;
+    assert_eq!(
+        remote
+            .private_requests
+            .load(std::sync::atomic::Ordering::SeqCst),
+        0
+    );
+    assert_eq!(
+        view(&unrouted, &key).await.phase,
+        PrivatePhase::Bootstrapping
+    );
+
+    // Disabling an existing fixed-route binding on an unrouted Owner succeeds,
+    // while re-enabling it without the route reserved is rejected.
+    let mut disabled = binding.clone();
+    disabled.enabled = false;
+    disabled.revision = weft_account_private::private_pair_put_trusted_route(
+        &unrouted,
+        disabled.clone(),
+        trusted.clone(),
+    )
+    .await
+    .unwrap();
+    let mut reenable = disabled;
+    reenable.enabled = true;
+    assert_eq!(
+        weft_account_private::private_pair_put_trusted_route(&unrouted, reenable, trusted)
+            .await
+            .unwrap_err()
+            .code,
+        ErrorCode::PermissionDenied
+    );
+
+    unrouted.close().await.unwrap();
+    remote.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn stored_pairing_route_session_never_activates_fixed_route_binding() {
+    use weft_core::peer::{RouteConfig, RouteSession};
+    use weft_storage::pairings::{PairingRecord, PairingRoute};
+
+    let directory = tempfile::tempdir().unwrap();
+    let database = format!(
+        "sqlite://{}?mode=rwc",
+        directory
+            .path()
+            .join("stored-route-isolation.sqlite")
+            .display()
+    );
+    let remote = Node::open("sqlite::memory:", true).await;
+    let route_config = RouteConfig {
+        scope: PeerScope {
+            app_id: space().app_id,
+            workspace_id: space().workspace_id,
+        },
+        target_node_id: remote.owner.identity().to_owned(),
+        lan_pairing_id: "shared-route-id".into(),
+        cloud: None,
+        cached_lan_origins: vec![],
+    };
+    let trusted = TrustedFixedRoute::from_route_config(&route_config).unwrap();
+    let local = open_routed_owner(&database, &route_config).await;
+
+    // Save a stored SSH-loopback pairing with the exact same (pair_space, pairing_id).
+    let stored_record = PairingRecord {
+        id: "shared-route-id".into(),
+        app_id: space().app_id,
+        workspace_id: space().workspace_id,
+        base_url: remote.url.clone(),
+        trusted_cert_pem: String::new(),
+        bearer_token: TOKEN.into(),
+        route: PairingRoute::SshLoopback,
+        enabled: true,
+    };
+    local
+        .storage(move |store| {
+            Box::pin(async move {
+                store
+                    .pairing_save(stored_record)
+                    .await
+                    .map(|_| ())
+                    .map_err(|_| weft_core::ConnectError::unavailable("pairing save"))
+            })
+        })
+        .await
+        .unwrap();
+
+    // Admit a FixedRoute binding for the exact same (pair_space, pairing_id, expected_remote_node).
+    let fixed_scope = private_scope();
+    let fixed_key = key(&fixed_scope);
+    ensure(&remote.owner, &fixed_scope, ScopeInitialization::Original).await;
+    ensure(&local, &fixed_scope, ScopeInitialization::Bootstrap).await;
+    write(
+        &remote.owner,
+        &fixed_key,
+        PrivateIntent::Put(br#"{"cookie":"fixed-route-only-secret"}"#.to_vec()),
+    )
+    .await
+    .unwrap();
+    let fixed_grant = weft_account_private::private_issue_grant(
+        &remote.owner,
+        PrivateGrantRequest {
+            scope: fixed_scope.clone(),
+            binding: account(),
+            peer_id: local.identity().to_owned(),
+            resources: vec!["credentials".into()],
+        },
+    )
+    .await
+    .unwrap();
+    let fixed_binding = PrivatePairBinding {
+        binding_id: uuid::Uuid::now_v7().to_string(),
+        pair_space: space(),
+        pairing_id: "shared-route-id".into(),
+        scope: fixed_scope.clone(),
+        binding: account(),
+        expected_remote_node: remote.owner.identity().to_owned(),
+        authorization: PrivateAuthorization {
+            grant_id: fixed_grant.grant_id,
+            token: fixed_grant.token,
+        },
+        resources: vec!["credentials".into()],
+        enabled: true,
+        revision: 0,
+    };
+    weft_account_private::private_pair_put_trusted_route(&local, fixed_binding, trusted)
+        .await
+        .unwrap();
+
+    // Start a stored-pairing RouteSession (NOT open_fixed_with_item_sync).
+    let route = RouteSession::open_with_item_sync(&local, route_config.clone())
+        .await
+        .unwrap();
+    local
+        .item_apply(weft_core::items::ApplyItems {
+            space: space(),
+            command_id: "stored-route-item-before-sibling".into(),
+            expected_version: None,
+            mutations: vec![weft_core::items::ItemMutation::Create {
+                temp_id: "doc-1".into(),
+                kind: weft_core::items::ItemContentKind::Text,
+                types: vec!["weft:document".into()],
+                title: "stored route runs item sync without fixed private binding".into(),
+                properties: Default::default(),
+                file: None,
+            }],
+        })
+        .await
+        .unwrap();
+    transport::converged(&local, &remote.owner, &space(), 1).await;
+    assert_eq!(
+        remote
+            .private_requests
+            .load(std::sync::atomic::Ordering::SeqCst),
+        0,
+        "stored-pairing RouteSession must never transmit a FixedRoute grant or payload"
+    );
+    assert_eq!(
+        view(&local, &fixed_key).await.phase,
+        PrivatePhase::Bootstrapping
+    );
+
+    // Admit a StoredPairing binding on a sibling scope over the same stored-pairing RouteSession:
+    // the sibling MUST sync (proving PrivateSyncExtension is actively executing rounds), while
+    // the FixedRoute scope remains untouched and Bootstrapping.
+    let stored_scope = private_scope();
+    let stored_key = key(&stored_scope);
+    ensure(&remote.owner, &stored_scope, ScopeInitialization::Original).await;
+    ensure(&local, &stored_scope, ScopeInitialization::Bootstrap).await;
+    write(
+        &remote.owner,
+        &stored_key,
+        PrivateIntent::Put(br#"{"cookie":"stored-route-secret"}"#.to_vec()),
+    )
+    .await
+    .unwrap();
+    let stored_grant = weft_account_private::private_issue_grant(
+        &remote.owner,
+        PrivateGrantRequest {
+            scope: stored_scope.clone(),
+            binding: account(),
+            peer_id: local.identity().to_owned(),
+            resources: vec!["credentials".into()],
+        },
+    )
+    .await
+    .unwrap();
+    let stored_binding = PrivatePairBinding {
+        binding_id: uuid::Uuid::now_v7().to_string(),
+        pair_space: space(),
+        pairing_id: "shared-route-id".into(),
+        scope: stored_scope.clone(),
+        binding: account(),
+        expected_remote_node: remote.owner.identity().to_owned(),
+        authorization: PrivateAuthorization {
+            grant_id: stored_grant.grant_id,
+            token: stored_grant.token,
+        },
+        resources: vec!["credentials".into()],
+        enabled: true,
+        revision: 0,
+    };
+    weft_account_private::private_pair_put(&local, stored_binding)
+        .await
+        .unwrap();
+    wait_payload(&local, &stored_key, br#"{"cookie":"stored-route-secret"}"#).await;
+    wait_status(&remote.owner, &stored_key, PrivateSyncStatus::Synced).await;
+    assert_eq!(
+        view(&local, &fixed_key).await.phase,
+        PrivatePhase::Bootstrapping
+    );
+    assert!(
+        weft_account_private::private_progress(&remote.owner, fixed_key)
+            .await
+            .unwrap()
+            .iter()
+            .all(|p| p.status == PrivateSyncStatus::Pending)
+    );
+
+    route.close().await.unwrap();
+    local.close().await.unwrap();
+    remote.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn fixed_route_session_never_activates_stored_pairing_binding() {
+    use weft_core::peer::{RouteConfig, RouteSession};
+
+    let directory = tempfile::tempdir().unwrap();
+    let database = format!(
+        "sqlite://{}?mode=rwc",
+        directory.path().join("fixed-skips-stored.sqlite").display()
+    );
+    let nas = TlsNode::open("sqlite::memory:").await;
+    let route_config = RouteConfig {
+        scope: PeerScope {
+            app_id: space().app_id,
+            workspace_id: space().workspace_id,
+        },
+        target_node_id: nas.owner.identity().to_owned(),
+        lan_pairing_id: "fixed-only-id".into(),
+        cloud: None,
+        cached_lan_origins: vec![],
+    };
+    let trusted = TrustedFixedRoute::from_route_config(&route_config).unwrap();
+    let local = open_routed_owner(&database, &route_config).await;
+
+    // Seed a stored weft_pairing row so a StoredPairing binding can be admitted on the same pairing_id,
+    // then open_fixed_with_item_sync and verify ONLY the FixedRoute scope syncs.
+    let seed = nas.pairing("fixed-only-id");
+    local
+        .storage(move |store| {
+            Box::pin(async move {
+                store
+                    .pairing_save(seed)
+                    .await
+                    .map(|_| ())
+                    .map_err(|_| weft_core::ConnectError::unavailable("pairing save"))
+            })
+        })
+        .await
+        .unwrap();
+
+    let stored_scope = private_scope();
+    let stored_key = key(&stored_scope);
+    let fixed_scope = private_scope();
+    let fixed_key = key(&fixed_scope);
+    for s in [&stored_scope, &fixed_scope] {
+        ensure(&nas.owner, s, ScopeInitialization::Original).await;
+        ensure(&local, s, ScopeInitialization::Bootstrap).await;
+    }
+    write(
+        &nas.owner,
+        &stored_key,
+        PrivateIntent::Put(br#"{"cookie":"stored-only"}"#.to_vec()),
+    )
+    .await
+    .unwrap();
+    write(
+        &nas.owner,
+        &fixed_key,
+        PrivateIntent::Put(br#"{"cookie":"fixed-only"}"#.to_vec()),
+    )
+    .await
+    .unwrap();
+    let stored_grant = weft_account_private::private_issue_grant(
+        &nas.owner,
+        PrivateGrantRequest {
+            scope: stored_scope.clone(),
+            binding: account(),
+            peer_id: local.identity().to_owned(),
+            resources: vec!["credentials".into()],
+        },
+    )
+    .await
+    .unwrap();
+    let fixed_grant = weft_account_private::private_issue_grant(
+        &nas.owner,
+        PrivateGrantRequest {
+            scope: fixed_scope.clone(),
+            binding: account(),
+            peer_id: local.identity().to_owned(),
+            resources: vec!["credentials".into()],
+        },
+    )
+    .await
+    .unwrap();
+    weft_account_private::private_pair_put(
+        &local,
+        PrivatePairBinding {
+            binding_id: uuid::Uuid::now_v7().to_string(),
+            pair_space: space(),
+            pairing_id: "fixed-only-id".into(),
+            scope: stored_scope,
+            binding: account(),
+            expected_remote_node: nas.owner.identity().to_owned(),
+            authorization: PrivateAuthorization {
+                grant_id: stored_grant.grant_id,
+                token: stored_grant.token,
+            },
+            resources: vec!["credentials".into()],
+            enabled: true,
+            revision: 0,
+        },
+    )
+    .await
+    .unwrap();
+    weft_account_private::private_pair_put_trusted_route(
+        &local,
+        PrivatePairBinding {
+            binding_id: uuid::Uuid::now_v7().to_string(),
+            pair_space: space(),
+            pairing_id: "fixed-only-id".into(),
+            scope: fixed_scope,
+            binding: account(),
+            expected_remote_node: nas.owner.identity().to_owned(),
+            authorization: PrivateAuthorization {
+                grant_id: fixed_grant.grant_id,
+                token: fixed_grant.token,
+            },
+            resources: vec!["credentials".into()],
+            enabled: true,
+            revision: 0,
+        },
+        trusted,
+    )
+    .await
+    .unwrap();
+
+    let route =
+        RouteSession::open_fixed_with_item_sync(&local, route_config, nas.pairing("fixed-only-id"))
+            .await
+            .unwrap();
+    wait_payload(&local, &fixed_key, br#"{"cookie":"fixed-only"}"#).await;
+    wait_status(&nas.owner, &fixed_key, PrivateSyncStatus::Synced).await;
+    assert_eq!(
+        view(&local, &stored_key).await.phase,
+        PrivatePhase::Bootstrapping
+    );
+
+    route.close().await.unwrap();
+    local.close().await.unwrap();
+    nas.close().await;
+}

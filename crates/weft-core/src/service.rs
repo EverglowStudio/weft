@@ -85,6 +85,11 @@ impl Owner {
     pub fn identity(&self) -> &str {
         &self.identity
     }
+    /// Returns whether `(space, pairing_id)` was reserved as an explicit route pairing at open time.
+    pub fn has_route_pairing(&self, space: &crate::items::ItemSpaceKey, pairing_id: &str) -> bool {
+        crate::pairing::map_key(&space.app_id, &space.workspace_id, pairing_id)
+            .is_ok_and(|key| self.route_pairings.contains(&key))
+    }
     /// Changes are wakeups, not durable acknowledgements; errors and reconnection remain observable.
     pub fn changes(&self) -> watch::Receiver<Result<(), ConnectError>> {
         self.changes.clone()
