@@ -78,6 +78,29 @@ pub(crate) fn expose_occurrence(
     }
 }
 
+/// Apply generation-scoped identity when exposing a VFS row from `row_gen`
+/// inside `(view_gen, view_ordinal)`.
+///
+/// Directories carry a distinct `native_incarnation` per generation view
+/// (matching freshly materialized directories and live directory aliases), so a
+/// CoW-shared directory uses its generation-scoped shared occurrence ID. Files
+/// keep their stored content-scoped `native_incarnation` so hard links and
+/// unchanged generations share one version.
+pub(crate) fn expose_entry(
+    entry: &mut crate::Entry,
+    view_gen: i64,
+    view_ordinal: i64,
+    row_gen: i64,
+    physical_inode: i64,
+) -> CatalogResult<()> {
+    let occurrence = expose_occurrence(view_gen, view_ordinal, row_gen, physical_inode)?;
+    entry.occurrence_id = occurrence;
+    if entry.kind == crate::EntryKind::Directory && row_gen != view_gen {
+        entry.native_incarnation = occurrence.0;
+    }
+    Ok(())
+}
+
 /// Decode the scalar parent-override projection from `probe/query.rs`:
 /// - `Some(v > 0)` => `owner_gen == view_gen`, raw `owner_inode = v`
 /// - `Some(v < 0)` => `owner_gen < view_gen`, shared `owner_inode = -v`

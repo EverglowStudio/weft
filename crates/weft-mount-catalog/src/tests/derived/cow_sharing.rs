@@ -2429,3 +2429,343 @@ async fn sqlite_item_rebuild_rejects_missing_vfs_slab_table_and_keeps_rebuild_re
     );
     f.close().await;
 }
+
+#[tokio::test]
+async fn cow_shared_directory_exposes_generation_scoped_native_incarnation() {
+    let mut f = Materialized::open().await;
+    let mount = f.config.mount_id.clone();
+    let request = f.request(&id(), false);
+
+    let mut dirs = BTreeMap::new();
+    dirs.insert(
+        request.plan.root.key.clone(),
+        vec![dir_entry("tier", b"tier", None)],
+    );
+    dirs.insert(b"tier".to_vec(), vec![dir_entry("band", b"tier/band", None)]);
+    dirs.insert(
+        b"tier/band".to_vec(),
+        vec![file_entry_with(
+            "leaf.bin",
+            b"leaf",
+            &f.items["old"],
+            &f.old,
+            None,
+        )],
+    );
+
+    let (ns1, _) = MapNamespace::new(dirs.clone());
+    f.catalog = f
+        .catalog
+        .clone()
+        .with_derived_namespace(Some(Arc::new(ns1)));
+    let (gen1, root1) = f.prepare(&request).await;
+    f.install(root1).await;
+
+    let pub1 = f
+        .catalog
+        .lookup(&mount, request.parent, &request.name)
+        .await
+        .unwrap();
+    let g1_tier = f
+        .catalog
+        .lookup_native(
+            &mount,
+            pub1.occurrence_id,
+            pub1.native_incarnation,
+            "tier",
+            |_| Ok(false),
+        )
+        .await
+        .unwrap();
+    let g1_band = f
+        .catalog
+        .lookup_native(
+            &mount,
+            g1_tier.entry.occurrence_id,
+            g1_tier.entry.native_incarnation,
+            "band",
+            |_| Ok(false),
+        )
+        .await
+        .unwrap();
+    let g1_leaf = f
+        .catalog
+        .lookup_native(
+            &mount,
+            g1_band.entry.occurrence_id,
+            g1_band.entry.native_incarnation,
+            "leaf.bin",
+            |_| Ok(false),
+        )
+        .await
+        .unwrap();
+
+    // Build G2 reusing `tier` (clean) so `band` and `leaf.bin` are CoW-shared from G1.
+    let (ns2, _) = MapNamespace::new(dirs);
+    f.catalog = f
+        .catalog
+        .clone()
+        .with_derived_namespace(Some(Arc::new(ns2)));
+    let cand2 = f.catalog.begin_derived(&mount, &request).await.unwrap();
+    let dirty = BTreeSet::from([request.plan.root.key.clone()]);
+    let root2 = f
+        .catalog
+        .complete_derived_with_reuse(
+            &mount,
+            &cand2.binding,
+            &cand2.binding.plan,
+            Some((&gen1.binding, &dirty)),
+        )
+        .await
+        .unwrap();
+    f.install(root2).await;
+
+    let pub2 = f
+        .catalog
+        .lookup(&mount, request.parent, &request.name)
+        .await
+        .unwrap();
+    let g2_tier = f
+        .catalog
+        .lookup_native(
+            &mount,
+            pub2.occurrence_id,
+            pub2.native_incarnation,
+            "tier",
+            |_| Ok(false),
+        )
+        .await
+        .unwrap();
+    let g2_band_lookup = f
+        .catalog
+        .lookup(&mount, g2_tier.entry.occurrence_id, "band")
+        .await
+        .unwrap();
+    let g2_band_native = f
+        .catalog
+        .lookup_native(
+            &mount,
+            g2_tier.entry.occurrence_id,
+            g2_tier.entry.native_incarnation,
+            "band",
+            |_| Ok(false),
+        )
+        .await
+        .unwrap();
+
+    // Shared directory MUST have generation-scoped occurrence_id AND native_incarnation,
+    // distinct from G1's raw incarnation even though file_id is preserved.
+    assert!(crate::shared_occurrence_ordinal(g2_band_lookup.occurrence_id).is_some());
+    assert_eq!(g2_band_lookup.file_id, g1_band.entry.file_id);
+    assert_eq!(
+        g2_band_lookup.native_incarnation,
+        g2_band_lookup.occurrence_id.0
+    );
+    assert_ne!(
+        g2_band_lookup.native_incarnation,
+        g1_band.entry.native_incarnation
+    );
+    assert_eq!(
+        g2_band_native.entry.occurrence_id,
+        g2_band_lookup.occurrence_id
+    );
+    assert_eq!(
+        g2_band_native.entry.native_incarnation,
+        g2_band_lookup.occurrence_id.0
+    );
+
+    // page, page_native, get, attributes, attributes_native, attributes_native_page,
+    // and begin_directory_native must all expose and validate the generation-scoped incarnation.
+    let page = f
+        .catalog
+        .page(&mount, g2_tier.entry.occurrence_id, "", 16)
+        .await
+        .unwrap();
+    assert_eq!(page.entries.len(), 1);
+    assert_eq!(
+        page.entries[0].native_incarnation,
+        g2_band_lookup.occurrence_id.0
+    );
+
+    let native_page = f
+        .catalog
+        .page_native(
+            &mount,
+            NativePageRequest {
+                directory: g2_tier.entry.occurrence_id,
+                native_incarnation: g2_tier.entry.native_incarnation,
+                after: "",
+                limit: 16,
+                has_lease: false,
+            },
+            |_| Ok(NativeDirectoryAccess::Held(false)),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(native_page.entries.len(), 1);
+    assert_eq!(
+        native_page.entries[0].entry.native_incarnation,
+        g2_band_lookup.occurrence_id.0
+    );
+
+    let got = f
+        .catalog
+        .get(&mount, g2_band_lookup.occurrence_id)
+        .await
+        .unwrap();
+    assert_eq!(got.native_incarnation, g2_band_lookup.occurrence_id.0);
+
+    let attrs = f
+        .catalog
+        .attributes(&mount, g2_band_lookup.occurrence_id)
+        .await
+        .unwrap();
+    assert_eq!(
+        attrs.entry.native_incarnation,
+        g2_band_lookup.occurrence_id.0
+    );
+
+    let attrs_native = f
+        .catalog
+        .attributes_native(
+            &mount,
+            g2_band_lookup.occurrence_id,
+            g2_band_lookup.native_incarnation,
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        attrs_native.entry.native_incarnation,
+        g2_band_lookup.occurrence_id.0
+    );
+
+    let attrs_batch = f
+        .catalog
+        .attributes_native_page(
+            &mount,
+            &[(
+                g2_band_lookup.occurrence_id,
+                g2_band_lookup.native_incarnation,
+            )],
+        )
+        .await
+        .unwrap();
+    assert_eq!(attrs_batch.len(), 1);
+    assert_eq!(
+        attrs_batch[0].entry.native_incarnation,
+        g2_band_lookup.occurrence_id.0
+    );
+
+    // Passing G1's raw incarnation against G2's shared directory must be rejected.
+    assert!(matches!(
+        f.catalog
+            .attributes_native(
+                &mount,
+                g2_band_lookup.occurrence_id,
+                g1_band.entry.native_incarnation
+            )
+            .await,
+        Err(CatalogError::NotFound)
+    ));
+    assert!(matches!(
+        f.catalog
+            .lookup_native(
+                &mount,
+                g2_band_lookup.occurrence_id,
+                g1_band.entry.native_incarnation,
+                "leaf.bin",
+                |_| Ok(false),
+            )
+            .await,
+        Err(CatalogError::NotFound)
+    ));
+    assert!(matches!(
+        f.catalog
+            .page_native(
+                &mount,
+                NativePageRequest {
+                    directory: g2_band_lookup.occurrence_id,
+                    native_incarnation: g1_band.entry.native_incarnation,
+                    after: "",
+                    limit: 16,
+                    has_lease: false,
+                },
+                |_| Ok(NativeDirectoryAccess::Held(false)),
+            )
+            .await,
+        Err(CatalogError::NotFound)
+    ));
+
+    // Navigating through G2's shared directory with its generation-scoped incarnation works,
+    // and its shared file keeps its content-scoped native_incarnation across generations.
+    let (begun, _, _) = f
+        .catalog
+        .begin_directory_native(
+            &mount,
+            g2_band_lookup.occurrence_id,
+            g2_band_lookup.native_incarnation,
+            |_| Ok(false),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(begun.native_incarnation, g2_band_lookup.occurrence_id.0);
+
+    let g2_band_children = f
+        .catalog
+        .page_native(
+            &mount,
+            NativePageRequest {
+                directory: g2_band_lookup.occurrence_id,
+                native_incarnation: g2_band_lookup.native_incarnation,
+                after: "",
+                limit: 16,
+                has_lease: false,
+            },
+            |_| Ok(NativeDirectoryAccess::Held(false)),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(g2_band_children.entries.len(), 1);
+    let g2_leaf = &g2_band_children.entries[0];
+    assert!(crate::shared_occurrence_ordinal(g2_leaf.entry.occurrence_id).is_some());
+    assert_eq!(g2_leaf.entry.file_id, g1_leaf.entry.file_id);
+    assert_eq!(
+        g2_leaf.entry.native_incarnation,
+        g1_leaf.entry.native_incarnation
+    );
+
+    let g2_leaf_lookup = f
+        .catalog
+        .lookup_native(
+            &mount,
+            g2_band_lookup.occurrence_id,
+            g2_band_lookup.native_incarnation,
+            "leaf.bin",
+            |_| Ok(false),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        g2_leaf_lookup.entry.native_incarnation,
+        g1_leaf.entry.native_incarnation
+    );
+
+    // G1's retiring directory incarnation also remains independently readable while held.
+    let g1_band_held = f
+        .catalog
+        .lookup_native(
+            &mount,
+            g1_band.entry.occurrence_id,
+            g1_band.entry.native_incarnation,
+            "leaf.bin",
+            |_| Ok(true),
+        )
+        .await
+        .unwrap();
+    assert_eq!(g1_band_held.entry.occurrence_id, g1_leaf.entry.occurrence_id);
+
+    f.close().await;
+}

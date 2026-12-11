@@ -41,10 +41,13 @@ impl Hit {
 
     fn native(&self, id: OccurrenceId, native: Option<u64>) -> CatalogResult<AttributeSnapshot> {
         if self.member()? {
-            let row = NativeRow::from_query_result(&self.row, "v_")?;
+            let mut row = NativeRow::from_query_result(&self.row, "v_")?;
             let header = self.header()?;
             let owner = self.owner()?;
             let raw_parent = row.entry.parent_inode;
+            if self.shared && row.entry.kind == 1 {
+                row.entry.native_incarnation = sql::number(id.0)?;
+            }
             let native = native.unwrap_or(row.entry.native_incarnation as u64);
             let mut value = attributes(row, &header, &owner, native)?;
             if self.shared {
@@ -166,6 +169,9 @@ pub(crate) async fn get(
         if hit.shared {
             let parent_override: Option<i64> = hit.row.try_get("", "parent_override")?;
             entry.occurrence_id = id;
+            if entry.kind == EntryKind::Directory {
+                entry.native_incarnation = id.0;
+            }
             entry.parent =
                 shared::decode_parent_override(parent_override, header.gen_ordinal, raw_parent)?;
         }
@@ -240,11 +246,13 @@ pub(crate) async fn lookup(
     hit.activation(&header, DirectoryAccess::Lease(lease))?;
     let children_gen = hit.children_gen()?;
     let mut entry = snapshot(hit.child(name)?)?;
-    entry.occurrence_id = shared::expose_occurrence(
+    let physical_inode = entry.occurrence_id.0 as i64;
+    shared::expose_entry(
+        &mut entry,
         header.gen_seq,
         header.gen_ordinal,
         children_gen,
-        entry.occurrence_id.0 as i64,
+        physical_inode,
     )?;
     entry.parent = parent;
     Ok(Some(entry))
@@ -274,7 +282,8 @@ pub(crate) async fn lookup_native(
     let child_physical = row.entry.child_inode;
     let native = row.entry.native_incarnation as u64;
     let mut snapshot = attributes(row, &header, &hit.owner()?, native)?;
-    snapshot.entry.occurrence_id = shared::expose_occurrence(
+    shared::expose_entry(
+        &mut snapshot.entry,
         header.gen_seq,
         header.gen_ordinal,
         children_gen,
@@ -445,11 +454,13 @@ pub(crate) async fn page(
     let children_gen = hit.children_gen()?;
     let (entries, through, has_more) = page.collect(&hit.row, header.gen_seq, |row| {
         let mut entry = snapshot(decode_record(row)?)?;
-        entry.occurrence_id = shared::expose_occurrence(
+        let physical_inode = entry.occurrence_id.0 as i64;
+        shared::expose_entry(
+            &mut entry,
             header.gen_seq,
             header.gen_ordinal,
             children_gen,
-            entry.occurrence_id.0 as i64,
+            physical_inode,
         )?;
         entry.parent = parent;
         Ok(entry)
@@ -491,9 +502,12 @@ impl CatalogStore {
             }
             let header = hit.header()?;
             owner = Some(hit.owner()?);
-            if hit.row.try_get::<i64>("", "member_native")?
-                != sql::number(request.native_incarnation)?
-            {
+            let expected_native = if hit.shared {
+                sql::number(request.directory.0)?
+            } else {
+                hit.row.try_get::<i64>("", "member_native")?
+            };
+            if expected_native != sql::number(request.native_incarnation)? {
                 return Err(CatalogError::NotFound);
             }
             header.readable()?;
@@ -528,7 +542,8 @@ impl CatalogStore {
             let child_physical = row.entry.child_inode;
             let native = row.entry.native_incarnation as u64;
             let mut snapshot = attributes(row, &header, owner, native)?;
-            snapshot.entry.occurrence_id = shared::expose_occurrence(
+            shared::expose_entry(
+                &mut snapshot.entry,
                 header.gen_seq,
                 header.gen_ordinal,
                 children_gen,

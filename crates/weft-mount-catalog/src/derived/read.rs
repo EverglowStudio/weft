@@ -543,11 +543,13 @@ pub(crate) async fn lookup(
     }
     let row = named_child(tx, mount, children_gen, children_parent, name).await?;
     let mut entry = snapshot(row.native.entry)?;
-    entry.occurrence_id = shared::expose_occurrence(
+    let physical_inode = entry.occurrence_id.0 as i64;
+    shared::expose_entry(
+        &mut entry,
         sequence,
         ordinal,
         row.generation_sequence,
-        entry.occurrence_id.0 as i64,
+        physical_inode,
     )?;
     entry.parent = parent;
     Ok(entry)
@@ -579,11 +581,13 @@ pub(crate) async fn page(
     let mut entries = Vec::with_capacity(rows.len());
     for row in rows {
         let mut entry = snapshot(row.native.entry)?;
-        entry.occurrence_id = shared::expose_occurrence(
+        let physical_inode = entry.occurrence_id.0 as i64;
+        shared::expose_entry(
+            &mut entry,
             sequence,
             ordinal,
             row.generation_sequence,
-            entry.occurrence_id.0 as i64,
+            physical_inode,
         )?;
         entry.parent = parent;
         entries.push(entry);
@@ -694,8 +698,13 @@ pub(crate) async fn native_child_attributes(
     let physical_inode = row.native.entry.child_inode;
     let row_gen = row.generation_sequence;
     let mut value = attributes(row.native, &header.state, &owner, native)?;
-    value.entry.occurrence_id =
-        shared::expose_occurrence(sequence, header.state.gen_ordinal, row_gen, physical_inode)?;
+    shared::expose_entry(
+        &mut value.entry,
+        sequence,
+        header.state.gen_ordinal,
+        row_gen,
+        physical_inode,
+    )?;
     value.entry.parent = parent;
     Ok(value)
 }
@@ -914,6 +923,9 @@ pub(crate) async fn native_attributes(
 ) -> CatalogResult<AttributeSnapshot> {
     let owner = crate::native::config(tx, mount).await?;
     let is_shared = shared::decode_shared_occurrence(occurrence).is_some();
+    if is_shared && row.native.entry.kind == 1 {
+        row.native.entry.native_incarnation = sql::number(occurrence.0)?;
+    }
     if is_shared
         && row.native.entry.kind == 2
         && let Some(links) =
@@ -949,12 +961,12 @@ pub(crate) fn page_attributes(
     owner: &native_mount::Model,
     native: u64,
 ) -> CatalogResult<AttributeSnapshot> {
-    let mut value = attributes(
-        resolved.row.native.clone(),
-        &resolved.header.state,
-        owner,
-        native,
-    )?;
+    let mut native_row = resolved.row.native.clone();
+    if shared::decode_shared_occurrence(resolved.occurrence).is_some() && native_row.entry.kind == 1
+    {
+        native_row.entry.native_incarnation = sql::number(resolved.occurrence.0)?;
+    }
+    let mut value = attributes(native_row, &resolved.header.state, owner, native)?;
     value.entry.occurrence_id = resolved.occurrence;
     if let Some(parent) = resolved.parent_override {
         value.entry.parent = parent;
