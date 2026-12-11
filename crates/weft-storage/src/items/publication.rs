@@ -29,8 +29,8 @@ use crate::repository::db;
 #[cfg(not(target_arch = "wasm32"))]
 use sea_orm::{
     ColumnTrait, Condition, ConnectionTrait, DatabaseTransaction, EntityTrait, QueryFilter,
-    QueryOrder, QuerySelect,
-    sea_query::{Alias, Expr, Query},
+    QuerySelect,
+    sea_query::{Alias, CommonTableExpression, Expr, ExprTrait, Order, Query, SelectStatement, WithClause},
 };
 
 pub fn validate_publication_file(file: &ItemFile) -> ItemResult<()> {
@@ -144,6 +144,86 @@ pub async fn publication_edges_between(
 }
 
 #[cfg(not(target_arch = "wasm32"))]
+async fn find_item_local_id(
+    tx: &DatabaseTransaction,
+    space_id: i64,
+    bytes: Vec<u8>,
+) -> ItemResult<Option<i64>> {
+    Ok(db!(item::Entity::find()
+        .select_only()
+        .column(item::Column::LocalId)
+        .filter(item::Column::SpaceId.eq(space_id))
+        .filter(item::Column::ItemId.eq(bytes))
+        .into_tuple::<i64>()
+        .one(tx))?)
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn retained_edge_ids_query(
+    space_id: i64,
+    relation: i64,
+    alive: bool,
+    parent_key: Option<i64>,
+    child_key: Option<i64>,
+    after_bytes: Option<&[u8]>,
+    limit: u32,
+) -> SelectStatement {
+    let mut inner = Query::select();
+    inner
+        .columns([edge::Column::LocalId, edge::Column::EdgeId])
+        .from(edge::Entity)
+        .and_where(Expr::col(edge::Column::SpaceId).eq(space_id))
+        .and_where(Expr::col(edge::Column::RelationId).eq(relation))
+        .and_where(Expr::col(edge::Column::Alive).eq(alive));
+    if let Some(parent_key) = parent_key {
+        inner.and_where(Expr::col(edge::Column::ParentKey).eq(parent_key));
+    }
+    if let Some(child_key) = child_key {
+        inner.and_where(Expr::col(edge::Column::ChildKey).eq(child_key));
+    }
+
+    // `to` (`child_key`) and `between` (`parent_key + child_key`) match the
+    // exact leading prefix of `weft_item_parents` and
+    // `weft_item_relation_children` right up to `edge_id`, so a direct query
+    // streams in `edge_id` order with early-stop `LIMIT` and zero sort or
+    // materialization on both SQLite and PostgreSQL.
+    if child_key.is_some() {
+        if let Some(after_bytes) = after_bytes {
+            inner.and_where(Expr::col(edge::Column::EdgeId).gt(after_bytes.to_vec()));
+        }
+        inner
+            .order_by(edge::Column::EdgeId, Order::Asc)
+            .limit(u64::from(limit));
+        return inner;
+    }
+
+    // For `from`-only (`parent_key`, no `child_key`), core `weft-storage`
+    // indexes place `position` or `child_key` before `edge_id`. Materialize the
+    // parent's covering `(local_id, edge_id)` slice before applying `edge_id >`
+    // and `ORDER BY edge_id ASC LIMIT` so SQLite (with or without `ANALYZE`)
+    // never attaches `edge_id` to `weft_item_edge_natural (space_id, edge_id)`
+    // and full-scans the space.
+    let mut cte = CommonTableExpression::new();
+    cte.query(inner)
+        .table_name(Alias::new("retained"))
+        .materialized(true);
+    let mut with = WithClause::new();
+    with.cte(cte);
+    let mut select = Query::select();
+    select
+        .columns([Alias::new("local_id"), Alias::new("edge_id")])
+        .from(Alias::new("retained"));
+    if let Some(after_bytes) = after_bytes {
+        select.and_where(Expr::col(Alias::new("edge_id")).gt(after_bytes.to_vec()));
+    }
+    select
+        .order_by(Alias::new("edge_id"), Order::Asc)
+        .limit(u64::from(limit))
+        .with_cte(with);
+    select
+}
+
+#[cfg(not(target_arch = "wasm32"))]
 async fn retained_edges(
     tx: &DatabaseTransaction,
     key: &ItemSpaceKey,
@@ -156,27 +236,60 @@ async fn retained_edges(
     if !(1..=MAX_ITEM_PAGE).contains(&limit) {
         return Err(ItemError::InvalidPage);
     }
+    crdt::validate_key(key)?;
+    let parent_bytes = parent.map(physical_keys::uuid_bytes).transpose()?;
+    let child_bytes = child.map(physical_keys::uuid_bytes).transpose()?;
+    let after_bytes = after.map(physical_keys::uuid_bytes).transpose()?;
     let Some(space_id) = physical_keys::find_space(tx, key).await? else {
         return Ok(Vec::new());
     };
     let Some(relation) = physical_keys::find_name(tx, space_id, relation).await? else {
         return Ok(Vec::new());
     };
-    let mut query = edge::Entity::find()
-        .filter(edge::Column::SpaceId.eq(space_id))
-        .filter(edge::Column::RelationId.eq(relation))
-        .order_by_asc(edge::Column::EdgeId)
-        .limit(u64::from(limit));
-    if let Some(parent) = parent {
-        query = query.filter(edge::Column::ParentId.eq(physical_keys::uuid_bytes(parent)?));
+    let parent_key = match parent_bytes {
+        Some(bytes) => match find_item_local_id(tx, space_id, bytes).await? {
+            Some(local_id) => Some(local_id),
+            None => return Ok(Vec::new()),
+        },
+        None => None,
+    };
+    let child_key = match child_bytes {
+        Some(bytes) => match find_item_local_id(tx, space_id, bytes).await? {
+            Some(local_id) => Some(local_id),
+            None => return Ok(Vec::new()),
+        },
+        None => None,
+    };
+    // Query each exact `alive` partition (`false` and `true`) with integer
+    // endpoint keys (`parent_key`/`child_key`) and merge the two bounded pages
+    // in memory before fetching at most `limit` full edge rows by primary key.
+    let mut candidates = Vec::new();
+    for alive in [false, true] {
+        let query = retained_edge_ids_query(
+            space_id,
+            relation,
+            alive,
+            parent_key,
+            child_key,
+            after_bytes.as_deref(),
+            limit,
+        );
+        for row in db!(tx.query_all(&query))? {
+            let local_id: i64 = row.try_get("", "local_id")?;
+            let edge_id: Vec<u8> = row.try_get("", "edge_id")?;
+            candidates.push((edge_id, local_id));
+        }
     }
-    if let Some(child) = child {
-        query = query.filter(edge::Column::ChildId.eq(physical_keys::uuid_bytes(child)?));
+    if candidates.is_empty() {
+        return Ok(Vec::new());
     }
-    if let Some(after) = after {
-        query = query.filter(edge::Column::EdgeId.gt(physical_keys::uuid_bytes(after)?));
-    }
-    let rows = db!(query.all(tx))?;
+    candidates.sort_by(|left, right| left.0.cmp(&right.0));
+    candidates.truncate(limit as usize);
+    let local_ids: Vec<i64> = candidates.iter().map(|(_, local_id)| *local_id).collect();
+    let mut rows = db!(edge::Entity::find()
+        .filter(edge::Column::LocalId.is_in(local_ids))
+        .all(tx))?;
+    rows.sort_by(|left, right| left.edge_id.cmp(&right.edge_id));
     let mut result = Vec::with_capacity(rows.len());
     for row in rows {
         result.push(projected_edge(tx, space_id, row).await?);
@@ -298,6 +411,90 @@ impl crate::Store {
     pub fn publish_committed_items(&self, space: &ItemSpaceKey, committed: CommittedItems) {
         if !committed.0.is_empty() {
             self.publish_items(space, committed.0);
+        }
+    }
+}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod tests {
+    use super::*;
+    use sea_orm::{DbBackend, Statement, sea_query::SqliteQueryBuilder};
+
+    async fn explain(store: &crate::Store, query: &SelectStatement) -> String {
+        let (sql, values) = query.build(SqliteQueryBuilder);
+        let stmt = Statement::from_sql_and_values(
+            DbBackend::Sqlite,
+            format!("EXPLAIN QUERY PLAN {sql}"),
+            values,
+        );
+        let rows = store.connection().query_all_raw(stmt).await.unwrap();
+        rows.into_iter()
+            .map(|row| row.try_get::<String>("", "detail").unwrap())
+            .collect::<Vec<_>>()
+            .join(" | ")
+    }
+
+    #[tokio::test]
+    async fn retained_edge_ids_query_uses_covering_endpoint_key_indexes_without_analyze() {
+        let dir = tempfile::tempdir().unwrap();
+        let url = format!("sqlite://{}?mode=rwc", dir.path().join("plan.db").display());
+        let store = crate::Store::open(&url).await.unwrap();
+        let after = [0x01u8; 16];
+
+        for after_arg in [None, Some(after.as_slice())] {
+            let from_plan = explain(
+                &store,
+                &retained_edge_ids_query(1, 1, true, Some(1), None, after_arg, 1),
+            )
+            .await;
+            assert!(
+                from_plan.contains("COVERING INDEX weft_item_relation_children")
+                    || from_plan.contains("COVERING INDEX weft_item_children")
+                    || from_plan.contains("COVERING INDEX weft_mount_graph_id"),
+                "expected covering parent_key index without ANALYZE (after={:?}), got: {from_plan}",
+                after_arg.is_some()
+            );
+            assert!(
+                !from_plan.contains("weft_item_edge_natural"),
+                "must never fall back to weft_item_edge_natural (after={:?}): {from_plan}",
+                after_arg.is_some()
+            );
+
+            let to_plan = explain(
+                &store,
+                &retained_edge_ids_query(1, 1, false, None, Some(1), after_arg, 1),
+            )
+            .await;
+            assert!(
+                to_plan.contains("COVERING INDEX weft_item_parents"),
+                "expected direct covering weft_item_parents index without ANALYZE (after={:?}), got: {to_plan}",
+                after_arg.is_some()
+            );
+            assert!(
+                !to_plan.contains("weft_item_edge_natural")
+                    && !to_plan.contains("MATERIALIZE")
+                    && !to_plan.contains("TEMP B-TREE"),
+                "to-query must stream directly from weft_item_parents without materialization/sort (after={:?}): {to_plan}",
+                after_arg.is_some()
+            );
+
+            let between_plan = explain(
+                &store,
+                &retained_edge_ids_query(1, 1, true, Some(1), Some(2), after_arg, 1),
+            )
+            .await;
+            assert!(
+                between_plan.contains("COVERING INDEX weft_item_relation_children"),
+                "expected direct covering weft_item_relation_children index for between query (after={:?}), got: {between_plan}",
+                after_arg.is_some()
+            );
+            assert!(
+                !between_plan.contains("weft_item_edge_natural")
+                    && !between_plan.contains("MATERIALIZE")
+                    && !between_plan.contains("TEMP B-TREE"),
+                "between-query must stream directly from weft_item_relation_children without materialization/sort (after={:?}): {between_plan}",
+                after_arg.is_some()
+            );
         }
     }
 }
