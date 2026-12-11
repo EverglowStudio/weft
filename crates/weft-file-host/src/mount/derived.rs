@@ -12,11 +12,13 @@ use weft_mount_catalog::{
 };
 
 /// Verified copy-on-write reuse sets for a cross-digest rule switch bound to
-/// one exact input version. If the live input advances before preparation
-/// begins, `prepare_derived_rule_switch` rejects with `StaleDirectory` so the
-/// caller can recompute data-dirty directories against the new head.
+/// one exact previous `Current` generation binding and one exact target input
+/// version. If either the live `Current` binding or input advances before
+/// preparation begins, `prepare_derived_rule_switch` rejects with
+/// `StaleDirectory` so the caller recomputes reuse sets against the new state.
 #[derive(Clone, Debug)]
 pub struct DerivedRuleSwitchReuse {
+    pub expected_previous: DerivedBinding,
     pub expected_input: DerivedInputVersion,
     pub dirty_directories: BTreeSet<Vec<u8>>,
     pub dirty_subtrees: BTreeSet<Vec<u8>>,
@@ -252,7 +254,7 @@ impl MountHost {
         stop: CancellationToken,
     ) -> Result<Option<GenerationRootRef>> {
         self.inner
-            .owned(None, move |inner| {
+            .owned_nonfatal(None, move |inner| {
                 async move {
                     let _serial = inner
                         .derived_boundary(&desired.boundary_id)
@@ -274,6 +276,11 @@ impl MountHost {
                     }) else {
                         return Ok(None);
                     };
+                    if let Some(reuse) = reuse.as_ref()
+                        && current.binding != reuse.expected_previous
+                    {
+                        return Err(CatalogError::StaleDirectory.into());
+                    }
                     if let Some(candidate) = publication_candidate(&rows, current) {
                         match candidate.phase {
                             DerivedPhase::Ready
@@ -436,7 +443,7 @@ impl MountHost {
         expected_generation_id: Option<String>,
     ) -> Result<usize> {
         self.inner
-            .owned(None, move |inner| {
+            .owned_nonfatal(None, move |inner| {
                 async move {
                     let boundary = inner.derived_boundary(&boundary_id);
                     let Ok(_serial) = boundary.try_lock_owned() else {
@@ -3495,6 +3502,30 @@ mod tests {
             .unwrap();
         assert_eq!(current.binding.generation_id, ready.generation_id);
         assert_eq!(current.binding.plan.digest, digest_v2);
+
+        // Stale `expected_previous` binding in DerivedRuleSwitchReuse must be rejected
+        // with StaleDirectory (never CoW-grafting against a switched Current generation)
+        // and must not poison the live mount.
+        let mut stale_previous = current.binding.clone();
+        stale_previous.generation_id = id();
+        let stale_reuse = DerivedRuleSwitchReuse {
+            expected_previous: stale_previous,
+            expected_input: current.binding.input.clone(),
+            dirty_directories: BTreeSet::from([b"rule-root".to_vec()]),
+            dirty_subtrees: BTreeSet::new(),
+        };
+        let stale_err = mount
+            .prepare_derived_rule_switch(
+                make_req(&digest_v3),
+                Some(stale_reuse),
+                CancellationToken::new(),
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(
+            stale_err,
+            Error::Catalog(CatalogError::StaleDirectory)
+        ));
 
         // Cancelled rule switch must leave zero preparing rows behind.
         let cancelled = CancellationToken::new();

@@ -514,6 +514,31 @@ impl Inner {
         T: Send + 'static,
         F: FnOnce(Arc<Self>) -> BoxFuture<'static, Result<T>> + Send + 'static,
     {
+        self.owned_with_policy(session, true, work).await
+    }
+
+    async fn owned_nonfatal<T, F>(
+        self: &Arc<Self>,
+        session: Option<MountSession>,
+        work: F,
+    ) -> Result<T>
+    where
+        T: Send + 'static,
+        F: FnOnce(Arc<Self>) -> BoxFuture<'static, Result<T>> + Send + 'static,
+    {
+        self.owned_with_policy(session, false, work).await
+    }
+
+    async fn owned_with_policy<T, F>(
+        self: &Arc<Self>,
+        session: Option<MountSession>,
+        fatal: bool,
+        work: F,
+    ) -> Result<T>
+    where
+        T: Send + 'static,
+        F: FnOnce(Arc<Self>) -> BoxFuture<'static, Result<T>> + Send + 'static,
+    {
         let task = {
             let gate = self.admission.lock().expect("mount admission");
             if let Some(session) = session {
@@ -542,7 +567,7 @@ impl Inner {
             self.requests.spawn(async move {
                 let _permit = permit;
                 let result = worker.await.map_err(Error::from).and_then(|result| result);
-                if let Err(error) = &result {
+                if fatal && let Err(error) = &result {
                     inner.retain_if_fatal(error);
                 }
                 result
