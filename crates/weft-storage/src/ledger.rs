@@ -83,6 +83,16 @@ pub async fn lock<E: EntityTrait>(
 ) -> Result<E::Model, LedgerError> {
     let value = value.into();
     let condition = key.eq(value.clone());
+    if tx.get_database_backend() == DbBackend::Sqlite {
+        // `ledger::begin` already holds SQLite `BEGIN IMMEDIATE`; avoid dirtying
+        // a WAL page on read-only or no-op transactions while still enforcing
+        // single-row existence.
+        let mut rows = db!(E::find().filter(condition).limit(2).all(tx))?;
+        if rows.len() != 1 {
+            return Err(LedgerError::Corrupt);
+        }
+        return Ok(rows.pop().expect("single metadata row checked"));
+    }
     let changed = db!(E::update_many()
         .col_expr(key, Expr::value(value))
         .filter(condition.clone())

@@ -42,6 +42,17 @@ fn boundary_is_dirty(row: &DerivedGeneration) -> bool {
         || row.dirty.through != row.binding.input.version.change_head
 }
 
+fn derived_refresh_lag(row: &DerivedGeneration) -> u64 {
+    if row.dirty.epoch == row.binding.input.version.epoch {
+        row.dirty
+            .through
+            .checked_sub(row.binding.input.version.change_head)
+            .unwrap_or(u64::MAX)
+    } else {
+        u64::MAX
+    }
+}
+
 fn prune_blocked(blocked: &mut BTreeMap<String, CatalogCursor>, rows: &[DerivedGeneration]) {
     blocked.retain(|boundary_id, cursor| {
         rows.iter().any(|row| {
@@ -839,7 +850,19 @@ impl Inner {
                     .iter()
                     .any(|request| request.request.next.boundary_id == row.boundary_id)
         };
-        for selected in rows.iter().filter(|row| eligible(row, &pending)) {
+        let mut candidates: Vec<&DerivedGeneration> = rows
+            .iter()
+            .filter(|row| eligible(row, &pending))
+            .collect();
+        // Refresh smaller catch-up lags first (tie-broken deterministically by
+        // `boundary_id`) so near-current interactive views are not head-of-line
+        // starved behind a heavily backlogged view in the same refresh lane.
+        candidates.sort_by(|a, b| {
+            derived_refresh_lag(a)
+                .cmp(&derived_refresh_lag(b))
+                .then_with(|| a.boundary_id.cmp(&b.boundary_id))
+        });
+        for selected in candidates {
             if !boundary_needs_work(
                 &rows,
                 selected,
@@ -3544,5 +3567,61 @@ mod tests {
         assert!(!rows.iter().any(|row| row.phase == DerivedPhase::Preparing));
 
         host.close().await.unwrap();
+    }
+
+    #[test]
+    fn derived_refresh_lag_orders_smaller_lag_before_larger_lag() {
+        let make_row = |boundary_id: &str, input_epoch: &str, input_head: u64, dirty_head: u64| {
+            DerivedGeneration {
+                boundary_id: boundary_id.into(),
+                parent: OccurrenceId::ROOT,
+                name: boundary_id.into(),
+                binding: weft_mount_catalog::DerivedBinding {
+                    generation_id: "01900000-0000-7000-8000-000000000001".into(),
+                    input: weft_mount_catalog::DerivedInputVersion {
+                        space: weft_storage::items::ItemSpaceKey {
+                            app_id: "trove".into(),
+                            workspace_id: "ws".into(),
+                        },
+                        version: weft_storage::items::ItemReadVersion {
+                            epoch: input_epoch.into(),
+                            change_head: input_head,
+                        },
+                    },
+                    plan: DerivedPlan {
+                        format: 1,
+                        bytes: Vec::new(),
+                        digest: "digest".into(),
+                        root: weft_mount_catalog::DerivedDirectory { key: Vec::new() },
+                    },
+                },
+                phase: DerivedPhase::Current,
+                dirty: CatalogCursor {
+                    epoch: "epoch-a".into(),
+                    through: dirty_head,
+                },
+            }
+        };
+        let mut rows = [
+            make_row("01a25802-date-type", "epoch-a", 13_357, 18_850),
+            make_row("01a25817-native", "epoch-a", 13_355, 18_850),
+            make_row("01a26433-similar-media", "epoch-a", 18_379, 18_850),
+            make_row("01a25802-epoch-mismatch", "epoch-old", 18_850, 18_850),
+        ];
+        rows.sort_by(|a, b| {
+            derived_refresh_lag(a)
+                .cmp(&derived_refresh_lag(b))
+                .then_with(|| a.boundary_id.cmp(&b.boundary_id))
+        });
+        let names: Vec<&str> = rows.iter().map(|r| r.boundary_id.as_str()).collect();
+        assert_eq!(
+            names,
+            vec![
+                "01a26433-similar-media",
+                "01a25802-date-type",
+                "01a25817-native",
+                "01a25802-epoch-mismatch",
+            ]
+        );
     }
 }

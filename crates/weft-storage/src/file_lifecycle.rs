@@ -2,7 +2,8 @@
 
 use crate::{Store, StoreError, entities::metadata, repository::db};
 use sea_orm::{
-    ColumnTrait, ConnectionTrait, DatabaseTransaction, EntityTrait, QueryFilter,
+    ColumnTrait, ConnectionTrait, DatabaseTransaction, DbBackend, EntityTrait, QueryFilter,
+    QuerySelect,
     sea_query::{Alias, Expr, ExprTrait, Query},
 };
 
@@ -68,6 +69,23 @@ pub enum LockError {
 }
 
 pub async fn lock_file_lifecycle_raw(tx: &DatabaseTransaction) -> Result<(), LockError> {
+    if tx.get_database_backend() == DbBackend::Sqlite {
+        // Callers hold SQLite `BEGIN IMMEDIATE` (database-wide RESERVED lock).
+        // Verify row `id = 1` uniquely exists without a no-op UPDATE that would
+        // dirty a WAL page on read-only or no-op transactions.
+        let rows = db!(metadata::Entity::find()
+            .select_only()
+            .column(metadata::Column::Id)
+            .filter(metadata::Column::Id.eq(1))
+            .limit(2)
+            .into_tuple::<i32>()
+            .all(tx))
+        .map_err(LockError::Database)?;
+        if rows.len() != 1 {
+            return Err(LockError::MetadataRowCount);
+        }
+        return Ok(());
+    }
     let updated = db!(metadata::Entity::update_many()
         .col_expr(
             metadata::Column::SchemaVersion,
@@ -84,7 +102,6 @@ pub async fn lock_file_lifecycle_raw(tx: &DatabaseTransaction) -> Result<(), Loc
 
 /// Hold the metadata row in shared mode before adding a file reference.
 pub async fn lock_metadata_shared(tx: &DatabaseTransaction) -> Result<(), LockError> {
-    use sea_orm::QuerySelect;
     db!(metadata::Entity::find_by_id(1).lock_shared().one(tx))
         .map_err(LockError::Database)?
         .ok_or(LockError::MetadataRowCount)?;

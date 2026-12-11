@@ -214,6 +214,33 @@ async fn sqlite_file_lifecycle_real_pools_lock_and_rollback_contract() {
     row_count_and_database_failures_roll_back(&url).await;
 }
 
+#[tokio::test]
+async fn sqlite_read_only_file_lifecycle_lock_writes_zero_wal_bytes() {
+    let directory = tempfile::tempdir().unwrap();
+    let db_path = directory.path().join("wal-zero.db");
+    let wal_path = directory.path().join("wal-zero.db-wal");
+    let url = format!("sqlite://{}?mode=rwc", db_path.display());
+    Store::open(&url).await.unwrap().close().await.unwrap();
+    let connection = pool(&url).await;
+    connection
+        .execute_unprepared("PRAGMA journal_mode = WAL; PRAGMA wal_checkpoint(TRUNCATE);")
+        .await
+        .unwrap();
+    let wal_before = std::fs::metadata(&wal_path).map_or(0, |meta| meta.len());
+    for _ in 0..64 {
+        let tx = begin(&connection).await;
+        lock_file_lifecycle(&tx).await.unwrap();
+        let _ = metadata(&tx).await;
+        tx.commit().await.unwrap();
+    }
+    let wal_after = std::fs::metadata(&wal_path).map_or(0, |meta| meta.len());
+    assert_eq!(
+        wal_after, wal_before,
+        "read-only SQLite transactions using lock_file_lifecycle must not append WAL frames"
+    );
+    connection.close().await.unwrap();
+}
+
 #[cfg(feature = "postgres")]
 #[tokio::test]
 #[ignore = "requires an exclusively assigned disposable WEFT_TEST_DATABASE_URL PostgreSQL fixture"]
