@@ -23,7 +23,8 @@ pub(super) enum FileProof<'a> {
 
 impl JobStore {
     /// Used only while holding the node's exclusive staging-directory lock.
-    /// Published or withdrawn import scratch files are not pending dirty data.
+    /// Published, excluded, completed, cancelled, or permanently settled import
+    /// scratch files can never be resumed and are not pending dirty data.
     pub async fn stage_recoverable(&self, name: &str) -> JobResult<bool> {
         let Some(row) = E::find()
             .filter(C::StageName.eq(name))
@@ -35,13 +36,55 @@ impl JobStore {
         if row.item_id.is_some() || row.excluded {
             return Ok(false);
         }
-        let job = self
-            .query(&JobKey {
-                namespace: row.namespace,
-                command_id: row.command_id,
-            })
-            .await?;
-        Ok(job.state() != JobState::Cancelled)
+        let Some(job) = job::Entity::find_by_id((row.namespace, row.command_id))
+            .one(&self.connection)
+            .await?
+        else {
+            return Err(JobError::NotFound);
+        };
+        let claimable_details = matches!(job.details.as_str(), "full" | super::compact::RETAINED);
+        let record = super::records::record(job)?;
+        Ok(claimable_details
+            && matches!(
+                record.state(),
+                JobState::Pending | JobState::Running | JobState::Paused | JobState::Failed
+            ))
+    }
+
+    /// True when the job exists and can never be claimed again because it was
+    /// permanently settled as unsuccessful (`archived_unsuccessful` / `settled_full`)
+    /// or cancelled. Absent or still-claimable jobs return `Ok(false)`.
+    pub async fn is_settled_unsuccessful(&self, key: &JobKey) -> JobResult<bool> {
+        self.is_settled_unsuccessful_inner(key, None).await
+    }
+
+    pub(crate) async fn is_settled_unsuccessful_for_node(
+        &self,
+        key: &JobKey,
+        node: &str,
+    ) -> JobResult<bool> {
+        self.is_settled_unsuccessful_inner(key, Some(node)).await
+    }
+
+    async fn is_settled_unsuccessful_inner(
+        &self,
+        key: &JobKey,
+        node: Option<&str>,
+    ) -> JobResult<bool> {
+        key.validate()?;
+        let Some(row) = job::Entity::find_by_id((key.namespace.clone(), key.command_id.clone()))
+            .one(&self.connection)
+            .await?
+        else {
+            return Ok(false);
+        };
+        let settled = matches!(
+            row.details.as_str(),
+            super::compact::ARCHIVED | super::compact::SETTLED_FULL
+        );
+        let same_node = node.is_none_or(|expected| row.target_node == expected);
+        let record = super::records::record(row)?;
+        Ok(same_node && (settled || record.state() == JobState::Cancelled))
     }
 
     pub async fn target(&self, key: &JobKey, source_key: &str) -> JobResult<TargetSnapshot> {

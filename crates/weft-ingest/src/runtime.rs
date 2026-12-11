@@ -173,6 +173,7 @@ struct Active {
     done: Completion,
     cancelling: bool,
     compacting: bool,
+    reclaiming: bool,
     observation_task_id: u64,
     progress: ProgressState,
 }
@@ -303,6 +304,11 @@ impl IngestRuntime {
 
     pub fn jobs(&self) -> &JobStore {
         &self.inner.jobs
+    }
+
+    /// Bytes currently reserved by unsealed staging files in this runtime.
+    pub fn reserved_staging_bytes(&self) -> u64 {
+        self.inner.staging.reserved_bytes()
     }
 
     /// Queued and running attempts count until their owned work is drained.
@@ -576,6 +582,7 @@ impl IngestRuntime {
                 done: done.clone(),
                 cancelling: false,
                 compacting: false,
+                reclaiming: false,
                 observation_task_id,
                 progress: progress.clone(),
             },
@@ -693,6 +700,7 @@ impl IngestRuntime {
                         done: done.clone(),
                         cancelling: true,
                         compacting: false,
+                        reclaiming: false,
                         observation_task_id,
                         progress,
                     },
@@ -800,6 +808,7 @@ impl IngestRuntime {
                         done: done.clone(),
                         cancelling: false,
                         compacting: true,
+                        reclaiming: false,
                         observation_task_id,
                         progress,
                     },
@@ -812,6 +821,109 @@ impl IngestRuntime {
             JobRecord::Full(_) => Err(JobError::Invalid("file projections are pending").into()),
             _ => Err(JobError::Schema.into()),
         }
+    }
+
+    /// Reclaim unsealed staging scratch files for a permanently settled unsuccessful
+    /// or cancelled job owned by this node. Joins any still-draining local worker
+    /// before removing scratch files so the staging reservation is freed immediately
+    /// without waiting for a restart. Fail-closed: returns `Ok(false)` without
+    /// touching files when the job is absent, targets another node, or remains
+    /// claimable (such as a credential-paused retry). Do not call from that same
+    /// job's completion observer.
+    pub async fn reclaim_settled_stages(&self, key: &JobKey) -> Result<bool> {
+        if IN_COMPLETION_OBSERVER.try_with(|_| ()).is_ok() {
+            return Err(Error::Invalid(
+                "stage reclaim cannot join from a completion observer",
+            ));
+        }
+        key.validate()?;
+        if !self
+            .inner
+            .jobs
+            .is_settled_unsuccessful_for_node(key, &self.inner.node)
+            .await?
+        {
+            return Ok(false);
+        }
+        let done = {
+            let mut admission = self.inner.admission.lock().expect("ingest admission");
+            if self.inner.stop.is_cancelled() {
+                return Err(Error::Closed);
+            }
+            let active = &mut admission.active;
+            if let Some(entry) = active.get(key).filter(|e| e.reclaiming)
+                && matches!(entry.done.completed(), None | Some(Ok(_)))
+            {
+                entry.done.clone()
+            } else {
+                self.inner.reap_completed(active, Some(key));
+                if !active.contains_key(key) && active.len() >= self.inner.config.max_active() {
+                    return Err(Error::Capacity);
+                }
+                let progress = ProgressState::with_capacity(
+                    key.clone(),
+                    self.inner.node.clone(),
+                    true,
+                    self.inner.config.provider_capacity.per_provider(),
+                );
+                progress.draining();
+                let task_progress = progress.clone();
+                let (stop, previous) = match active.get(key) {
+                    Some(entry) => {
+                        entry.stop.cancel();
+                        (entry.stop.clone(), Some(entry.done.clone()))
+                    }
+                    None => (CancellationToken::new(), None),
+                };
+                let observation_task_id = active.get(key).map_or(0, |e| e.observation_task_id);
+                let inner = self.inner.clone();
+                let task_key = key.clone();
+                let task = tokio::spawn(async move {
+                    if let Some(previous) = previous
+                        && let Err(error) = previous.await
+                        && !error.interrupted()
+                    {
+                        inner.retain_failure(error);
+                    }
+                    let result: Result<JobRecord> = async {
+                        if inner
+                            .jobs
+                            .is_settled_unsuccessful_for_node(&task_key, &inner.node)
+                            .await?
+                        {
+                            inner
+                                .remove_withdrawn_stages(&task_key, &task_progress)
+                                .await?;
+                        }
+                        Ok(inner.jobs.query(&task_key).await?)
+                    }
+                    .await;
+                    if let Err(error) = &result
+                        && !error.interrupted()
+                    {
+                        inner.retain_failure(error.clone());
+                    }
+                    task_progress.finish(&result);
+                    result
+                });
+                let done = tracked_completion(task, progress.clone());
+                active.insert(
+                    key.clone(),
+                    Active {
+                        stop,
+                        done: done.clone(),
+                        cancelling: false,
+                        compacting: false,
+                        reclaiming: true,
+                        observation_task_id,
+                        progress,
+                    },
+                );
+                done
+            }
+        };
+        done.await?;
+        Ok(true)
     }
 
     pub fn begin_close(&self) {

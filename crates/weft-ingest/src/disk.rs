@@ -177,6 +177,14 @@ impl Staging {
         .await?
     }
 
+    pub fn reserved_bytes(&self) -> u64 {
+        self.reservations
+            .lock()
+            .expect("staging reservations")
+            .values()
+            .fold(0_u64, |sum, value| sum.saturating_add(*value))
+    }
+
     pub fn check_budget(&self) -> Result<()> {
         let used = self
             .reservations
