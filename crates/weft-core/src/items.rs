@@ -121,6 +121,7 @@ pub(crate) fn error(value: ItemError) -> ConnectError {
 pub(crate) struct ItemAccess {
     tx: mpsc::Sender<Operation>,
     pub(crate) sync_extensions: watch::Receiver<Vec<Arc<dyn crate::item_sync::SyncRoundExtension>>>,
+    pub(crate) item_pull_pause: Arc<crate::item_sync::PullPauseRegistry>,
     pub(crate) auto_select_bodies: watch::Receiver<Option<BodySelectionPolicy>>,
     pub(crate) changed: watch::Receiver<u64>,
     pub(crate) stop: CancellationToken,
@@ -133,6 +134,7 @@ impl Owner {
         ItemAccess {
             tx: self.tx.clone(),
             sync_extensions: self.sync_extensions.subscribe(),
+            item_pull_pause: self.item_pull_pause.clone(),
             auto_select_bodies: self.auto_select_bodies.subscribe(),
             changed: self.change_version.clone(),
             stop: self.stop.clone(),
@@ -338,6 +340,30 @@ impl ItemAccess {
         })
         .await
     }
+    pub(crate) async fn item_state_without_recovery(
+        &self,
+        key: ItemSpaceKey,
+    ) -> Result<ItemSpaceState, ConnectError> {
+        self.submit(false, move |store| {
+            Box::pin(async move {
+                store
+                    .item_state_without_recovery(&key)
+                    .await
+                    .map_err(error)
+            })
+        })
+        .await
+    }
+    pub(crate) async fn item_state_respecting_pull_pause(
+        &self,
+        key: ItemSpaceKey,
+    ) -> Result<ItemSpaceState, ConnectError> {
+        if let Some(_active) = self.item_pull_pause.try_begin_pull(&key) {
+            self.item_state(key).await
+        } else {
+            self.item_state_without_recovery(key).await
+        }
+    }
     pub(crate) async fn item_page(&self, request: PageItems) -> Result<ItemRawPage, ConnectError> {
         self.submit(false, move |store| {
             Box::pin(async move {
@@ -372,7 +398,7 @@ impl ItemAccess {
         let guard = self.stats.watch();
         Box::pin(async_stream::try_stream! {
             let _guard = guard;
-            let mut last = access.item_state(key.clone()).await?;
+            let mut last = access.item_state_respecting_pull_pause(key.clone()).await?;
             let mut emitted = web_time::Instant::now();
             yield last.clone();
             loop {
@@ -383,7 +409,7 @@ impl ItemAccess {
                     value = changed.changed() => { if value.is_err() { break; } true },
                 };
                 if refresh {
-                    let current = access.item_state(key.clone()).await?;
+                    let current = access.item_state_respecting_pull_pause(key.clone()).await?;
                     if current == last { continue; }
                     last = current;
                 }

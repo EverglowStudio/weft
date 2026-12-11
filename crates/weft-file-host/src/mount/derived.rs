@@ -543,6 +543,23 @@ impl Inner {
         lane != RefreshLane::Manual && self.scheduler_stop.is_cancelled()
     }
 
+    async fn pause_remote_item_pull(
+        &self,
+        lane: RefreshLane,
+    ) -> std::result::Result<weft_core::item_sync::RemoteItemPullPauseGuard, CatalogError> {
+        if lane == RefreshLane::Manual {
+            return Ok(self
+                .owner
+                .pause_remote_item_pull(&self.options.catalog.space)
+                .await);
+        }
+        tokio::select! {
+            biased;
+            _ = self.scheduler_stop.cancelled() => Err(CatalogError::Closed),
+            guard = self.owner.pause_remote_item_pull(&self.options.catalog.space) => Ok(guard),
+        }
+    }
+
     async fn prepare_derived(&self, request: DerivedMount) -> Result<GenerationRootRef> {
         self.compile_derived(&request, None, RefreshLane::Manual)
             .await?
@@ -580,11 +597,16 @@ impl Inner {
                 // a full view build (`current.is_none()` or `DerivedRefresh::Full`)
                 // blocks SQLite WAL auto-checkpointing across hundreds of thousands
                 // of VFS writes and can bloat `library.sqlite-wal` by tens of GiB.
+                // Instead, unpinned full builds pause background remote item pulls
+                // so incoming sync rounds do not repeatedly abort multi-minute
+                // rebuilds with `ItemError::StaleVersion`.
+                let mut _pull_pause = None;
                 let mut snapshot = if current.is_some() {
                     namespace
                         .pin(&request.plan, &self.options.catalog.space)
                         .await?
                 } else {
+                    _pull_pause = Some(self.pause_remote_item_pull(lane).await?);
                     None
                 };
                 check()?;
@@ -620,9 +642,12 @@ impl Inner {
                             Some((old, dirty_directories, dirty_subtrees, root_append)),
                         )),
                         DerivedRefresh::Full(plan) => {
-                            // Release the pinned read snapshot before a full
-                            // rebuild so SQLite can auto-checkpoint WAL pages.
+                            // Release the pinned read snapshot before pausing remote pulls
+                            // and running the full rebuild so SQLite can auto-checkpoint
+                            // WAL pages and in-flight pulls can finish without blocking.
                             snapshot = None;
+                            _pull_pause = Some(self.pause_remote_item_pull(lane).await?);
+                            check()?;
                             Some((target, plan, None))
                         }
                     }
@@ -639,6 +664,12 @@ impl Inner {
                     .map_or(namespace.as_ref(), |source| source.reader.as_ref());
                 let (plan, reuse) = match planned {
                     Some((target, plan, reuse)) if target == next.binding.input => (plan, reuse),
+                    Some((_, _, None)) => (
+                        reader
+                            .prepare(&next.binding.plan, &next.binding.input)
+                            .await?,
+                        None,
+                    ),
                     Some(_) => return Err(CatalogError::StaleDirectory),
                     None => (
                         reader
@@ -3623,5 +3654,153 @@ mod tests {
                 "01a25802-epoch-mismatch",
             ]
         );
+    }
+
+    #[tokio::test]
+    async fn full_derived_rebuild_pauses_remote_item_pull_and_releases_on_completion_and_error() {
+        struct PauseObservingNs {
+            owner: std::sync::Mutex<Option<Arc<weft_core::service::Owner>>>,
+            page_calls: AtomicUsize,
+            paused_during_page: AtomicUsize,
+            fail_page: AtomicBool,
+            return_full: AtomicBool,
+        }
+        impl DerivedNamespace for PauseObservingNs {
+            fn pin<'a>(
+                &'a self,
+                _encoded: &'a DerivedPlan,
+                _space: &'a weft_storage::items::ItemSpaceKey,
+            ) -> DerivedFuture<'a, Option<weft_mount_catalog::DerivedSnapshot<'a>>> {
+                Box::pin(async { Ok(None) })
+            }
+            fn plan_refresh<'a>(
+                &'a self,
+                current: &'a DerivedBinding,
+                _target: &'a DerivedInputVersion,
+            ) -> DerivedFuture<'a, DerivedRefresh> {
+                let full = self.return_full.load(Ordering::SeqCst);
+                Box::pin(async move {
+                    if full {
+                        Ok(DerivedRefresh::Full(current.plan.clone()))
+                    } else {
+                        Ok(DerivedRefresh::Unchanged(current.plan.clone()))
+                    }
+                })
+            }
+            fn prepare<'a>(
+                &'a self,
+                plan: &'a DerivedPlan,
+                _input: &'a DerivedInputVersion,
+            ) -> DerivedFuture<'a, DerivedPlan> {
+                Box::pin(async move { Ok(plan.clone()) })
+            }
+            fn page<'a>(
+                &'a self,
+                binding: &'a DerivedBinding,
+                _directory: &'a DerivedDirectory,
+                _after: &'a str,
+                _limit: u32,
+            ) -> DerivedFuture<'a, DerivedPage> {
+                self.page_calls.fetch_add(1, Ordering::SeqCst);
+                let owner = self.owner.lock().unwrap().clone().expect("owner bound");
+                if owner.is_remote_item_pull_paused(&binding.input.space) {
+                    self.paused_during_page.fetch_add(1, Ordering::SeqCst);
+                }
+                let fail = self.fail_page.load(Ordering::SeqCst);
+                Box::pin(async move {
+                    if fail {
+                        return Err(CatalogError::Conflict);
+                    }
+                    Ok(DerivedPage {
+                        entries: Vec::new(),
+                        through: String::new(),
+                        has_more: false,
+                    })
+                })
+            }
+        }
+
+        let ns = Arc::new(PauseObservingNs {
+            owner: std::sync::Mutex::new(None),
+            page_calls: AtomicUsize::new(0),
+            paused_during_page: AtomicUsize::new(0),
+            fail_page: AtomicBool::new(false),
+            return_full: AtomicBool::new(true),
+        });
+        let (_temporary, host, mount) = open_derived_mount(ns.clone()).await;
+        let actual_space = mount.inner.options.catalog.space.clone();
+        *ns.owner.lock().unwrap() = Some(mount.inner.owner.clone());
+        *mount
+            .inner
+            .test_derived_switch
+            .lock()
+            .expect("test derived switch") = Some(Arc::new(|catalog, switch| {
+            settle_switch(catalog, switch).boxed()
+        }));
+
+        let req = DerivedMount {
+            boundary_id: id(),
+            parent: OccurrenceId::ROOT,
+            name: "full-pause-view".into(),
+            plan: DerivedPlan {
+                format: 1,
+                bytes: b"plan-pause".to_vec(),
+                digest: "8".repeat(64),
+                root: DerivedDirectory {
+                    key: b"pause-root".to_vec(),
+                },
+            },
+        };
+        // 1. Initial full publish pauses remote pull during page() and releases afterward.
+        let published = mount.publish_derived(id(), req.clone(), None).await.unwrap();
+        assert_eq!(published.phase, GenerationPublicationPhase::Settled);
+        assert_eq!(ns.page_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(ns.paused_during_page.load(Ordering::SeqCst), 1);
+        assert!(!mount.inner.owner.is_remote_item_pull_paused(&actual_space));
+
+        // 2. Refresh returning DerivedRefresh::Full also pauses remote pull and releases on error.
+        ns.fail_page.store(true, Ordering::SeqCst);
+        let _ = mount
+            .inner
+            .owner
+            .item_apply(weft_core::items::ApplyItems {
+                space: actual_space.clone(),
+                command_id: "bump-for-full-refresh".into(),
+                expected_version: None,
+                mutations: vec![weft_core::items::ItemMutation::Create {
+                    types: vec![],
+                    temp_id: "item-1".into(),
+                    kind: weft_core::items::ItemContentKind::Metadata,
+                    title: "bump".into(),
+                    properties: Default::default(),
+                    file: None,
+                }],
+            })
+            .await
+            .unwrap();
+        let err = mount.refresh_derived().await.unwrap_err();
+        assert!(matches!(err, Error::Catalog(CatalogError::Conflict)));
+        let after_fail_calls = ns.page_calls.load(Ordering::SeqCst);
+        assert!(after_fail_calls >= 2);
+        assert_eq!(
+            ns.paused_during_page.load(Ordering::SeqCst),
+            after_fail_calls,
+            "every Full rebuild page() call must run with remote pull paused"
+        );
+        assert!(
+            !mount.inner.owner.is_remote_item_pull_paused(&actual_space),
+            "pause guard must release cleanly when full rebuild fails"
+        );
+
+        // 3. Subsequent successful Full refresh also pauses and releases cleanly.
+        ns.fail_page.store(false, Ordering::SeqCst);
+        let refreshed = mount.refresh_derived().await.unwrap();
+        assert!(refreshed);
+        let final_calls = ns.page_calls.load(Ordering::SeqCst);
+        assert!(final_calls > after_fail_calls);
+        assert_eq!(ns.paused_during_page.load(Ordering::SeqCst), final_calls);
+        assert!(!mount.inner.owner.is_remote_item_pull_paused(&actual_space));
+
+        host.close().await.unwrap();
     }
 }

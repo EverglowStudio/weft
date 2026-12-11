@@ -38,6 +38,7 @@ pub struct Owner {
     #[cfg(not(target_arch = "wasm32"))]
     close_hooks: Mutex<Vec<Arc<dyn OwnerCloseHook>>>,
     pub(crate) sync_extensions: watch::Sender<Vec<Arc<dyn crate::item_sync::SyncRoundExtension>>>,
+    pub(crate) item_pull_pause: Arc<crate::item_sync::PullPauseRegistry>,
     pub(crate) auto_select_bodies: watch::Sender<Option<crate::items::BodySelectionPolicy>>,
     pub(crate) tx: mpsc::Sender<Operation>,
     pub(crate) change_version: watch::Receiver<u64>,
@@ -201,6 +202,7 @@ impl Owner {
             #[cfg(not(target_arch = "wasm32"))]
             close_hooks: Default::default(),
             sync_extensions: watch::channel(Vec::new()).0,
+            item_pull_pause: Arc::new(crate::item_sync::PullPauseRegistry::default()),
             auto_select_bodies: watch::channel(None).0,
             tx,
             change_version,

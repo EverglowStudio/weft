@@ -718,11 +718,22 @@ async fn finish_round(
     key: &ItemSpaceKey,
     after_pull: &ItemSpaceState,
     (pull, push): (&Cursor, &Cursor),
-    mut progress: bool,
+    (mut progress, pull_paused): (bool, bool),
     publish: &watch::Sender<PeerStatus>,
-) -> Result<(ItemSpaceState, ItemSpaceState, Duration), ConnectError> {
+) -> Result<(ItemSpaceState, ItemSpaceState, Duration, bool), ConnectError> {
     let right = source.item_state(key.clone()).await?;
-    let left = local.item_state(key.clone()).await?;
+    let (left, round_pull_paused) = match local {
+        SyncClient::Local(access) => {
+            if pull_paused {
+                (access.item_state_without_recovery(key.clone()).await?, true)
+            } else if let Some(_active) = access.item_pull_pause.try_begin_pull(key) {
+                (local.item_state(key.clone()).await?, false)
+            } else {
+                (access.item_state_without_recovery(key.clone()).await?, true)
+            }
+        }
+        _ => (local.item_state(key.clone()).await?, pull_paused),
+    };
     validate_state(key, &left)?;
     validate_state(key, &right)?;
     // The final State can apply work after the pull checkpoint without adding
@@ -732,16 +743,17 @@ async fn finish_round(
         && left.change_head > after_pull.change_head;
     // A third writer may commit after the last page. Newly observed
     // heads remain work, even when subsequent watch heartbeats equal them.
-    let behind = pull.through < right.head
-        || push.through < left.head
+    let pull_behind = pull.through < right.head
         || pull
             .binding
             .as_ref()
-            .is_none_or(|v| v.0 != right.epoch || v.2 != left.epoch)
+            .is_none_or(|v| v.0 != right.epoch || v.2 != left.epoch);
+    let push_behind = push.through < left.head
         || push
             .binding
             .as_ref()
             .is_none_or(|v| v.0 != left.epoch || v.2 != right.epoch);
+    let behind = pull_behind || push_behind;
     publish.send_modify(|v| {
         v.phase = if behind {
             "Connecting"
@@ -753,12 +765,12 @@ async fn finish_round(
         .into();
         v.error.clear();
     });
-    let delay = if behind || progress {
+    let delay = if (!round_pull_paused && pull_behind) || push_behind || progress {
         Duration::from_millis(10)
     } else {
         Duration::from_secs(2)
     };
-    Ok((left, right, delay))
+    Ok((left, right, delay, round_pull_paused))
 }
 
 async fn next(
@@ -810,6 +822,7 @@ pub(crate) async fn cycle_client(
     let mut extensions = access.sync_extensions.clone();
     let mut participants: Vec<Box<dyn super::SyncRoundParticipant>> = Vec::new();
     let mut changed = access.changed.clone();
+    let mut pull_paused = access.item_pull_pause.watch_paused(key);
     let work = async {
         validate_state(
             key,
@@ -822,12 +835,21 @@ pub(crate) async fn cycle_client(
         let mut pull = Cursor::default();
         let mut push = Cursor::default();
         loop {
-            let left = local.item_state(key.clone()).await?;
             let right = source.item_state(key.clone()).await?;
-            validate_state(key, &left)?;
             validate_state(key, &right)?;
-            let (mut progress, left) =
-                direction(&source, &local, &right, &left, &mut pull, publish).await?;
+            pull_paused.borrow_and_update();
+            let (mut progress, left, mut pull_was_paused) =
+                if let Some(_active_pull) = access.item_pull_pause.try_begin_pull(key) {
+                    let left = local.item_state(key.clone()).await?;
+                    validate_state(key, &left)?;
+                    let (pulled, left) =
+                        direction(&source, &local, &right, &left, &mut pull, publish).await?;
+                    (pulled, left, false)
+                } else {
+                    let left = access.item_state_without_recovery(key.clone()).await?;
+                    validate_state(key, &left)?;
+                    (false, left, true)
+                };
             validate_state(key, &left)?;
             let (pushed, _) = direction(&local, &source, &left, &right, &mut push, publish).await?;
             progress |= pushed;
@@ -841,22 +863,30 @@ pub(crate) async fn cycle_client(
                 progress |= participant.step(remote).await?;
             }
             changed.borrow_and_update();
-            let (left, right, delay) = finish_round(
+            let (left, right, delay, round_pull_paused) = finish_round(
                 &local,
                 &source,
                 key,
                 &left,
                 (&pull, &push),
-                progress,
+                (progress, pull_was_paused),
                 publish,
             )
             .await?;
+            pull_was_paused |= round_pull_paused;
+            if pull_was_paused && !*pull_paused.borrow_and_update() {
+                continue;
+            }
             let started = web_time::Instant::now();
             loop {
                 tokio::select! { biased;
                     _ = stop.cancelled() => return Ok(()),
                     _ = access.stop.cancelled() => return Ok(()),
                     _ = crate::sleep(delay.saturating_sub(started.elapsed())) => break,
+                    resumed = pull_paused.changed(), if pull_was_paused => {
+                        if resumed.is_err() { return Ok(()); }
+                        if !*pull_paused.borrow_and_update() { break; }
+                    },
                     registered = extensions.changed() => {
                         if registered.is_err() { return Ok(()); }
                         break;
@@ -868,7 +898,7 @@ pub(crate) async fn cycle_client(
                     result = next(&mut incoming) => {
                         let state = result?;
                         validate_state(key, &state)?;
-                        if state != right { break; }
+                        if !pull_was_paused && state != right { break; }
                     },
                     result = next(&mut outgoing) => {
                         let state = result?;

@@ -11,12 +11,132 @@ mod organization;
 use organization::cycle;
 pub(crate) use organization::cycle_client;
 use std::{
+    collections::HashMap,
     sync::{Arc, Mutex, Weak},
     time::Duration,
 };
 use tokio::sync::watch;
 use uniffi_core::async_runtime::{CancellationToken, TaskHandle};
 use weft_storage::pairings::PairingRecord;
+
+#[derive(Default)]
+struct SpacePullGateState {
+    pausers: usize,
+    active_pulls: usize,
+}
+
+struct SpacePullGate {
+    state: Mutex<SpacePullGateState>,
+    paused: watch::Sender<bool>,
+    active_pulls: watch::Sender<usize>,
+}
+
+impl SpacePullGate {
+    fn new() -> Self {
+        Self {
+            state: Mutex::new(SpacePullGateState::default()),
+            paused: watch::channel(false).0,
+            active_pulls: watch::channel(0).0,
+        }
+    }
+}
+
+/// Per-space coordination allowing long-running unpinned read phases (such as
+/// full derived view rebuilds) to pause background remote item pulls without
+/// blocking local reads, outbound pushes, or sibling sync extensions.
+#[derive(Default)]
+pub(crate) struct PullPauseRegistry {
+    gates: Mutex<HashMap<(String, String), Arc<SpacePullGate>>>,
+}
+
+impl PullPauseRegistry {
+    fn gate(&self, space: &ItemSpaceKey) -> Arc<SpacePullGate> {
+        let mut gates = self.gates.lock().unwrap_or_else(|e| e.into_inner());
+        Arc::clone(
+            gates
+                .entry((space.app_id.clone(), space.workspace_id.clone()))
+                .or_insert_with(|| Arc::new(SpacePullGate::new())),
+        )
+    }
+
+    pub(crate) async fn pause(&self, space: &ItemSpaceKey) -> RemoteItemPullPauseGuard {
+        let gate = self.gate(space);
+        let mut active_rx = {
+            let mut state = gate.state.lock().unwrap_or_else(|e| e.into_inner());
+            state.pausers += 1;
+            if state.pausers == 1 {
+                let _ = gate.paused.send_replace(true);
+            }
+            gate.active_pulls.subscribe()
+        };
+        // Construct the guard before awaiting so cancellation immediately releases the pause.
+        let guard = RemoteItemPullPauseGuard { gate };
+        while *active_rx.borrow_and_update() > 0 {
+            if active_rx.changed().await.is_err() {
+                break;
+            }
+        }
+        guard
+    }
+
+    pub(crate) fn is_paused(&self, space: &ItemSpaceKey) -> bool {
+        let gates = self.gates.lock().unwrap_or_else(|e| e.into_inner());
+        gates
+            .get(&(space.app_id.clone(), space.workspace_id.clone()))
+            .is_some_and(|gate| {
+                gate.state
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .pausers
+                    > 0
+            })
+    }
+
+    pub(crate) fn try_begin_pull(&self, space: &ItemSpaceKey) -> Option<ActiveRemotePullGuard> {
+        let gate = self.gate(space);
+        {
+            let mut state = gate.state.lock().unwrap_or_else(|e| e.into_inner());
+            if state.pausers > 0 {
+                return None;
+            }
+            state.active_pulls += 1;
+            let _ = gate.active_pulls.send_replace(state.active_pulls);
+        }
+        Some(ActiveRemotePullGuard { gate })
+    }
+
+    pub(crate) fn watch_paused(&self, space: &ItemSpaceKey) -> watch::Receiver<bool> {
+        self.gate(space).paused.subscribe()
+    }
+}
+
+/// Active pause guard returned by [`Owner::pause_remote_item_pull`].
+/// Dropping this guard resumes remote item pulls for the space once all guards drop.
+pub struct RemoteItemPullPauseGuard {
+    gate: Arc<SpacePullGate>,
+}
+
+impl Drop for RemoteItemPullPauseGuard {
+    fn drop(&mut self) {
+        let mut state = self.gate.state.lock().unwrap_or_else(|e| e.into_inner());
+        state.pausers = state.pausers.saturating_sub(1);
+        if state.pausers == 0 {
+            let _ = self.gate.paused.send_replace(false);
+        }
+    }
+}
+
+pub(crate) struct ActiveRemotePullGuard {
+    gate: Arc<SpacePullGate>,
+}
+
+impl Drop for ActiveRemotePullGuard {
+    fn drop(&mut self) {
+        let mut state = self.gate.state.lock().unwrap_or_else(|e| e.into_inner());
+        state.active_pulls = state.active_pulls.saturating_sub(1);
+        let _ = self.gate.active_pulls.send_replace(state.active_pulls);
+    }
+}
 
 /// Provenance of the peer transport that started a sync round extension.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -65,6 +185,21 @@ impl Owner {
             true
         });
         Ok(())
+    }
+
+    /// Pause background remote organization pulls for `space` and wait until any
+    /// in-flight pull round finishes. Dropping the returned guard immediately wakes
+    /// active sync loops. Cancel-safe if the returned future is dropped early.
+    pub async fn pause_remote_item_pull(
+        &self,
+        space: &ItemSpaceKey,
+    ) -> RemoteItemPullPauseGuard {
+        self.item_pull_pause.pause(space).await
+    }
+
+    /// Returns whether background remote organization pulls for `space` are currently paused.
+    pub fn is_remote_item_pull_paused(&self, space: &ItemSpaceKey) -> bool {
+        self.item_pull_pause.is_paused(space)
     }
 }
 

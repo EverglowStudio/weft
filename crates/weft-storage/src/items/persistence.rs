@@ -852,6 +852,26 @@ impl Store {
         self.item_recover(key, MAX_ITEM_RECOVERY_OPERATIONS).await
     }
 
+    /// Read a space's current state without running pending inbox recovery.
+    /// Initializes an absent space row without applying pending operations.
+    pub async fn item_state_without_recovery(
+        &self,
+        key: &ItemSpaceKey,
+    ) -> ItemResult<ItemSpaceState> {
+        crdt::validate_key(key)?;
+        let pk = (key.app_id.clone(), key.workspace_id.clone());
+        if let Some(row) = db!(space::Entity::find_by_id(pk).one(&self.connection))? {
+            return state(&row);
+        }
+        let tx = begin(self).await?;
+        let result = async {
+            let row = lock_space(&tx, key).await?;
+            Ok((state(&row)?, Vec::new(), Default::default()))
+        }
+        .await;
+        self.finish_items_with_dirty(key, tx, result).await
+    }
+
     /// Read an existing space's state in the caller's transaction without running recovery.
     pub async fn item_state_in_transaction(
         tx: &DatabaseTransaction,

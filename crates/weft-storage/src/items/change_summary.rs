@@ -497,24 +497,13 @@ impl Store {
                 return Ok(None);
             }
             let count = std::cmp::min(end - from.change_head, MAX_CHANGE_SUMMARY_BATCHES);
-            let mut changes = read_summary_prefix(&tx, key, from, count).await?;
-            if count != 0 && changes.is_empty() {
-                return Ok(None);
+            if count == 0 {
+                return Ok(Some(ItemChangeSummaryPage {
+                    through: from.clone(),
+                    summary: Box::new(ItemChangeSummary::default()),
+                }));
             }
-            loop {
-                if let Some(summary) = summarize(changes.iter().cloned()) {
-                    let through = ItemReadVersion {
-                        epoch: from.epoch.clone(),
-                        change_head: from.change_head + changes.len() as u64,
-                    };
-                    return Ok(Some(ItemChangeSummaryPage { through, summary }));
-                }
-                if changes.len() <= 1 {
-                    return Ok(None);
-                }
-                // Shrink an oversized union without rereading the database.
-                changes.truncate(changes.len() / 2);
-            }
+            read_summary_page(&tx, key, from, count).await
         }
         .await;
         queries::finish_read(tx, result).await
@@ -653,6 +642,66 @@ async fn read_summaries(
     }
     let changes = read_summary_prefix(tx, key, from, count).await?;
     Ok((changes.len() as u64 == count).then_some(changes))
+}
+
+async fn read_summary_page(
+    tx: &DatabaseTransaction,
+    key: &ItemSpaceKey,
+    from: &ItemReadVersion,
+    count: u64,
+) -> ItemResult<Option<ItemChangeSummaryPage>> {
+    let rows = db!(persistence::operations(key)
+        .select_only()
+        .columns([
+            operation::Column::ChangeSequence,
+            operation::Column::ChangeSummary
+        ])
+        .filter(operation::Column::ChangeSequence.gt(from.change_head as i64))
+        .filter(operation::Column::ChangeSequence.lte((from.change_head + count) as i64))
+        .order_by_asc(operation::Column::ChangeSequence)
+        .limit(count)
+        .into_tuple::<(i64, Option<Vec<u8>>)>()
+        .all(tx))?;
+    let mut merged: Option<ItemChangeSummary> = None;
+    let mut advanced: u64 = 0;
+    for (offset, row) in rows.into_iter().enumerate() {
+        let (sequence, Some(bytes)) = row else {
+            break;
+        };
+        if sequence as u64 != from.change_head + offset as u64 + 1 {
+            break;
+        }
+        if bytes.len() > MAX_CHANGE_SUMMARY_BYTES {
+            return Err(ItemError::Schema);
+        }
+        let change: ItemChangeSummary =
+            serde_json::from_slice(&bytes).map_err(|_| ItemError::Schema)?;
+        if change.overflowed() {
+            break;
+        }
+        match merged.as_ref() {
+            None => {
+                merged = Some(change);
+                advanced = 1;
+            }
+            Some(current) => {
+                let mut candidate = current.clone();
+                candidate.merge(change);
+                if candidate.overflowed() {
+                    break;
+                }
+                merged = Some(candidate);
+                advanced += 1;
+            }
+        }
+    }
+    Ok(merged.map(|summary| ItemChangeSummaryPage {
+        through: ItemReadVersion {
+            epoch: from.epoch.clone(),
+            change_head: from.change_head + advanced,
+        },
+        summary: Box::new(summary),
+    }))
 }
 
 async fn read_summary_prefix(
