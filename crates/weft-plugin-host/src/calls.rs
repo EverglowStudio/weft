@@ -6,7 +6,11 @@ use crate::{
     slots::SlotPermit,
 };
 use connectrpc::client::CallOptions;
-use std::{future::Future, sync::Arc, time::Duration};
+use std::{
+    future::Future,
+    sync::{Arc, Mutex},
+    time::Duration,
+};
 use tokio::{
     sync::{OwnedSemaphorePermit, Semaphore, mpsc, oneshot},
     time::Instant,
@@ -17,6 +21,39 @@ use weft_plugin_sdk::*;
 enum Permits {
     Listing(OwnedSemaphorePermit, OwnedSemaphorePermit),
     File(SlotPermit),
+}
+
+#[derive(Clone)]
+enum CallDeadline {
+    Fixed(Instant),
+    Listing(Duration),
+    // The worker and the ACK/receive path must agree even when a frame is buffered.
+    Read(Arc<Mutex<Instant>>),
+}
+
+impl CallDeadline {
+    fn wire_options(&self) -> CallOptions {
+        match self {
+            Self::Fixed(deadline) => options(*deadline),
+            Self::Listing(_) | Self::Read(_) => CallOptions::default(),
+        }
+    }
+
+    async fn elapsed(&self) {
+        match self {
+            Self::Fixed(deadline) => tokio::time::sleep_until(*deadline).await,
+            Self::Listing(_) => std::future::pending().await,
+            Self::Read(until) => loop {
+                // Only forward extensions are allowed. Recheck at the old wakeup
+                // instead of allocating a timer or sending a signal per chunk.
+                let deadline = *until.lock().expect("read deadline lock");
+                if Instant::now() >= deadline {
+                    break;
+                }
+                tokio::time::sleep_until(deadline).await;
+            },
+        }
+    }
 }
 
 struct Admission {
@@ -76,8 +113,7 @@ impl Runtime {
         attempt: Attempt,
         admission: Admission,
         cancelled: CancellationToken,
-        listing: bool,
-        continuation: bool,
+        call: CallDeadline,
         operation: F,
     ) -> Result<oneshot::Receiver<Result<T, Error>>, Error>
     where
@@ -93,7 +129,7 @@ impl Runtime {
         let queued = match admission.queued {
             Some(permit) => permit,
             None => self
-                .queue(listing)
+                .queue(matches!(call, CallDeadline::Listing(_)))
                 .clone()
                 .try_acquire_owned()
                 .map_err(|_| Error::Capacity)?,
@@ -103,15 +139,7 @@ impl Runtime {
         let deadline = admission.deadline;
         self.tracker.spawn(async move {
             let result = runtime
-                .run(
-                    attempt,
-                    deadline,
-                    cancelled,
-                    queued,
-                    listing,
-                    continuation,
-                    operation,
-                )
+                .run(attempt, deadline, cancelled, queued, call, operation)
                 .await;
             let _ = send.send(result);
         });
@@ -119,49 +147,49 @@ impl Runtime {
         Ok(receive)
     }
 
-    #[allow(clippy::too_many_arguments)]
     async fn run<T, F, Fut>(
         &self,
         attempt: Attempt,
         deadline: Instant,
         cancelled: CancellationToken,
         queued: OwnedSemaphorePermit,
-        listing: bool,
-        continuation: bool,
+        call: CallDeadline,
         operation: F,
     ) -> Result<T, Error>
     where
         F: FnOnce(Arc<UnixClient>, Invocation, CallOptions) -> Fut,
         Fut: Future<Output = Result<T, Error>>,
     {
+        let listing = matches!(call, CallDeadline::Listing(_));
         // Acquire a plugin slot first so one saturated plugin cannot occupy all
         // global slots while waiting. Waiting admissions retain a queue permit.
         let permits = self
-            .select(&attempt, &cancelled, Some(deadline), async {
-                if listing {
-                    let local = self
-                        .listings
-                        .clone()
-                        .acquire_owned()
-                        .await
-                        .map_err(|_| Error::Closed)?;
-                    let global = self
-                        .scheduler
-                        .listings
-                        .clone()
-                        .acquire_owned()
-                        .await
-                        .map_err(|_| Error::Closed)?;
-                    Ok(Permits::Listing(local, global))
-                } else {
-                    let permit = self
-                        .scheduler
-                        .file_slots
-                        .acquire(self.plugin_key, continuation)
-                        .await;
-                    Ok(Permits::File(permit))
-                }
-            })
+            .select(
+                &attempt,
+                &cancelled,
+                &CallDeadline::Fixed(deadline),
+                async {
+                    if listing {
+                        let local = self
+                            .listings
+                            .clone()
+                            .acquire_owned()
+                            .await
+                            .map_err(|_| Error::Closed)?;
+                        let global = self
+                            .scheduler
+                            .listings
+                            .clone()
+                            .acquire_owned()
+                            .await
+                            .map_err(|_| Error::Closed)?;
+                        Ok(Permits::Listing(local, global))
+                    } else {
+                        let permit = self.scheduler.file_slots.acquire(self.plugin_key).await;
+                        Ok(Permits::File(permit))
+                    }
+                },
+            )
             .await?;
         drop(queued);
         let client = self.client()?;
@@ -178,10 +206,8 @@ impl Runtime {
         let mut observation = ObserveValidator::default();
         let mut observation_failure = None;
         let mut bound = false;
-        let run_deadline = (!listing).then_some(deadline);
-        let stream_options = || run_deadline.map_or_else(CallOptions::default, options);
         let mut result = self
-            .select(&attempt, &cancelled, run_deadline, async {
+            .select(&attempt, &cancelled, &call, async {
                 attempt.ensure_current()?;
                 opened = true;
                 let admitted = match client
@@ -225,7 +251,7 @@ impl Runtime {
                 let mut stream = tokio::time::timeout_at(deadline, client
                     .observe_progress_with_options(
                         invocation.clone(),
-                        stream_options()
+                        call.wire_options()
                             .with_max_message_size(MAX_PROGRESS_BYTES)
                             .with_element_memory_limit(MAX_PROGRESS_BYTES * 2),
                     )).await.map_err(|_| Error::Timeout)?
@@ -250,12 +276,12 @@ impl Runtime {
                 })?;
                 observer = Some(stream);
                 bound = true;
-                let operation = operation(client.clone(), invocation.clone(), stream_options());
+                let operation = operation(client.clone(), invocation.clone(), call.wire_options());
                 tokio::pin!(operation);
                 loop {
                     tokio::select! {
                         // Always poll the original operation even during a malicious
-                        // observation flood. Its original deadline remains in force.
+                        // observation flood. Observe never renews the read deadline.
                         biased;
                         result = &mut operation => break result,
                         frame = async { observer.as_mut().expect("active progress reader").message().await }, if observer.is_some() => {
@@ -325,7 +351,10 @@ impl Runtime {
         tokio::pin!(cleanup);
         let mut cleanup_pending = true;
         let mut cleanup_failure = None;
-        let mut drain_deadline = run_deadline.unwrap_or(control_deadline);
+        let mut drain_deadline = match call {
+            CallDeadline::Fixed(deadline) => deadline,
+            CallDeadline::Listing(_) | CallDeadline::Read(_) => control_deadline,
+        };
         // Poll the original Cancel first, then drain Observe in this same worker.
         // Waiting for Observe before starting Cancel would deadlock on Active.finished.
         // A failed Cancel shares its existing control window with the tail; it
@@ -457,7 +486,7 @@ impl Runtime {
         &self,
         attempt: &Attempt,
         cancelled: &CancellationToken,
-        deadline: Option<Instant>,
+        deadline: &CallDeadline,
         future: impl Future<Output = Result<T, Error>>,
     ) -> Result<T, Error> {
         tokio::select! {
@@ -465,12 +494,7 @@ impl Runtime {
             _ = attempt.cancelled.cancelled() => Err(attempt.invalid_error()),
             _ = self.stop.cancelled() => Err(self.stopped_error()),
             _ = cancelled.cancelled() => Err(Error::Cancelled),
-            _ = async {
-                match deadline {
-                    Some(deadline) => tokio::time::sleep_until(deadline).await,
-                    None => std::future::pending().await,
-                }
-            } => Err(Error::Timeout),
+            _ = deadline.elapsed() => Err(Error::Timeout),
             result = future => result,
         }
     }
@@ -569,15 +593,16 @@ impl PluginHandle {
         {
             return Err(ConnectError::unimplemented("plugin action unavailable").into());
         }
+        let admission = Admission::new(timeout)?;
+        let deadline = admission.deadline;
         let guard = CancellationToken::new().drop_guard();
         let result = self
             .runtime
             .launch(
                 attempt.clone(),
-                Admission::new(timeout)?,
+                admission,
                 guard.token().clone(),
-                false,
-                false,
+                CallDeadline::Fixed(deadline),
                 move |client, invocation, options| async move {
                     request.invocation = Some(invocation.clone()).into();
                     check_action_request(&request)?;
@@ -633,21 +658,22 @@ impl PluginHandle {
         mut request: DiscoverRequest,
         admission: Admission,
     ) -> Result<DiscoveryStream, Error> {
-        let deadline = admission.deadline;
-        let timeout = admission.timeout;
+        let deadline = if request.describe_only {
+            CallDeadline::Fixed(admission.deadline)
+        } else {
+            CallDeadline::Listing(admission.timeout)
+        };
         request.invocation = Some(attempt.invocation()).into();
         DiscoveryValidator::new(&request)?;
         check_discovery_support(self.manifest(), &request)?;
         let cancelled = CancellationToken::new();
         let (send, receive) = mpsc::channel(1);
         let (lease_tx, lease) = tokio::sync::watch::channel(None);
-        let listing = !request.describe_only;
         let completion = self.runtime.launch(
             attempt.clone(),
             admission,
             cancelled.clone(),
-            listing,
-            false,
+            deadline.clone(),
             move |client, invocation, options| async move {
                 request.invocation = Some(invocation.clone()).into();
                 let mut validator = DiscoveryValidator::new(&request)?;
@@ -673,7 +699,6 @@ impl PluginHandle {
         )?;
         Ok(FrameStream {
             sequence: |frame: &DiscoveryFrame| frame.sequence,
-            idle_timeout: listing.then_some(timeout),
             runtime: self.runtime.clone(),
             attempt: attempt.clone(),
             cancelled,
@@ -687,31 +712,19 @@ impl PluginHandle {
         })
     }
 
-    /// Enqueue a bounded stream. The timeout starts now, including queue delay,
-    /// provider execution and consumer backpressure. Poll until clean EOF;
-    /// neither a data frame nor `complete` alone is a successful RPC result.
+    /// The timeout covers enqueue through first data, then the interval since
+    /// the last validated bytes, including backpressure. Poll through clean EOF.
+    /// Callers with a total time limit can cancel the attempt or drop the stream.
     pub fn read(
         &self,
         attempt: &Attempt,
         request: ReadRequest,
         timeout: Duration,
     ) -> Result<ReadStream, Error> {
-        self.read_admitted(attempt, request, Admission::new(timeout)?, false)
+        self.read_admitted(attempt, request, Admission::new(timeout)?)
     }
 
-    /// Enqueue a subsequent-window continuation read with bounded continuation priority.
-    /// Callers must only use this after a prior window for the same transfer drained cleanly.
-    pub fn read_continuation(
-        &self,
-        attempt: &Attempt,
-        request: ReadRequest,
-        timeout: Duration,
-    ) -> Result<ReadStream, Error> {
-        self.read_admitted(attempt, request, Admission::new(timeout)?, true)
-    }
-
-    /// Wait for room in the host queue within the original call deadline.
-    /// Intended for producers with an existing bound on their concurrent work.
+    /// Like `read`, waiting for a queue permit within the initial budget.
     pub async fn read_when_ready(
         &self,
         attempt: &Attempt,
@@ -722,23 +735,7 @@ impl PluginHandle {
             .runtime
             .wait_for_admission(attempt, false, timeout)
             .await?;
-        self.read_admitted(attempt, request, admission, false)
-    }
-
-    /// Wait for room in the host queue and schedule a subsequent-window continuation read
-    /// with bounded continuation priority. Callers must only use this after a prior window
-    /// for the same transfer drained cleanly.
-    pub async fn read_continuation_when_ready(
-        &self,
-        attempt: &Attempt,
-        request: ReadRequest,
-        timeout: Duration,
-    ) -> Result<ReadStream, Error> {
-        let admission = self
-            .runtime
-            .wait_for_admission(attempt, false, timeout)
-            .await?;
-        self.read_admitted(attempt, request, admission, true)
+        self.read_admitted(attempt, request, admission)
     }
 
     fn read_admitted(
@@ -746,9 +743,10 @@ impl PluginHandle {
         attempt: &Attempt,
         mut request: ReadRequest,
         admission: Admission,
-        continuation: bool,
     ) -> Result<ReadStream, Error> {
-        let deadline = admission.deadline;
+        let timeout = admission.timeout;
+        let until = Arc::new(Mutex::new(admission.deadline));
+        let deadline = CallDeadline::Read(until.clone());
         request.invocation = Some(attempt.invocation()).into();
         ReadValidator::new(&request)?;
         let cancelled = CancellationToken::new();
@@ -759,8 +757,7 @@ impl PluginHandle {
             attempt.clone(),
             admission,
             cancelled.clone(),
-            false,
-            continuation,
+            deadline.clone(),
             move |client, invocation, options| async move {
                 request.invocation = Some(invocation.clone()).into();
                 let mut validator = ReadValidator::new(&request)?;
@@ -774,6 +771,16 @@ impl PluginHandle {
                         Some(frame) => {
                             let frame = frame.to_owned_message();
                             validator.accept(&frame).map_err(protocol)?;
+                            if !frame.data.is_empty() {
+                                let mut deadline = until.lock().expect("read deadline lock");
+                                let now = Instant::now();
+                                if now >= *deadline {
+                                    return Err(Error::Timeout);
+                                }
+                                *deadline = now
+                                    .checked_add(timeout)
+                                    .ok_or(Error::Invalid("read idle timeout overflow"))?;
+                            }
                             if let Some(value) = frame.progress.as_option() {
                                 progress_attempt.publish_progress(|sink| {
                                     sink.accept(&invocation, value, true)
@@ -791,7 +798,6 @@ impl PluginHandle {
         )?;
         Ok(FrameStream {
             sequence: |frame: &ReadFrame| frame.sequence,
-            idle_timeout: None,
             runtime: self.runtime.clone(),
             attempt: attempt.clone(),
             cancelled,
@@ -814,8 +820,6 @@ pub type DiscoveryStream = FrameStream<DiscoveryFrame>;
 
 pub struct FrameStream<F> {
     sequence: fn(&F) -> u64,
-    // Listings can outlive a page's RPC budget while the consumer applies backpressure.
-    idle_timeout: Option<Duration>,
     runtime: Arc<Runtime>,
     attempt: Attempt,
     cancelled: CancellationToken,
@@ -825,7 +829,7 @@ pub struct FrameStream<F> {
     terminal: Option<Result<(), Error>>,
     previous: Option<u64>,
     lease: tokio::sync::watch::Receiver<Option<Invocation>>,
-    deadline: Instant,
+    deadline: CallDeadline,
 }
 impl<F> Drop for FrameStream<F> {
     fn drop(&mut self) {
@@ -857,7 +861,14 @@ impl<F> FrameStream<F> {
         if let Some(terminal) = &self.terminal {
             return terminal.clone().map(|_| None);
         }
-        let result = self.next().await;
+        let result = match self.next().await {
+            // Both sides share this timer. Let the worker report expiry and
+            // any cleanup failure before cancellation can mask the timeout.
+            Err(Error::Timeout) if matches!(self.deadline, CallDeadline::Read(_)) => {
+                self.wait_job().await.and(Err(Error::Timeout))
+            }
+            result => result,
+        };
         match &result {
             Ok(None) => self.terminal = Some(Ok(())),
             Err(error) => {
@@ -870,17 +881,19 @@ impl<F> FrameStream<F> {
     }
     async fn next(&mut self) -> Result<Option<F>, Error> {
         self.attempt.ensure_current()?;
-        let deadline = match self.idle_timeout {
-            Some(timeout) => Instant::now()
-                .checked_add(timeout)
-                .ok_or(Error::Invalid("discovery idle timeout overflow"))?,
-            None => self.deadline,
+        let deadline = match &self.deadline {
+            CallDeadline::Listing(timeout) => CallDeadline::Fixed(
+                Instant::now()
+                    .checked_add(*timeout)
+                    .ok_or(Error::Invalid("discovery idle timeout overflow"))?,
+            ),
+            other => other.clone(),
         };
         if let Some(sequence) = self.previous {
             let invocation = self.lease.borrow().clone().ok_or(Error::WorkerStopped)?;
             let client = self.runtime.client()?;
             self.runtime
-                .select(&self.attempt, &self.cancelled, Some(deadline), async {
+                .select(&self.attempt, &self.cancelled, &deadline, async {
                     client
                         .acknowledge_with_options(
                             AcknowledgeRequest {
@@ -888,7 +901,7 @@ impl<F> FrameStream<F> {
                                 sequence,
                                 ..Default::default()
                             },
-                            options(deadline),
+                            deadline.wire_options(),
                         )
                         .await?;
                     Ok(())
@@ -900,7 +913,7 @@ impl<F> FrameStream<F> {
         }
         let runtime = self.runtime.clone();
         let frame = runtime
-            .select(&self.attempt, &self.cancelled, Some(deadline), async {
+            .select(&self.attempt, &self.cancelled, &deadline, async {
                 Ok(self.receive.recv().await)
             })
             .await?;

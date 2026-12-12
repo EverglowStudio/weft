@@ -220,8 +220,8 @@ impl PluginService for Raw {
                         finished: true, ..Default::default() };
                     return;
                 }
-                if matches!(mode.as_str(), "progress-late-observe" | "progress-late-read") {
-                    let stage = if mode == "progress-late-observe" {
+                if matches!(mode.as_str(), "progress-late-observe" | "progress-late-read" | "progress-read-idle") {
+                    let stage = if mode != "progress-late-read" {
                         // A real Read ACK proves the Host accepted its newer stage.
                         observation.acknowledged.cancelled().await;
                         1
@@ -317,7 +317,7 @@ impl PluginService for Raw {
         }
         if matches!(
             self.fixture.mode.as_str(),
-            "progress-late-observe" | "progress-late-read"
+            "progress-late-observe" | "progress-late-read" | "progress-read-idle"
         ) {
             self.fixture.mark("read");
             let invocation = request.invocation.as_option().unwrap().clone();
@@ -329,8 +329,16 @@ impl PluginService for Raw {
                 .cloned()
                 .unwrap();
             let late_read = self.fixture.mode == "progress-late-read";
+            let idle = self.fixture.mode == "progress-read-idle";
             let stream: PluginStream = Box::pin(async_stream::try_stream! {
-                if late_read {
+                if idle {
+                    yield ReadFrame { invocation: Some(invocation.clone()).into(), sequence: 1,
+                        progress: Some(progress(2, 1)).into(), ..Default::default() };
+                    observation.acknowledged.cancelled().await;
+                    yield ReadFrame { invocation: Some(invocation.clone()).into(), sequence: 2,
+                        progress: Some(progress(2, 2)).into(), ..Default::default() };
+                    std::future::pending::<()>().await;
+                } else if late_read {
                     yield ReadFrame { invocation: Some(invocation.clone()).into(), sequence: 1,
                         offset: 0, data: vec![0], ..Default::default() };
                     // The reader only ACKs after its test saw Observe stage 2.

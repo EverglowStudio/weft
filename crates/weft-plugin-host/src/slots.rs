@@ -1,9 +1,5 @@
-//! Unified bounded continuation-priority slot coordinator for file operations.
-//!
-//! Per-plugin limits and global host limits are enforced together under a single
-//! coordinator so a waiting call never holds one slot while blocked on the other,
-//! and so the `CONTINUATION_PRIORITY_LIMIT` (`K = 4`) yield holds across all plugins
-//! sharing host capacity.
+//! File operations share a FIFO across plugins. Skip saturated plugins so a
+//! waiter never holds a global slot while blocked on its local limit.
 
 use std::{
     collections::{HashMap, VecDeque},
@@ -11,16 +7,11 @@ use std::{
 };
 use tokio::sync::{oneshot, watch};
 
-/// Maximum number of consecutive continuation slot grants while a non-continuation
-/// waiter is queued before yielding one slot to a regular waiter.
-pub const CONTINUATION_PRIORITY_LIMIT: usize = 4;
-
 /// Live counts of active and queued file-lane operations on a `Host`.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct FileSlotStatus {
     pub active: usize,
-    pub queued_continuations: usize,
-    pub queued_regular: usize,
+    pub queued: usize,
 }
 
 struct Waiter {
@@ -35,9 +26,7 @@ struct CoordinatorState {
     per_provider_limit: usize,
     plugin_in_use: HashMap<u64, usize>,
     next_id: u64,
-    consecutive_continuations: usize,
-    continuations: VecDeque<Waiter>,
-    regular: VecDeque<Waiter>,
+    waiters: VecDeque<Waiter>,
 }
 
 impl CoordinatorState {
@@ -65,8 +54,7 @@ impl CoordinatorState {
     fn status(&self) -> FileSlotStatus {
         FileSlotStatus {
             active: self.global_capacity - self.global_available,
-            queued_continuations: self.continuations.len(),
-            queued_regular: self.regular.len(),
+            queued: self.waiters.len(),
         }
     }
 }
@@ -91,7 +79,6 @@ struct WaitGuard {
     coordinator: Arc<FileSlotCoordinator>,
     id: u64,
     plugin_key: u64,
-    continuation: bool,
     rx: oneshot::Receiver<()>,
     completed: bool,
 }
@@ -106,13 +93,8 @@ impl Drop for WaitGuard {
             .state
             .lock()
             .expect("plugin file slot coordinator lock");
-        let queue = if self.continuation {
-            &mut state.continuations
-        } else {
-            &mut state.regular
-        };
-        if let Some(pos) = queue.iter().position(|waiter| waiter.id == self.id) {
-            queue.remove(pos);
+        if let Some(pos) = state.waiters.iter().position(|waiter| waiter.id == self.id) {
+            state.waiters.remove(pos);
             self.coordinator.publish_status(&state);
             return;
         }
@@ -137,9 +119,7 @@ impl FileSlotCoordinator {
                 per_provider_limit,
                 plugin_in_use: HashMap::new(),
                 next_id: 1,
-                consecutive_continuations: 0,
-                continuations: VecDeque::new(),
-                regular: VecDeque::new(),
+                waiters: VecDeque::new(),
             }),
             status,
         }
@@ -161,11 +141,7 @@ impl FileSlotCoordinator {
         });
     }
 
-    pub(crate) async fn acquire(
-        self: &Arc<Self>,
-        plugin_key: u64,
-        continuation: bool,
-    ) -> SlotPermit {
+    pub(crate) async fn acquire(self: &Arc<Self>, plugin_key: u64) -> SlotPermit {
         let mut guard = {
             let mut state = self
                 .state
@@ -173,12 +149,6 @@ impl FileSlotCoordinator {
                 .expect("plugin file slot coordinator lock");
             if state.eligible(plugin_key) {
                 state.take_slot(plugin_key);
-                if state.regular.is_empty() {
-                    state.consecutive_continuations = 0;
-                } else if continuation {
-                    state.consecutive_continuations =
-                        state.consecutive_continuations.saturating_add(1);
-                }
                 self.publish_status(&state);
                 return SlotPermit {
                     coordinator: self.clone(),
@@ -188,18 +158,12 @@ impl FileSlotCoordinator {
             let id = state.next_id;
             state.next_id = state.next_id.wrapping_add(1);
             let (tx, rx) = oneshot::channel();
-            let waiter = Waiter { id, plugin_key, tx };
-            if continuation {
-                state.continuations.push_back(waiter);
-            } else {
-                state.regular.push_back(waiter);
-            }
+            state.waiters.push_back(Waiter { id, plugin_key, tx });
             self.publish_status(&state);
             WaitGuard {
                 coordinator: self.clone(),
                 id,
                 plugin_key,
-                continuation,
                 rx,
                 completed: false,
             }
@@ -233,61 +197,18 @@ impl FileSlotCoordinator {
     }
 }
 
-fn prune_closed(queue: &mut VecDeque<Waiter>) {
-    queue.retain(|waiter| !waiter.tx.is_closed());
-}
-
 fn dispatch_locked(state: &mut CoordinatorState) {
     while state.global_available > 0 {
-        prune_closed(&mut state.continuations);
-        prune_closed(&mut state.regular);
-
-        let cont_idx = state
-            .continuations
+        let Some(index) = state
+            .waiters
             .iter()
-            .position(|waiter| state.eligible(waiter.plugin_key));
-        let reg_idx = state
-            .regular
-            .iter()
-            .position(|waiter| state.eligible(waiter.plugin_key));
-        let has_any_regular = !state.regular.is_empty();
-
-        let pick_continuation = match (cont_idx, reg_idx) {
-            (Some(_), Some(_)) => state.consecutive_continuations < CONTINUATION_PRIORITY_LIMIT,
-            (Some(_), None) => true,
-            (None, Some(_)) => false,
-            (None, None) => {
-                if !has_any_regular {
-                    state.consecutive_continuations = 0;
-                }
-                return;
-            }
+            .position(|waiter| state.eligible(waiter.plugin_key))
+        else {
+            break;
         };
-
-        let waiter = if pick_continuation {
-            state
-                .continuations
-                .remove(cont_idx.expect("eligible continuation index"))
-                .expect("eligible continuation waiter")
-        } else {
-            state
-                .regular
-                .remove(reg_idx.expect("eligible regular index"))
-                .expect("eligible regular waiter")
-        };
-
+        let waiter = state.waiters.remove(index).expect("eligible file waiter");
         if waiter.tx.send(()).is_ok() {
             state.take_slot(waiter.plugin_key);
-            if pick_continuation {
-                if has_any_regular {
-                    state.consecutive_continuations =
-                        state.consecutive_continuations.saturating_add(1);
-                } else {
-                    state.consecutive_continuations = 0;
-                }
-            } else {
-                state.consecutive_continuations = 0;
-            }
         }
     }
 }
@@ -303,132 +224,47 @@ mod tests {
     }
 
     #[test]
-    fn continuation_priority_grants_k_times_then_yields_to_regular_waiter() {
-        let pool = Arc::new(FileSlotCoordinator::new(1, 1));
-        let holder = match poll_once(&mut Box::pin(pool.acquire(1, false))) {
-            Poll::Ready(permit) => permit,
-            Poll::Pending => panic!("initial uncontended acquire must succeed"),
+    fn grants_the_oldest_eligible_waiter_across_plugins() {
+        let pool = Arc::new(FileSlotCoordinator::new(2, 1));
+        let Poll::Ready(a) = poll_once(&mut Box::pin(pool.acquire(1))) else {
+            panic!("first plugin should be admitted")
         };
-        assert_eq!(pool.available(), 0);
-
-        let mut regular = vec![
-            Box::pin(pool.acquire(1, false)),
-            Box::pin(pool.acquire(1, false)),
-        ];
-        let mut continuations: Vec<_> = (0..9).map(|_| Box::pin(pool.acquire(1, true))).collect();
-        for f in &mut regular {
-            assert!(poll_once(f).is_pending());
-        }
-        for f in &mut continuations {
-            assert!(poll_once(f).is_pending());
-        }
-
-        let mut granted = Vec::new();
-        drop(holder);
-        while granted.len() < 11 {
-            let mut next_permit = None;
-            for (idx, f) in continuations.iter_mut().enumerate() {
-                if !granted.iter().any(|g| g == &format!("c{idx}"))
-                    && let Poll::Ready(permit) = poll_once(f)
-                {
-                    granted.push(format!("c{idx}"));
-                    next_permit = Some(permit);
-                    break;
-                }
-            }
-            if next_permit.is_none() {
-                for (idx, f) in regular.iter_mut().enumerate() {
-                    if !granted.iter().any(|g| g == &format!("r{idx}"))
-                        && let Poll::Ready(permit) = poll_once(f)
-                    {
-                        granted.push(format!("r{idx}"));
-                        next_permit = Some(permit);
-                        break;
-                    }
-                }
-            }
-            let permit = next_permit.expect("exactly one waiter must be woken on each release");
-            drop(permit);
-        }
-
-        assert_eq!(
-            granted,
-            vec![
-                "c0", "c1", "c2", "c3", "r0", "c4", "c5", "c6", "c7", "r1", "c8"
-            ]
-        );
-        assert_eq!(pool.available(), 1);
-    }
-
-    #[test]
-    fn shared_coordinator_enforces_k4_yield_across_two_plugins_sharing_global_slot() {
-        let pool = Arc::new(FileSlotCoordinator::new(1, 1));
-        let holder_a = match poll_once(&mut Box::pin(pool.acquire(1, false))) {
-            Poll::Ready(permit) => permit,
-            Poll::Pending => panic!("initial permit"),
+        let Poll::Ready(b) = poll_once(&mut Box::pin(pool.acquire(2))) else {
+            panic!("second plugin should be admitted")
         };
+        let mut first = Box::pin(pool.acquire(1));
+        let mut second = Box::pin(pool.acquire(2));
+        let mut third = Box::pin(pool.acquire(3));
+        assert!(poll_once(&mut first).is_pending());
+        assert!(poll_once(&mut second).is_pending());
+        assert!(poll_once(&mut third).is_pending());
 
-        // Plugin A has 1 waiting regular call and 4 continuation calls; Plugin B has 1
-        // continuation call. Across BOTH plugins combined, at most 4 continuations may
-        // run before Plugin A's waiting regular call is admitted (never 5).
-        let mut a_reg = Box::pin(pool.acquire(1, false));
-        let mut b_cont = Box::pin(pool.acquire(2, true));
-        let mut a_conts: Vec<_> = (0..4).map(|_| Box::pin(pool.acquire(1, true))).collect();
-        assert!(poll_once(&mut a_reg).is_pending());
-        assert!(poll_once(&mut b_cont).is_pending());
-        for f in &mut a_conts {
-            assert!(poll_once(f).is_pending());
-        }
-
-        let mut order = Vec::new();
-        drop(holder_a);
-        while order.len() < 6 {
-            let permit = if !order.contains(&"b_cont")
-                && let Poll::Ready(p) = poll_once(&mut b_cont)
-            {
-                order.push("b_cont");
-                p
-            } else if !order.contains(&"a_reg")
-                && let Poll::Ready(p) = poll_once(&mut a_reg)
-            {
-                order.push("a_reg");
-                p
-            } else {
-                let mut found = None;
-                for (idx, f) in a_conts.iter_mut().enumerate() {
-                    let label = ["a_c0", "a_c1", "a_c2", "a_c3"][idx];
-                    if !order.contains(&label)
-                        && let Poll::Ready(p) = poll_once(f)
-                    {
-                        order.push(label);
-                        found = Some(p);
-                        break;
-                    }
-                }
-                found.expect("one waiter must wake")
-            };
-            drop(permit);
-        }
-
-        assert_eq!(
-            order,
-            vec!["b_cont", "a_c0", "a_c1", "a_c2", "a_reg", "a_c3"]
-        );
-        assert_eq!(pool.available(), 1);
+        drop(b);
+        assert!(poll_once(&mut first).is_pending());
+        assert!(poll_once(&mut third).is_pending());
+        let Poll::Ready(second) = poll_once(&mut second) else {
+            panic!("a saturated plugin must not block eligible waiters")
+        };
+        drop(a);
+        assert!(poll_once(&mut third).is_pending());
+        assert!(poll_once(&mut first).is_ready());
+        assert!(poll_once(&mut third).is_ready());
+        drop(second);
+        assert_eq!(pool.available(), 2);
     }
 
     #[test]
     fn cancelling_queued_and_already_woken_waiters_never_leaks_permits() {
         let pool = Arc::new(FileSlotCoordinator::new(1, 1));
         let status = pool.subscribe();
-        let holder = match poll_once(&mut Box::pin(pool.acquire(1, false))) {
+        let holder = match poll_once(&mut Box::pin(pool.acquire(1))) {
             Poll::Ready(permit) => permit,
             Poll::Pending => panic!("initial permit"),
         };
 
-        let mut cancel_before = Box::pin(pool.acquire(1, true));
-        let mut cancel_after = Box::pin(pool.acquire(1, true));
-        let mut survivor = Box::pin(pool.acquire(1, false));
+        let mut cancel_before = Box::pin(pool.acquire(1));
+        let mut cancel_after = Box::pin(pool.acquire(1));
+        let mut survivor = Box::pin(pool.acquire(1));
         assert!(poll_once(&mut cancel_before).is_pending());
         assert!(poll_once(&mut cancel_after).is_pending());
         assert!(poll_once(&mut survivor).is_pending());
@@ -436,13 +272,12 @@ mod tests {
             *status.borrow(),
             FileSlotStatus {
                 active: 1,
-                queued_continuations: 2,
-                queued_regular: 1,
+                queued: 3,
             }
         );
 
         drop(cancel_before);
-        assert_eq!(status.borrow().queued_continuations, 1);
+        assert_eq!(status.borrow().queued, 2);
 
         drop(holder);
         assert!(poll_once(&mut survivor).is_pending());

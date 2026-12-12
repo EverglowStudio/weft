@@ -15,7 +15,7 @@ pub use process::{
     Registration,
 };
 pub use progress::{ProgressAvailability, ProgressReceiver, ProgressSink, ProgressUpdate};
-pub use slots::{CONTINUATION_PRIORITY_LIMIT, FileSlotStatus};
+pub use slots::FileSlotStatus;
 
 use std::sync::Arc;
 use weft_plugin_sdk::ConnectError;

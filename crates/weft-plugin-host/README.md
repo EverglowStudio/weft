@@ -48,9 +48,13 @@ host.close().await?;
 `describe` and `action` await their result and remote cleanup. `read` enqueues
 synchronously and returns a `ReadStream`; admission and operation failures
 are observed through `message`. Request invocation fields are filled by the
-host. A deadline starts at enqueue and includes queueing, Open, work and
-consumer backpressure. There is one local queued frame per active read and
-eight unacknowledged wire frames per read. Listings admit one unacknowledged
+host. File calls share a FIFO that skips plugins at their capacity limit.
+Read starts its timeout at enqueue, covering queueing, Open, Observe binding
+and first data. Each validated nonempty data frame renews that budget for the
+worker and consumer, including backpressure, ACK and clean EOF. Progress and
+ACKs cannot extend it. A caller imposing an overall deadline can cancel the
+attempt or drop the stream. There is one local queued frame per active read
+and eight unacknowledged wire frames per read. Listings admit one unacknowledged
 discovery batch per stream. This is a logical buffer
 budget, not a bound on total child/HTTP/runtime RSS.
 
@@ -152,9 +156,10 @@ returns one `ProgressUpdate`; `changed().await` coalesces updates. Drop/slow
 consumption cannot cancel work or block slot release. Share the sink within a
 single attempt lineage; it is not a multi-job event bus.
 
-Every original worker performs Open, Observe binding, then its business RPC
-under the same absolute deadline. Observe is polled inside that worker; there
-is no monitor task or extra admission. Both Observe and Read progress validate
+Every worker performs Open, Observe binding, then its business RPC. Actions
+and describe-only calls keep their absolute enqueue deadline. Read and listing
+streams use host timers without a fixed wire deadline. The worker polls
+Observe directly without extra admission. Both Observe and Read progress validate
 full invocation identity and stage invariants, then allocate one aggregate
 sequence. A late, coalesced stage cannot overwrite a newer Read stage.
 Supersede fences publishing under the original current lock.
@@ -164,7 +169,7 @@ Cancel before draining Observe. A `finished` terminal plus clean EOF proves
 the remote Active.finished barrier; it says nothing about the business result.
 An absent terminal or lost/stuck transport becomes
 `ProgressAvailability::Unavailable(Error)` with no stale percentage and no
-business replay. The original deadline closes a stuck reader's own HTTP stream.
+business replay. A bounded control deadline closes a stuck Read or listing observer.
 Invalid identity, payload, sequence or terminal framing remains typed Protocol.
 If an observation violation arrives after a separate business failure,
 `CallObservation { cause, observation }` retains both; any Cancel failure still

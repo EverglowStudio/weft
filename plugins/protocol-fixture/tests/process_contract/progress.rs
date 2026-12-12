@@ -799,362 +799,203 @@ async fn plugin_handle_exposes_health_quarantine_failure_and_monotonic_cache_sta
     }
 }
 
-#[tokio::test]
-async fn continuation_priority_k4_yields_to_short_fresh_read_and_drains_prior_window() {
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
-
-    let dir = tempfile::tempdir().unwrap();
-    let gate_path = dir.path().join("frame.gate");
-    let gate = tokio::net::UnixListener::bind(&gate_path).unwrap();
-    let host = Host::with_capacity(ProviderCapacity::new(1, 1).unwrap());
-    let mut slots = host.file_slot_status();
-    let marker = dir.path().join("slot-order.events");
-    let mut spec = registration("slot-order", &marker, "slot-order");
+async fn gated_reader(host: &Host, dir: &Path, gate: &Path, id: &str) -> (PluginHandle, PathBuf) {
+    let marker = dir.join(format!("{id}.events"));
+    let mut spec = registration("slot-order", &marker, id);
     let Endpoint::Executable(exec) = &mut spec.endpoint else {
         unreachable!()
     };
-    exec.env
-        .insert("WEFT_FIXTURE_FRAME_GATE".into(), gate_path.into_os_string());
-    let plugin = host.register(spec).await.unwrap();
-
-    let range_req = |offset: u64| ReadRequest {
-        offset,
-        length: Some(1),
-        ..read_request()
-    };
-
-    // Hold the single plugin slot with an active read paused at the frame gate.
-    let mut holder = plugin
-        .read(
-            &Attempt::new("holder", 1).unwrap(),
-            range_req(0),
-            CALL_TIMEOUT,
-        )
-        .unwrap();
-    let (mut holder_gate, _) = tokio::time::timeout(CALL_TIMEOUT, gate.accept())
-        .await
-        .unwrap()
-        .unwrap();
-    assert_eq!(holder_gate.read_u64().await.unwrap(), 1);
-
-    // Queue each waiter in deterministic order synchronized by Host::file_slot_status(),
-    // including a first-time non-zero-offset read() that must stay regular (not continuation).
-    let mut cancel_c = plugin
-        .read_continuation(
-            &Attempt::new("cancel-cont", 1).unwrap(),
-            range_req(50),
-            CALL_TIMEOUT,
-        )
-        .unwrap();
-    tokio::time::timeout(
-        CALL_TIMEOUT,
-        slots.wait_for(|s| s.queued_continuations == 1 && s.queued_regular == 0),
-    )
-    .await
-    .unwrap()
-    .unwrap();
-
-    let mut cancel_r = plugin
-        .read(
-            &Attempt::new("cancel-reg", 1).unwrap(),
-            range_req(0),
-            CALL_TIMEOUT,
-        )
-        .unwrap();
-    tokio::time::timeout(
-        CALL_TIMEOUT,
-        slots.wait_for(|s| s.queued_continuations == 1 && s.queued_regular == 1),
-    )
-    .await
-    .unwrap()
-    .unwrap();
-
-    let fresh = plugin
-        .read(
-            &Attempt::new("fresh-job", 1).unwrap(),
-            range_req(0),
-            CALL_TIMEOUT,
-        )
-        .unwrap();
-    tokio::time::timeout(
-        CALL_TIMEOUT,
-        slots.wait_for(|s| s.queued_continuations == 1 && s.queued_regular == 2),
-    )
-    .await
-    .unwrap()
-    .unwrap();
-
-    let range_fresh = plugin
-        .read(
-            &Attempt::new("range-fresh", 1).unwrap(),
-            range_req(77),
-            CALL_TIMEOUT,
-        )
-        .unwrap();
-    tokio::time::timeout(
-        CALL_TIMEOUT,
-        slots.wait_for(|s| s.queued_continuations == 1 && s.queued_regular == 3),
-    )
-    .await
-    .unwrap()
-    .unwrap();
-
-    let mut continuations = Vec::new();
-    for idx in 0..5u64 {
-        let offset = (idx + 1) * 100;
-        let stream = plugin
-            .read_continuation(
-                &Attempt::new(format!("cont-{idx}"), 1).unwrap(),
-                range_req(offset),
-                CALL_TIMEOUT,
-            )
-            .unwrap();
-        let expected_cont = idx as usize + 2;
-        tokio::time::timeout(
-            CALL_TIMEOUT,
-            slots.wait_for(|s| s.queued_continuations == expected_cont && s.queued_regular == 3),
-        )
-        .await
-        .unwrap()
-        .unwrap();
-        continuations.push((offset, format!("cont-{idx}"), stream));
-    }
-
-    // Cancel both queued waiters before releasing the holder and verify removal.
-    cancel_c.cancel_and_wait().await.unwrap();
-    cancel_r.cancel_and_wait().await.unwrap();
-    tokio::time::timeout(
-        CALL_TIMEOUT,
-        slots.wait_for(|s| s.queued_continuations == 5 && s.queued_regular == 2),
-    )
-    .await
-    .unwrap()
-    .unwrap();
-
-    // Release holder and wait for full cleanup drain.
-    holder_gate.write_u8(1).await.unwrap();
-    while holder.message().await.unwrap().is_some() {}
-    holder.cancel_and_wait().await.unwrap();
-
-    let mut streams: std::collections::HashMap<u64, (&'static str, weft_plugin_host::ReadStream)> =
-        std::collections::HashMap::new();
-    streams.insert(0, ("fresh-job", fresh));
-    streams.insert(77, ("range-fresh", range_fresh));
-    let names = ["cont-0", "cont-1", "cont-2", "cont-3", "cont-4"];
-    for ((offset, _, stream), name) in continuations.into_iter().zip(names) {
-        streams.insert(offset, (name, stream));
-    }
-
-    let mut observed_order = Vec::new();
-    for _ in 0..7 {
-        let (mut conn, _) = tokio::time::timeout(CALL_TIMEOUT, gate.accept())
-            .await
-            .unwrap()
-            .unwrap();
-        let end_offset = conn.read_u64().await.unwrap();
-        let start_offset = end_offset - 1;
-        let (name, mut stream) = streams.remove(&start_offset).expect("matching stream");
-        observed_order.push(name);
-        conn.write_u8(1).await.unwrap();
-        while stream.message().await.unwrap().is_some() {}
-        stream.cancel_and_wait().await.unwrap();
-    }
-
-    // Exact K = 4 continuation priority, then yield to fresh-job, then cont-4,
-    // and finally the first-time offset > 0 regular read (which never jumped the queue).
-    assert_eq!(
-        observed_order,
-        vec![
-            "cont-0",
-            "cont-1",
-            "cont-2",
-            "cont-3",
-            "fresh-job",
-            "cont-4",
-            "range-fresh",
-        ]
+    exec.env.insert(
+        "WEFT_FIXTURE_FRAME_GATE".into(),
+        gate.as_os_str().to_owned(),
     );
+    exec.env
+        .insert("WEFT_FIXTURE_CHUNK_BYTES".into(), "1".into());
+    (host.register(spec).await.unwrap(), marker)
+}
 
-    // Verify cancelled waiters never executed and every prior window finished
-    // cleanup before the next window started.
-    let lines = events(&marker);
-    assert!(!lines.iter().any(|l| l.contains("cancel-cont")));
-    assert!(!lines.iter().any(|l| l.contains("cancel-reg")));
-    let full_order = [
-        "holder",
-        "cont-0",
-        "cont-1",
-        "cont-2",
-        "cont-3",
-        "fresh-job",
-        "cont-4",
-        "range-fresh",
-    ];
-    for pair in full_order.windows(2) {
-        let prev_finish = lines
-            .iter()
-            .position(|l| l == &format!("finish:{}", pair[0]))
-            .expect("prior window finish marker");
-        let next_start = lines
-            .iter()
-            .position(|l| l.starts_with(&format!("read-start:{}:", pair[1])))
-            .expect("next window start marker");
-        assert!(
-            prev_finish < next_start,
-            "{} must finish cleanup before {} starts: {lines:?}",
-            pair[0],
-            pair[1]
+async fn advance_host(by: Duration) {
+    // Resume before waiting for child I/O so Tokio cannot auto-advance over it.
+    tokio::time::pause();
+    tokio::time::advance(by).await;
+    tokio::time::resume();
+}
+
+#[tokio::test]
+async fn read_bytes_extend_one_lease_across_deadlines_and_credit_windows() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("read.gate");
+    let gate = tokio::net::UnixListener::bind(&path).unwrap();
+    let host = Host::new();
+    let (plugin, marker) = gated_reader(&host, dir.path(), &path, "long").await;
+    let (sink, progress) = ProgressSink::channel();
+    let attempt = Attempt::new("long", 1).unwrap().with_progress(sink);
+    let mut read = plugin
+        .read_when_ready(
+            &attempt,
+            ReadRequest {
+                length: Some(12),
+                ..read_request()
+            },
+            CALL_TIMEOUT,
+        )
+        .await
+        .unwrap();
+    let (mut conn, _) = tokio::time::timeout(CALL_TIMEOUT, gate.accept())
+        .await
+        .unwrap()
+        .unwrap();
+    for offset in 0..12 {
+        assert_eq!(
+            tokio::time::timeout(CALL_TIMEOUT, conn.read_u64())
+                .await
+                .unwrap()
+                .unwrap(),
+            offset + 1
         );
+        advance_host(Duration::from_secs(2)).await;
+        conn.write_u8(1).await.unwrap();
+        let frame = read.message().await.unwrap().unwrap();
+        assert_eq!(frame.offset, offset);
+        assert_eq!(frame.data, [offset as u8]);
     }
-
+    assert!(read.message().await.unwrap().unwrap().progress.is_set());
+    assert!(read.message().await.unwrap().unwrap().complete);
+    assert!(read.message().await.unwrap().is_none());
+    assert!(matches!(
+        progress.latest().availability,
+        ProgressAvailability::Available
+    ));
+    assert!(progress.latest().finished);
+    assert_eq!(events(&marker).iter().filter(|s| *s == "read").count(), 1);
     host.close().await.unwrap();
     assert_reaped(&marker);
 }
 
 #[tokio::test]
-async fn shared_global_slot_enforces_k4_yield_across_two_plugins() {
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
-
+async fn stalled_read_releases_slot_without_consumer_polling() {
     let dir = tempfile::tempdir().unwrap();
-    let gate_path = dir.path().join("shared.gate");
-    let gate = tokio::net::UnixListener::bind(&gate_path).unwrap();
     let host = Host::with_capacity(ProviderCapacity::new(1, 1).unwrap());
     let mut slots = host.file_slot_status();
-
-    let marker_a = dir.path().join("plugin-a.events");
-    let mut spec_a = registration("slot-order", &marker_a, "plugin-a");
-    let Endpoint::Executable(exec_a) = &mut spec_a.endpoint else {
-        unreachable!()
-    };
-    exec_a.env.insert(
-        "WEFT_FIXTURE_FRAME_GATE".into(),
-        gate_path.clone().into_os_string(),
-    );
-    let plugin_a = host.register(spec_a).await.unwrap();
-
-    let marker_b = dir.path().join("plugin-b.events");
-    let mut spec_b = registration("slot-order", &marker_b, "plugin-b");
-    let Endpoint::Executable(exec_b) = &mut spec_b.endpoint else {
-        unreachable!()
-    };
-    exec_b
-        .env
-        .insert("WEFT_FIXTURE_FRAME_GATE".into(), gate_path.into_os_string());
-    let plugin_b = host.register(spec_b).await.unwrap();
-
-    let range_req = |offset: u64| ReadRequest {
-        offset,
-        length: Some(1),
-        ..read_request()
-    };
-
-    // Hold the single shared global slot on plugin A.
-    let mut holder = plugin_a
+    let (plugin, marker) = start(&host, dir.path(), "stream-stall", "stall").await;
+    let mut read = plugin
         .read(
-            &Attempt::new("holder-a", 1).unwrap(),
-            range_req(0),
+            &Attempt::new("stall", 1).unwrap(),
+            read_request(),
             CALL_TIMEOUT,
         )
         .unwrap();
-    let (mut holder_gate, _) = tokio::time::timeout(CALL_TIMEOUT, gate.accept())
+    assert!(!read.message().await.unwrap().unwrap().data.is_empty());
+    advance_host(CALL_TIMEOUT).await;
+    tokio::time::timeout(CALL_TIMEOUT, slots.wait_for(|s| s.active == 0))
         .await
         .unwrap()
         .unwrap();
-    assert_eq!(holder_gate.read_u64().await.unwrap(), 1);
+    assert!(matches!(read.message().await, Err(Error::Timeout)));
+    assert!(matches!(read.cancel_and_wait().await, Err(Error::Timeout)));
+    assert!(events(&marker).iter().any(|s| s == "read-cancelled"));
+    host.close().await.unwrap();
+    assert_reaped(&marker);
+}
 
-    // Queue a regular read on plugin A, a continuation on plugin B, and four continuations on A.
-    let a_reg = plugin_a
-        .read(
-            &Attempt::new("a-reg", 1).unwrap(),
-            range_req(10),
-            CALL_TIMEOUT,
-        )
-        .unwrap();
-    tokio::time::timeout(
-        CALL_TIMEOUT,
-        slots.wait_for(|s| s.queued_continuations == 0 && s.queued_regular == 1),
-    )
-    .await
-    .unwrap()
-    .unwrap();
-
-    let b_cont = plugin_b
-        .read_continuation(
-            &Attempt::new("b-cont", 1).unwrap(),
-            range_req(20),
-            CALL_TIMEOUT,
-        )
-        .unwrap();
-    tokio::time::timeout(
-        CALL_TIMEOUT,
-        slots.wait_for(|s| s.queued_continuations == 1 && s.queued_regular == 1),
-    )
-    .await
-    .unwrap()
-    .unwrap();
-
-    let mut a_conts = Vec::new();
-    for idx in 0..4u64 {
-        let offset = (idx + 1) * 100;
-        let stream = plugin_a
-            .read_continuation(
-                &Attempt::new(format!("a-cont-{idx}"), 1).unwrap(),
-                range_req(offset),
+#[tokio::test]
+async fn reads_keep_fifo_across_plugins_and_drop_cancelled_waiters() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("slot.gate");
+    let gate = tokio::net::UnixListener::bind(&path).unwrap();
+    let host = Host::with_capacity(ProviderCapacity::new(1, 1).unwrap());
+    let mut slots = host.file_slot_status();
+    let (a, marker_a) = gated_reader(&host, dir.path(), &path, "a").await;
+    let (b, marker_b) = gated_reader(&host, dir.path(), &path, "b").await;
+    let enqueue = |plugin: &PluginHandle, name, offset| {
+        plugin
+            .read(
+                &Attempt::new(name, 1).unwrap(),
+                ReadRequest {
+                    offset,
+                    length: Some(1),
+                    ..read_request()
+                },
                 CALL_TIMEOUT,
             )
-            .unwrap();
-        let expected_cont = idx as usize + 2;
-        tokio::time::timeout(
-            CALL_TIMEOUT,
-            slots.wait_for(|s| s.queued_continuations == expected_cont && s.queued_regular == 1),
-        )
+            .unwrap()
+    };
+    let mut holder = enqueue(&a, "holder", 0);
+    let (mut conn, _) = tokio::time::timeout(CALL_TIMEOUT, gate.accept())
         .await
         .unwrap()
         .unwrap();
-        a_conts.push((offset, stream));
-    }
-
-    // Release holder and drain all 6 queued reads.
-    holder_gate.write_u8(1).await.unwrap();
-    while holder.message().await.unwrap().is_some() {}
-    holder.cancel_and_wait().await.unwrap();
-
-    let mut streams: std::collections::HashMap<u64, (&'static str, weft_plugin_host::ReadStream)> =
-        std::collections::HashMap::new();
-    streams.insert(10, ("a-reg", a_reg));
-    streams.insert(20, ("b-cont", b_cont));
-    for ((offset, stream), name) in a_conts
-        .into_iter()
-        .zip(["a-cont-0", "a-cont-1", "a-cont-2", "a-cont-3"])
+    assert_eq!(conn.read_u64().await.unwrap(), 1);
+    let mut cancelled = enqueue(&a, "cancelled", 1);
+    let mut waiting = Vec::new();
+    for (queued, (plugin, name, offset)) in
+        [(&a, "first", 10), (&b, "second", 20), (&a, "third", 0)]
+            .into_iter()
+            .enumerate()
     {
-        streams.insert(offset, (name, stream));
+        tokio::time::timeout(CALL_TIMEOUT, slots.wait_for(|s| s.queued == queued + 1))
+            .await
+            .unwrap()
+            .unwrap();
+        waiting.push((offset, enqueue(plugin, name, offset)));
     }
-
-    let mut observed_order = Vec::new();
-    for _ in 0..6 {
+    tokio::time::timeout(CALL_TIMEOUT, slots.wait_for(|s| s.queued == 4))
+        .await
+        .unwrap()
+        .unwrap();
+    cancelled.cancel_and_wait().await.unwrap();
+    assert_eq!(slots.borrow().queued, 3);
+    holder.cancel_and_wait().await.unwrap();
+    for (offset, mut read) in waiting {
         let (mut conn, _) = tokio::time::timeout(CALL_TIMEOUT, gate.accept())
             .await
             .unwrap()
             .unwrap();
-        let end_offset = conn.read_u64().await.unwrap();
-        let start_offset = end_offset - 1;
-        let (name, mut stream) = streams.remove(&start_offset).expect("matching stream");
-        observed_order.push(name);
+        assert_eq!(conn.read_u64().await.unwrap(), offset + 1);
         conn.write_u8(1).await.unwrap();
-        while stream.message().await.unwrap().is_some() {}
-        stream.cancel_and_wait().await.unwrap();
+        assert_eq!(read.message().await.unwrap().unwrap().data, [offset as u8]);
+        while read.message().await.unwrap().is_some() {}
     }
-
-    // Across plugin B and plugin A combined, at most K = 4 consecutive continuations
-    // run before the waiting fresh read `a-reg` is admitted.
-    assert_eq!(
-        observed_order,
-        vec![
-            "b-cont", "a-cont-0", "a-cont-1", "a-cont-2", "a-reg", "a-cont-3"
-        ]
+    let lines = events(&marker_a);
+    assert!(!lines.iter().any(|l| l.contains("read-start:cancelled:")));
+    assert!(
+        lines.iter().position(|l| l == "finish:holder").unwrap()
+            < lines
+                .iter()
+                .position(|l| l == "read-start:first:10")
+                .unwrap()
     );
-
+    assert_eq!(slots.borrow().active, 0);
     host.close().await.unwrap();
     assert_reaped(&marker_a);
     assert_reaped(&marker_b);
+}
+
+#[tokio::test]
+async fn read_progress_observation_and_ack_cannot_extend_an_idle_lease() {
+    let dir = tempfile::tempdir().unwrap();
+    let host = Host::new();
+    let (plugin, marker) = start(&host, dir.path(), "wire-progress-read-idle", "idle").await;
+    let mut read = plugin
+        .read(
+            &Attempt::new("idle", 1).unwrap(),
+            read_request(),
+            CALL_TIMEOUT,
+        )
+        .unwrap();
+    assert_eq!(read.message().await.unwrap().unwrap().progress.completed, 1);
+    advance_host(Duration::from_secs(3)).await;
+    // The ACK releases both a second Read progress frame and an Observe update.
+    assert_eq!(read.message().await.unwrap().unwrap().progress.completed, 2);
+    advance_host(Duration::from_secs(3)).await;
+    let outcome = tokio::time::timeout(Duration::from_secs(1), read.message())
+        .await
+        .unwrap();
+    assert!(matches!(outcome, Err(Error::Timeout)));
+    assert!(matches!(read.cancel_and_wait().await, Err(Error::Timeout)));
+    assert!(events(&marker).iter().any(|s| s == "cancel"));
+    host.close().await.unwrap();
+    assert_reaped(&marker);
 }
