@@ -400,18 +400,14 @@ fn validate_embedded_urls(text: &str) -> Option<Vec<(usize, usize)>> {
             let byte = bytes[end];
             if byte <= 0x20
                 || byte == 0x7f
-                || matches!(
-                    byte,
-                    b'"' | b'\'' | b'<' | b'>' | b')' | b']' | b'}' | b'`'
-                )
+                || matches!(byte, b'"' | b'\'' | b'<' | b'>' | b')' | b']' | b'}' | b'`')
             {
                 break;
             }
             end += 1;
         }
         let mut trimmed_end = end;
-        while trimmed_end > i
-            && matches!(bytes[trimmed_end - 1], b'.' | b',' | b';' | b'!' | b'?')
+        while trimmed_end > i && matches!(bytes[trimmed_end - 1], b'.' | b',' | b';' | b'!' | b'?')
         {
             trimmed_end -= 1;
         }
@@ -645,9 +641,9 @@ fn percent_decode_hex_only(input: &str) -> Option<String> {
 
 fn contains_percent_hex(input: &str) -> bool {
     let bytes = input.as_bytes();
-    bytes.windows(3).any(|w| {
-        w[0] == b'%' && w[1].is_ascii_hexdigit() && w[2].is_ascii_hexdigit()
-    })
+    bytes
+        .windows(3)
+        .any(|w| w[0] == b'%' && w[1].is_ascii_hexdigit() && w[2].is_ascii_hexdigit())
 }
 
 fn hex_nibble(byte: u8) -> Option<u8> {
@@ -982,7 +978,10 @@ mod tests {
         assert_eq!(ms, Some(0x65a1_b2c3_i64 * 1000));
 
         // Invalid flags rejected completely.
-        assert_eq!(parse_quarantine(b"nothex;65a1b2c3;Safari;UUID"), (None, None));
+        assert_eq!(
+            parse_quarantine(b"nothex;65a1b2c3;Safari;UUID"),
+            (None, None)
+        );
         assert_eq!(parse_quarantine(b""), (None, None));
     }
 
@@ -1012,7 +1011,10 @@ mod tests {
             ],
             0,
         );
-        assert_eq!(parse_plist_authors(&authors_plist), vec!["Creator A", "作者B"]);
+        assert_eq!(
+            parse_plist_authors(&authors_plist),
+            vec!["Creator A", "作者B"]
+        );
 
         let width_plist = encode_bplist(&[BplistNode::Int(1920)], 0);
         assert_eq!(parse_plist_dimension(&width_plist), Some(1920));

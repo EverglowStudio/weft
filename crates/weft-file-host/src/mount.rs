@@ -16,9 +16,9 @@ mod retirement;
 mod service;
 mod snapshot;
 mod writeback;
+pub use derived::DerivedRuleSwitchReuse;
 #[cfg(target_os = "macos")]
 pub use inventory::{is_owned_mount, require_unmounted};
-pub use derived::DerivedRuleSwitchReuse;
 pub use process::identity as extension_process_identity;
 pub use writeback::WritebackPage;
 
@@ -550,17 +550,13 @@ impl Inner {
             if gate.closing {
                 return Err(Error::Closed);
             }
-            let permit = self
-                .slots
-                .clone()
-                .try_acquire_owned()
-                .map_err(|_| {
-                    capacity(
-                        "host_operations",
-                        MAX_METADATA_OPERATIONS,
-                        MAX_METADATA_OPERATIONS,
-                    )
-                })?;
+            let permit = self.slots.clone().try_acquire_owned().map_err(|_| {
+                capacity(
+                    "host_operations",
+                    MAX_METADATA_OPERATIONS,
+                    MAX_METADATA_OPERATIONS,
+                )
+            })?;
             let inner = self.clone();
             let operation = self.clone();
             let worker = tokio::spawn(async move { work(operation).await });

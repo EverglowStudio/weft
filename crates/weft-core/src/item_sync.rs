@@ -84,13 +84,7 @@ impl PullPauseRegistry {
         let gates = self.gates.lock().unwrap_or_else(|e| e.into_inner());
         gates
             .get(&(space.app_id.clone(), space.workspace_id.clone()))
-            .is_some_and(|gate| {
-                gate.state
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .pausers
-                    > 0
-            })
+            .is_some_and(|gate| gate.state.lock().unwrap_or_else(|e| e.into_inner()).pausers > 0)
     }
 
     pub(crate) fn try_begin_pull(&self, space: &ItemSpaceKey) -> Option<ActiveRemotePullGuard> {
@@ -191,10 +185,7 @@ impl Owner {
     /// Pause background remote organization pulls for `space` and wait until any
     /// in-flight pull round finishes. Dropping the returned guard immediately wakes
     /// active sync loops. Cancel-safe if the returned future is dropped early.
-    pub async fn pause_remote_item_pull(
-        &self,
-        space: &ItemSpaceKey,
-    ) -> RemoteItemPullPauseGuard {
+    pub async fn pause_remote_item_pull(&self, space: &ItemSpaceKey) -> RemoteItemPullPauseGuard {
         self.item_pull_pause.pause(space).await
     }
 

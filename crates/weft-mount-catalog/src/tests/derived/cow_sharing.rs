@@ -2441,7 +2441,10 @@ async fn cow_shared_directory_exposes_generation_scoped_native_incarnation() {
         request.plan.root.key.clone(),
         vec![dir_entry("tier", b"tier", None)],
     );
-    dirs.insert(b"tier".to_vec(), vec![dir_entry("band", b"tier/band", None)]);
+    dirs.insert(
+        b"tier".to_vec(),
+        vec![dir_entry("band", b"tier/band", None)],
+    );
     dirs.insert(
         b"tier/band".to_vec(),
         vec![file_entry_with(
@@ -2765,7 +2768,10 @@ async fn cow_shared_directory_exposes_generation_scoped_native_incarnation() {
         )
         .await
         .unwrap();
-    assert_eq!(g1_band_held.entry.occurrence_id, g1_leaf.entry.occurrence_id);
+    assert_eq!(
+        g1_band_held.entry.occurrence_id,
+        g1_leaf.entry.occurrence_id
+    );
 
     f.close().await;
 }

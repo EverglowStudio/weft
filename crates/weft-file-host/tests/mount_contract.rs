@@ -238,6 +238,7 @@ async fn missing_remote_body_preserves_the_mount_and_the_open_reader() {
             Err(wire::MountError::Failure {
                 code: wire::FailureCode::Unavailable,
                 message,
+                resource: None,
             }) if message == "remote file content unavailable"
         ),
         "only the unavailable read should fail"
@@ -401,6 +402,7 @@ async fn transient_remote_outage_preserves_the_mount_and_the_open_reader() {
             Err(wire::MountError::Failure {
                 code: wire::FailureCode::Unavailable,
                 message,
+                resource: None,
             }) if message == "remote read peer unavailable"
         ),
         "cold read against stopped peer should fail with Unavailable"
@@ -581,6 +583,7 @@ async fn failed_write_open_during_remote_outage_preserves_bridge_reads_and_write
         Err(wire::MountError::Failure {
             code: wire::FailureCode::Unavailable,
             message,
+            resource: None,
         }) if message == "remote read peer unavailable"
     ));
     assert!(

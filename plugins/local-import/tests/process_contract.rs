@@ -120,8 +120,7 @@ async fn public_host_process_discovers_sidecars_and_reads_an_exact_large_range()
         sidecar.fields.unwrap().title.as_deref(),
         Some("Real local media")
     );
-    let media_public: serde_json::Value =
-        serde_json::from_slice(&media.public_metadata).unwrap();
+    let media_public: serde_json::Value = serde_json::from_slice(&media.public_metadata).unwrap();
     let media_obs: LocalObservation =
         serde_json::from_value(media_public["local_observation"].clone()).unwrap();
     assert_eq!(media_obs.schema_version, LOCAL_OBSERVATION_SCHEMA_VERSION);

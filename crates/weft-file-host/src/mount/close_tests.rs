@@ -1081,9 +1081,9 @@ async fn reader_fd_exhaustion_maps_to_capacity_and_never_poisons_mount() {
             crate::Error::Files(Arc::new(ManagedFileError::File(FileError::Io(
                 std::io::Error::from_raw_os_error(errno),
             )))),
-            crate::Error::Cache(CacheError::Io(Arc::new(
-                std::io::Error::from_raw_os_error(errno),
-            ))),
+            crate::Error::Cache(CacheError::Io(Arc::new(std::io::Error::from_raw_os_error(
+                errno,
+            )))),
             crate::Error::Cache(CacheError::Source(Arc::new(FileError::Io(
                 std::io::Error::from_raw_os_error(errno),
             )))),
@@ -1847,7 +1847,9 @@ async fn dropping_readonly_rpcs_cancels_cache_reads_and_frees_slots_cleanly() {
     use std::time::Duration;
     use tokio::io::AsyncReadExt;
     use tokio::sync::oneshot;
-    use weft_storage::items::{ItemContentKind, ItemFile, ItemMutation, ItemOrderTarget, ItemRef, ItemSpaceKey};
+    use weft_storage::items::{
+        ItemContentKind, ItemFile, ItemMutation, ItemOrderTarget, ItemRef, ItemSpaceKey,
+    };
 
     // Part A: Real remote ReadPeer stalled on loopback TCP; dropping the read
     // RPC future cancels weft-file-cache's CancellationToken and aborts the fetch.

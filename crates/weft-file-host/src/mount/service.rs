@@ -36,7 +36,12 @@ fn retry_catalog_acquire(op: &'static str, started: Instant, error: Error) -> Er
     }
 }
 
-fn observe_result<T>(op: &'static str, read_only: bool, started: Instant, result: Result<T>) -> Result<T> {
+fn observe_result<T>(
+    op: &'static str,
+    read_only: bool,
+    started: Instant,
+    result: Result<T>,
+) -> Result<T> {
     let result = result.map_err(|error| {
         if read_only {
             retry_catalog_acquire(op, started, error)

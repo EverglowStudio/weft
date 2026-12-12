@@ -586,9 +586,8 @@ fn classify_companion(
         );
     }
     if file_name.eq_ignore_ascii_case("info.json") {
-        let has_sibling =
-            has_media_sibling(root, &path, "info", COMPANION_MEDIA_EXTENSIONS, stop)?
-                || has_any_media_sibling(root, &path, stop)?;
+        let has_sibling = has_media_sibling(root, &path, "info", COMPANION_MEDIA_EXTENSIONS, stop)?
+            || has_any_media_sibling(root, &path, stop)?;
         return Ok(has_sibling.then_some(CompanionMatch::Metadata(MetadataSidecarFormat::InfoJson)));
     }
 
@@ -627,9 +626,7 @@ fn classify_companion(
         }
         "json" => {
             let parsed = observation.is_some_and(|sidecar| sidecar.status == SidecarStatus::Parsed);
-            let qualified = stem
-                .rsplit_once('.')
-                .filter(|(base, _)| !base.is_empty());
+            let qualified = stem.rsplit_once('.').filter(|(base, _)| !base.is_empty());
             if let Some((base, qualifier)) = qualified
                 && qualifier.eq_ignore_ascii_case("info")
             {
@@ -681,7 +678,11 @@ fn has_media_sibling(
     if stem_path
         .extension()
         .and_then(|ext| ext.to_str())
-        .is_some_and(|ext| extensions.iter().any(|known| ext.eq_ignore_ascii_case(known)))
+        .is_some_and(|ext| {
+            extensions
+                .iter()
+                .any(|known| ext.eq_ignore_ascii_case(known))
+        })
     {
         let direct = path.with_file_name(stem);
         match root.open_relative(direct.as_os_str().as_bytes(), stop) {
@@ -809,9 +810,12 @@ fn probe_paired_sidecar(
                           file_name: String,
                           format: MetadataSidecarFormat,
                           require_parsed_json: bool| {
-            let candidate = path.with_file_name(file_name).as_os_str().as_bytes().to_vec();
-            if candidate != relative
-                && !list.iter().any(|(existing, _, _)| existing == &candidate)
+            let candidate = path
+                .with_file_name(file_name)
+                .as_os_str()
+                .as_bytes()
+                .to_vec();
+            if candidate != relative && !list.iter().any(|(existing, _, _)| existing == &candidate)
             {
                 list.push((candidate, format, require_parsed_json));
             }
@@ -856,7 +860,8 @@ fn probe_paired_sidecar(
 
     for (candidate, format, require_parsed_json) in extra_candidates {
         stop.check()?;
-        match open_and_probe_paired_candidate(root, &candidate, format, require_parsed_json, stop)? {
+        match open_and_probe_paired_candidate(root, &candidate, format, require_parsed_json, stop)?
+        {
             PairedCandidateProbe::Matched(id, paired) => {
                 if !matches.iter().any(|(existing_id, _)| *existing_id == id) {
                     matches.push((id, paired));
@@ -881,8 +886,14 @@ fn probe_paired_sidecar(
     }
 
     let dir_candidates: &[(&[&str], MetadataSidecarFormat)] = &[
-        (&["ComicInfo.xml", "comicinfo.xml"], MetadataSidecarFormat::ComicInfo),
-        (&["info.txt", "Info.txt"], MetadataSidecarFormat::GalleryInfoTxt),
+        (
+            &["ComicInfo.xml", "comicinfo.xml"],
+            MetadataSidecarFormat::ComicInfo,
+        ),
+        (
+            &["info.txt", "Info.txt"],
+            MetadataSidecarFormat::GalleryInfoTxt,
+        ),
         (&["movie.nfo"], MetadataSidecarFormat::Nfo),
         (&["tvshow.nfo"], MetadataSidecarFormat::Nfo),
         (&["info.json"], MetadataSidecarFormat::InfoJson),
@@ -1329,7 +1340,9 @@ mod tests {
             downloaded_ms: Some(1_700_000_000_000),
             title: Some("\"".repeat(900)),
             description: Some("\"".repeat(2000)),
-            authors: (0..16).map(|i| format!("author-{i}-{}", "y".repeat(200))).collect(),
+            authors: (0..16)
+                .map(|i| format!("author-{i}-{}", "y".repeat(200)))
+                .collect(),
             width: Some(1920),
             height: Some(1080),
         };
@@ -1341,8 +1354,14 @@ mod tests {
             serde_json::from_value(value["local_observation"].clone()).unwrap();
         assert_eq!(parsed.schema_version, 1);
         assert_eq!(parsed.sidecar_format.as_deref(), Some("info_json"));
-        assert_eq!(parsed.sidecar_blake3.as_deref(), Some("a".repeat(64).as_str()));
-        assert_eq!(parsed.media_revision.as_deref(), Some("b".repeat(64).as_str()));
+        assert_eq!(
+            parsed.sidecar_blake3.as_deref(),
+            Some("a".repeat(64).as_str())
+        );
+        assert_eq!(
+            parsed.media_revision.as_deref(),
+            Some("b".repeat(64).as_str())
+        );
         assert_eq!(parsed.download_client.as_deref(), Some("Browser"));
         assert_eq!(parsed.downloaded_ms, Some(1_700_000_000_000));
         assert_eq!(parsed.width, Some(1920));

@@ -121,7 +121,9 @@ async fn startup_sweep_reclaims_settled_unsuccessful_and_preserves_claimable_ret
     let tmp = tempfile::tempdir().unwrap();
     let staging_root = tmp.path().join("staging");
     std::fs::create_dir_all(&staging_root).unwrap();
-    let cas = Arc::new(ManagedFiles::new(FileStore::open(tmp.path().join("cas")).unwrap()));
+    let cas = Arc::new(ManagedFiles::new(
+        FileStore::open(tmp.path().join("cas")).unwrap(),
+    ));
     let store = Arc::new(fixture_store::open("sqlite::memory:").await.unwrap());
     let jobs = JobStore::new(&store);
     let node = store.identity().await.unwrap();
@@ -224,7 +226,9 @@ async fn reclaim_settled_stages_frees_live_budget_without_restart_and_is_fail_cl
     let tmp = tempfile::tempdir().unwrap();
     let staging_root = tmp.path().join("staging");
     std::fs::create_dir_all(&staging_root).unwrap();
-    let cas = Arc::new(ManagedFiles::new(FileStore::open(tmp.path().join("cas")).unwrap()));
+    let cas = Arc::new(ManagedFiles::new(
+        FileStore::open(tmp.path().join("cas")).unwrap(),
+    ));
     let store = Arc::new(fixture_store::open("sqlite::memory:").await.unwrap());
     let jobs = JobStore::new(&store);
     let node = store.identity().await.unwrap();
@@ -422,15 +426,9 @@ async fn reclaim_settled_stages_cancels_live_worker_rejects_observer_and_closed_
         max_staging_bytes: 2048,
     };
     let runtime = Arc::new(
-        IngestRuntime::open_with_completion(
-            store.clone(),
-            cas,
-            &staging_root,
-            config,
-            observer,
-        )
-        .await
-        .unwrap(),
+        IngestRuntime::open_with_completion(store.clone(), cas, &staging_root, config, observer)
+            .await
+            .unwrap(),
     );
     let _ = runtime_cell.set(Arc::downgrade(&runtime));
     assert_eq!(runtime.reserved_staging_bytes(), 640);
@@ -462,13 +460,11 @@ async fn reclaim_settled_stages_cancels_live_worker_rejects_observer_and_closed_
     jobs.cancel(&key).await.unwrap();
 
     // reclaim_settled_stages must cancel entry.stop, join the worker, and remove scratch files.
-    let reclaimed = tokio::time::timeout(
-        Duration::from_secs(5),
-        runtime.reclaim_settled_stages(&key),
-    )
-    .await
-    .expect("reclaim must not stall on active worker")
-    .unwrap();
+    let reclaimed =
+        tokio::time::timeout(Duration::from_secs(5), runtime.reclaim_settled_stages(&key))
+            .await
+            .expect("reclaim must not stall on active worker")
+            .unwrap();
     assert!(reclaimed);
     assert!(saw_cancel.load(std::sync::atomic::Ordering::SeqCst));
     assert_eq!(runtime.reserved_staging_bytes(), 0);
@@ -588,7 +584,12 @@ async fn stage_recoverable_and_reclaim_cover_full_paused_completed_and_cancelled
 
     assert!(jobs.stage_recoverable(&failed_full_stage).await.unwrap());
     assert!(jobs.stage_recoverable(&paused_stage).await.unwrap());
-    assert!(!jobs.is_settled_unsuccessful(&failed_full_req.key).await.unwrap());
+    assert!(
+        !jobs
+            .is_settled_unsuccessful(&failed_full_req.key)
+            .await
+            .unwrap()
+    );
     assert!(!jobs.is_settled_unsuccessful(&paused_req.key).await.unwrap());
 
     let config = Config {
@@ -602,8 +603,18 @@ async fn stage_recoverable_and_reclaim_cover_full_paused_completed_and_cancelled
         .unwrap();
     assert_eq!(runtime.reserved_staging_bytes(), 128 + 128 + 256);
 
-    assert!(!runtime.reclaim_settled_stages(&failed_full_req.key).await.unwrap());
-    assert!(!runtime.reclaim_settled_stages(&paused_req.key).await.unwrap());
+    assert!(
+        !runtime
+            .reclaim_settled_stages(&failed_full_req.key)
+            .await
+            .unwrap()
+    );
+    assert!(
+        !runtime
+            .reclaim_settled_stages(&paused_req.key)
+            .await
+            .unwrap()
+    );
     assert!(staging_root.join(&failed_full_stage).exists());
     assert!(staging_root.join(&paused_stage).exists());
 
@@ -611,7 +622,12 @@ async fn stage_recoverable_and_reclaim_cover_full_paused_completed_and_cancelled
     jobs.cancel(&cancelled_key).await.unwrap();
     assert!(!jobs.stage_recoverable(&cancelled_stage).await.unwrap());
     assert!(jobs.is_settled_unsuccessful(&cancelled_key).await.unwrap());
-    assert!(runtime.reclaim_settled_stages(&cancelled_key).await.unwrap());
+    assert!(
+        runtime
+            .reclaim_settled_stages(&cancelled_key)
+            .await
+            .unwrap()
+    );
     assert!(!staging_root.join(&cancelled_stage).exists());
     assert_eq!(runtime.reserved_staging_bytes(), 256);
 

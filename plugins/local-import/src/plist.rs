@@ -404,7 +404,9 @@ impl<'a> XmlPlist<'a> {
     }
 
     fn skip_ws(&mut self) {
-        let trimmed = self.rest().trim_start_matches(|c: char| c.is_ascii_whitespace());
+        let trimmed = self
+            .rest()
+            .trim_start_matches(|c: char| c.is_ascii_whitespace());
         self.pos = self.input.len() - trimmed.len();
     }
 
@@ -428,7 +430,12 @@ impl<'a> XmlPlist<'a> {
             self.pos += end + 2;
             self.skip_ws_and_comments()?;
         }
-        if self.rest().as_bytes().get(..9).is_some_and(|prefix| prefix.eq_ignore_ascii_case(b"<!doctype")) {
+        if self
+            .rest()
+            .as_bytes()
+            .get(..9)
+            .is_some_and(|prefix| prefix.eq_ignore_ascii_case(b"<!doctype"))
+        {
             let end = self.rest().find('>')?;
             let doctype = &self.rest()[..end];
             // Reject internal DTD subsets (`[...]`) to prevent entity expansion attacks.
@@ -473,7 +480,11 @@ impl<'a> XmlPlist<'a> {
 
     fn read_tag_header(&mut self) -> Option<(&'a str, bool)> {
         let rest = self.rest();
-        if !rest.starts_with('<') || rest.starts_with("</") || rest.starts_with("<!") || rest.starts_with("<?") {
+        if !rest.starts_with('<')
+            || rest.starts_with("</")
+            || rest.starts_with("<!")
+            || rest.starts_with("<?")
+        {
             return None;
         }
         let close = rest.find('>')?;
@@ -484,7 +495,11 @@ impl<'a> XmlPlist<'a> {
             .find(|c: char| c.is_ascii_whitespace())
             .unwrap_or(inner.len());
         let name = &inner[..name_end];
-        if name.is_empty() || !name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-') {
+        if name.is_empty()
+            || !name
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+        {
             return None;
         }
         self.pos += close + 1;

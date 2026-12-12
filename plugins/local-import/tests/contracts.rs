@@ -1190,13 +1190,20 @@ async fn all_five_generic_sidecar_formats_emit_companion_role_and_blake3_bound_l
         photo_info_obs.sidecar_blake3.as_deref(),
         Some(blake3::hash(photo_info).to_hex().as_str())
     );
-    assert_eq!(photo_info_obs.source_urls, ["https://example.test/p/1?id=1"]);
+    assert_eq!(
+        photo_info_obs.source_urls,
+        ["https://example.test/p/1?id=1"]
+    );
 
     // Oversized companion (> 64 KiB) keeps format classification without partial blake3 hash.
     let big_dir = dir.path().join("big_sidecar");
     fs::create_dir(&big_dir).unwrap();
     fs::write(big_dir.join("episode.mp4"), b"mp4").unwrap();
-    fs::write(big_dir.join("episode.nfo"), vec![b'x'; MAX_SIDECAR_BYTES + 128]).unwrap();
+    fs::write(
+        big_dir.join("episode.nfo"),
+        vec![b'x'; MAX_SIDECAR_BYTES + 128],
+    )
+    .unwrap();
     let big_nfo = named(&provider, &big_dir, "episode.nfo").await;
     let big_pub: serde_json::Value = serde_json::from_slice(&big_nfo.public_metadata).unwrap();
     assert_eq!(big_pub["companion"], "metadata");
@@ -1225,7 +1232,8 @@ async fn all_five_generic_sidecar_formats_emit_companion_role_and_blake3_bound_l
         blake3::hash(meta_bytes).to_hex().as_str()
     );
     let track_target = named(&provider, &meta_dir, "track.flac").await;
-    let track_pub: serde_json::Value = serde_json::from_slice(&track_target.public_metadata).unwrap();
+    let track_pub: serde_json::Value =
+        serde_json::from_slice(&track_target.public_metadata).unwrap();
     assert_eq!(
         track_pub["local_observation"]["sidecar_format"],
         "json_sidecar"
@@ -1272,7 +1280,8 @@ async fn all_five_generic_sidecar_formats_emit_companion_role_and_blake3_bound_l
     fs::create_dir(&upper_dir).unwrap();
     fs::write(upper_dir.join("clip.mp4"), b"media").unwrap();
     let upper_json_bytes = br#"{"__type":"com.charliemonroe.Downie.4.metadata","title":"Upper JSON","url":"https://example.test/upper"}"#;
-    let info_json_bytes = br#"{"extractor":"Generic","title":"Info JSON","webpage_url":"https://example.test/info"}"#;
+    let info_json_bytes =
+        br#"{"extractor":"Generic","title":"Info JSON","webpage_url":"https://example.test/info"}"#;
     fs::write(upper_dir.join("clip.JSON"), upper_json_bytes).unwrap();
     fs::write(upper_dir.join("clip.info.json"), info_json_bytes).unwrap();
     let upper_target = named(&provider, &upper_dir, "clip.JSON").await;
@@ -1345,14 +1354,30 @@ async fn all_five_generic_sidecar_formats_emit_companion_role_and_blake3_bound_l
 async fn generic_sidecar_symlinks_are_refused_without_following_outside_root() {
     let dir = tempfile::tempdir().unwrap();
     let outside = tempfile::tempdir().unwrap();
-    fs::write(outside.path().join("secret.nfo"), b"<movie><title>Secret</title></movie>").unwrap();
+    fs::write(
+        outside.path().join("secret.nfo"),
+        b"<movie><title>Secret</title></movie>",
+    )
+    .unwrap();
     fs::write(outside.path().join("secret.xml"), b"<ComicInfo/>").unwrap();
     fs::write(outside.path().join("outside.mp4"), b"outside-media").unwrap();
 
     fs::write(dir.path().join("movie.mp4"), b"inside-media").unwrap();
-    symlink(outside.path().join("secret.nfo"), dir.path().join("movie.nfo")).unwrap();
-    symlink(outside.path().join("secret.xml"), dir.path().join("ComicInfo.xml")).unwrap();
-    symlink(outside.path().join("outside.mp4"), dir.path().join("linked.mp4")).unwrap();
+    symlink(
+        outside.path().join("secret.nfo"),
+        dir.path().join("movie.nfo"),
+    )
+    .unwrap();
+    symlink(
+        outside.path().join("secret.xml"),
+        dir.path().join("ComicInfo.xml"),
+    )
+    .unwrap();
+    symlink(
+        outside.path().join("outside.mp4"),
+        dir.path().join("linked.mp4"),
+    )
+    .unwrap();
     fs::write(dir.path().join("linked.nfo"), b"<movie/>").unwrap();
 
     let provider = LocalImport::new().unwrap();
@@ -1401,7 +1426,11 @@ async fn macos_allowlisted_xattrs_emit_sanitized_local_observation_without_leaki
     let width_xml = br#"<plist version="1.0"><integer>1920</integer></plist>"#;
     let height_xml = br#"<plist version="1.0"><integer>1080</integer></plist>"#;
 
-    let file = File::options().read(true).write(true).open(&media_path).unwrap();
+    let file = File::options()
+        .read(true)
+        .write(true)
+        .open(&media_path)
+        .unwrap();
     fsetxattr(
         &file,
         "com.apple.metadata:kMDItemWhereFroms",
@@ -1486,7 +1515,8 @@ async fn macos_allowlisted_xattrs_emit_sanitized_local_observation_without_leaki
 
     let parsed: serde_json::Value = serde_json::from_str(raw_json).unwrap();
     assert!(parsed.get("companion").is_none());
-    let obs: LocalObservation = serde_json::from_value(parsed["local_observation"].clone()).unwrap();
+    let obs: LocalObservation =
+        serde_json::from_value(parsed["local_observation"].clone()).unwrap();
     assert_eq!(obs.schema_version, LOCAL_OBSERVATION_SCHEMA_VERSION);
     assert_eq!(
         obs.media_revision.as_deref(),

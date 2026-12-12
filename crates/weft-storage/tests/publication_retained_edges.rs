@@ -57,10 +57,30 @@ async fn publication_retained_edges_return_live_and_tombstoned_pages_via_endpoin
                 create_item("p2"),
                 create_item("c1"),
                 create_item("c2"),
-                link_edge("e1", "test:rel", ItemRef::Temp("p1".into()), ItemRef::Temp("c1".into())),
-                link_edge("e2", "test:rel", ItemRef::Temp("p1".into()), ItemRef::Temp("c2".into())),
-                link_edge("e3", "test:rel", ItemRef::Temp("p2".into()), ItemRef::Temp("c1".into())),
-                link_edge("e4", "test:other", ItemRef::Temp("p1".into()), ItemRef::Temp("c1".into())),
+                link_edge(
+                    "e1",
+                    "test:rel",
+                    ItemRef::Temp("p1".into()),
+                    ItemRef::Temp("c1".into()),
+                ),
+                link_edge(
+                    "e2",
+                    "test:rel",
+                    ItemRef::Temp("p1".into()),
+                    ItemRef::Temp("c2".into()),
+                ),
+                link_edge(
+                    "e3",
+                    "test:rel",
+                    ItemRef::Temp("p2".into()),
+                    ItemRef::Temp("c1".into()),
+                ),
+                link_edge(
+                    "e4",
+                    "test:other",
+                    ItemRef::Temp("p1".into()),
+                    ItemRef::Temp("c1".into()),
+                ),
             ],
         )
         .await
@@ -79,7 +99,9 @@ async fn publication_retained_edges_return_live_and_tombstoned_pages_via_endpoin
             &key,
             "unlink-e2",
             None,
-            &[ItemMutation::Unlink { edge_id: e2.clone() }],
+            &[ItemMutation::Unlink {
+                edge_id: e2.clone(),
+            }],
         )
         .await
         .unwrap();
@@ -106,7 +128,10 @@ async fn publication_retained_edges_return_live_and_tombstoned_pages_via_endpoin
         .await
         .unwrap();
     assert_eq!(page2.len(), 1);
-    assert_eq!(vec![page1[0].id.clone(), page2[0].id.clone()], expected_from_p1);
+    assert_eq!(
+        vec![page1[0].id.clone(), page2[0].id.clone()],
+        expected_from_p1
+    );
 
     // Incoming edges to c1 include e1 (from p1) and e3 (from p2), excluding test:other (e4).
     let mut expected_to_c1 = vec![e1.clone(), e3.clone()];
