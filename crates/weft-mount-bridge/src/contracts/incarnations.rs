@@ -674,13 +674,16 @@ async fn callback_wrong_source_or_over_incarnation_replies_failure_and_drains_it
         let CallbackDelivery::Failed { error } = seen.await.unwrap() else {
             panic!("a different native incarnation must never reach the native success reply")
         };
-        assert!(matches!(
-            error,
-            MountError::Failure {
-                code: FailureCode::Stale,
-                ..
-            }
-        ));
+        let MountError::Failure {
+            code,
+            message,
+            resource,
+        } = &error;
+        assert_eq!(*code, FailureCode::Stale);
+        assert_eq!(
+            *resource,
+            Some(ResourceDiagnostic::at(ResourceSite::BridgeOther))
+        );
         assert_eq!(fixture.completes.load(Ordering::SeqCst), 0);
         // The negative block completed correctly. The invalid fetched native
         // binding must still fail the task, Complete and session independently.
@@ -710,7 +713,9 @@ async fn callback_wrong_source_or_over_incarnation_replies_failure_and_drains_it
                 .unwrap()
                 .outcome,
             Some(NativeReplyOutcome::Failed {
-                error: error.clone()
+                // Diagnostics belong to the native delivery. The remote
+                // Complete outcome carries exactly the business code and text.
+                error: MountError::new(code.clone(), message.clone())
             })
         );
         assert_eq!(bridge.detach().await, Err(error));
@@ -830,7 +835,10 @@ async fn read_item_reuses_open_handle_across_chunks_and_runs_reads_concurrently(
     assert_eq!(fixture.io.lock().unwrap().open_calls, 1);
 
     gate.notify_waiters();
-    assert_eq!(slow.await.unwrap().unwrap().data.as_slice(), &payload[..256]);
+    assert_eq!(
+        slow.await.unwrap().unwrap().data.as_slice(),
+        &payload[..256]
+    );
     {
         let mut io = fixture.io.lock().unwrap();
         io.read_hold_offset = None;
@@ -941,7 +949,9 @@ async fn saturated_bridge_reads_never_block_metadata_or_close_item() {
     let mut readers = Vec::with_capacity(MAX_READ_OPERATIONS);
     for _ in 0..MAX_READ_OPERATIONS {
         let bridge = bridge.clone();
-        readers.push(tokio::spawn(async move { bridge.read_item(native, 0, 16).await }));
+        readers.push(tokio::spawn(async move {
+            bridge.read_item(native, 0, 16).await
+        }));
     }
     for _ in 0..MAX_READ_OPERATIONS {
         tokio::time::timeout(Duration::from_secs(5), entered_rx.recv())
@@ -951,13 +961,18 @@ async fn saturated_bridge_reads_never_block_metadata_or_close_item() {
     }
 
     // The 65th concurrent read rejects on the read lane with Capacity.
-    assert!(matches!(
-        bridge.read_item(native, 0, 16).await,
-        Err(MountError::Failure {
-            code: FailureCode::Capacity,
-            ..
+    let MountError::Failure { code, resource, .. } =
+        bridge.read_item(native, 0, 16).await.unwrap_err();
+    assert_eq!(code, FailureCode::Capacity);
+    assert_eq!(
+        resource,
+        Some(ResourceDiagnostic {
+            site: ResourceSite::BridgeReadPending,
+            used: MAX_READ_OPERATIONS as u64,
+            limit: MAX_READ_OPERATIONS as u64,
+            reserved: 0,
         })
-    ));
+    );
 
     // Metadata operations and close_item on the cleanup/completion lane succeed!
     let looked = tokio::time::timeout(
@@ -1131,16 +1146,27 @@ async fn cancelling_lookup_item_preserves_and_reclaims_host_retain() {
     })
     .await
     .unwrap();
-    release_tx.send(()).unwrap();
-    tokio::time::timeout(Duration::from_secs(5), async {
-        while fixture.native_pins.lock().unwrap().len() == baseline_pins {
-            tokio::task::yield_now().await;
+    // At this point the sole await in lookup_item is the handoff receiver.
+    // Observe that receiver waking without polling and consuming its value.
+    struct HandoffWake(Notify);
+    impl std::task::Wake for HandoffWake {
+        fn wake(self: Arc<Self>) {
+            self.0.notify_one();
         }
-    })
-    .await
-    .unwrap();
-    // Yield briefly so the handoff task pushes Ok(LookupHandoff) into `buffered`'s rx.
-    tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    let ready = Arc::new(HandoffWake(Notify::new()));
+    let waker = std::task::Waker::from(ready.clone());
+    assert!(
+        buffered
+            .as_mut()
+            .poll(&mut std::task::Context::from_waker(&waker))
+            .is_pending()
+    );
+    release_tx.send(()).unwrap();
+    tokio::time::timeout(Duration::from_secs(5), ready.0.notified())
+        .await
+        .unwrap();
+    assert_eq!(fixture.native_pins.lock().unwrap().len(), baseline_pins + 1);
     drop(buffered);
     tokio::time::timeout(Duration::from_secs(5), async {
         loop {
@@ -1190,15 +1216,9 @@ async fn dirty_write_handle_reads_stay_serialized_per_item() {
     .await
     .unwrap();
 
-    let second = {
-        let bridge = bridge.clone();
-        tokio::spawn(async move { bridge.read_item(native, 256, 256).await })
-    };
-    tokio::time::sleep(Duration::from_millis(50)).await;
-    assert!(
-        entered_rx.try_recv().is_err(),
-        "second dirty read entered server concurrently with active writer-backed read"
-    );
+    let mut second = Box::pin(bridge.read_item(native, 256, 256));
+    assert!(futures::poll!(&mut second).is_pending());
+    bridge.assert_serialized_reads(native);
 
     // Cancelling the first dirty read drops item.io immediately, unblocking the second read.
     drop(first);
@@ -1210,7 +1230,6 @@ async fn dirty_write_handle_reads_stay_serialized_per_item() {
     );
     let second_result = tokio::time::timeout(Duration::from_secs(5), second)
         .await
-        .unwrap()
         .unwrap()
         .unwrap();
     assert_eq!(second_result.data.as_slice(), &payload[256..512]);
@@ -1355,7 +1374,9 @@ async fn cancelling_lazy_read_open_frees_item_io_and_reconciles_pending_handle()
     let mut held_reads = Vec::with_capacity(MAX_READ_OPERATIONS - 1);
     for _ in 0..(MAX_READ_OPERATIONS - 1) {
         let bridge = bridge.clone();
-        held_reads.push(tokio::spawn(async move { bridge.read_item(helper, 0, 4).await }));
+        held_reads.push(tokio::spawn(
+            async move { bridge.read_item(helper, 0, 4).await },
+        ));
     }
     for _ in 0..(MAX_READ_OPERATIONS - 1) {
         tokio::time::timeout(Duration::from_secs(5), helper_entered_rx.recv())
@@ -1414,16 +1435,11 @@ async fn cancelling_lazy_read_open_frees_item_io_and_reconciles_pending_handle()
 
     // Start close_item while Open is still in flight; it must wait for reconciliation
     // and ensure the lazily opened host handle is closed with zero leak.
-    let closing_a = {
-        let bridge = bridge.clone();
-        tokio::spawn(async move { bridge.close_item(native_a).await })
-    };
-    tokio::time::sleep(Duration::from_millis(25)).await;
-    assert!(!closing_a.is_finished());
+    let mut closing_a = Box::pin(bridge.close_item(native_a));
+    assert!(futures::poll!(&mut closing_a).is_pending());
     open_release_tx.send(()).unwrap();
     tokio::time::timeout(Duration::from_secs(5), closing_a)
         .await
-        .unwrap()
         .unwrap()
         .unwrap();
     assert!(

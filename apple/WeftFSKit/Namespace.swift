@@ -92,7 +92,7 @@ extension WeftVolume {
                     directoryAttributes: self.items.attributesLocked(result.sourceDirectory), freeSpace: nil))
             }
             try perform(actual: actual, reply: reply) {
-                throw MountError.Failure(code: .unsupported, message: "Ordinary symbolic link creation is unsupported")
+                throw MountError.Failure(code: .unsupported, message: "Ordinary symbolic link creation is unsupported", resource: nil)
             }
         } catch { replyHandler(nil, nativeError(error)) }
     }

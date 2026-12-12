@@ -18,27 +18,25 @@ func nativeName(_ name: FSFileName) throws -> String {
 // Log only explicit source labels and unsigned counts. Host/transport strings
 // may be arbitrary; never forward one to unified logging.
 private let resourceLog = Logger(subsystem: "studio.everglow.weft.fskit", category: "MountResource")
-private let resourceSites: Set<String> = [
-    "bridge_pending", "bridge_read_pending", "bridge_cleanup", "bridge_retain_track", "bridge_retain_reserve",
-    "bridge_directory_callbacks", "directory_reclaimed",
-    "directory_page", "directory_empty_pages", "bridge_page_parent", "bridge_page_target", "bridge_page_wire",
-]
-
-private func recordResourceError(_ message: String, errno: Int32) {
-    let parts = message.split(separator: " ", maxSplits: 4)
-    if parts.count == 4, parts[0] == "resource", resourceSites.contains(String(parts[1])),
-       let a = UInt64(parts[2]), let b = UInt64(parts[3]) {
-        let source = String(parts[1])
-        resourceLog.error("source=\(source, privacy: .public) errno=\(errno) a=\(a) b=\(b)")
-    } else if errno == EBUSY || errno == ESTALE {
-        let source: String
-        switch message {
-        case "mount operation failed": source = "host_other"
-        case "native bridge resource limit reached", "native item or directory cookie is retired":
-            source = "bridge_other"
-        default: source = "other"
+private extension ResourceSite {
+    var logLabel: String {
+        switch self {
+        case .bridgePending: return "bridge_pending"
+        case .bridgeReadPending: return "bridge_read_pending"
+        case .bridgeRetainTrack: return "bridge_retain_track"
+        case .bridgeRetainReserve: return "bridge_retain_reserve"
+        case .bridgeDirectoryCallbacks: return "bridge_directory_callbacks"
+        case .directoryReclaimed: return "directory_reclaimed"
+        case .directoryPage: return "directory_page"
+        case .directoryEmptyPages: return "directory_empty_pages"
+        case .bridgePageParent: return "bridge_page_parent"
+        case .bridgePageTarget: return "bridge_page_target"
+        case .bridgePageWire: return "bridge_page_wire"
+        case .bridgeCookie: return "bridge_cookie"
+        case .hostCookie: return "host_cookie"
+        case .bridgeOther: return "bridge_other"
+        case .hostOther: return "host_other"
         }
-        resourceLog.error("source=\(source, privacy: .public) errno=\(errno) a=0 b=0")
     }
 }
 
@@ -67,22 +65,20 @@ func nativeErrno(_ code: FailureCode) -> Int {
 }
 
 func nativeError(_ error: Error, enumeratingDirectory: Bool = false) -> Error {
-    guard case let MountError.Failure(code, message) = error else { return error }
+    guard case let MountError.Failure(code, _, resource) = error else { return error }
+    let number = code == .invalidDirectoryCookie && enumeratingDirectory
+        ? FSError.Code.invalidDirectoryCookie.rawValue : nativeErrno(code)
+    if let resource {
+        resourceLog.error("source=\(resource.site.logLabel, privacy: .public) errno=\(number) a=\(resource.used) b=\(resource.limit) reserved=\(resource.reserved)")
+    } else if code == .capacity || code == .stale || code == .invalidDirectoryCookie {
+        let source = code == .invalidDirectoryCookie ? "other_cookie" : "other"
+        resourceLog.error("source=\(source, privacy: .public) errno=\(number) a=0 b=0")
+    }
     if code == .invalidDirectoryCookie {
         // FSKit interprets its cookie code only in enumeration replies. A
         // stale directory during pathname resolution is a POSIX failure.
-        let number = enumeratingDirectory ? FSError.Code.invalidDirectoryCookie.rawValue : Int(ESTALE)
-        let source: String
-        switch message {
-        case "directory cookie/verifier has retired": source = "bridge_cookie"
-        case "mount operation failed": source = "host_cookie"
-        default: source = "other_cookie"
-        }
-        resourceLog.error("source=\(source, privacy: .public) errno=\(number) a=0 b=0")
         return NSError(domain: NSPOSIXErrorDomain, code: number)
     }
-    let number = nativeErrno(code)
-    recordResourceError(message, errno: Int32(number))
     return fsError(Int32(number))
 }
 
@@ -114,7 +110,7 @@ func replyFailure(_ error: Error) -> MountError {
     } else {
         code = .io
     }
-    return .Failure(code: code, message: "Native FSKit result delivery failed")
+    return .Failure(code: code, message: "Native FSKit result delivery failed", resource: nil)
 }
 
 enum NativeProcessIdentity {

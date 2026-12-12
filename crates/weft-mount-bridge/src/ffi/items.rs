@@ -49,6 +49,25 @@ impl RetainReservation {
     }
 }
 
+impl State {
+    fn check_retain_capacity(&self, site: ResourceSite) -> Result<()> {
+        let used = self.unadopted + self.retain_reservations;
+        if used < MAX_METADATA_OPERATIONS {
+            return Ok(());
+        }
+        Err(
+            MountError::new(FailureCode::Capacity, "native retain limit reached").with_resource(
+                ResourceDiagnostic {
+                    site,
+                    used: used as u64,
+                    limit: MAX_METADATA_OPERATIONS as u64,
+                    reserved: self.retain_reservations as u64,
+                },
+            ),
+        )
+    }
+}
+
 fn track_retain(
     state: &mut State,
     token: &str,
@@ -67,13 +86,7 @@ fn track_retain(
     }
     // Production responses reserve this slot before their RPC. Keep the same
     // bound for direct Rust callers of synchronous retain/select.
-    if state.unadopted + state.retain_reservations >= MAX_METADATA_OPERATIONS {
-        let error = resource_error(
-            FailureCode::Capacity,
-            "bridge_retain_track",
-            state.unadopted,
-            state.retain_reservations,
-        );
+    if let Err(error) = state.check_retain_capacity(ResourceSite::BridgeRetainTrack) {
         state
             .reply_failure
             .record(FailureStage::RetainDrain, error.clone());
@@ -115,14 +128,7 @@ impl Inner {
         if state.detached {
             return Err(closed());
         }
-        if state.unadopted + state.retain_reservations >= MAX_METADATA_OPERATIONS {
-            return Err(resource_error(
-                FailureCode::Capacity,
-                "bridge_retain_reserve",
-                state.unadopted,
-                state.retain_reservations,
-            ));
-        }
+        state.check_retain_capacity(ResourceSite::BridgeRetainReserve)?;
         state.retain_reservations += 1;
         Ok(RetainReservation {
             inner: self.clone(),
@@ -795,8 +801,7 @@ impl MountBridge {
                         // Run lazy read Open in an owned task and release item.io immediately
                         // so caller cancellation frees item.io and the read lane right away
                         // while the owned task reconciles the pending UUID.
-                        let pending =
-                            inner.start_lazy_read_open(&item, &mut io, entry_close_epoch);
+                        let pending = inner.start_lazy_read_open(&item, &mut io, entry_close_epoch);
                         drop(io);
                         let handle_id = tokio::select! {
                             biased;

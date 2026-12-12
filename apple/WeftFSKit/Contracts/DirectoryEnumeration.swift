@@ -3,199 +3,181 @@ import FSKit
 import Foundation
 import WeftMountBridge
 
-// From the Weft root, using an existing matching bindings and bundle pair (zsh):
-// out=$(mktemp -d)
-// xcrun swiftc -parse-as-library -swift-version 5 -target "$(uname -m)-apple-macos27.0" \
-//   -sdk "$(xcrun --sdk macosx --show-sdk-path)" -module-cache-path "$out/cache" \
-//   -I "$FSKIT_BINDINGS" -I "$FSKIT_BUNDLE/module" \
-//   -Xcc "-fmodule-map-file=$FSKIT_BINDINGS/WeftMountBridgeFFI.modulemap" \
-//   apple/WeftFSKit/{Attributes,Callbacks,IO,Items,Namespace,NativeReply,NativeSupport,SetAttributesDiagnostic,Volume}.swift \
-//   apple/WeftFSKit/Contracts/DirectoryEnumeration.swift "$FSKIT_BUNDLE/module/WeftMountBridge.o" \
-//   "$FSKIT_BINDINGS/libweft_mount_bridge.a" -framework FSKit -framework Security -framework SystemConfiguration \
-//   -lresolv -liconv -o "$out/directory-contract" && "$out/directory-contract"
-
-private typealias Page = Result<NativeDirectoryPage, MountError>
-private enum Step {
-    case select(Snapshot, returning: Snapshot? = nil)
-    case begin(UInt64, UInt64, FailureCode? = nil)
-    case page(UInt64, UInt64, Page, dots: Bool = true)
-    case end(FailureCode? = nil)
-}
-
-// One awaited callback at a time. An unexpected bridge call fails the contract.
-private final class DirectoryBridge: MountBridge, @unchecked Sendable {
-    var steps: ArraySlice<Step> = []
-    var selects = 0
-    private func next(_ method: StaticString = #function) -> Step {
-        guard let step = steps.popFirst() else { preconditionFailure("Unexpected \(method)") }
-        return step
-    }
-
-    override func beginDirectory(nativeId: UInt64, cookie: UInt64, verifier: UInt64) async throws -> String {
-        guard case let .begin(c, v, failure) = next(), (cookie, verifier) == (c, v), nativeId == 73
-        else { preconditionFailure("Unexpected begin at \(cookie)/\(verifier)") }
-        if let failure { throw MountError.Failure(code: failure, message: "contract") }
-        return "test-lease"
-    }
-
-    override func enumerateItem(nativeId: UInt64, leaseId: String, cookie: UInt64, verifier: UInt64,
-                                includeDots: Bool) async throws -> NativeDirectoryPage {
-        guard case let .page(c, v, result, dots) = next(), (cookie, verifier) == (c, v),
-              nativeId == 73, leaseId == "test-lease", includeDots == dots
-        else { preconditionFailure("Unexpected page at \(cookie)/\(verifier)") }
-        return try result.get()
-    }
-
-    override func endDirectory(leaseId: String) async throws {
-        guard case let .end(failure) = next(), leaseId == "test-lease"
-        else { preconditionFailure("Unexpected end") }
-        if let failure { throw MountError.Failure(code: failure, message: "contract") }
-    }
-
-    override func selectSnapshot(nativeId: UInt64, snapshot: Snapshot) throws -> Snapshot {
-        guard case let .select(incoming, selected) = next(), nativeId == 0, snapshot == incoming
-        else { preconditionFailure("Unexpected selectSnapshot") }
-        selects += 1
-        return selected ?? snapshot
-    }
-    override func retainItem(snapshot: Snapshot) throws -> UInt64 { preconditionFailure("Unexpected retainItem") }
-    override func getItem(nativeId: UInt64) async throws -> Snapshot { preconditionFailure("Unexpected getItem") }
-}
-
+// Run only through generated_swift_directory_handoff. Rust controls the real
+// loopback lease and page requests through barriers separate from Connect.
 @main
 struct DirectoryEnumerationContract {
-    private static let fields: [FSItem.Attribute] = [
-        .type, .mode, .linkCount, .uid, .gid, .flags, .size, .allocSize, .fileID, .parentID,
-        .accessTime, .modifyTime, .changeTime, .birthTime, .backupTime, .addedTime,
-        .supportsLimitedXAttrs, .inhibitKernelOffloadedIO,
-    ]
+    private static func report(_ state: String) {
+        FileHandle.standardOutput.write(Data((state + "\n").utf8))
+    }
 
-    private static func row(_ name: String, _ kind: EntryKind, _ id: UInt64, _ cookie: UInt64) -> NativeDirectoryEntry {
-        let file = kind == .file ? ItemFile(hash: "fixture", size: 42, mediaType: "application/octet-stream") : nil
-        let target = kind == .cycleLink ? ".." : (kind == .generationLink ? "generation" : nil)
-        let entry = Entry(occurrenceId: 100 + cookie, fileId: id, parent: 2, entryId: nil,
-            canonicalItemId: "item-\(id)", name: name, kind: kind, file: file, linkTarget: target,
-            revision: 1, contentRevision: file == nil ? nil : 1, present: true)
-        let attributes = WeftMountBridge.Attributes(mode: 0o755, uid: 501, gid: 20, flags: 0x8001,
-            size: file?.size ?? 0, allocatedSize: file == nil ? 0 : 4096, linkCount: kind == .directory ? 2 : 1,
-            accessTimeNs: -1, modifyTimeNs: 2_519_025_326, changeTimeNs: 3, birthTimeNs: 4, addedTimeNs: 5, backupTimeNs: 6)
-        return NativeDirectoryEntry(snapshot: Snapshot(entry: entry, attributes: attributes, parentFileId: 2,
-            nativeIncarnation: kind == .file ? 81 : id, sequence: 1, retainId: nil), nextCookie: cookie)
+    private static func expect(_ number: Int, _ body: () async throws -> Void) async throws {
+        do {
+            try await body()
+            preconditionFailure("Expected a directory error")
+        } catch {
+            let mapped = error as NSError
+            precondition(mapped.domain == NSPOSIXErrorDomain && mapped.code == number)
+        }
     }
 
     static func main() async throws {
-        // The public gallery is an ordinary directory; both actual link kinds remain symlinks.
-        let rows = [row(".", .directory, 2, 1), row("..", .directory, 2, 2),
-                    row("Gallery", .directory, 40, 7), row("片段.bin", .file, 0x1_0000_0005, 11),
-                    row("loop", .cycleLink, 42, 13), row("generation-link", .generationLink, 43, 17)]
-        let types: [FSItem.ItemType] = [.directory, .directory, .directory, .file, .symlink, .symlink]
-        let bridge = DirectoryBridge(noHandle: .init())
-        let info = MountInfo(session: .init(mountId: "mount", sessionId: "session"), root: rows[0].snapshot,
-            volumeUuid: "00000000-0000-4000-8000-000000000001", volumeName: "Contract",
-            statistics: .init(blockSize: 4096, totalBytes: 0, freeBytes: 0, availableBytes: 0, totalFiles: 0, freeFiles: 0))
-        let volume = try WeftVolume(bridge: bridge, info: info, filesystemType: "weft")
-        let directory = WeftItem(fileID: 2, nativeID: 73)
-
-        // Compare against real per-item conversion, including a newer selected size.
-        var selected = rows.map { $0.snapshot }
-        selected[3].sequence += 1
-        selected[3].attributes.size = 420
-        func selections(_ indices: [Int]) -> [Step] {
-            indices.map { .select(rows[$0].snapshot, returning: selected[$0]) }
+        var input = FileHandle.standardInput.bytes.lines.makeAsyncIterator()
+        func receive(_ expected: String) async throws {
+            let line = try await input.next()
+            precondition(line == expected)
         }
-        bridge.steps = selections(Array(rows.indices))[...]
-        let native = try rows.map { try volume.items.attributes($0.snapshot) }
-        for i in rows.indices {
-            precondition(native[i].isValid(.type) && native[i].isValid(.fileID))
-            precondition(native[i].type == types[i] && native[i].fileID.rawValue == rows[i].snapshot.entry.fileId)
-        }
-        precondition(bridge.steps.isEmpty)
-        precondition(native[3].size == 420 && native[3].size != rows[3].snapshot.attributes.size)
 
-        // Observe the public packEntry arguments and its Bool contract, not the SDK's byte packing.
-        @discardableResult
-        func run(_ steps: [Step], from cookie: FSDirectoryCookie = .initial,
-                 verifier: FSDirectoryVerifier = .initial, request: FSItem.GetAttributesRequest? = nil,
-                 attempts: [Int] = [], space: Int = .max, error expected: Int? = nil) async throws -> FSDirectoryCookie {
-            bridge.steps = steps[...]
-            bridge.selects = 0
-            var count = 0, accepted = cookie
-            do {
-                _ = try await volume.enumerateDirectory(directory, startingAt: cookie, verifier: verifier,
-                    attributes: request) { name, type, id, next, attributes in
-                    precondition(request == nil, "Bulk attribute requests must not pack entries")
-                    precondition(count < attempts.count, "Unexpected packEntry")
-                    let i = attempts[count]
-                    precondition(name.data == Data(rows[i].snapshot.entry.name.utf8))
-                    precondition(type == native[i].type && id == native[i].fileID && next.rawValue == rows[i].nextCookie)
-                    precondition(bridge.selects == 0)
-                    precondition(attributes == nil)
-                    count += 1
-                    guard count <= space else { return false }
-                    accepted = next
-                    return true
+        let url = try required(try await input.next())
+        let bridge = try await MountBridge.connect(resourceUrl: url, filesystemType: "weftfs",
+                                                   process: NativeProcessIdentity.current.get())
+        let volume = try WeftVolume(bridge: bridge, info: bridge.info(), filesystemType: "weftfs")
+        let root = try await bridge.rootItem()
+        let id = try bridge.retainItem(snapshot: root)
+        let directory = WeftItem(fileID: root.entry.fileId, nativeID: id, kind: .directory)
+
+        // Both operations must deliver their result even to an already cancelled caller.
+        try await Task {
+            withUnsafeCurrentTask { $0?.cancel() }
+            let lease = try await bridge.beginDirectory(nativeId: id, cookie: 0, verifier: 0)
+            precondition(Task.isCancelled && !lease.isEmpty)
+            try await bridge.endDirectory(leaseId: lease)
+            precondition(Task.isCancelled)
+        }.value
+        report("ready")
+
+        for _ in 0..<3 {
+            try await receive("enumerate")
+            let callback = Task {
+                try await expect(Int(ECANCELED)) {
+                    _ = try await volume.enumerateDirectory(directory, startingAt: .initial,
+                        verifier: .initial, attributes: nil) { _, _, _, _, _ in false }
                 }
-                precondition(expected == nil, "Expected an enumeration error")
-            } catch {
-                guard let expected else { throw error }
-                let ns = error as NSError
-                precondition(ns.domain == NSPOSIXErrorDomain && ns.code == expected, "Unexpected error: \(ns)")
             }
-            precondition(count == attempts.count && bridge.steps.isEmpty, "Missing packEntry or bridge call")
-            precondition(bridge.selects == 0)
+            try await receive("cancel")
+            callback.cancel()
+            report("cancelled")
+            try await callback.value
+            report("returned")
+        }
+
+        try await receive("fill")
+        var leases = [String]()
+        for _ in 0..<64 {
+            leases.append(try await bridge.beginDirectory(nativeId: id, cookie: 0, verifier: 0))
+        }
+        do {
+            _ = try await bridge.beginDirectory(nativeId: id, cookie: 0, verifier: 0)
+            preconditionFailure("Directory callback capacity exceeded")
+        } catch let error as MountError {
+            guard case let .Failure(.capacity, _, resource?) = error else { throw error }
+            precondition(resource.site == .bridgeDirectoryCallbacks)
+            precondition(resource.used == 64 && resource.limit == 64 && resource.reserved == 0)
+            precondition((nativeError(error) as NSError).code == Int(EBUSY))
+        }
+        report("full")
+        try await receive("drain")
+        for lease in leases { try await bridge.endDirectory(leaseId: lease) }
+        try await checkPacking(bridge, volume, directory)
+        report("drained")
+
+        // A failed page remains primary when returning the lease also fails.
+        try await receive("fail")
+        try await expect(Int(EBUSY)) {
+            _ = try await volume.enumerateDirectory(directory, startingAt: .initial,
+                verifier: .initial, attributes: nil) { _, _, _, _, _ in
+                preconditionFailure("Failed page packed an entry")
+            }
+        }
+        report("failed")
+        try await receive("detach")
+        try bridge.retireItem(nativeId: id)
+        try await bridge.reclaimItem(nativeId: id)
+        do {
+            try await bridge.detach()
+            preconditionFailure("Lost the cleanup failure")
+        } catch MountError.Failure(.io, _, _) {}
+    }
+
+    private static func checkPacking(_ bridge: MountBridge, _ volume: WeftVolume,
+                                     _ directory: WeftItem) async throws {
+        let id = directory.nativeID
+        let lease = try await bridge.beginDirectory(nativeId: id, cookie: 0, verifier: 0)
+        let first = try await bridge.enumerateItem(nativeId: id, leaseId: lease, cookie: 0,
+                                                   verifier: 0, includeDots: true)
+        try await bridge.endDirectory(leaseId: lease)
+        precondition(first.entries.count == 128 && first.hasMore)
+        let types: [FSItem.ItemType] = [.directory, .directory, .directory, .file, .symlink, .symlink]
+        var newer = first.entries[3].snapshot
+        newer.sequence += 1
+        newer.attributes.size = 420
+        _ = try volume.items.attributes(newer)
+        for (index, type) in types.enumerated() {
+            let row = first.entries[index].snapshot
+            let native = try volume.items.attributes(row)
+            precondition(native.isValid(.type) && native.isValid(.fileID))
+            precondition(native.type == type && native.fileID.rawValue == row.entry.fileId)
+            if index == 3 { precondition(native.size == 420 && native.size != row.attributes.size) }
+        }
+
+        let verifier = FSDirectoryVerifier(first.verifier)
+        func pack(_ from: UInt64, accepting count: Int, attempts: Int) async throws -> UInt64 {
+            var accepted = from
+            var calls = 0
+            _ = try await volume.enumerateDirectory(directory, startingAt: FSDirectoryCookie(from),
+                verifier: from == 0 ? .initial : verifier, attributes: nil) { name, type, fileID, next, attrs in
+                let index = Int(accepted)
+                precondition(attrs == nil && next.rawValue == accepted + 1)
+                if index < first.entries.count {
+                    let entry = first.entries[index].snapshot.entry
+                    precondition(name.data == Data(entry.name.utf8) && fileID.rawValue == entry.fileId)
+                    precondition(type == (index < types.count ? types[index] : .directory))
+                } else {
+                    precondition(name.string == "item-\(index - 2)" && fileID.rawValue == accepted + 8)
+                }
+                calls += 1
+                if calls > count { return false }
+                accepted = next.rawValue
+                return true
+            }
+            precondition(calls == attempts)
             return accepted
         }
-
-        let v: UInt64 = 59
-        let verifier = FSDirectoryVerifier(v)
-        func page(_ entries: [NativeDirectoryEntry], more: Bool = false, verifier: UInt64 = 59) -> Page {
-            .success(.init(entries: entries, verifier: verifier, hasMore: more))
-        }
-        let first = page(Array(rows[0...2]), more: true)
-        let second = page(Array(rows[3...5]))
-        let initial: [Step] = [.begin(0, 0), .page(0, 0, first)]
-
-        // Reject the first row; then fill across a page boundary and resume at the last accepted cookie.
-        let none = try await run([.begin(0, 0), .page(0, 0, page(Array(rows[0...1]), more: true)), .end()],
-                                 attempts: [0], space: 0)
-        precondition(none == .initial)
-        let partial = try await run(initial + [.page(7, v, second), .end()], attempts: [0, 1, 2, 3, 4], space: 4)
-        let last = try await run([.begin(11, v), .page(11, v, page(Array(rows[4...5]))), .end()],
-                                 from: partial, verifier: verifier, attempts: [4, 5])
-        try await run([.begin(17, v), .page(17, v, page([])), .end()], from: last, verifier: verifier)
-
+        let none = try await pack(0, accepting: 0, attempts: 1)
+        precondition(none == 0)
+        let partial = try await pack(3, accepting: 126, attempts: 127)
+        let last = try await pack(partial, accepting: 3, attempts: 3)
+        let eof = try await pack(last, accepting: 0, attempts: 0)
+        precondition(eof == 132)
+        let fields: [FSItem.Attribute] = [
+            .type, .mode, .linkCount, .uid, .gid, .flags, .size, .allocSize, .fileID, .parentID,
+            .accessTime, .modifyTime, .changeTime, .birthTime, .backupTime, .addedTime,
+            .supportsLimitedXAttrs, .inhibitKernelOffloadedIO,
+        ]
         let all = fields.reduce(FSItem.Attribute(rawValue: 0)) { $0.union($1) }
         let unknown = FSItem.Attribute(rawValue: 1 << 18)
-        func request(_ mask: FSItem.Attribute) -> FSItem.GetAttributesRequest {
+        for mask in [FSItem.Attribute(rawValue: 0), all, unknown, all.union(unknown)] + fields {
             let request = FSItem.GetAttributesRequest()
             request.wantedAttributes = mask
-            return request
+            try await expect(Int(ENOTSUP)) {
+                _ = try await volume.enumerateDirectory(directory, startingAt: FSDirectoryCookie(partial),
+                    verifier: verifier, attributes: request) { _, _, _, _, _ in
+                    preconditionFailure("Bulk requests must not pack entries")
+                }
+            }
         }
-        // Every non-nil attribute request fails immediately with ENOTSUP and zero bridge calls
-        // (empty mask, single attributes, all attributes, and unknown attributes).
-        for mask in [FSItem.Attribute(rawValue: 0), all, unknown, all.union(unknown)] + fields {
-            try await run([], request: request(mask), error: Int(ENOTSUP))
+        try await expect(FSError.Code.invalidDirectoryCookie.rawValue) {
+            _ = try await pack(.max, accepting: 0, attempts: 0)
         }
-        try await run([], from: partial, verifier: verifier, request: request(all), error: Int(ENOTSUP))
-
-        try await run([.begin(11, v, .invalidDirectoryCookie)], from: partial, verifier: verifier,
-                      error: FSError.Code.invalidDirectoryCookie.rawValue)
-        // Lookup and remove forward ordinary POSIX errors, even if their
-        // parent directory was replaced during pathname resolution.
-        let retiredDirectory = MountError.Failure(code: .invalidDirectoryCookie, message: "contract")
-        let lookupError = nativeError(retiredDirectory) as NSError
-        precondition(lookupError.domain == NSPOSIXErrorDomain && lookupError.code == Int(ESTALE))
-        let protectedItem = MountError.Failure(code: .permissionDenied, message: "contract")
-        let removalError = nativeError(protectedItem) as NSError
-        precondition(removalError.domain == NSPOSIXErrorDomain && removalError.code == Int(EPERM))
-        // A failure after accepted rows remains the primary error even when releasing the lease fails.
-        try await run(initial + [.page(7, v, .failure(.Failure(code: .capacity, message: "contract"))), .end(.io)],
-                      attempts: [0, 1, 2], error: Int(EBUSY))
-
-        let stalled = NativeDirectoryEntry(snapshot: rows[0].snapshot, nextCookie: 0)
-        for bad in [page([], more: true), page([], verifier: 0), page([stalled]), page(Array(repeating: rows[0], count: 129))] {
-            try await run([.begin(0, 0), .page(0, 0, bad), .end()], error: Int(EIO))
+        do {
+            _ = try await bridge.beginDirectory(nativeId: id, cookie: .max, verifier: first.verifier)
+            preconditionFailure("Accepted unknown cookie")
+        } catch let error as MountError {
+            guard case let .Failure(.invalidDirectoryCookie, _, resource?) = error else { throw error }
+            precondition(resource.site == .bridgeCookie)
+            precondition((nativeError(error) as NSError).code == Int(ESTALE))
         }
-        print("FSKit directory enumeration contracts passed")
+        let protectedItem = MountError.Failure(code: .permissionDenied, message: "resource bridge_pending 5 6", resource: nil)
+        precondition((nativeError(protectedItem) as NSError).code == Int(EPERM))
     }
 }

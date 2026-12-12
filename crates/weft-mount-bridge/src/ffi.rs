@@ -234,38 +234,22 @@ fn stale() -> MountError {
         FailureCode::Stale,
         "native item or directory cookie is retired",
     )
+    .with_resource(ResourceDiagnostic::at(ResourceSite::BridgeOther))
 }
 fn capacity() -> MountError {
+    capacity_at(ResourceSite::BridgeOther, 0, 0)
+}
+fn capacity_at(site: ResourceSite, used: usize, limit: usize) -> MountError {
     MountError::new(
         FailureCode::Capacity,
         "native bridge resource limit reached",
     )
-}
-// Only fixed source labels and counts cross the native diagnostics boundary.
-fn resource_error(
-    code: FailureCode,
-    source: &'static str,
-    used: usize,
-    limit: usize,
-) -> MountError {
-    MountError::new(code, format!("resource {source} {used} {limit}"))
-}
-
-// Keep host protocol/transport failures distinct from local page checks. No
-// RPC error text, identity or cursor is copied into the diagnostic.
-fn page_error(error: MountError, source: &'static str) -> MountError {
-    let MountError::Failure { code, message } = error;
-    if code == FailureCode::InvalidDirectoryCookie {
-        return MountError::new(code, message);
-    }
-    let source = match message.as_str() {
-        "directory page parent mismatch" => "bridge_page_parent",
-        "directory page target mismatch" => "bridge_page_target",
-        "mount request/response exceeds its contract"
-        | "missing or invalid mount protocol field" => "bridge_page_wire",
-        _ => source,
-    };
-    resource_error(code, source, 0, 0)
+    .with_resource(ResourceDiagnostic {
+        site,
+        used: used as u64,
+        limit: limit as u64,
+        reserved: 0,
+    })
 }
 fn closed() -> MountError {
     MountError::new(FailureCode::Closed, "native mount admission is closed")
@@ -346,9 +330,8 @@ impl Inner {
         match lane {
             Lane::Metadata => {
                 if state.pending >= MAX_METADATA_OPERATIONS {
-                    return Err(resource_error(
-                        FailureCode::Capacity,
-                        "bridge_pending",
+                    return Err(capacity_at(
+                        ResourceSite::BridgePending,
                         state.pending,
                         MAX_METADATA_OPERATIONS,
                     ));
@@ -357,9 +340,8 @@ impl Inner {
             }
             Lane::Read => {
                 if state.read_pending >= MAX_READ_OPERATIONS {
-                    return Err(resource_error(
-                        FailureCode::Capacity,
-                        "bridge_read_pending",
+                    return Err(capacity_at(
+                        ResourceSite::BridgeReadPending,
                         state.read_pending,
                         MAX_READ_OPERATIONS,
                     ));
@@ -478,8 +460,8 @@ impl Inner {
     {
         let guard = self.admit(lane, false)?;
         let owner = self.clone();
-        let cancel = weft_core::CancellationToken::new();
-        let worker_cancel = cancel.clone();
+        let cancel = weft_core::CancellationToken::new().drop_guard();
+        let worker_cancel = cancel.token().clone();
         let task = weft_core::spawn(async move {
             let _guard = guard;
             match AssertUnwindSafe(work(worker_cancel)).catch_unwind().await {
@@ -492,23 +474,8 @@ impl Inner {
             }
         });
         Ok(async move {
-            struct CancelOnDrop {
-                cancel: weft_core::CancellationToken,
-                armed: bool,
-            }
-            impl Drop for CancelOnDrop {
-                fn drop(&mut self) {
-                    if self.armed {
-                        self.cancel.cancel();
-                    }
-                }
-            }
-            let mut drop_guard = CancelOnDrop {
-                cancel,
-                armed: true,
-            };
             let result = task.wait().await.map_err(|_| task_error())?;
-            drop_guard.armed = false;
+            cancel.disarm();
             result
         }
         .boxed())
@@ -530,7 +497,9 @@ impl MountBridge {
                 changed: Notify::new(),
                 close_slots: Arc::new(Semaphore::new(MAX_CLOSE_CONCURRENCY)),
                 reclaim_slots: Arc::new(Semaphore::new(MAX_RECLAIM_CONCURRENCY)),
-                directory_cleanup_slots: Arc::new(Semaphore::new(MAX_DIRECTORY_CLEANUP_CONCURRENCY)),
+                directory_cleanup_slots: Arc::new(Semaphore::new(
+                    MAX_DIRECTORY_CLEANUP_CONCURRENCY,
+                )),
             }),
         })
     }

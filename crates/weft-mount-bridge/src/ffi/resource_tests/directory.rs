@@ -2,6 +2,32 @@ use super::*;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use tokio::sync::oneshot;
 
+#[cfg(target_os = "macos")]
+mod swift;
+
+type Gate = (oneshot::Sender<()>, oneshot::Receiver<Result<()>>);
+
+#[derive(Default)]
+struct Checkpoint(Mutex<Option<Gate>>);
+
+impl Checkpoint {
+    fn hold(&self) -> (oneshot::Receiver<()>, oneshot::Sender<Result<()>>) {
+        let (entered, observed) = oneshot::channel();
+        let (release, resume) = oneshot::channel();
+        assert!(lock(&self.0).replace((entered, resume)).is_none());
+        (observed, release)
+    }
+
+    async fn reach(&self) -> Result<()> {
+        let gate = lock(&self.0).take();
+        if let Some((entered, resume)) = gate {
+            entered.send(()).unwrap();
+            resume.await.unwrap()?;
+        }
+        Ok(())
+    }
+}
+
 // The host supplies immutable rows over real Connect. Cookie/verifier handling,
 // partial replay, native retains and owned cleanup all run in MountBridge.
 struct DirectoryFixture {
@@ -12,6 +38,9 @@ struct DirectoryFixture {
     pages: AtomicUsize,
     filtered_prefix: bool,
     dot_cursors: Mutex<Vec<String>>,
+    acquired: Checkpoint,
+    reading: Checkpoint,
+    releasing: Checkpoint,
 }
 
 impl DirectoryFixture {
@@ -90,6 +119,9 @@ impl DirectoryFixture {
             pages: AtomicUsize::new(0),
             filtered_prefix: false,
             dot_cursors: Mutex::default(),
+            acquired: Checkpoint::default(),
+            reading: Checkpoint::default(),
+            releasing: Checkpoint::default(),
         })
     }
 
@@ -135,6 +167,14 @@ macro_rules! unsupported {
 }
 
 impl MountService for DirectoryFixture {
+    fn bootstrap(&self, request: BootstrapRequest) -> MountFuture<'_, MountInfo> {
+        async move {
+            assert_eq!(request.mount_id, self.info.session.mount_id);
+            Ok(self.info.clone())
+        }
+        .boxed()
+    }
+
     fn get_root(&self, mount_id: String) -> MountFuture<'_, Snapshot> {
         async move {
             assert_eq!(mount_id, self.info.session.mount_id);
@@ -150,6 +190,7 @@ impl MountService for DirectoryFixture {
         async move {
             assert_eq!(request.target, self.target());
             lock(&self.leases).insert(request.lease_id.clone(), request.target);
+            self.acquired.reach().await?;
             Ok(DirectoryLease {
                 lease_id: request.lease_id,
                 generation: "s6-immutable-generation".into(),
@@ -161,6 +202,7 @@ impl MountService for DirectoryFixture {
     fn end_directory(&self, request: EndDirectoryRequest) -> MountFuture<'_, ()> {
         async move {
             assert_eq!(request.session, self.info.session);
+            self.releasing.reach().await?;
             lock(&self.leases).remove(&request.lease_id);
             Ok(())
         }
@@ -174,6 +216,7 @@ impl MountService for DirectoryFixture {
                 Some(&request.target)
             );
             self.pages.fetch_add(1, Ordering::SeqCst);
+            self.reading.reach().await?;
             let dots = request.include_dots.then(|| {
                 lock(&self.dot_cursors).push(request.through.clone());
                 DirectoryDots {
@@ -237,7 +280,6 @@ impl MountService for DirectoryFixture {
         .boxed()
     }
 
-    unsupported!(bootstrap, BootstrapRequest, MountInfo);
     unsupported!(native_ready, MountSession, ());
     unsupported!(attach, AttachRequest, MountInfo);
     unsupported!(disconnect, MountSession, ());
@@ -274,6 +316,7 @@ impl MountService for DirectoryFixture {
 
 struct Server {
     client: MountClient,
+    address: std::net::SocketAddr,
     stop: oneshot::Sender<()>,
     task: tokio::task::JoinHandle<()>,
 }
@@ -281,7 +324,8 @@ struct Server {
 impl Server {
     async fn start(fixture: Arc<DirectoryFixture>) -> Self {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let url = format!("http://{}/", listener.local_addr().unwrap());
+        let address = listener.local_addr().unwrap();
+        let url = format!("http://{address}/");
         let expected = format!("Bearer {TOKEN}");
         let router = rpc::register(
             fixture,
@@ -322,6 +366,7 @@ impl Server {
         });
         Self {
             client: MountClient::authenticated_loopback(&url, TOKEN).unwrap(),
+            address,
             stop,
             task,
         }
@@ -346,6 +391,108 @@ impl Server {
         let _ = self.stop.send(());
         self.task.await.unwrap();
     }
+}
+
+#[tokio::test]
+async fn dropped_observers_leave_exact_lease_ownership_with_rust() {
+    let fixture = DirectoryFixture::new();
+    let server = Server::start(fixture.clone()).await;
+    let bridge = MountBridge::connect(
+        format!(
+            "weftfs://{}/?mount={}&token={TOKEN}",
+            server.address, fixture.info.session.mount_id
+        ),
+        "weftfs".into(),
+        ExtensionProcess {
+            pid: std::process::id(),
+            start_identity: "1:0".into(),
+            launch_nonce: uuid(),
+        },
+    )
+    .await
+    .unwrap();
+    let root = bridge
+        .retain_item(bridge.root_item().await.unwrap())
+        .unwrap();
+    let held = bridge.begin_directory(root, 0, 0).await.unwrap();
+    let (entered, release) = fixture.releasing.hold();
+    let mut ending = Box::pin(bridge.end_directory(held.clone()));
+    tokio::select! {
+        result = &mut ending => panic!("end returned before release: {result:?}"),
+        result = entered => result.unwrap(),
+    }
+    drop(ending);
+    assert!(lock(&fixture.leases).contains_key(&held));
+    release.send(Ok(())).unwrap();
+    bridge.inner.drained().await;
+    assert!(lock(&fixture.leases).is_empty());
+    assert!(lock(&bridge.inner.state).directory_callbacks.is_empty());
+
+    // A Rust observer can disappear entirely. The reserved UUID remains
+    // attributable until detach, even when the response has yet to arrive.
+    let (entered, release) = fixture.acquired.hold();
+    let mut beginning = Box::pin(bridge.begin_directory(root, 0, 0));
+    tokio::select! {
+        result = &mut beginning => panic!("begin returned before delivery: {result:?}"),
+        result = entered => result.unwrap(),
+    }
+    drop(beginning);
+    let id = lock(&fixture.leases).keys().next().unwrap().clone();
+    assert!(
+        lock(&bridge.inner.state)
+            .directory_callbacks
+            .contains_key(&id)
+    );
+    release.send(Ok(())).unwrap();
+    server.close(&bridge, root).await;
+    assert!(lock(&fixture.leases).is_empty());
+}
+
+#[tokio::test]
+async fn a_remote_page_cannot_forge_a_bridge_diagnostic_or_publish_private_text() {
+    let fixture = DirectoryFixture::new();
+    let server = Server::start(fixture.clone()).await;
+    let bridge = MountBridge::new(server.client.clone(), fixture.info.clone());
+    let root = bridge
+        .retain_item(bridge.root_item().await.unwrap())
+        .unwrap();
+    let lease = bridge.begin_directory(root, 0, 0).await.unwrap();
+    for (code, site, text) in [
+        (
+            FailureCode::Stale,
+            ResourceSite::DirectoryPage,
+            "directory page parent mismatch",
+        ),
+        (
+            FailureCode::Capacity,
+            ResourceSite::DirectoryPage,
+            "resource bridge_pending 123 456",
+        ),
+        (
+            FailureCode::InvalidDirectoryCookie,
+            ResourceSite::HostCookie,
+            "private page cursor",
+        ),
+    ] {
+        let (entered, release) = fixture.reading.hold();
+        let read = bridge.enumerate_item(root, lease.clone(), 0, 0, true);
+        let (result, ()) = tokio::join!(read, async {
+            entered.await.unwrap();
+            release
+                .send(Err(MountError::new(code.clone(), text)))
+                .unwrap();
+        });
+        let MountError::Failure {
+            code: actual,
+            message,
+            resource,
+        } = result.unwrap_err();
+        assert_eq!(actual, code);
+        assert_eq!(resource, Some(ResourceDiagnostic::at(site)));
+        assert!(!message.contains(text));
+    }
+    bridge.end_directory(lease).await.unwrap();
+    server.close(&bridge, root).await;
 }
 
 fn check_page(page: &NativeDirectoryPage, expected: &[Snapshot], start: usize, len: usize) {
@@ -737,7 +884,7 @@ async fn s6_601_global_page_budget_refetches_evicted_pages_from_saved_cursors() 
 }
 
 // Pure bridge checks. The client is lazy: no socket, listener or FSKit process.
-fn pressure_bridge() -> (Arc<MountBridge>, Snapshot) {
+pub(super) fn pressure_bridge() -> (Arc<MountBridge>, Snapshot) {
     let fixture = DirectoryFixture::new();
     let row = fixture.rows[0].clone();
     (
@@ -795,30 +942,28 @@ async fn resource_pressure_with_unreclaimed_native_owners() {
     let reserved: Vec<_> = (0..MAX_METADATA_OPERATIONS)
         .map(|_| bridge.inner.reserve_retain().unwrap())
         .collect();
-    assert_eq!(
-        bridge.inner.reserve_retain().err().unwrap(),
-        resource_error(
-            FailureCode::Capacity,
-            "bridge_retain_reserve",
-            0,
-            MAX_METADATA_OPERATIONS
-        )
-    );
+    let assert_full = |reserved| {
+        let MountError::Failure { code, resource, .. } =
+            bridge.inner.reserve_retain().err().unwrap();
+        assert_eq!(code, FailureCode::Capacity);
+        assert_eq!(
+            resource,
+            Some(ResourceDiagnostic {
+                site: ResourceSite::BridgeRetainReserve,
+                used: MAX_METADATA_OPERATIONS as u64,
+                limit: MAX_METADATA_OPERATIONS as u64,
+                reserved,
+            })
+        );
+    };
+    assert_full(MAX_METADATA_OPERATIONS as u64);
     let mut delivered = None;
     for slot in reserved {
         row.retain_id = Some(uuid());
         slot.receive(&row).unwrap();
         delivered = Some(row.clone());
     }
-    assert_eq!(
-        bridge.inner.reserve_retain().err().unwrap(),
-        resource_error(
-            FailureCode::Capacity,
-            "bridge_retain_reserve",
-            MAX_METADATA_OPERATIONS,
-            0
-        )
-    );
+    assert_full(0);
     let delivered = delivered.unwrap();
     bridge.retain_item(delivered.clone()).unwrap(); // surplus alias, still charged until Reclaim ACK
     let state = lock(&bridge.inner.state);

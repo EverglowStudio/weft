@@ -317,20 +317,21 @@ final class WeftVolume: FSVolume, FSVolume.Handler, FSVolume.ReadWriteHandler,
             stage = "enumerate.begin"
             let generationLease = try await bridge.beginDirectory(nativeId: nativeID, cookie: cookie.rawValue,
                                                                   verifier: verifier.rawValue)
-            let bridge = self.bridge
+            // UniFFI shields both lease calls, including delivery of the acquired ID.
+            // Leave page reads cancellable and finish the lease before the native callback.
+            let result: FSEnumerateDirectoryResult
             do {
-                let result = try await enumeratePages(nativeID: nativeID, generationLease: generationLease,
+                result = try await enumeratePages(nativeID: nativeID, generationLease: generationLease,
                     cookie: cookie, verifier: verifier, stage: &stage, packEntry: packEntry)
-                stage = "enumerate.end"
-                try await Task { try await bridge.endDirectory(leaseId: generationLease) }.value
-                return result
             } catch {
-                let primary = error
                 // Rust retains cleanup failure independently of the primary error.
-                // Detach endDirectory from caller cancellation so the host lease always drains.
-                do { try await Task { try await bridge.endDirectory(leaseId: generationLease) }.value } catch { }
-                throw primary
+                try? await bridge.endDirectory(leaseId: generationLease)
+                throw error
             }
+            stage = "enumerate.end"
+            try await bridge.endDirectory(leaseId: generationLease)
+            try Task.checkCancellation()
+            return result
         } catch is CancellationError {
             throw directoryRejection(fsError(ECANCELED), stage: stage)
         } catch {

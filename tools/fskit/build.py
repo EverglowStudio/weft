@@ -359,7 +359,7 @@ def build_generator(target_dir: Path, base_env: dict[str, str]) -> Path:
     return executables[0]
 
 
-def build_bridge(target_dir: Path, base_env: dict[str, str]) -> tuple[Path, Path]:
+def build_bridge(target_dir: Path, base_env: dict[str, str]) -> Path:
     verified = _prepare_cargo_target(target_dir, ROOT, base_env)
     out = command(
         ["cargo", "build", "--locked", "--manifest-path", BRIDGE, "--lib", "--release",
@@ -372,11 +372,9 @@ def build_bridge(target_dir: Path, base_env: dict[str, str]) -> tuple[Path, Path
         for msg in _parse_cargo_artifacts(out, BRIDGE, "weft_mount_bridge", verified)
         for item in (msg.get("filenames") or ())
     ]
-    dylibs = [path for path in files if path.name == "libweft_mount_bridge.dylib" and path.is_file()]
     statics = [path for path in files if path.name == "libweft_mount_bridge.a" and path.is_file()]
-    require(len(dylibs) == 1 and len(statics) == 1,
-            "Cargo did not emit unique libweft_mount_bridge dylib and staticlib")
-    return dylibs[0], statics[0]
+    require(len(statics) == 1, "Cargo did not emit a unique libweft_mount_bridge.a")
+    return statics[0]
 
 
 def bindings(args, env, requested_target: Path):
@@ -387,20 +385,26 @@ def bindings(args, env, requested_target: Path):
     verify_cargo_target_tree(targets["bridge"], targets["bridge"].parent)
     output = fresh_directory(args.output)
     generator = build_generator(targets["generator"], env)
-    library, static_library = build_bridge(targets["bridge"], env)
-    command([generator, "generate", "--library", library, "--crate", "weft_mount_bridge",
+    # Extract metadata from the archive the extension links. Keep our locked
+    # Cargo invocation and validate all reported paths before staging the file.
+    static_library = build_bridge(targets["bridge"], env)
+    archive = Path(shutil.copy2(static_library, output / static_library.name))
+    metadata_hash = digest(archive)
+    command([generator, "generate", "--library", archive, "--crate", "weft_mount_bridge",
              "--language", "swift", "--no-format", "--out-dir", output], env=clean_cargo_env(env))
     for suffix in (".swift", "FFI.h", "FFI.modulemap"):
         require((output / (MODULE + suffix)).is_file(), f"generator did not emit {MODULE + suffix}")
-    shutil.copy2(static_library, output / "libweft_mount_bridge.a")
+    artifacts = hashes(output)
+    require(metadata_hash == artifacts[archive.name] == digest(static_library),
+            "bridge archive changed during bindings generation")
     after, _ = sources(env, requested_target)
     require(before == after, "sources changed during bindings generation; preserve failed artifacts and retry")
     write_json(output / "bindings.json", dict(
         sources=before,
-        artifacts=hashes(output),
+        artifacts=artifacts,
         generator_sha256=digest(generator),
-        metadata_library_sha256=digest(library),
-        static_library_sha256=digest(static_library),
+        metadata_library_sha256=metadata_hash,
+        static_library_sha256=artifacts[archive.name],
         cargo_targets={role: str(path) for role, path in targets.items()},
     ))
     print(json.dumps({"generated": True, "bindings": str(output), "runtime_tested": False}))

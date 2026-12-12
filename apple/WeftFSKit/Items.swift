@@ -124,7 +124,7 @@ final class WeftItems: @unchecked Sendable {
                         failure = cleanupFailure
                     } else if reclaimNativeID == nil {
                         failure = MountError.Failure(code: .internal,
-                            message: "Undelivered native item rejected reclaim")
+                            message: "Undelivered native item rejected reclaim", resource: nil)
                     }
                 }
                 reply(nil, nativeError(failure))

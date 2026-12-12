@@ -39,10 +39,54 @@ pub enum FailureCode {
     InvalidDirectoryCookie,
 }
 
+/// Local diagnostic origins. No host text, paths, identifiers or cursors are labels.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, uniffi::Enum)]
+pub enum ResourceSite {
+    BridgePending,
+    BridgeReadPending,
+    BridgeRetainTrack,
+    BridgeRetainReserve,
+    BridgeDirectoryCallbacks,
+    DirectoryReclaimed,
+    DirectoryPage,
+    DirectoryEmptyPages,
+    BridgePageParent,
+    BridgePageTarget,
+    BridgePageWire,
+    BridgeCookie,
+    HostCookie,
+    BridgeOther,
+    HostOther,
+}
+
+/// `used` includes outstanding reservations. Sites without a budget report zeros.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, uniffi::Record)]
+pub struct ResourceDiagnostic {
+    pub site: ResourceSite,
+    pub used: u64,
+    pub limit: u64,
+    pub reserved: u64,
+}
+
+impl ResourceDiagnostic {
+    pub(crate) fn at(site: ResourceSite) -> Self {
+        Self {
+            site,
+            used: 0,
+            limit: 0,
+            reserved: 0,
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error, uniffi::Error)]
 pub enum MountError {
     #[error("{code:?}: {message}")]
-    Failure { code: FailureCode, message: String },
+    Failure {
+        code: FailureCode,
+        message: String,
+        resource: Option<ResourceDiagnostic>,
+    },
 }
 
 impl MountError {
@@ -50,8 +94,26 @@ impl MountError {
         Self::Failure {
             code,
             message: message.into(),
+            resource: None,
         }
     }
+
+    pub(crate) fn with_resource(mut self, diagnostic: ResourceDiagnostic) -> Self {
+        let Self::Failure { resource, .. } = &mut self;
+        *resource = Some(diagnostic);
+        self
+    }
+
+    pub(crate) fn with_host_origin(self) -> Self {
+        let Self::Failure { ref code, .. } = self;
+        let site = match code {
+            FailureCode::InvalidDirectoryCookie => ResourceSite::HostCookie,
+            FailureCode::Capacity | FailureCode::Stale => ResourceSite::HostOther,
+            _ => return self,
+        };
+        self.with_resource(ResourceDiagnostic::at(site))
+    }
+
     pub fn invalid(message: impl Into<String>) -> Self {
         Self::new(FailureCode::InvalidArgument, message)
     }

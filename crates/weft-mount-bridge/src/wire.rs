@@ -112,7 +112,9 @@ enumeration!(CallbackDirection { Forward=1, Revert=2 });
 impl Wire for MountError {
     type Message = p::Failure;
     fn encode(self) -> Self::Message {
-        let Self::Failure { code, message } = self;
+        // Resource diagnostics are local to the native bridge. Connect carries
+        // only the original business code and bounded message in either direction.
+        let Self::Failure { code, message, .. } = self;
         p::Failure {
             code: code.put(),
             message,
@@ -470,7 +472,7 @@ impl Wire for CallbackDelivery {
                 mutation: Box::new(Field::get(v.mutation)?),
             },
             Outcome::Failed(v) => Self::Failed {
-                error: MountError::decode(*v)?,
+                error: MountError::decode(*v)?.with_host_origin(),
             },
         })
     }
@@ -538,7 +540,7 @@ macro_rules! reply {
             }
             fn unpack(self) -> Result<Self::Output> {
                 if let Some(error) = self.error.into_option() {
-                    return Err(MountError::decode(error)?);
+                    return Err(MountError::decode(error)?.with_host_origin());
                 }
                 Field::get(self.value)
             }
@@ -571,7 +573,7 @@ impl Reply for p::UnitReply {
     }
     fn unpack(self) -> Result<()> {
         match self.error.into_option() {
-            Some(e) => Err(MountError::decode(e)?),
+            Some(e) => Err(MountError::decode(e)?.with_host_origin()),
             None => Ok(()),
         }
     }

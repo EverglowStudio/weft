@@ -108,7 +108,10 @@ impl MountClient {
     method!(lookup, LookupRequest, Snapshot, false);
     method!(get, ItemRequest, Snapshot, false);
     pub async fn page(&self, request: PageRequest) -> Result<DirectoryPage> {
-        request.validate()?;
+        let wire_error = |error: MountError| {
+            error.with_resource(ResourceDiagnostic::at(ResourceSite::BridgePageWire))
+        };
+        request.validate().map_err(wire_error)?;
         let limit = request.limit;
         let directory = request.target.item.clone();
         let native = request.target.native_incarnation;
@@ -118,8 +121,22 @@ impl MountClient {
             .await
             .map_err(transport_error)?
             .map_err(transport_error)?;
-        let page = reply.into_owned().unpack()?;
-        page.validate_for(&directory, native, dots, limit)?;
+        let reply = reply.into_owned();
+        let host_rejected = reply.error.is_set();
+        let page = reply.unpack().map_err(|error| {
+            if host_rejected {
+                error
+            } else {
+                wire_error(error)
+            }
+        })?;
+        page.validate_for(&directory, native, dots, limit)
+            .map_err(|error| match error {
+                MountError::Failure {
+                    resource: Some(_), ..
+                } => error,
+                _ => wire_error(error),
+            })?;
         Ok(page)
     }
     method!(
@@ -368,10 +385,10 @@ impl Validate for DirectoryPage {
             .as_ref()
             .is_some_and(|dots| !dots.has_exact_parent())
         {
-            return Err(MountError::new(
-                FailureCode::Stale,
-                "directory page parent mismatch",
-            ));
+            return Err(
+                MountError::new(FailureCode::Stale, "directory page parent mismatch")
+                    .with_resource(ResourceDiagnostic::at(ResourceSite::BridgePageParent)),
+            );
         }
         for snapshot in self.entries.iter().chain(
             self.dots
@@ -405,10 +422,10 @@ impl DirectoryPage {
                     || child.parent_file_id != directory.file_id
             })
         {
-            return Err(MountError::new(
-                FailureCode::Stale,
-                "directory page target mismatch",
-            ));
+            return Err(
+                MountError::new(FailureCode::Stale, "directory page target mismatch")
+                    .with_resource(ResourceDiagnostic::at(ResourceSite::BridgePageTarget)),
+            );
         }
         Ok(())
     }

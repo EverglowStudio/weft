@@ -98,7 +98,7 @@ private final class FailingDetachBridge: ReclaimBridge, @unchecked Sendable {
         events.continuation.yield(.detaching)
         for await _ in fail.stream { break }
         defer { events.continuation.yield(.detachFailed) }
-        throw MountError.Failure(code: .io, message: "Contract detach failure")
+        throw MountError.Failure(code: .io, message: "Contract detach failure", resource: nil)
     }
 }
 

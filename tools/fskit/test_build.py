@@ -98,9 +98,8 @@ class IsolatedTargetTests(unittest.TestCase):
             gen_target = root / "tools/weft-bindgen/target/fskit-generator"
             bridge_target = root / ".artifacts/stage/target/fskit-bridge"
             gen_bin = gen_target / "debug/weft-bindgen"
-            dylib = bridge_target / "release/libweft_mount_bridge.dylib"
             staticlib = bridge_target / "release/libweft_mount_bridge.a"
-            for path, payload in ((gen_bin, b"gen-bin"), (dylib, b"dylib-bytes"), (staticlib, b"static-bytes")):
+            for path, payload in ((gen_bin, b"gen-bin"), (staticlib, b"static-bytes")):
                 path.parent.mkdir(parents=True, exist_ok=True)
                 path.write_bytes(payload)
 
@@ -127,9 +126,9 @@ class IsolatedTargetTests(unittest.TestCase):
                     return json.dumps({
                         "reason": "compiler-artifact",
                         "manifest_path": str(fake_bridge),
-                        "target": {"name": "weft_mount_bridge", "kind": ["lib", "staticlib", "cdylib"]},
+                        "target": {"name": "weft_mount_bridge", "kind": ["lib", "staticlib"]},
                         "executable": None,
-                        "filenames": [str(dylib), str(staticlib)],
+                        "filenames": [str(staticlib)],
                     })
                 if str(argv[0]) == str(gen_bin):
                     out_dir = Path(argv[argv.index("--out-dir") + 1])
@@ -166,10 +165,11 @@ class IsolatedTargetTests(unittest.TestCase):
             self.assertIn("--message-format=json-render-diagnostics", gen_argv)
             self.assertIn("--message-format=json-render-diagnostics", br_argv)
             self.assertEqual(run_argv[0], str(gen_bin))
-            self.assertEqual(run_argv[run_argv.index("--library") + 1], str(dylib))
+            self.assertEqual(run_argv[run_argv.index("--library") + 1], str(output_dir / staticlib.name))
             self.assertEqual((output_dir / "libweft_mount_bridge.a").read_bytes(), b"static-bytes")
             receipt = json.loads((output_dir / "bindings.json").read_text())
             self.assertEqual(receipt["static_library_sha256"], hashlib.sha256(b"static-bytes").hexdigest())
+            self.assertEqual(receipt["metadata_library_sha256"], receipt["static_library_sha256"])
             self.assertEqual(receipt["cargo_targets"], {"bridge": str(bridge_target), "generator": str(gen_target)})
 
             # Artifact reported outside its isolated target directory must fail closed.
@@ -439,9 +439,8 @@ class IsolatedTargetTests(unittest.TestCase):
             gen_target = gen_ws / "target/fskit-generator"
             bridge_target = artifacts / "stage/target/fskit-bridge"
             gen_bin = gen_target / "debug/weft-bindgen"
-            dylib = bridge_target / "release/libweft_mount_bridge.dylib"
             staticlib = bridge_target / "release/libweft_mount_bridge.a"
-            for path, payload in ((gen_bin, b"gen"), (dylib, b"dy"), (staticlib, b"st")):
+            for path, payload in ((gen_bin, b"gen"), (staticlib, b"st")):
                 path.parent.mkdir(parents=True, exist_ok=True)
                 path.write_bytes(payload)
 
@@ -466,8 +465,8 @@ class IsolatedTargetTests(unittest.TestCase):
                                        "executable": str(gen_bin), "filenames": [str(gen_bin)]})
                 if strs[:2] == ["cargo", "build"] and str(fake_bridge) in strs:
                     return json.dumps({"reason": "compiler-artifact", "manifest_path": str(fake_bridge),
-                                       "target": {"name": "weft_mount_bridge", "kind": ["lib", "staticlib", "cdylib"]},
-                                       "executable": None, "filenames": [str(dylib), str(staticlib)]})
+                                       "target": {"name": "weft_mount_bridge", "kind": ["lib", "staticlib"]},
+                                       "executable": None, "filenames": [str(staticlib)]})
                 if strs[0] == str(gen_bin):
                     out_dir = Path(strs[strs.index("--out-dir") + 1])
                     for suffix in (".swift", "FFI.h", "FFI.modulemap"):

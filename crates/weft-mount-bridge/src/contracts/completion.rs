@@ -199,7 +199,7 @@ async fn native_retain_and_complete_failures_keep_first_code_and_every_stage_cau
         )))
         .unwrap();
     let error = task.wait().await.unwrap_err();
-    let MountError::Failure { code, message } = &error;
+    let MountError::Failure { code, message, .. } = &error;
     assert_eq!(*code, FailureCode::ReplyLost);
     for cause in [
         "native reply: ReplyLost: SDK delivery failure",
@@ -214,7 +214,7 @@ async fn native_retain_and_complete_failures_keep_first_code_and_every_stage_cau
     assert!(!message.contains("logical rejection"));
     fixture.await_drained(1).await;
     let NativeReplyOutcome::Failed {
-        error: MountError::Failure { code, message },
+        error: MountError::Failure { code, message, .. },
     } = only_outcome(&fixture)
     else {
         panic!("real native/drain failure must remain Failed")
@@ -276,7 +276,7 @@ async fn failed_begin_transport_is_not_forgiven_by_a_completed_negative_native_r
     ));
     exit.send(Ok(())).unwrap();
     let error = task.wait().await.unwrap_err();
-    let MountError::Failure { code, message } = &error;
+    let MountError::Failure { code, message, .. } = &error;
     assert_eq!(*code, FailureCode::PermissionDenied);
     assert!(message.contains("Begin: PermissionDenied"));
     assert!(message.contains("Complete: PermissionDenied"));

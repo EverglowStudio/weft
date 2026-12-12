@@ -6,6 +6,24 @@ fn cookie_error() -> MountError {
         FailureCode::InvalidDirectoryCookie,
         "directory cookie/verifier has retired",
     )
+    .with_resource(ResourceDiagnostic::at(ResourceSite::BridgeCookie))
+}
+
+// Local validation marks its origin at the failing check. Never forward a
+// remote page's error text, identity or cursor across the diagnostic boundary.
+fn page_error(error: MountError) -> MountError {
+    let MountError::Failure { code, resource, .. } = error;
+    let site = match resource.map(|diagnostic| diagnostic.site) {
+        Some(
+            site @ (ResourceSite::BridgePageParent
+            | ResourceSite::BridgePageTarget
+            | ResourceSite::BridgePageWire
+            | ResourceSite::HostCookie),
+        ) => site,
+        _ => ResourceSite::DirectoryPage,
+    };
+    MountError::new(code, "directory page request failed")
+        .with_resource(ResourceDiagnostic::at(site))
 }
 
 // Only evicted immutable pages need a second history. Bound both the number of
@@ -137,9 +155,8 @@ impl MountBridge {
             {
                 let mut state = lock(&inner.state);
                 if state.directory_callbacks.len() >= MAX_DIRECTORY_LEASES {
-                    return Err(resource_error(
-                        FailureCode::Capacity,
-                        "bridge_directory_callbacks",
+                    return Err(capacity_at(
+                        ResourceSite::BridgeDirectoryCallbacks,
                         state.directory_callbacks.len(),
                         MAX_DIRECTORY_LEASES,
                     ));
@@ -265,12 +282,8 @@ impl MountBridge {
                     guard = item.io.lock() => guard,
                 };
                 if io.reclaimed {
-                    return Err(resource_error(
-                        FailureCode::Stale,
-                        "directory_reclaimed",
-                        0,
-                        0,
-                    ));
+                    return Err(stale()
+                        .with_resource(ResourceDiagnostic::at(ResourceSite::DirectoryReclaimed)));
                 }
                 let (next_verifier, mut scanned, start, dots, replay) = {
                     let mut state = lock(&inner.state);
@@ -335,7 +348,7 @@ impl MountBridge {
                             // A cold checkpoint may start after skipped empty pages.
                             // Ask once, even when its saved cursor is nonempty.
                             include_dots: dots && prefix.is_empty(),
-                        }) => result.map_err(|e| page_error(e, "directory_page"))?,
+                        }) => result.map_err(page_error)?,
                     };
                     if let Some(DirectoryDots {
                         mut current,
@@ -365,9 +378,8 @@ impl MountBridge {
                     }
                     empty_steps += 1;
                     if empty_steps == 32 {
-                        return Err(resource_error(
-                            FailureCode::Capacity,
-                            "directory_empty_pages",
+                        return Err(capacity_at(
+                            ResourceSite::DirectoryEmptyPages,
                             empty_steps,
                             32,
                         ));

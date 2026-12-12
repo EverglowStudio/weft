@@ -32,7 +32,12 @@ The frozen-generation candidate maps both CycleLink and GenerationLink to the
 SDK symlink type; the public generation boundary therefore reports a link under
 lstat/d_type while ordinary path traversal follows it into a directory. Each
 enumeration handler obtains a Rust directory callback lease, packs bounded pages,
-and ends the lease before returning. Swift stores no generation history. Every
+and ends the lease before returning. UniFFI protects acquisition through delivery
+and the explicit return, even if the calling task is cancelled. Page reads
+remain cancellable. The native callback stays admitted until return completes.
+Swift logs only typed resource sites and numeric counts. See the
+[non-mount handoff contract](../../tools/fskit/README.md#directory-handoff-contract).
+Swift stores no generation history. Every
 new callback, including partial-page replay, checks the activation in Rust;
 cross-generation cookies fail InvalidDirectoryCookie. This source requires newly
 generated bindings and a matching host.

@@ -5,6 +5,40 @@ mod directory;
 const TOKEN: &str = "mount-contract-token-0123456789abcdef";
 const MOUNT: &str = "6c81abae-f0fe-4b9d-a970-de78d3404d72";
 
+impl MountBridge {
+    pub(crate) fn assert_serialized_reads(&self, native: u64) {
+        let state = lock(&self.inner.state);
+        assert_eq!(state.read_pending, 2);
+        assert!(
+            state.items[&native].io.try_lock().is_err(),
+            "writer-backed read lost its exclusive I/O guard"
+        );
+    }
+}
+
+#[tokio::test]
+async fn dropping_an_unpolled_observer_cancels_the_admitted_worker() {
+    let fixture = directory::pressure_bridge().0;
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    let observer = fixture
+        .inner
+        .owned_cancellable(Lane::Read, |token| {
+            async move {
+                tx.send(token.clone()).unwrap();
+                token.cancelled().await;
+                Ok(())
+            }
+            .boxed()
+        })
+        .unwrap();
+    let token = rx.await.unwrap();
+    assert!(!token.is_cancelled());
+    drop(observer);
+    assert!(token.is_cancelled());
+    fixture.inner.drained().await;
+    assert_eq!(lock(&fixture.inner.state).read_pending, 0);
+}
+
 #[test]
 fn resource_scheme_is_checked_against_the_package_not_the_url() {
     for name in ["weftfs", "weftvq3"] {

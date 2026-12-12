@@ -980,7 +980,12 @@ fn directory_page_dot_wire_checks_physical_parent_and_exact_target() {
     let decoded = DirectoryPage::decode(empty.clone().encode()).unwrap();
     assert_eq!(decoded, empty);
     check(&decoded).unwrap();
-    assert!(decoded.validate_for(&target, 210, true, 1).is_err());
+    let MountError::Failure { resource, .. } =
+        decoded.validate_for(&target, 210, true, 1).unwrap_err();
+    assert_eq!(
+        resource,
+        Some(ResourceDiagnostic::at(ResourceSite::BridgePageTarget))
+    );
     assert!(decoded.validate_for(&target, 211, false, 1).is_err());
     assert!(
         check(&DirectoryPage {
@@ -1017,9 +1022,12 @@ fn directory_page_dot_wire_checks_physical_parent_and_exact_target() {
     page.validate_for(&root.entry.identity(), 42, true, 1)
         .unwrap();
     page.dots.as_mut().unwrap().parent.native_incarnation = 2;
-    assert!(
-        page.validate_for(&root.entry.identity(), 42, true, 1)
-            .is_err()
+    let MountError::Failure { resource, .. } = page
+        .validate_for(&root.entry.identity(), 42, true, 1)
+        .unwrap_err();
+    assert_eq!(
+        resource,
+        Some(ResourceDiagnostic::at(ResourceSite::BridgePageParent))
     );
 }
 

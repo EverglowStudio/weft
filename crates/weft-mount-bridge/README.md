@@ -27,8 +27,18 @@ reading or replaying a cached page. It can finish immutable pages in that
 activation. A later callback revalidates the host generation even when all rows
 are locally cached; an old cookie returns InvalidDirectoryCookie. EndDirectory
 uses the independent completion connection. UUIDs are reserved before remote
-admission so observer loss leaves exact cleanup ownership with detach. Swift
-passes the lease without maintaining generation or cursor business state.
+admission so observer loss leaves exact cleanup ownership with detach. UniFFI
+shields the delivery of both BeginDirectory and EndDirectory from Swift task
+cancellation. Page reads remain cancellable. Swift returns each acquired lease
+before releasing the native callback and preserves a primary page error if
+cleanup also fails. Rust retains failed cleanup for detach.
+
+`MountError.Failure.resource` is an optional native diagnostic with a finite
+`ResourceSite` and unsigned `used`, `limit` and `reserved` counts. Usage includes
+outstanding reservations. Sites without a numeric budget carry zero counts.
+The resource field is local to UniFFI. Connect retains its code/message
+contract, and the client identifies remote failures at the reply boundary.
+Host text cannot supply a log label or a counter.
 
 Lazy directory generations may share a logical FileId while carrying different
 native incarnations. Dot entries resolve their exact parent with the existing
@@ -309,10 +319,11 @@ reports failure and cannot substitute for this normal shutdown contract.
 ## Central integration and verification
 
 Add this crate to the root members without changing the selected Connect or
-UniFFI revision. The crate emits a Rust library, static library and dynamic
-library, with the fork's actual macro scaffolding and Tokio runtime enabled.
-Generate Swift using the existing `weft-bindgen generate --library ...
---language swift --config crates/weft-mount-bridge/uniffi.toml`; the module is
+UniFFI revision. The crate emits a Rust library and static library, with the
+fork's macro scaffolding and Tokio runtime enabled. Generate Swift using
+`weft-bindgen generate --library libweft_mount_bridge.a --crate weft_mount_bridge
+--language swift` from this workspace. Cargo discovers the crate's
+`uniffi.toml` including the lifecycle declarations. The module is
 `WeftMountBridge` with FFI module `WeftMountBridgeFFI`. No generated declarations
 or fake FFI handles are checked in.
 

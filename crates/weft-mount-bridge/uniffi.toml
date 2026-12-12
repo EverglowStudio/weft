@@ -1,3 +1,6 @@
+[bindings.lifecycle]
+cleanup_methods = ["MountBridge.begin_directory", "MountBridge.end_directory"]
+
 [bindings.swift]
 module_name = "WeftMountBridge"
 ffi_module_name = "WeftMountBridgeFFI"

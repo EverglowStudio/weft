@@ -55,14 +55,18 @@ impl ReplyFailures {
         if self.causes.len() == 1 {
             return Some(first.clone());
         }
-        let MountError::Failure { code, .. } = first;
+        let MountError::Failure { code, resource, .. } = first;
         let message = self
             .causes
             .iter()
             .map(|(stage, error)| format!("{}: {error}", stage.label()))
             .collect::<Vec<_>>()
             .join("; ");
-        Some(MountError::new(code.clone(), message))
+        Some(MountError::Failure {
+            code: code.clone(),
+            message,
+            resource: *resource,
+        })
     }
 }
 
@@ -95,7 +99,7 @@ mod tests {
             failures.record(stage, MountError::new(code, "界".repeat(1000)));
             failures.record(stage, MountError::new(FailureCode::Internal, "replacement"));
         }
-        let MountError::Failure { code, message } = failures.error().unwrap();
+        let MountError::Failure { code, message, .. } = failures.error().unwrap();
         assert_eq!(code, FailureCode::Stale);
         assert!(message.len() <= 4096);
         assert!(!message.contains("replacement"));

@@ -91,7 +91,7 @@ struct NativeSetAttributesDiagnostic {
     private static func mountCategory(_ error: Error) -> String {
         guard let failure = error as? MountError else { return "non_mount" }
         switch failure {
-        case let .Failure(code, _):
+        case let .Failure(code, _, _):
             switch code {
             case .invalidArgument: return "invalidArgument"
             case .notFound: return "notFound"

@@ -37,7 +37,9 @@ python3 -B tools/fskit/build.py bundle --target-dir "$WEFT_TARGET" --bindings "$
 ```
 
 The first stage rebuilds the repository's `tools/weft-bindgen` and actual
-`weft-mount-bridge` static/dynamic libraries, then invokes its Swift generator.
+`weft-mount-bridge` archive. The Swift generator extracts metadata from the
+same archive linked into the extension. This keeps Cargo's locked build and
+the per-manifest path checks while avoiding a second dynamic library.
 `bindings.json` records source hashes, gitlink, generator hash and actual
 library/generated artifact hashes. The second stage compiles that generated
 module and links it into the extension; `bundle.json` records SDK/compiler,
@@ -54,6 +56,33 @@ and executable/module names stay fixed; only the output plist values and app
 directory use the selected identity. `bundle.json.identity` records all five
 values, including the derived extension ID. A receipt without this identity
 requires a new bundle; signing has no identity defaults or override flags.
+
+## Directory handoff contract
+
+After the two unsigned stages above, run the following from the same checkout
+with a fresh output directory and `W` set to the workspace containing the
+cached Cargo launcher. The Swift executable uses the generated module and real Rust bridge.
+The Rust test serves authenticated loopback requests and holds acquisition,
+page I/O and return at explicit barriers. It checks host ownership before
+detach, saturation, error delivery, and retained cleanup failures. It does
+not install an extension or mount a filesystem.
+
+```sh
+bindings="$PWD/.artifacts/fskit/bindings"
+module="$PWD/.artifacts/fskit/bundle/module"
+out="$PWD/.artifacts/fskit/directory-contract"
+mkdir "$out"
+xcrun swiftc -parse-as-library -j 2 -swift-version 5 -target "$(uname -m)-apple-macos27.0" \
+  -sdk "$(xcrun --sdk macosx --show-sdk-path)" -module-cache-path "$out/cache" \
+  -I "$bindings" -I "$module" -Xcc "-fmodule-map-file=$bindings/WeftMountBridgeFFI.modulemap" \
+  apple/WeftFSKit/{Attributes,Callbacks,IO,Items,Namespace,NativeReply,NativeSupport,SetAttributesDiagnostic,Volume}.swift \
+  apple/WeftFSKit/Contracts/DirectoryEnumeration.swift "$module/WeftMountBridge.o" \
+  "$bindings/libweft_mount_bridge.a" -framework FSKit -framework Security -framework SystemConfiguration \
+  -lresolv -liconv -o "$out/directory"
+WEFT_FSKIT_DIRECTORY_CONTRACT="$out/directory" just -f "$W/justfile" cached-cargo test --locked \
+  --manifest-path "$PWD/Cargo.toml" -p weft-mount-bridge --lib \
+  ffi::resource_tests::directory::swift::generated_swift_directory_handoff -- --ignored --exact
+```
 
 ## Provision and sign
 
