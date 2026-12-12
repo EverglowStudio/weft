@@ -102,8 +102,7 @@ pub struct Config {
     pub provider_capacity: ProviderCapacity,
     /// Database-clock claim duration; heartbeat runs every third of this value.
     pub lease_ms: u32,
-    /// Each Connect call has this deadline, including Read backpressure. It is
-    /// not a total job deadline; long videos may use a correspondingly long call.
+    /// Provider call timeout. During a Read only validated data renews this budget.
     pub call_timeout: Duration,
     /// Total reserved raw staging bytes, including recoverable files on reopen.
     /// CAS copies need additional filesystem space and report disk-full normally.
@@ -111,12 +110,6 @@ pub struct Config {
 }
 
 impl Config {
-    /// Deadline-adaptive Read window size: 256 MiB when `call_timeout >= 600s`,
-    /// otherwise 64 MiB.
-    pub fn read_window_bytes(&self) -> u64 {
-        pipeline::read_window_bytes(self.call_timeout)
-    }
-
     fn max_active(&self) -> usize {
         self.provider_capacity.global() + MAX_QUEUED + PROCESSING_SLOTS + PROCESSING_QUEUE
     }

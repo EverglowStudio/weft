@@ -1,5 +1,5 @@
 use super::fixture_store;
-use super::support::{Harness, WAIT, WINDOW_BYTES, register};
+use super::support::{Harness, SQL_LAG_BYTES, WAIT, register};
 use std::{
     io::Read,
     os::unix::process::ExitStatusExt,
@@ -18,14 +18,14 @@ use weft_plugin_host::{Endpoint, Executable, Host, Registration};
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "kills a real worker during a 208 MiB file and reads back the complete CAS object"]
-async fn persisted_job_progress_survives_sigkill_within_one_window() {
+async fn persisted_job_progress_survives_sigkill_during_read() {
     verify_sigkill(None).await;
 }
 
 #[cfg(feature = "postgres")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "requires an isolated PostgreSQL database and the separately built protocol fixture"]
-async fn postgres_job_progress_survives_sigkill_within_one_window() {
+async fn postgres_job_progress_survives_sigkill_during_read() {
     let url = std::env::var("WEFT_TEST_DATABASE_URL").unwrap();
     fixture_store::migrate(&url).await.unwrap();
     verify_sigkill(Some(url)).await;
@@ -34,7 +34,7 @@ async fn postgres_job_progress_survives_sigkill_within_one_window() {
 async fn verify_sigkill(database_url: Option<String>) {
     const BLOCK: u64 = CHUNK_SIZE as u64;
     const FRAME: u64 = 192 * 1024;
-    const KILL_AT: u64 = WINDOW_BYTES + 83 * FRAME;
+    const KILL_AT: u64 = (SQL_LAG_BYTES / FRAME + 84) * FRAME;
     const RESUME: u64 = KILL_AT / BLOCK * BLOCK;
     const SIZE: u64 = (208 << 20) + 37;
     let dir = tempfile::Builder::new()
@@ -75,38 +75,29 @@ async fn verify_sigkill(database_url: Option<String>) {
         .unwrap();
 
     let killed = tokio::time::timeout(WAIT * 3, async {
-        let mut sent = 0;
-        for boundary in [WINDOW_BYTES, KILL_AT] {
-            let (mut gate, _) = listener.accept().await.unwrap();
-            while sent < boundary {
-                sent = (sent + FRAME).min(boundary);
-                assert_eq!(gate.read_u64().await.unwrap(), sent);
-                gate.write_u8(1).await.unwrap();
-            }
-            if sent == KILL_AT {
-                // The next frame cannot be released. Wait for the accepted
-                // frame to reach the actual recovery inode before killing.
-                assert_eq!(gate.read_u64().await.unwrap(), KILL_AT + FRAME);
-                let stage = std::fs::read_dir(root.join("staging"))
-                    .unwrap()
-                    .map(|e| e.unwrap().path())
-                    .find(|p| p.extension().is_some_and(|x| x == "part"))
-                    .unwrap();
-                let log = stage.with_extension("chunks");
-                let log_end = (1 + RESUME / BLOCK) * blake3::OUT_LEN as u64;
-                while stage.metadata().unwrap().len() < KILL_AT
-                    || log.metadata().unwrap().len() < log_end
-                {
-                    tokio::task::yield_now().await;
-                }
-                let killed = Instant::now();
-                worker.start_kill().unwrap();
-                assert_eq!(worker.wait().await.unwrap().signal(), Some(9));
-                assert_eq!(stage.metadata().unwrap().len(), KILL_AT);
-                return killed;
-            }
+        let (mut gate, _) = listener.accept().await.unwrap();
+        for n in 1..=KILL_AT / FRAME {
+            assert_eq!(gate.read_u64().await.unwrap(), n * FRAME);
+            gate.write_u8(1).await.unwrap();
         }
-        unreachable!("the second window must reach KILL_AT")
+        // The next frame cannot be released. Wait for the accepted
+        // frame to reach the actual recovery inode before killing.
+        assert_eq!(gate.read_u64().await.unwrap(), KILL_AT + FRAME);
+        let stage = std::fs::read_dir(root.join("staging"))
+            .unwrap()
+            .map(|e| e.unwrap().path())
+            .find(|p| p.extension().is_some_and(|x| x == "part"))
+            .unwrap();
+        let log = stage.with_extension("chunks");
+        let log_end = (1 + RESUME / BLOCK) * blake3::OUT_LEN as u64;
+        while stage.metadata().unwrap().len() < KILL_AT || log.metadata().unwrap().len() < log_end {
+            tokio::task::yield_now().await;
+        }
+        let killed = Instant::now();
+        worker.start_kill().unwrap();
+        assert_eq!(worker.wait().await.unwrap().signal(), Some(9));
+        assert_eq!(stage.metadata().unwrap().len(), KILL_AT);
+        killed
     })
     .await
     .unwrap();
@@ -149,7 +140,7 @@ async fn verify_sigkill(database_url: Option<String>) {
     );
     assert!(job.lease_until_ms.is_none());
     let lag = KILL_AT.checked_sub(before.bytes_done_total).unwrap();
-    assert!(lag <= WINDOW_BYTES);
+    assert!(lag <= SQL_LAG_BYTES);
     let host = Host::new();
     let mut exe = Executable::new(binary);
     exe.env
@@ -174,36 +165,31 @@ async fn verify_sigkill(database_url: Option<String>) {
     assert!(progress.latest().bytes_done_total >= before.bytes_done_total);
     // The separately running provider reports each absolute frame end before
     // sending it. Observe its first actual Read and release every resumed frame.
-    let (ranges, first_read_after) = tokio::time::timeout(WAIT * 6, async {
-        let mut first_read_after = None;
-        let mut ranges = Vec::new();
+    let (wire, first_read_after) = tokio::time::timeout(WAIT * 6, async {
+        let (mut gate, _) = listener.accept().await.unwrap();
         let mut offset = RESUME;
+        let first_end = gate.read_u64().await.unwrap();
+        let elapsed = killed.elapsed();
+        assert!(
+            elapsed <= Duration::from_secs(10),
+            "first resumed Read took {elapsed:?}"
+        );
+        let stage = runtime.jobs().targets(&key, "", 1).await.unwrap().remove(0);
+        assert_eq!(stage.staged_bytes, RESUME);
+        assert_eq!(first_end, RESUME + FRAME);
+        let raw = root.join("staging").join(stage.stage_name.unwrap());
+        assert_eq!(raw.metadata().unwrap().len(), RESUME);
         while offset < SIZE {
-            let (mut gate, _) = listener.accept().await.unwrap();
-            let end = (offset + WINDOW_BYTES).min(SIZE);
-            let start = offset;
-            while offset < end {
-                let frame_end = gate.read_u64().await.unwrap();
-                assert_eq!(frame_end, (offset + FRAME).min(end));
-                if ranges.is_empty() && offset == start {
-                    let elapsed = killed.elapsed();
-                    assert!(
-                        elapsed <= Duration::from_secs(10),
-                        "first resumed Read took {elapsed:?}"
-                    );
-                    first_read_after = Some(elapsed);
-                    let stage = runtime.jobs().targets(&key, "", 1).await.unwrap().remove(0);
-                    assert_eq!(stage.staged_bytes, RESUME);
-                    assert_eq!(frame_end - FRAME, stage.staged_bytes);
-                    let raw = root.join("staging").join(stage.stage_name.unwrap());
-                    assert_eq!(raw.metadata().unwrap().len(), RESUME);
-                }
-                offset = frame_end;
-                gate.write_u8(1).await.unwrap();
-            }
-            ranges.push((start, end));
+            let frame_end = if offset == RESUME {
+                first_end
+            } else {
+                gate.read_u64().await.unwrap()
+            };
+            assert_eq!(frame_end, (offset + FRAME).min(SIZE));
+            offset = frame_end;
+            gate.write_u8(1).await.unwrap();
         }
-        (ranges, first_read_after.unwrap())
+        (offset - RESUME, elapsed)
     })
     .await
     .unwrap();
@@ -244,7 +230,6 @@ async fn verify_sigkill(database_url: Option<String>) {
     }
     assert_eq!(offset, SIZE);
     assert_eq!(hash.finalize().to_hex().as_str(), item_file.hash);
-    let wire: u64 = ranges.iter().map(|(start, end)| end - start).sum();
     assert_eq!(wire, SIZE - RESUME);
     assert!(
         std::fs::read_dir(root.join("cas/staging"))
@@ -254,7 +239,7 @@ async fn verify_sigkill(database_url: Option<String>) {
     );
     assert_eq!(std::fs::read_dir(root.join("staging")).unwrap().count(), 2);
     println!(
-        "SIGKILL signal=9 size={SIZE} raw_quota={SIZE} written={KILL_AT} persisted={} lag={lag} first_read={RESUME} first_read_s={:.3} first_read_ms={} windows={ranges:?} wire={wire} retried={} cas_full_blake3={}",
+        "SIGKILL signal=9 size={SIZE} raw_quota={SIZE} written={KILL_AT} persisted={} lag={lag} first_read={RESUME} first_read_s={:.3} first_read_ms={} wire={wire} retried={} cas_full_blake3={}",
         before.bytes_done_total,
         first_read_after.as_secs_f64(),
         first_read_after.as_millis(),

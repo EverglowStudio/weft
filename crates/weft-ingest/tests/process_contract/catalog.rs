@@ -704,7 +704,7 @@ async fn four_postgres_transfers() {
         (false, true, 4, 8),
         (true, true, 4, 8),
         (true, true, 8, 8),
-        // Eight complete 64 MiB read windows exercise sustained transfers
+        // A single 512 MiB Read per file exercises sustained transfers
         // including restart checkpoints as well as fixed submission/publication costs.
         (true, true, 8, 512),
     ]

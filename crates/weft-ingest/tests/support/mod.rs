@@ -16,9 +16,10 @@ use weft_plugin_sdk::*;
 use weft_storage::{Store, items::ItemSpaceKey};
 
 pub const SIZE: u64 = MAX_CHUNK_BYTES as u64 * 10 + 17;
-pub const WINDOW_BYTES: u64 = 64 * 1024 * 1024;
-pub const EXTENDED_WINDOW_BYTES: u64 = 256 * 1024 * 1024;
-pub const WINDOW_TAIL: u64 = 17;
+pub const PREFIX_BYTES: u64 = 4 * MAX_CHUNK_BYTES as u64;
+pub const SQL_LAG_BYTES: u64 = 64 * 1024 * 1024;
+pub const LARGE_FILE_BYTES: u64 = 256 * 1024 * 1024 + 17;
+pub const TAIL: u64 = 17;
 pub const WAIT: Duration = Duration::from_secs(15);
 pub const FIXTURE_ACCOUNT: &str = "ba680d2a-4141-4aec-baac-000000000001";
 pub const OTHER_ACCOUNT: &str = "ba680d2a-4141-4aec-baac-000000000002";
@@ -112,7 +113,7 @@ impl Fixture {
         Ok(())
     }
 
-    async fn read_window(
+    async fn read_continuous(
         &self,
         call: Call,
         request: ReadRequest,
@@ -122,20 +123,20 @@ impl Fixture {
             request.target.as_option(),
             Some(&target(&request.target.id))
         );
-        assert_eq!(request.context, b"windowed-context");
+        assert_eq!(request.context, b"continuous-context");
         let length = request.length.expect("explicit bounded range");
-        assert!(length <= EXTENDED_WINDOW_BYTES);
+        assert_eq!(Some(request.offset + length), request.target.size);
         self.mark(&format!(
-            "window-read {} {} {}",
+            "continuous-read {} {} {}",
             call.invocation.lease_id, request.offset, length
         ));
-        if self.mode == "window-priority" {
+        if self.mode == "continuous-priority" {
             self.mark(&format!(
                 "priority-read {} {} {}",
                 request.target.id, request.offset, length
             ));
         }
-        let frame_progress = self.mode == "window-frame-gated";
+        let frame_progress = self.mode == "continuous-frame-gated";
         if !frame_progress {
             call.progress.begin(
                 ProgressPhase::SourceDownload,
@@ -147,55 +148,37 @@ impl Fixture {
         let mode = self.mode.clone();
         let marker = self.marker.clone();
         let checkpoint_gate = marker.with_extension("checkpoint");
-        let lag_start = marker.with_extension("lag-start");
         let lag_past_cap = marker.with_extension("lag-past-cap");
-        let w1_gate = marker.with_extension("w1-gate");
-        let split_window = request.offset == 0
-            && matches!(mode.as_str(), "window-split-gated" | "window-frame-gated");
-        let corrupt_window = (mode == "window-corrupt-complete" && request.offset == WINDOW_BYTES)
-            || (mode == "window-extended-corrupt-second"
-                && request.offset == EXTENDED_WINDOW_BYTES);
+        let split = request.offset == 0
+            && matches!(
+                mode.as_str(),
+                "continuous-split-gated" | "continuous-frame-gated"
+            );
+        let corrupt = mode == "continuous-corrupt-complete";
         Ok(Box::pin(async_stream::try_stream! {
             let _reading = Reading(marker.clone());
             let end = request.offset + length;
             let mut offset = request.offset;
             let mut sequence = 1;
-            if mode == "window-extended-lag" && request.offset == 0 {
-                wait_for_checkpoint(&lag_start).await;
-            }
             while offset < end {
                 let count = (end - offset).min(MAX_CHUNK_BYTES as u64) as usize;
                 let completed = offset + count as u64 - request.offset;
                 if !frame_progress {
                     call.progress.report(Progress { completed, ..call.progress.latest().unwrap() })?;
                 }
-                let frame_offset = if mode == "window-wrong-offset" { offset + 1 } else { offset };
+                let frame_offset = if mode == "continuous-wrong-offset" { offset + 1 } else { offset };
                 yield ReadFrame { invocation: Some(call.invocation.clone()).into(), sequence, offset: frame_offset,
-                    data: if corrupt_window { vec![0xff; count] } else { bytes(offset, count) }, ..Default::default() };
+                    data: if corrupt { vec![0xff; count] } else { bytes(offset, count) }, ..Default::default() };
                 offset += count as u64;
                 sequence += 1;
-                if split_window && end - offset == MAX_CHUNK_BYTES as u64 {
+                if split && offset == PREFIX_BYTES {
                     wait_for_checkpoint(&checkpoint_gate).await;
                 }
-                if mode == "window-continuation-priority"
+                if mode == "continuous-lag"
                     && request.offset == 0
-                    && end - offset == MAX_CHUNK_BYTES as u64
-                {
-                    wait_for_checkpoint(&w1_gate).await;
-                }
-                if mode == "window-extended-lag"
-                    && request.offset == 0
-                    && offset == WINDOW_BYTES + 4 * 1024 * 1024
+                    && offset == SQL_LAG_BYTES + 4 * 1024 * 1024
                 {
                     wait_for_checkpoint(&lag_past_cap).await;
-                }
-                if mode == "window-extended-cancel"
-                    && request.offset == 0
-                    && offset == WINDOW_BYTES + MAX_CHUNK_BYTES as u64
-                {
-                    mark(&marker, "window-extended-stalled");
-                    call.cancelled.cancelled().await;
-                    Err(ConnectError::canceled("controlled extended window cancellation"))?;
                 }
                 // One frame per invocation respects the SDK's 4 Hz ceiling.
                 if frame_progress && offset == end {
@@ -207,24 +190,24 @@ impl Fixture {
                         }).into(), ..Default::default() };
                     sequence += 1;
                 }
-                if request.offset == WINDOW_BYTES {
-                    if matches!(mode.as_str(), "window-partial-failure" | "window-dual-failure") {
+                if offset == PREFIX_BYTES + MAX_CHUNK_BYTES as u64 {
+                    if matches!(mode.as_str(), "continuous-partial-failure" | "continuous-dual-failure") {
                         Err(ConnectError::permission_denied("controlled partial Read failure"))?;
                     }
-                    if mode == "window-cancel" {
-                        mark(&marker, "window-stalled");
+                    if mode == "continuous-cancel" {
+                        mark(&marker, "continuous-stalled");
                         call.cancelled.cancelled().await;
-                        Err(ConnectError::canceled("controlled window cancellation"))?;
+                        Err(ConnectError::canceled("controlled stream cancellation"))?;
                     }
                 }
-                if mode == "window-short" { return; }
+                if mode == "continuous-short" { return; }
             }
             yield ReadFrame { invocation: Some(call.invocation.clone()).into(), sequence, offset,
                 complete: true, ..Default::default() };
-            if split_window && frame_progress {
+            if split && frame_progress {
                 wait_for_checkpoint(&checkpoint_gate).await;
             }
-            if mode == "window-late-error" || corrupt_window {
+            if mode == "continuous-late-error" || corrupt {
                 Err(ConnectError::data_loss("controlled failure after complete"))?;
             }
         }))
@@ -250,18 +233,17 @@ fn target(id: &str) -> Target {
         directory,
         size: (!directory && id != "unannounced").then_some(match id {
             small if small.starts_with("tiny-") => FANOUT_BYTES,
-            lru if lru.starts_with("lru-file-") => WINDOW_BYTES + WINDOW_TAIL,
-            long if long.starts_with("window-long-") => 2 * WINDOW_BYTES + WINDOW_TAIL,
-            "window-empty" => 0,
-            "window-exact" => WINDOW_BYTES,
-            "window-tail" => WINDOW_BYTES + WINDOW_TAIL,
-            "window-three" => 2 * WINDOW_BYTES + WINDOW_TAIL,
-            "window-extended-tail" => EXTENDED_WINDOW_BYTES + WINDOW_TAIL,
-            "window-extended-corrupt" => EXTENDED_WINDOW_BYTES + 2 * MAX_CHUNK_BYTES as u64,
+            lru if lru.starts_with("lru-file-") => PREFIX_BYTES + TAIL,
+            long if long.starts_with("continuous-long-") => 2 * PREFIX_BYTES + TAIL,
+            "continuous-empty" => 0,
+            "continuous-exact" => SQL_LAG_BYTES + MAX_CHUNK_BYTES as u64,
+            "continuous-tail" => PREFIX_BYTES + TAIL,
+            "continuous-multi" => 2 * PREFIX_BYTES + TAIL,
+            "continuous-large" => LARGE_FILE_BYTES,
             _ => SIZE,
         }),
-        metadata: if id.starts_with("window-") {
-            b"pinned-window-metadata".to_vec()
+        metadata: if id.starts_with("continuous-") {
+            b"pinned-continuous-metadata".to_vec()
         } else {
             Vec::new()
         },
@@ -355,7 +337,7 @@ impl Plugin for Fixture {
             }
             ("interleaved-root", []) => (vec!["interleaved-a", "interleaved-b"], Vec::new()),
             ("priority-long-root", []) => {
-                (vec!["window-long-0", "window-long-1"], Vec::new())
+                (vec!["continuous-long-0", "continuous-long-1"], Vec::new())
             }
             (lru_root, []) if lru_root.starts_with("lru-root-") => {
                 let suffix = lru_root.trim_start_matches("lru-root-");
@@ -396,78 +378,46 @@ impl Plugin for Fixture {
     }
 
     async fn finish_call(&self, call: Call) -> Result<(), ConnectError> {
-        // Only the new range contracts use this event/gate. Existing fixture
-        // modes keep their original cleanup behavior and marker sequence.
-        if !self.mode.starts_with("window-") {
+        // Only the continuous Read contracts gate provider cleanup.
+        if !self.mode.starts_with("continuous-") {
             return Ok(());
         }
-        let prefix = format!("window-read {} ", call.invocation.lease_id);
+        let prefix = format!("continuous-read {} ", call.invocation.lease_id);
         let events = std::fs::read_to_string(&self.marker).unwrap_or_default();
         let Some(range) = events.lines().find_map(|line| line.strip_prefix(&prefix)) else {
             return Ok(());
         };
         let offset: u64 = range.split_whitespace().next().unwrap().parse().unwrap();
         assert!(call.cancelled.is_cancelled());
-        self.mark(&format!("window-cleanup-start {offset}"));
+        self.mark(&format!("continuous-cleanup-start {offset}"));
         if matches!(
             self.mode.as_str(),
-            "window-gated" | "window-split-gated" | "window-frame-gated"
-        ) || (self.mode == "window-cancel" && offset == WINDOW_BYTES)
-        {
+            "continuous-gated"
+                | "continuous-split-gated"
+                | "continuous-frame-gated"
+                | "continuous-cancel"
+        ) {
             let release = self.marker.with_extension(format!("release-{offset}"));
             while !release.exists() {
                 tokio::time::sleep(Duration::from_millis(5)).await;
             }
         }
-        if self.mode == "window-cleanup-failure"
-            || (self.mode == "window-dual-failure" && offset == WINDOW_BYTES)
-        {
-            self.mark(&format!("window-cleanup-error {offset}"));
+        if matches!(
+            self.mode.as_str(),
+            "continuous-cleanup-failure" | "continuous-dual-failure"
+        ) {
+            self.mark(&format!("continuous-cleanup-error {offset}"));
             return Err(ConnectError::unavailable("controlled Read cleanup failure"));
         }
-        self.mark(&format!("window-cleanup-done {offset}"));
+        self.mark(&format!("continuous-cleanup-done {offset}"));
         Ok(())
     }
 
     async fn read(&self, call: Call, request: ReadRequest) -> Result<PluginStream, ConnectError> {
         self.mark("read");
         self.check_context(&call, &request.context)?;
-        if self.mode == "window-continuation-priority" {
-            self.mark(&format!(
-                "prio-order {}:{}",
-                request.target.id, request.offset
-            ));
-            if matches!(
-                request.target.id.as_str(),
-                "holder-file" | "reg-fresh-file" | "reg-range-file"
-            ) {
-                let marker = self.marker.clone();
-                let is_holder = request.target.id == "holder-file";
-                let offset = request.offset;
-                return Ok(Box::pin(async_stream::try_stream! {
-                    let _reading = Reading(marker.clone());
-                    if is_holder {
-                        wait_for_checkpoint(&marker.with_extension("holder-gate")).await;
-                    }
-                    yield ReadFrame {
-                        invocation: Some(call.invocation.clone()).into(),
-                        sequence: 1,
-                        offset,
-                        data: vec![0x55],
-                        ..Default::default()
-                    };
-                    yield ReadFrame {
-                        invocation: Some(call.invocation).into(),
-                        sequence: 2,
-                        offset: offset + 1,
-                        complete: true,
-                        ..Default::default()
-                    };
-                }));
-            }
-        }
-        if request.target.id.starts_with("window-") {
-            return self.read_window(call, request).await;
+        if request.target.id.starts_with("continuous-") {
+            return self.read_continuous(call, request).await;
         }
         if self.mode == "single-job-lru" && request.target.id.starts_with("lru-file-") {
             let size = request.target.size.expect("lru target size");
@@ -597,6 +547,10 @@ impl Plugin for Fixture {
         let mode = self.mode.clone();
         let marker = self.marker.clone();
         if mode == "mixed-sizes" {
+            assert_eq!(
+                request.length,
+                request.target.size.map(|size| size - request.offset)
+            );
             self.mark(&format!(
                 "file-read {} {} {}",
                 request.target.id, call.invocation.attempt, request.offset

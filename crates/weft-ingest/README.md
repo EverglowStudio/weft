@@ -8,8 +8,8 @@ the plugin SDK/host protocol; only this coordinator can publish into the product
 ## API and ownership
 
 Create `IngestRuntime::open(Arc<Store>, Arc<ManagedFiles>, staging_root, Config)`
-inside a Tokio runtime. `Config` requires a database lease duration, a per-call
-Connect deadline and a raw staging byte budget. The caller owns the shared Store,
+inside a Tokio runtime. `Config` requires a database lease duration, a provider
+call timeout and a raw staging byte budget. The caller owns the shared Store,
 CAS manager and plugin Host. Close ingest first, then Host/ManagedFiles, then the
 database. Application consumers use existing Owner entry points to refresh local
 SQLite watches and query committed facts after RunHandle completion; that wiring
@@ -197,6 +197,11 @@ A transfer checkpoint updates byte counters and renews the job's database lease
 in one transaction. An independent heartbeat renews the lease during stalled
 provider calls and other gaps between checkpoints.
 
+Each file transfer issues one Read from the verified offset for the entire
+remaining length. Unknown lengths stream to EOF. An empty file or a fully
+recovered file still requires a Read with length zero and clean EOF. A
+checkpoint never starts a new Read.
+
 Read frames stream through the existing host/SDK validator into a one-frame disk
 queue. A dedicated blocking worker uses Core's exclusive `OwnedFileWriter` to
 compute the whole hash and fixed 256 KiB chunk table as bytes are written. It
@@ -238,7 +243,9 @@ key and immutable version. Each complete 256 KiB block contributes one 32-byte
 digest from the live writer. Data and the log are synced in groups. A recovery
 scan compares every retained block against the log, including any complete
 blocks beyond the last SQL flush. Short, corrupt or unlogged tails are
-discarded. Missing scratch or a missing log starts the provider at zero.
+discarded. A source mismatch or DataLoss during Read invalidates the block
+receipts from that Read after the writer drains. Earlier verified blocks remain
+available. Missing scratch or a missing log starts the provider at zero.
 The claim transaction reconciles the verified offset with the previous high
 water. Only bytes actually requested again below that high water count as
 retried. Recovery appends to the existing exclusive raw reservation. The
@@ -287,10 +294,11 @@ There is no automatic receipt or CAS garbage collector.
 
 Leases are 100–60,000 ms and renewed every third of that duration by a separate,
 joined task. A heartbeat waiting for the job lock never prevents the publishing
-future from making progress. Call deadlines include queueing, provider execution
-and consumer backpressure, and may be configured for long videos; no 60-second
-total job limit remains. Raw staging reservations include retained scratch files
-after reopen. Existing scratch is catalogued with a bounded file count (16,384).
+future from making progress. For a Read, `Config.call_timeout` covers queueing
+through the first data frame and each interval between validated bytes, including
+consumer backpressure. Progress reports alone cannot extend it.
+Raw staging reservations include retained scratch files after reopen.
+Existing scratch is catalogued with a bounded file count (16,384).
 Published/withdrawn import scratch can be reclaimed after exclusive ownership is
 established; CAS objects and upload/dirty data are never collected here. Cross-device
 recovery mirrors and recovery imports require additional real disk space and

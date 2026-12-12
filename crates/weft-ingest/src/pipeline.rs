@@ -15,22 +15,6 @@ use weft_plugin_sdk::{
 };
 use weft_storage::items::{ItemError, ItemFile};
 
-// Each Read keeps the existing per-call deadline, including provider work and
-// backpressure. Windowing bounds a call without limiting the whole-file duration:
-// short local deadlines keep 64 MiB windows; long deadlines (>= 600s) use 256 MiB.
-pub const STANDARD_READ_WINDOW_BYTES: u64 = 64 * 1024 * 1024;
-pub const EXTENDED_READ_WINDOW_BYTES: u64 = 256 * 1024 * 1024;
-pub const EXTENDED_READ_WINDOW_MIN_TIMEOUT: std::time::Duration =
-    std::time::Duration::from_secs(600);
-
-pub(crate) fn read_window_bytes(call_timeout: std::time::Duration) -> u64 {
-    if call_timeout >= EXTENDED_READ_WINDOW_MIN_TIMEOUT {
-        EXTENDED_READ_WINDOW_BYTES
-    } else {
-        STANDARD_READ_WINDOW_BYTES
-    }
-}
-
 pub(crate) async fn run(
     inner: &Arc<Inner>,
     lease: (&JobClaim, &tokio::sync::watch::Sender<tokio::time::Instant>),
@@ -637,12 +621,15 @@ async fn prepare_file(
             } else {
                 None
             };
-            let mut bytes = recovered.as_ref().map_or(0, |prefix| prefix.bytes);
-            let target =
-                sql(inner
-                    .jobs
-                    .resolve_for_transfer(claim, &previous.key, pinned, &name, bytes))
-                .await?;
+            let read_start = recovered.as_ref().map_or(0, |prefix| prefix.bytes);
+            let target = sql(inner.jobs.resolve_for_transfer(
+                claim,
+                &previous.key,
+                pinned,
+                &name,
+                read_start,
+            ))
+            .await?;
             if resolved.public_metadata != previous.source.public_metadata
                 && pipeline.excluded(&target).await?
             {
@@ -662,53 +649,38 @@ async fn prepare_file(
                 .writer(&name, &target.source, recovered, writer_stop.clone())
                 .await?;
             progress.transfer(
-                previous.high_water_bytes.min(bytes),
-                bytes,
+                previous.high_water_bytes.min(read_start),
+                read_start,
                 size,
                 previous.high_water_bytes,
             );
             let checkpoint_target: Arc<str> = Arc::from(target.key.as_str());
             let checkpoint_stage: Arc<str> = Arc::from(name.as_str());
-            let read_window = read_window_bytes(inner.config.call_timeout);
-            let mut window_start = bytes;
-            let mut continuation = false;
-            let (received, cleanup) = loop {
+            let (received, cleanup) = 'read: {
                 if let Err(error) = attempt.ensure_current() {
-                    break (Err(error.into()), Ok(()));
+                    break 'read (Err(error.into()), Ok(()));
                 }
-                let length = resolved.size.map(|size| (size - bytes).min(read_window));
-                let end = length.map(|length| bytes + length).or(size);
-                let final_window = end == size;
                 let (provider_attempt, receiver) = progress.provider_attempt(attempt);
+                // One lease covers the entire remaining file, including a zero-length
+                // Read at EOF. Only verified recovery blocks can move the start.
                 let request = ReadRequest {
-                    // The resolved identity and full size remain pinned across calls.
-                    target: Some(resolved.clone()).into(),
-                    offset: bytes,
-                    length,
+                    target: Some(resolved).into(),
+                    offset: read_start,
+                    length: size.map(|size| size - read_start),
                     context: pipeline.context.to_vec(),
                     ..Default::default()
                 };
-                let read_result = if continuation {
-                    pipeline
-                        .plugin
-                        .read_continuation_when_ready(
-                            &provider_attempt,
-                            request,
-                            inner.config.call_timeout,
-                        )
-                        .await
-                } else {
-                    pipeline
-                        .plugin
-                        .read_when_ready(&provider_attempt, request, inner.config.call_timeout)
-                        .await
-                };
-                let mut stream = match read_result {
+                let mut stream = match pipeline
+                    .plugin
+                    .read_when_ready(&provider_attempt, request, inner.config.call_timeout)
+                    .await
+                {
                     Ok(stream) => stream,
-                    Err(error) => break (Err(error.into()), Ok(())),
+                    Err(error) => break 'read (Err(error.into()), Ok(())),
                 };
                 let received: Result<()> = progress
                     .observe(receiver, async {
+                        let mut bytes = read_start;
                         let mut complete = false;
                         while let Some(frame) = stream.message().await? {
                             file_io::record(Counter::ReceivedBytes, frame.data.len() as u64);
@@ -727,7 +699,7 @@ async fn prepare_file(
                                     }
                                     .into());
                                 }
-                                if end.is_some_and(|end| bytes > end) {
+                                if size.is_some_and(|size| bytes > size) {
                                     return Err(Error::SourceChanged);
                                 }
                                 let credit = tokio::select! {
@@ -747,13 +719,8 @@ async fn prepare_file(
                                 );
                             }
                             complete = frame.complete;
-                            if complete && !final_window {
-                                // Polling for EOF also waits for remote lease cleanup. Commit the
-                                // staged range now; EOF must still succeed before the next Read.
-                                checkpoints.flush().await?;
-                            }
                         }
-                        if !complete || end.is_some_and(|end| bytes != end) {
+                        if !complete || size.is_some_and(|size| bytes != size) {
                             return Err(Error::SourceChanged);
                         }
                         Ok(())
@@ -762,18 +729,12 @@ async fn prepare_file(
                 if received.is_err() {
                     writer_stop.cancel();
                 }
-                // Join the original call, even after clean EOF. A failed Cancel
-                // includes process reap; never admit another window on that error.
+                // Join the original call even after clean EOF or a local writer failure.
                 let cleanup = file_io::phase(Phase::RpcDrain, WaitReason::OwnedDrain)
                     .observe(stream.cancel_and_wait())
                     .await
                     .map_err(Error::from);
-                // The loop also performs one zero-length Read for an empty file.
-                if received.is_err() || cleanup.is_err() || final_window {
-                    break (received, cleanup);
-                }
-                window_start = bytes;
-                continuation = true;
+                (received, cleanup)
             };
             if received.is_err() || cleanup.is_err() {
                 writer_stop.cancel();
@@ -799,7 +760,10 @@ async fn prepare_file(
                 Ok(verified) => verified,
                 Err(mut error) => {
                     if discard {
-                        let cleanup = inner.staging.discard_read_window(&name, window_start).await;
+                        let cleanup = inner
+                            .staging
+                            .discard_untrusted_read(&name, read_start)
+                            .await;
                         error = with_cleanup(error, cleanup.err());
                     }
                     return Err(with_cleanup(error, checkpoints.flush().await.err()));

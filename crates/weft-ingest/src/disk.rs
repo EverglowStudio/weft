@@ -240,7 +240,7 @@ impl Staging {
         .await?
     }
 
-    pub async fn discard_read_window(&self, name: &str, start: u64) -> Result<()> {
+    pub async fn discard_untrusted_read(&self, name: &str, start: u64) -> Result<()> {
         let path = self.path(name)?.with_extension("chunks");
         tokio::task::spawn_blocking(move || ChunkLog::discard_after(&path, start)).await?
     }
@@ -377,8 +377,7 @@ fn staging_error(error: ManagedFileError) -> Error {
 
 impl Writer {
     pub async fn write(&self, bytes: Vec<u8>) -> Result<()> {
-        // Stop accepting frames, but let the worker drain everything already
-        // admitted, including the last block of a preceding successful Read.
+        // On cancellation the worker still drains every frame already admitted.
         if self.stop.is_cancelled() {
             return Err(Error::Cancelled);
         }

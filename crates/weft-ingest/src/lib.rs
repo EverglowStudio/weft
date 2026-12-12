@@ -23,9 +23,6 @@ pub use jobs::{
     JobSnapshot, JobState, JobStore, MAX_OFFLINE_VERSION_PIN_BATCH, OfflineVersionPinEntry,
     OfflineVersionPinOutcome, OfflineVersionPinReport, OfflineVersionPinScope, SubmitJob,
 };
-pub use pipeline::{
-    EXTENDED_READ_WINDOW_BYTES, EXTENDED_READ_WINDOW_MIN_TIMEOUT, STANDARD_READ_WINDOW_BYTES,
-};
 pub use progress::{
     ActiveTargetProgress, ProgressOutcome, ProgressSnapshot, ProgressStream, StageSummary,
 };
