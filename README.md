@@ -69,7 +69,7 @@ Standalone builds use relative path dependencies. Fixed Git consumers resolve th
 
 Run `tools/ci.sh all` from a checkout with its pinned submodules to run the same checks as CI. Individual steps are `fmt`, `clippy`, `native`, `wasm`, and `tools`.
 
-The generator is a separate workspace so CLI features do not enter runtime builds. Build it with `cargo build --manifest-path tools/weft-bindgen/Cargo.toml --locked`. Its path dependency also makes the UniFFI facade and generator packages discoverable to Cargo Git consumers; Cargo does not automatically scan nested Git repositories.
+The UniFFI submodule tracks development on `frain/dev`. Its gitlink pins the exact commit used by the runtime, macros, and generator. The generator is a separate workspace so CLI features do not enter runtime builds. Build it with `cargo build --manifest-path tools/weft-bindgen/Cargo.toml --locked`. Its path dependency also makes the UniFFI facade and generator packages discoverable to Cargo Git consumers; Cargo does not automatically scan nested Git repositories.
 
 ## Storage composition
 
