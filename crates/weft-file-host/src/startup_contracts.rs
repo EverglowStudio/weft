@@ -29,6 +29,19 @@ fn config(root: &Path) -> Config {
     }
 }
 
+fn assert_platform_closed(platform: &Store, root: &Path) {
+    for connection in [platform.read_connection(), platform.connection()] {
+        let pool = connection.get_sqlite_connection_pool();
+        assert!(pool.is_closed());
+        assert_eq!(pool.size(), 0);
+    }
+    match std::fs::metadata(root.join("library.sqlite-wal")) {
+        Ok(wal) => assert_eq!(wal.len(), 0),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => panic!("cannot inspect WAL after close: {error}"),
+    }
+}
+
 struct Seen {
     platform: Arc<Store>,
     manifest: Manifest,
@@ -108,6 +121,7 @@ async fn checked_initialize_and_reopen_run_before_owner_and_attach_the_same_cas(
                 .unwrap();
                 drop(seen);
                 host.close().await.unwrap();
+                assert_platform_closed(&host.platform(), &root);
             }
             if external {
                 assert!(!root.join("cas").exists());
@@ -153,6 +167,7 @@ async fn failed_check_preserves_its_typed_source_and_finishes_original_cleanup()
         assert!(!core.to_string().contains("private fixture"));
         assert!(!error.to_string().contains("private fixture"));
         assert!(platform.identity().await.is_err());
+        assert_platform_closed(&platform, &root);
         let lock = OpenOptions::new()
             .read(true)
             .write(true)
@@ -213,6 +228,7 @@ async fn dropping_open_observer_leaves_callback_and_cleanup_owned_until_actual_u
                 }
             }
             assert!(platform.identity().await.is_err());
+            assert_platform_closed(&platform, &root);
         }
     })
     .await

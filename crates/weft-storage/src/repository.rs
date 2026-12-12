@@ -477,31 +477,40 @@ impl Store {
         Ok(crate::Changes::local())
     }
 
-    async fn close_connection(self) -> Result<(), StoreError> {
+    /// Drain a shared native Store after its services have stopped, even if
+    /// other handles still retain the Store.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub async fn close_pools(&self) -> Result<(), StoreError> {
         // Close the read-only WAL pool before the primary writer connection so the
         // final SQLite close can cleanly checkpoint and remove WAL sidecar files.
-        #[cfg(not(target_arch = "wasm32"))]
-        let read_result = match self.read_connection {
-            Some(read) => {
-                let result = db!(read.close_by_ref()).map_err(StoreError::from);
-                drop(read);
-                result
-            }
+        let read_result = match &self.read_connection {
+            Some(read) => read.close_by_ref().await.map_err(StoreError::from),
             None => Ok(()),
         };
-        let result = db!(self.connection.close_by_ref()).map_err(StoreError::from);
-        drop(self.connection);
-        #[cfg(not(target_arch = "wasm32"))]
-        let result = match (result, read_result) {
+        let result = self
+            .connection
+            .close_by_ref()
+            .await
+            .map_err(StoreError::from);
+        match (result, read_result) {
             (Ok(()), read_result) => read_result,
             (Err(primary), Ok(())) => Err(primary),
             (Err(primary), Err(cleanup)) => Err(StoreError::Cleanup {
                 primary: Box::new(primary),
                 cleanup: Box::new(cleanup),
             }),
-        };
+        }
+    }
+
+    async fn close_connection(self) -> Result<(), StoreError> {
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            self.close_pools().await
+        }
         #[cfg(target_arch = "wasm32")]
         {
+            let result = db!(self.connection.close_by_ref()).map_err(StoreError::from);
+            drop(self.connection);
             // Release OPFS after dropping the connection even when database close failed.
             // Drop is only a fallback and cannot report a second cleanup error.
             match (result, self._lease.release()) {
@@ -513,8 +522,6 @@ impl Store {
                 }),
             }
         }
-        #[cfg(not(target_arch = "wasm32"))]
-        result
     }
 
     pub async fn close(self) -> Result<(), StoreError> {

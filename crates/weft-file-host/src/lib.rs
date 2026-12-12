@@ -484,14 +484,7 @@ impl Services {
             result = Error::combine(result, files.close().await.map_err(Error::from));
         }
         if let Some(platform) = &self.platform {
-            result = Error::combine(
-                result,
-                platform
-                    .connection()
-                    .close_by_ref()
-                    .await
-                    .map_err(|error| Error::Database(Arc::new(error))),
-            );
+            result = Error::combine(result, platform.close_pools().await.map_err(Error::from));
         }
         if let Some(logging) = &self.logging {
             if let Err(error) = &result {
