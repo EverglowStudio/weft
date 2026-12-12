@@ -50,3 +50,12 @@ carry positions or lengths and passes their 64-bit values through the exact
 integer range of the browser API. The pool header and on-disk layout are the
 same. The dedicated-worker regression exercises SQLite's registered callbacks
 on both sides of 4 GiB and verifies short-read padding.
+
+## Worker handover
+
+The pool owns its access handles exclusively and rejects a second open of
+the same file. Weft uses the default `rsqlite-vfs` reserved-lock check so
+SQLite can replay a hot rollback journal when a new Worker takes over.
+The upstream override always reported a writer and suppressed that recovery.
+The dedicated-worker test checks the registered callback. The demo browser
+test retries the same command after closing the owner tab during a write.

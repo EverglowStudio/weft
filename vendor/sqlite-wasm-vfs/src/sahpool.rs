@@ -803,13 +803,9 @@ impl SQLiteIoMethods for SyncAccessHandleIoMethods {
         SECTOR_SIZE as i32
     }
 
-    unsafe extern "C" fn xCheckReservedLock(
-        _pFile: *mut sqlite3_file,
-        pResOut: *mut ::std::os::raw::c_int,
-    ) -> ::std::os::raw::c_int {
-        *pResOut = 1;
-        SQLITE_OK
-    }
+    // Keep the default xCheckReservedLock (no other writer). The pool
+    // prevents a second open. Reporting a reserved lock here would stop
+    // SQLite from rolling back a hot journal after a Worker exits.
 
     unsafe extern "C" fn xDeviceCharacteristics(
         _pFile: *mut sqlite3_file,
@@ -847,6 +843,21 @@ where
         flags: ::std::os::raw::c_int,
         pOutFlags: *mut ::std::os::raw::c_int,
     ) -> ::std::os::raw::c_int {
+        // The browser excludes other Workers. Within this Worker, allow
+        // only one connection per database so a live journal is never
+        // mistaken for one left by a terminated Worker.
+        if flags & SQLITE_OPEN_MAIN_DB != 0 && !zName.is_null() {
+            // SAFETY: SQLite provides a valid VFS, a terminated filename
+            // and writable output file for the duration of xOpen.
+            let pool = unsafe { SyncAccessHandleStore::app_data(pVfs) };
+            if unsafe { std::ffi::CStr::from_ptr(zName) }
+                .to_str()
+                .is_ok_and(|name| pool.open_files.borrow().contains(name))
+            {
+                unsafe { (*pFile).pMethods = std::ptr::null() };
+                return SQLITE_CANTOPEN;
+            }
+        }
         let ret = Self::xOpenImpl(pVfs, zName, pFile, flags, pOutFlags);
         if ret == SQLITE_OK {
             let app_data = SyncAccessHandleStore::app_data(pVfs);
@@ -1159,7 +1170,7 @@ mod tests {
     }
 
     #[wasm_bindgen_test]
-    async fn sqlite_io_retains_file_offsets_above_four_gibibytes() {
+    async fn sqlite_io_reports_no_competing_writer_and_retains_large_offsets() {
         let config = OpfsSAHPoolCfgBuilder::new()
             .directory("test_opfs_large_file")
             .vfs_name("test-opfs-large-file")
@@ -1193,6 +1204,23 @@ mod tests {
                 ffi::SQLITE_OK,
             );
             let io = &*(*file).pMethods;
+            let mut duplicate = std::ptr::null_mut();
+            assert_eq!(
+                ffi::sqlite3_open_v2(
+                    c"/offset.db".as_ptr(),
+                    &mut duplicate,
+                    ffi::SQLITE_OPEN_READWRITE,
+                    c"test-opfs-large-file".as_ptr(),
+                ),
+                ffi::SQLITE_CANTOPEN,
+            );
+            assert_eq!(ffi::sqlite3_close(duplicate), ffi::SQLITE_OK);
+            let mut locked = 1;
+            assert_eq!(
+                io.xCheckReservedLock.unwrap()(file, &mut locked),
+                ffi::SQLITE_OK
+            );
+            assert_eq!(locked, 0);
             let write = io.xWrite.unwrap();
             let read = io.xRead.unwrap();
             let size = io.xFileSize.unwrap();
