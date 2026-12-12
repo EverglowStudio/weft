@@ -227,7 +227,13 @@ async fn byte_transport_backpressure_cancel_and_peer_loss() {
             .await
             .unwrap();
     }
-    tokio::time::sleep(Duration::from_millis(20)).await;
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while pair.caller.stats.buffered.load(Ordering::Relaxed) == 0 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
     assert!(pair.caller.stats.buffered.load(Ordering::Relaxed) <= 32_768);
     assert_eq!(owner.stats.watches.load(Ordering::Relaxed), 1);
     assert!(pair.client.close().await);
@@ -287,7 +293,14 @@ async fn native_http_and_unix_use_same_dispatcher() {
                 .await
                 .unwrap();
         });
-        let client = Client::unix(path.to_str().unwrap()).unwrap();
+        let client = std::thread::spawn(move || {
+            assert!(tokio::runtime::Handle::try_current().is_err());
+            let client = Client::unix(path.to_str().unwrap()).unwrap();
+            assert!(tokio::runtime::Handle::try_current().is_err());
+            client
+        })
+        .join()
+        .unwrap();
         let current = client.item_body_get(body.clone()).await.unwrap();
         assert_eq!(current.state.head, 3);
         let receipt = client
@@ -398,6 +411,11 @@ async fn forced_loss_during_managed_stream_cleanup_is_unacknowledged_not_panic()
         .await
         .unwrap();
     context.wait_closed().await.unwrap();
+    assert!(matches!(
+        context.wait_cleanup().await,
+        Err(rt::CleanupFailure::Reported(error))
+            if error.downcast_ref::<weft_core::ConnectError>().unwrap().code == ErrorCode::Unavailable
+    ));
     assert!(!pair.client.close().await);
     assert!(!pair.caller.close().await);
     assert_eq!(pair.caller.stats.buffered.load(Ordering::Relaxed), 0);

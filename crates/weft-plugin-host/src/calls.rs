@@ -19,13 +19,6 @@ enum Permits {
     File(SlotPermit),
 }
 
-struct CancelOnDrop(CancellationToken);
-impl Drop for CancelOnDrop {
-    fn drop(&mut self) {
-        self.0.cancel();
-    }
-}
-
 struct Admission {
     timeout: Duration,
     deadline: Instant,
@@ -576,13 +569,13 @@ impl PluginHandle {
         {
             return Err(ConnectError::unimplemented("plugin action unavailable").into());
         }
-        let guard = CancelOnDrop(CancellationToken::new());
+        let guard = CancellationToken::new().drop_guard();
         let result = self
             .runtime
             .launch(
                 attempt.clone(),
                 Admission::new(timeout)?,
-                guard.0.clone(),
+                guard.token().clone(),
                 false,
                 false,
                 move |client, invocation, options| async move {

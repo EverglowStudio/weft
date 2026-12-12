@@ -58,33 +58,11 @@ pub async fn timeout<F: std::future::Future>(
         )),
     }
 }
-/// Submit system event tasks through the same runtime as generated UniFFI calls.
-/// Synchronous port callbacks only submit tasks; they do not block waiting for execution.
-pub fn spawn<F>(future: F) -> uniffi_core::async_runtime::TaskHandle<F::Output>
-where
-    F: std::future::Future + uniffi_core::async_runtime::SendOutsideWasm + 'static,
-    F::Output: uniffi_core::async_runtime::SendOutsideWasm + 'static,
-{
-    #[cfg(not(target_arch = "wasm32"))]
-    {
-        use futures::FutureExt;
-        let future = Box::pin(future);
-        uniffi_core::deps::async_compat::Compat::new(async move {
-            uniffi_core::async_runtime::spawn(future)
-        })
-        .now_or_never()
-        .expect("task submission is synchronous")
-    }
-    #[cfg(target_arch = "wasm32")]
-    {
-        uniffi_core::async_runtime::spawn(future)
-    }
-}
 pub use connectrpc::{ConnectError, ErrorCode};
 pub use item_body_sync::observation::{
     BodySyncQueueLifecycle, BodySyncQueueObserver, BodySyncQueueSnapshot, BodySyncQueueWindow,
     BodySyncResident, BodySyncWindowSnapshot, BodySyncWindowState,
 };
-pub use uniffi_core::async_runtime::CancellationToken;
+pub use uniffi_core::async_runtime::{CancellationToken, spawn};
 
 pub mod peer;

@@ -1,37 +1,46 @@
 //! Multi-observer completion of eagerly started work. Cancellation requests
 //! stop admission; the worker publishes completion only after its resources drain.
 use crate::{CancellationToken, ConnectError};
+use futures::{FutureExt, channel::oneshot, future::Shared};
 use std::sync::{Arc, OnceLock};
-use tokio::sync::watch;
-use uniffi_core::async_runtime::{SendOutsideWasm, SyncOutsideWasm, TaskError};
+use uniffi_core::async_runtime::{
+    CleanupFailure, SendOutsideWasm, SharedTask, SyncOutsideWasm, TaskError, TaskOutcome,
+    current_context,
+};
+
+#[derive(Clone)]
+enum Observation<T> {
+    Tracked(Shared<oneshot::Receiver<T>>),
+    Worker(SharedTask<T>),
+}
 
 #[derive(Clone)]
 pub struct Owned<T> {
     stop: CancellationToken,
-    done: watch::Receiver<Option<T>>,
+    done: Observation<T>,
     lost: fn() -> T,
     loss: Arc<OnceLock<T>>,
 }
 
 /// The producer of one completion. Dropping it without publishing wakes all
 /// waiters with the task's loss result.
-pub struct Completion<T>(watch::Sender<Option<T>>);
+pub struct Completion<T>(oneshot::Sender<T>);
 
 impl<T> Completion<T> {
     pub fn finish(self, value: T) {
-        self.0.send_replace(Some(value));
+        let _ = self.0.send(value);
     }
 }
 
 impl<T: Clone + SendOutsideWasm + SyncOutsideWasm + 'static> Owned<T> {
     /// Bind observers to an operation admitted by an existing task tracker.
     pub fn channel(stop: CancellationToken, lost: fn() -> T) -> (Completion<T>, Self) {
-        let (publish, done) = watch::channel(None);
+        let (publish, done) = oneshot::channel();
         (
             Completion(publish),
             Self {
                 stop,
-                done,
+                done: Observation::Tracked(done.shared()),
                 lost,
                 loss: Arc::new(OnceLock::new()),
             },
@@ -45,14 +54,12 @@ impl<T: Clone + SendOutsideWasm + SyncOutsideWasm + 'static> Owned<T> {
         work: impl Future<Output = T> + SendOutsideWasm + 'static,
         lost: fn() -> T,
     ) -> Self {
-        let (publish, owned) = Self::channel(stop, lost);
-        let worker = crate::spawn(work);
-        crate::spawn(async move {
-            if let Ok(value) = worker.wait().await {
-                publish.finish(value);
-            }
-        });
-        owned
+        Self {
+            stop,
+            done: Observation::Worker(crate::spawn(work).shared()),
+            lost,
+            loss: Arc::new(OnceLock::new()),
+        }
     }
 
     /// Observe work whose operation already owns its cancellation mechanism.
@@ -72,27 +79,34 @@ impl<T: Clone + SendOutsideWasm + SyncOutsideWasm + 'static> Owned<T> {
         self.wait().await
     }
 
-    fn loss(&self) -> T {
-        self.loss.get_or_init(self.lost).clone()
-    }
-
     pub fn completed(&self) -> Option<T> {
-        let stopped = self.done.has_changed().is_err();
-        self.done
-            .borrow()
-            .clone()
-            .or_else(|| stopped.then(|| self.loss()))
+        self.wait().now_or_never()
     }
 
+    /// Return the domain value or the single retained loss value. Use
+    /// `wait_outcome` to inspect a separately reported runtime cleanup failure.
     pub async fn wait(&self) -> T {
-        let mut done = self.done.clone();
-        loop {
-            if let Some(value) = done.borrow_and_update().clone() {
-                return value;
-            }
-            if done.changed().await.is_err() {
-                return self.loss();
-            }
+        self.wait_outcome()
+            .await
+            .business
+            .unwrap_or_else(|_| self.loss.get_or_init(self.lost).clone())
+    }
+
+    /// Observe both phases before domain loss projection. An external tracker
+    /// confirms its own drain by publishing through `Completion::finish`.
+    pub async fn wait_outcome(&self) -> TaskOutcome<T> {
+        match &self.done {
+            Observation::Worker(worker) => worker.wait().await,
+            Observation::Tracked(done) => match done.clone().await {
+                Ok(value) => TaskOutcome {
+                    business: Ok(value),
+                    cleanup: Ok(()),
+                },
+                Err(_) => TaskOutcome {
+                    business: Err(TaskError::ExecutorStopped),
+                    cleanup: Err(CleanupFailure::ExecutorStopped),
+                },
+            },
         }
     }
 }
@@ -164,17 +178,20 @@ where
         Self::spawn(
             stop,
             async move {
-                let business = crate::spawn(work)
-                    .wait()
-                    .await
-                    .map_err(failed)
-                    .and_then(|value| value);
-                let cleanup = crate::spawn(cleanup)
-                    .wait()
-                    .await
-                    .map_err(failed)
-                    .and_then(|value| value);
-                Outcome { business, cleanup }
+                let work = crate::spawn(work).wait_outcome().await;
+                let release = crate::spawn(cleanup).wait_outcome().await;
+                // A child can report a failed runtime release independently of
+                // either domain result. Both children have already drained.
+                if let Err(error) = work.cleanup.and(release.cleanup) {
+                    current_context()
+                        .expect("owned coordinator has a call context")
+                        .defer_cleanup_result(std::future::ready(Err(error)))
+                        .expect("coordinator is still running");
+                }
+                Outcome {
+                    business: work.business.map_err(failed).flatten(),
+                    cleanup: release.business.map_err(failed).flatten(),
+                }
             },
             lost,
         )
@@ -185,6 +202,47 @@ where
 mod tests {
     use super::*;
     use tokio::sync::oneshot;
+
+    #[tokio::test]
+    async fn tracked_finish_and_producer_loss_survive_dropped_observers() {
+        let stop = CancellationToken::new();
+        let (publish, task) = Owned::channel(stop.clone(), uuid::Uuid::now_v7);
+        let mut wait = Box::pin(task.wait());
+        assert!(futures::poll!(&mut wait).is_pending());
+        drop(wait);
+        assert!(!stop.is_cancelled());
+        let value = uuid::Uuid::now_v7();
+        publish.finish(value);
+        assert_eq!(task.completed(), Some(value));
+        assert_eq!(task.clone().await, value);
+        assert_eq!(task.close().await, value);
+        assert!(stop.is_cancelled());
+
+        let (publish, task) = Owned::channel(CancellationToken::new(), uuid::Uuid::now_v7);
+        let other = task.clone();
+        drop(publish);
+        let loss = task.completed().unwrap();
+        assert_eq!(other.wait().await, loss);
+        assert_eq!(task.close().await, loss);
+    }
+
+    #[test]
+    fn executor_shutdown_is_observable_before_the_first_wait() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        let task =
+            runtime.block_on(async { Owned::observe(std::future::pending(), uuid::Uuid::now_v7) });
+        drop(runtime);
+        let loss = task.completed().unwrap();
+        let outcome = futures::executor::block_on(task.wait_outcome());
+        assert_eq!(outcome.business, Err(TaskError::ExecutorStopped));
+        assert!(matches!(
+            outcome.cleanup,
+            Err(CleanupFailure::ExecutorStopped)
+        ));
+        assert_eq!(futures::executor::block_on(task.close()), loss);
+    }
 
     #[tokio::test]
     async fn close_waits_for_registered_runtime_cleanup() {
@@ -212,8 +270,13 @@ mod tests {
         waiting.await.unwrap();
         assert!(task.completed().is_none());
         assert!(futures::poll!(&mut closing).is_pending());
+        drop(closing);
+        let other = task.clone();
+        let mut observing = Box::pin(other.wait());
+        assert!(futures::poll!(&mut observing).is_pending());
         release.send(()).unwrap();
-        assert_eq!(closing.await, 42);
+        assert_eq!(observing.await, 42);
+        assert_eq!(task.close().await, 42);
     }
 
     #[tokio::test]
@@ -234,6 +297,9 @@ mod tests {
         assert!(a.is_some());
         assert_eq!(a, b);
         assert_eq!(task.completed(), Some(a));
+        let outcome = task.wait_outcome().await;
+        assert_eq!(outcome.business, Err(TaskError::Panicked));
+        assert!(matches!(outcome.cleanup, Err(CleanupFailure::Panicked)));
     }
 
     #[tokio::test]
@@ -242,9 +308,14 @@ mod tests {
         let worker = stop.clone();
         let (entered, in_cleanup) = oneshot::channel();
         let (release, drain) = oneshot::channel();
+        let (ack, confirmation) = oneshot::channel::<()>();
         let task = Owned::with_cleanup(
             stop,
             async move {
+                current_context()
+                    .unwrap()
+                    .defer_cleanup_result(confirmation)
+                    .unwrap();
                 worker.cancelled().await;
                 Err::<(), _>("business")
             },
@@ -260,6 +331,7 @@ mod tests {
             },
         );
         task.shutdown();
+        drop(ack);
         in_cleanup.await.unwrap();
         assert!(task.completed().is_none());
         assert!(futures::poll!(Box::pin(task.wait())).is_pending());
@@ -274,5 +346,9 @@ mod tests {
                 (Err("business"), Err("cleanup"))
             );
         }
+        let Err(CleanupFailure::Reported(child)) = task.wait_outcome().await.cleanup else {
+            panic!("missing child cleanup failure");
+        };
+        assert!(child.source().unwrap().is::<oneshot::error::RecvError>());
     }
 }

@@ -174,20 +174,17 @@ impl Client {
     }
     #[cfg(all(unix, not(target_arch = "wasm32")))]
     pub fn unix(path: &str) -> Result<Self, ConnectError> {
-        use futures::FutureExt;
         if path.is_empty() {
             return Err(ConnectError::invalid_argument("Unix socket path is empty"));
         }
         // Synchronous FFI calls may run outside Tokio; enter the same runtime as UniFFI when spawning the connection driver.
-        let transport = uniffi_core::deps::async_compat::Compat::new(async {
+        let transport = uniffi_core::async_runtime::enter_runtime(|| {
             connectrpc::client::Http2Connection::lazy_unix(
                 path,
                 "http://weft.local".parse().unwrap(),
             )
             .shared(8)
-        })
-        .now_or_never()
-        .expect("connection driver submission is synchronous");
+        });
         Ok(Self::new(Backend::Rpc(Arc::new(RpcBackend::new(
             Transport::Unix(transport),
             config("http://weft.local")?,

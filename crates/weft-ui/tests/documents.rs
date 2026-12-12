@@ -596,6 +596,7 @@ async fn cancelled_body_ack_requires_identical_retry_even_after_delete_and_does_
     });
     until(&session, |s| s.body_save.pending == 1).await;
     wait_committed(&owner, &key, "committed").await;
+    let head = owner.item_body_get(key.clone()).await.unwrap().state.head;
     assert_eq!(
         session
             .save_body("busy".into(), "other".into())
@@ -667,8 +668,6 @@ async fn cancelled_body_ack_requires_identical_retry_even_after_delete_and_does_
         s.metadata.as_ref().is_some_and(|v| !v.item.summary.alive)
     })
     .await;
-    let head = owner.item_body_get(key.clone()).await.unwrap().state.head;
-    tokio::time::sleep(Duration::from_millis(300)).await;
     assert_eq!(
         owner.item_body_get(key.clone()).await.unwrap().state.head,
         head,
@@ -873,7 +872,7 @@ async fn parent_client_close_drains_both_pending_saves_and_stops_recovery() {
     assert_eq!(bridge.caller.active_calls(), 0);
     assert_eq!(bridge.caller.active_watches(), 0);
     let sent = bridge.caller.stats.sent.load(Ordering::Relaxed);
-    tokio::time::sleep(Duration::from_millis(600)).await;
+    session.close().await.unwrap();
     assert_eq!(current(&session).await.sequence, closed.sequence);
     assert_eq!(bridge.caller.stats.sent.load(Ordering::Relaxed), sent);
     assert_eq!(

@@ -591,17 +591,6 @@ impl Inner {
             + Send
             + 'static,
     {
-        struct CancelOnDrop {
-            cancel: weft_core::CancellationToken,
-            armed: bool,
-        }
-        impl Drop for CancelOnDrop {
-            fn drop(&mut self) {
-                if self.armed {
-                    self.cancel.cancel();
-                }
-            }
-        }
         let (task, cancel) = {
             let gate = self.admission.lock().expect("mount admission");
             if let Some(session) = session {
@@ -648,12 +637,9 @@ impl Inner {
             });
             (task, cancel)
         };
-        let mut guard = CancelOnDrop {
-            cancel,
-            armed: true,
-        };
+        let guard = cancel.drop_guard();
         let result = task.await?;
-        guard.armed = false;
+        guard.disarm();
         result
     }
 

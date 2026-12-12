@@ -5,6 +5,7 @@ use crate::{
     items::{ItemAccess, ItemSpaceKey},
     proto::weft::items::v1::{ItemServiceClient, PairRequest, PeerRequest, PeerStatus},
     service::Owner,
+    task::Owned,
 };
 use futures::stream::BoxStream;
 mod organization;
@@ -16,7 +17,7 @@ use std::{
     time::Duration,
 };
 use tokio::sync::watch;
-use uniffi_core::async_runtime::{CancellationToken, TaskHandle};
+use uniffi_core::async_runtime::CancellationToken;
 use weft_storage::pairings::PairingRecord;
 
 #[derive(Default)]
@@ -205,9 +206,7 @@ impl Owner {
 
 pub(crate) struct ItemPeerSession {
     pub(crate) state: watch::Receiver<PeerStatus>,
-    stop: CancellationToken,
-    done: watch::Receiver<bool>,
-    task: Mutex<Option<TaskHandle<()>>>,
+    task: Option<Owned<()>>,
 }
 impl ItemPeerSession {
     pub(crate) fn start(owner: Weak<Owner>, record: PairingRecord) -> Arc<Self> {
@@ -223,16 +222,13 @@ impl ItemPeerSession {
             ..Default::default()
         };
         let (publish, state) = watch::channel(initial.clone());
-        let (complete, done) = watch::channel(!record.enabled);
+        if !record.enabled {
+            return Arc::new(Self { state, task: None });
+        }
         let stop = CancellationToken::new();
-        let session = Arc::new(Self {
-            state,
-            stop: stop.clone(),
-            done,
-            task: Mutex::new(None),
-        });
-        if record.enabled {
-            let task = crate::spawn(async move {
+        let task = Owned::spawn(
+            stop.clone(),
+            async move {
                 if let Some(strong) = owner.upgrade() {
                     let access = strong.item_access();
                     drop(strong);
@@ -266,29 +262,25 @@ impl ItemPeerSession {
                     );
                 }
                 publish.send_modify(|state| state.phase = "Closed".into());
-                complete.send_replace(true);
-            });
-            *session.task.lock().unwrap() = Some(task);
-        }
-        session
+            },
+            || (),
+        );
+        Arc::new(Self {
+            state,
+            task: Some(task),
+        })
     }
     pub(crate) async fn close(&self) {
-        self.stop.cancel();
-        let mut done = self.done.clone();
-        while !*done.borrow_and_update() {
-            if done.changed().await.is_err() {
-                break;
-            }
-        }
-        let task = self.task.lock().unwrap().take();
-        if let Some(task) = task {
-            let _ = task.wait().await;
+        if let Some(task) = &self.task {
+            task.close().await;
         }
     }
 }
 impl Drop for ItemPeerSession {
     fn drop(&mut self) {
-        self.stop.cancel();
+        if let Some(task) = &self.task {
+            task.shutdown();
+        }
     }
 }
 

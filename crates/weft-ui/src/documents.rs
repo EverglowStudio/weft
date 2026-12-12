@@ -2,7 +2,7 @@
 mod commands;
 mod observe;
 
-use crate::{CancelOnDrop, UiError, UiPhase};
+use crate::{UiError, UiPhase};
 use commands::{Edit, Input, SaveCompletion};
 use futures::{StreamExt, stream::FuturesUnordered};
 use observe::{Channel, Observation, Update};
@@ -231,13 +231,13 @@ impl ItemDocumentSession {
         if self.stop.is_cancelled() {
             return Err(UiError::closed());
         }
-        let cancel = CancelOnDrop(CancellationToken::new());
+        let cancel = CancellationToken::new().drop_guard();
         let (reply, receive) = oneshot::channel();
         // A full queue rejects immediately, without unbounded waiting senders holding draft text.
         inbox
             .try_send(Input {
                 edit,
-                cancel: cancel.0.clone(),
+                cancel: cancel.token().clone(),
                 reply,
             })
             .map_err(|error| match error {

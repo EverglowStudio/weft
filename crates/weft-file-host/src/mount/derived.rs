@@ -1359,7 +1359,7 @@ mod tests {
             (ItemError::Conflict, FailureCode::Conflict),
             (ItemError::InvalidVersion, FailureCode::InvalidArgument),
         ] {
-            let MountError::Failure { code, message } =
+            let MountError::Failure { code, message, .. } =
                 super::super::snapshot::error(Error::Catalog(CatalogError::Item(item)));
             assert_eq!(code, expected);
             assert_eq!(message, "mount operation failed");

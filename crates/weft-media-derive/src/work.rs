@@ -88,13 +88,6 @@ impl Stop {
     }
 }
 
-struct CancelOnDrop(CancellationToken);
-impl Drop for CancelOnDrop {
-    fn drop(&mut self) {
-        self.0.cancel();
-    }
-}
-
 type Key = (String, String, u64, u64);
 type Done = Owned<Result<Option<Error>>>;
 #[derive(Clone)]
@@ -174,7 +167,7 @@ impl Work {
             abandoned: CancellationToken::new(),
             deadline: Instant::now() + Duration::from_secs(180),
         };
-        let _cancel = CancelOnDrop(stop.abandoned.clone());
+        let _cancel = stop.abandoned.clone().drop_guard();
         stop.check()?;
         let permit = tokio::select! { biased;
             _ = self.stop.cancelled() => return Err(Error::Closed),

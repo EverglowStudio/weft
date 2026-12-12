@@ -69,7 +69,7 @@ impl MediaSession {
             1,
             WorkPriority::Visible,
         )?;
-        let guard = CancelOnDrop(lease.cancellation());
+        let guard = lease.cancellation().drop_guard();
         let shared = self.shared.clone();
         let source = self.source.clone();
         let (reply, receive) = oneshot::channel();
@@ -139,11 +139,4 @@ async fn read(
     lease.reduce_to(length as u64);
     lease.finish()?;
     Ok(output.into())
-}
-
-struct CancelOnDrop(CancellationToken);
-impl Drop for CancelOnDrop {
-    fn drop(&mut self) {
-        self.0.cancel();
-    }
 }

@@ -5,6 +5,54 @@ use weft_core::files::FileStore;
 use weft_media::*;
 
 #[tokio::test]
+async fn dropping_session_on_foreign_thread_drains_buffers_and_releases_cas_pin() {
+    use futures::StreamExt;
+
+    let directory = tempfile::tempdir().unwrap();
+    let input = directory.path().join("input");
+    fs::write(&input, b"pinned").unwrap();
+    let store = FileStore::open(directory.path().join("cas")).unwrap();
+    let manifest = store.import_file(input).unwrap();
+    let source = Arc::new(PinnedFileSource::new(
+        store.open_reader(&manifest.hash).unwrap(),
+    ));
+    let session = MediaSession::open(source.clone()).unwrap();
+    let mut states = session.states();
+    let buffer = session
+        .read_at(1, 0, 6, WorkPriority::Visible)
+        .unwrap()
+        .wait()
+        .await
+        .unwrap();
+    assert_eq!(buffer.bytes().unwrap(), b"pinned");
+    std::thread::spawn(move || {
+        assert!(tokio::runtime::Handle::try_current().is_err());
+        drop(session);
+        assert!(tokio::runtime::Handle::try_current().is_err());
+    })
+    .join()
+    .unwrap();
+    assert_eq!(states.next().await.unwrap().phase, MediaPhase::Closing);
+    assert_eq!(store.pin_count(&manifest.hash).unwrap(), 1);
+    drop(buffer);
+    let closed = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        loop {
+            let state = states.next().await.unwrap();
+            if state.phase == MediaPhase::Closed {
+                break state;
+            }
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(closed.close_result, Some(MediaCloseResult::default()));
+    assert_eq!(closed.budget.resources, 0);
+    assert_eq!(store.pin_count(&manifest.hash).unwrap(), 0);
+    assert!(states.next().await.is_none());
+    drop(source);
+}
+
+#[tokio::test]
 async fn real_cas_multiblock_read_retains_pin_and_budget_until_close_drains() {
     let directory = tempfile::tempdir().unwrap();
     let input = directory.path().join("input.bin");

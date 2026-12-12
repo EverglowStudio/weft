@@ -282,12 +282,14 @@ impl Endpoint {
                     };
                     let context = rt::CallContext::new(stop);
                     let result = context.run(work).await.ok();
-                    let cleanup_ok = context.wait_closed().await.is_ok();
-                    endpoint.state.lock().unwrap().servers.remove(&id);
-                    if !cleanup_ok {
+                    if context.wait_cleanup().await.is_err() {
+                        // Invalidate the transport before releasing the final slot:
+                        // a concurrent Close must not acknowledge a failed drain.
                         endpoint.peer_lost();
+                        endpoint.state.lock().unwrap().servers.remove(&id);
                         return;
                     }
+                    endpoint.state.lock().unwrap().servers.remove(&id);
                     match result {
                         None => {
                             let _ = endpoint.send(id, Wire::Cancelled);
@@ -595,7 +597,7 @@ impl Drop for Pending {
         let mut done = self.done.clone();
         let endpoint = self.endpoint.clone();
         if let Some(context) = rt::current_context() {
-            let _ = context.defer_cleanup(async move {
+            let _ = context.defer_cleanup_result(async move {
                 let acknowledged = crate::timeout(CLOSE_TIMEOUT, async {
                     while !*done.borrow_and_update() {
                         if done.changed().await.is_err() {
@@ -606,13 +608,13 @@ impl Drop for Pending {
                 })
                 .await
                 .unwrap_or(false);
-                // Cleanup closures in the pinned runtime do not return typed errors.
-                // Explicitly preserve the unacknowledged transport outcome without panicking;
-                // WASM panic=abort would destroy the entire realm.
-                // Callers obtain peer acknowledgement through client/endpoint.close().
-                if !acknowledged {
-                    endpoint.peer_lost();
+                if acknowledged {
+                    return Ok(());
                 }
+                // A missing acknowledgement invalidates the endpoint and is
+                // observable separately from the caller's business result.
+                endpoint.peer_lost();
+                Err(disconnected())
             });
         }
     }
