@@ -213,7 +213,10 @@ impl MountHost {
                         let _order = inner.snapshots.write().await;
                         inner
                             .catalog
-                            .unpublish_derived_boundary(&inner.options.catalog.mount_id, &boundary_id)
+                            .unpublish_derived_boundary(
+                                &inner.options.catalog.mount_id,
+                                &boundary_id,
+                            )
                             .await?
                     };
                     if removed {
@@ -256,8 +259,8 @@ impl MountHost {
     /// preparation as unowned.
     ///
     /// Pins a SQLite read snapshot only when `reuse` is `Some` (bounded CoW
-    /// partial build); full rule switches stay unpinned so SQLite WAL can
-    /// auto-checkpoint throughout materialization.
+    /// partial build). Full switches pause remote pulls before binding the
+    /// input and stay unpinned so SQLite can checkpoint during materialization.
     pub async fn prepare_derived_rule_switch(
         &self,
         desired: DerivedMount,
@@ -363,13 +366,20 @@ impl MountHost {
                         error => error.into(),
                     };
                     check().map_err(map_err)?;
-                    let snapshot = if reuse.is_some() {
-                        namespace
+                    let (snapshot, pull_pause) = if reuse.is_some() {
+                        let snapshot = namespace
                             .pin(&desired.plan, &current.binding.input.space)
                             .await
-                            .map_err(map_err)?
+                            .map_err(map_err)?;
+                        (snapshot, None)
                     } else {
-                        None
+                        let pause = tokio::select! {
+                            biased;
+                            _ = stop.cancelled() => return Err(Error::Closed),
+                            _ = inner.scheduler_stop.cancelled() => return Err(Error::Closed),
+                            pause = inner.owner.pause_remote_item_pull(&inner.options.catalog.space) => pause,
+                        };
+                        (None, Some(pause))
                     };
                     check().map_err(map_err)?;
                     let preparing = inner
@@ -410,7 +420,7 @@ impl MountHost {
                             .await
                     }
                     .await;
-                    drop(snapshot);
+                    drop((snapshot, pull_pause));
                     match result {
                         Ok(root_ref) => {
                             inner
@@ -881,10 +891,8 @@ impl Inner {
                     .iter()
                     .any(|request| request.request.next.boundary_id == row.boundary_id)
         };
-        let mut candidates: Vec<&DerivedGeneration> = rows
-            .iter()
-            .filter(|row| eligible(row, &pending))
-            .collect();
+        let mut candidates: Vec<&DerivedGeneration> =
+            rows.iter().filter(|row| eligible(row, &pending)).collect();
         // Refresh smaller catch-up lags first (tie-broken deterministically by
         // `boundary_id`) so near-current interactive views are not head-of-line
         // starved behind a heavily backlogged view in the same refresh lane.
@@ -3361,10 +3369,7 @@ mod tests {
                 },
             },
         };
-        let published = mount
-            .publish_derived(id(), req, None)
-            .await
-            .unwrap();
+        let published = mount.publish_derived(id(), req, None).await.unwrap();
         assert_eq!(published.phase, GenerationPublicationPhase::Settled);
         assert_eq!(
             ns.pin_calls.load(Ordering::SeqCst),
@@ -3416,7 +3421,7 @@ mod tests {
             pin_calls: AtomicUsize,
             entered_page: Arc<tokio::sync::Notify>,
             release_page: Arc<tokio::sync::Notify>,
-            gate_digest: String,
+            initial_digest: String,
         }
         impl DerivedNamespace for SlowRuleSwitchNs {
             fn foreground_refresh(&self, _: &DerivedPlan) -> bool {
@@ -3445,7 +3450,7 @@ mod tests {
                 _: &'a str,
                 _: u32,
             ) -> DerivedFuture<'a, DerivedPage> {
-                let gate = binding.plan.digest == self.gate_digest;
+                let gate = binding.plan.digest != self.initial_digest;
                 let entered = self.entered_page.clone();
                 let release = self.release_page.clone();
                 Box::pin(async move {
@@ -3471,7 +3476,7 @@ mod tests {
             pin_calls: AtomicUsize::new(0),
             entered_page: entered.clone(),
             release_page: release.clone(),
-            gate_digest: digest_v2.clone(),
+            initial_digest: digest_v1.clone(),
         });
         let (_temporary, host, mount) = open_derived_mount(ns.clone()).await;
         *mount
@@ -3501,6 +3506,36 @@ mod tests {
             .await
             .unwrap();
 
+        let space = &mount.inner.options.catalog.space;
+        let start_switch = |digest: &str, reuse, stop| {
+            let mount = mount.clone();
+            let request = make_req(digest);
+            tokio::spawn(async move {
+                mount
+                    .prepare_derived_rule_switch(request, reuse, stop)
+                    .await
+            })
+        };
+        let wait_page = || tokio::time::timeout(Duration::from_secs(5), entered.notified());
+        let stop = CancellationToken::new();
+        let cancelled = start_switch(&digest_v2, None, stop.clone());
+        wait_page().await.unwrap();
+        stop.cancel();
+        assert!(mount.inner.owner.is_remote_item_pull_paused(space));
+        release.notify_one();
+        assert!(matches!(cancelled.await.unwrap(), Err(Error::Closed)));
+        assert!(!mount.inner.owner.is_remote_item_pull_paused(space));
+        assert!(
+            mount
+                .inner
+                .catalog
+                .derived_generations(&mount_id)
+                .await
+                .unwrap()
+                .iter()
+                .all(|row| row.phase != DerivedPhase::Preparing)
+        );
+
         // Seed an orphaned `preparing` row alongside the live `current` row.
         let orphan = mount
             .inner
@@ -3513,14 +3548,9 @@ mod tests {
         // Start rule switch in the background; it must reclaim the orphan, stay
         // unpinned for `reuse = None`, and hold the boundary lock so concurrent
         // `refresh_derived` and `cleanup_orphan_derived_preparations` do NOT kill it.
-        let switch_mount = mount.clone();
-        let req_v2 = make_req(&digest_v2);
-        let switch_task = tokio::spawn(async move {
-            switch_mount
-                .prepare_derived_rule_switch(req_v2, None, CancellationToken::new())
-                .await
-        });
-        entered.notified().await;
+        let switch_task = start_switch(&digest_v2, None, CancellationToken::new());
+        wait_page().await.unwrap();
+        assert!(mount.inner.owner.is_remote_item_pull_paused(space));
 
         assert_eq!(
             mount
@@ -3541,6 +3571,7 @@ mod tests {
             .unwrap()
             .unwrap()
             .expect("rule switch must produce Ready candidate");
+        assert!(!mount.inner.owner.is_remote_item_pull_paused(space));
         assert_eq!(
             ns.pin_calls.load(Ordering::SeqCst),
             0,
@@ -3560,14 +3591,14 @@ mod tests {
         // Stale `expected_previous` binding in DerivedRuleSwitchReuse must be rejected
         // with StaleDirectory (never CoW-grafting against a switched Current generation)
         // and must not poison the live mount.
-        let mut stale_previous = current.binding.clone();
-        stale_previous.generation_id = id();
-        let stale_reuse = DerivedRuleSwitchReuse {
-            expected_previous: stale_previous,
+        let reuse = DerivedRuleSwitchReuse {
+            expected_previous: current.binding.clone(),
             expected_input: current.binding.input.clone(),
             dirty_directories: BTreeSet::from([b"rule-root".to_vec()]),
             dirty_subtrees: BTreeSet::new(),
         };
+        let mut stale_reuse = reuse.clone();
+        stale_reuse.expected_previous.generation_id = id();
         let stale_err = mount
             .prepare_derived_rule_switch(
                 make_req(&digest_v3),
@@ -3596,6 +3627,13 @@ mod tests {
             .await
             .unwrap();
         assert!(!rows.iter().any(|row| row.phase == DerivedPhase::Preparing));
+
+        // A bounded rule switch may reuse the previous tree without pausing pulls.
+        let partial = start_switch(&digest_v3, Some(reuse), CancellationToken::new());
+        wait_page().await.unwrap();
+        assert!(!mount.inner.owner.is_remote_item_pull_paused(space));
+        release.notify_one();
+        assert!(partial.await.unwrap().unwrap().is_some());
 
         host.close().await.unwrap();
     }
@@ -3752,7 +3790,10 @@ mod tests {
             },
         };
         // 1. Initial full publish pauses remote pull during page() and releases afterward.
-        let published = mount.publish_derived(id(), req.clone(), None).await.unwrap();
+        let published = mount
+            .publish_derived(id(), req.clone(), None)
+            .await
+            .unwrap();
         assert_eq!(published.phase, GenerationPublicationPhase::Settled);
         assert_eq!(ns.page_calls.load(Ordering::SeqCst), 1);
         assert_eq!(ns.paused_during_page.load(Ordering::SeqCst), 1);
