@@ -1044,10 +1044,12 @@ version = "0.9.12+spec-1.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "cf92845e79fc2e2def6a5d828f0801e29a2f8acc037becc5ab08595c7d5e9863"
 dependencies = [
+ "indexmap",
  "serde_core",
  "serde_spanned",
  "toml_datetime 0.7.5+spec-1.1.0",
  "toml_parser",
+ "toml_writer",
  "winnow 0.7.15",
 ]
 
@@ -1119,7 +1121,7 @@ checksum = "b4ac048d71ede7ee76d585517add45da530660ef4390e49b098733c6e897f254"
 
 [[package]]
 name = "uniffi"
-version = "0.32.0"
+version = "0.32.1"
 dependencies = [
  "anyhow",
  "camino",
@@ -1144,7 +1146,7 @@ dependencies = [
 
 [[package]]
 name = "uniffi_bindgen"
-version = "0.32.0"
+version = "0.32.1"
 dependencies = [
  "anyhow",
  "askama",
@@ -1169,13 +1171,14 @@ dependencies = [
 
 [[package]]
 name = "uniffi_bindgen_javascript"
-version = "0.32.0"
+version = "0.32.1"
 dependencies = [
  "anyhow",
  "camino",
  "cargo_metadata",
  "fs-err",
  "heck",
+ "napi-ohos",
  "napi-ohos-uniffi-engine",
  "napi-uniffi-engine",
  "prettyplease",
@@ -1195,7 +1198,7 @@ dependencies = [
 
 [[package]]
 name = "uniffi_core"
-version = "0.32.0"
+version = "0.32.1"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -1203,12 +1206,13 @@ dependencies = [
  "futures-core",
  "futures-util",
  "once_cell",
+ "pin-project-lite",
  "static_assertions",
 ]
 
 [[package]]
 name = "uniffi_internal_macros"
-version = "0.32.0"
+version = "0.32.1"
 dependencies = [
  "anyhow",
  "indexmap",
@@ -1219,18 +1223,18 @@ dependencies = [
 
 [[package]]
 name = "uniffi_js_abi"
-version = "0.32.0"
+version = "0.32.1"
 
 [[package]]
 name = "uniffi_js_engine_schema"
-version = "0.32.0"
+version = "0.32.1"
 dependencies = [
  "uniffi_js_abi",
 ]
 
 [[package]]
 name = "uniffi_js_facade"
-version = "0.32.0"
+version = "0.32.1"
 dependencies = [
  "uniffi_js_abi",
  "uniffi_js_engine_schema",
@@ -1239,7 +1243,7 @@ dependencies = [
 
 [[package]]
 name = "uniffi_macros"
-version = "0.32.0"
+version = "0.32.1"
 dependencies = [
  "camino",
  "fs-err",
@@ -1248,13 +1252,13 @@ dependencies = [
  "quote",
  "serde",
  "syn 2.0.119",
- "toml 1.1.5+spec-1.1.0",
+ "toml 0.9.12+spec-1.1.0",
  "uniffi_meta",
 ]
 
 [[package]]
 name = "uniffi_meta"
-version = "0.32.0"
+version = "0.32.1"
 dependencies = [
  "anyhow",
  "quote",
@@ -1266,7 +1270,7 @@ dependencies = [
 
 [[package]]
 name = "uniffi_parse_rs"
-version = "0.32.0"
+version = "0.32.1"
 dependencies = [
  "anyhow",
  "camino",
@@ -1277,13 +1281,13 @@ dependencies = [
  "syn 2.0.119",
  "target-lexicon",
  "thiserror",
- "toml 1.1.5+spec-1.1.0",
+ "toml 0.9.12+spec-1.1.0",
  "uniffi_meta",
 ]
 
 [[package]]
 name = "uniffi_pipeline"
-version = "0.32.0"
+version = "0.32.1"
 dependencies = [
  "anyhow",
  "heck",
@@ -1294,11 +1298,11 @@ dependencies = [
 
 [[package]]
 name = "uniffi_runtime_javascript"
-version = "0.32.0"
+version = "0.32.1"
 
 [[package]]
 name = "uniffi_udl"
-version = "0.32.0"
+version = "0.32.1"
 dependencies = [
  "anyhow",
  "textwrap",
@@ -1338,7 +1342,7 @@ dependencies = [
 [[package]]
 name = "wasm-bindgen-cli-support"
 version = "0.2.126"
-source = "git+https://github.com/EverglowStudio/wasm-bindgen.git?rev=95e28e3037d04d318de157d2af2f37fa9a7363e4#95e28e3037d04d318de157d2af2f37fa9a7363e4"
+source = "git+https://github.com/EverglowStudio/wasm-bindgen.git?rev=a5fa47c46c1a6e77558e37e0e0ab3a5339e712cc#a5fa47c46c1a6e77558e37e0e0ab3a5339e712cc"
 dependencies = [
  "anyhow",
  "base64",
@@ -1355,7 +1359,7 @@ dependencies = [
 [[package]]
 name = "wasm-bindgen-macro-support"
 version = "0.2.126"
-source = "git+https://github.com/EverglowStudio/wasm-bindgen.git?rev=95e28e3037d04d318de157d2af2f37fa9a7363e4#95e28e3037d04d318de157d2af2f37fa9a7363e4"
+source = "git+https://github.com/EverglowStudio/wasm-bindgen.git?rev=a5fa47c46c1a6e77558e37e0e0ab3a5339e712cc#a5fa47c46c1a6e77558e37e0e0ab3a5339e712cc"
 dependencies = [
  "bumpalo",
  "proc-macro2",
@@ -1376,7 +1380,7 @@ dependencies = [
 [[package]]
 name = "wasm-bindgen-uniffi-engine"
 version = "0.2.126"
-source = "git+https://github.com/EverglowStudio/wasm-bindgen.git?rev=95e28e3037d04d318de157d2af2f37fa9a7363e4#95e28e3037d04d318de157d2af2f37fa9a7363e4"
+source = "git+https://github.com/EverglowStudio/wasm-bindgen.git?rev=a5fa47c46c1a6e77558e37e0e0ab3a5339e712cc#a5fa47c46c1a6e77558e37e0e0ab3a5339e712cc"
 dependencies = [
  "proc-macro2",
  "quote",

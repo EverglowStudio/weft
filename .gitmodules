@@ -1,6 +1,7 @@
 [submodule "uniffi-rs"]
 	path = uniffi-rs
 	url = https://github.com/EverglowStudio/uniffi-rs.git
+	branch = frain/dev
 [submodule "connect-rust"]
 	path = connect-rust
 	url = https://github.com/EverglowStudio/connect-rust.git

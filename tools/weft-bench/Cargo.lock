@@ -3112,6 +3112,7 @@ dependencies = [
  "bytes",
  "libc",
  "mio",
+ "parking_lot",
  "pin-project-lite",
  "signal-hook-registry",
  "socket2",
@@ -3325,7 +3326,7 @@ checksum = "ebc1c04c71510c7f702b52b7c350734c9ff1295c464a03335b00bb84fc54f853"
 
 [[package]]
 name = "uniffi_core"
-version = "0.32.0"
+version = "0.32.1"
 dependencies = [
  "anyhow",
  "async-compat",
@@ -3336,6 +3337,8 @@ dependencies = [
  "futures-util",
  "gloo-timers",
  "once_cell",
+ "parking_lot",
+ "pin-project-lite",
  "static_assertions",
  "tokio",
  "wasm-bindgen-futures",
