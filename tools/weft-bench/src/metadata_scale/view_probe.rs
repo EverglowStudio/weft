@@ -404,10 +404,8 @@ fn stats(
 
 async fn measure(
     store: &Store,
-
     call: &Call,
     expected: &Expected<'_>,
-    offset: usize,
     name: &str,
     position: &str,
     options: &Options,
@@ -418,7 +416,7 @@ async fn measure(
     // preparation are excluded, and exact counts are never hidden in group reads.
     let first = call.execute(store).await?;
     let initial_ms = first.duration_ms;
-    expected.verify(&first, offset)?;
+    expected.verify(&first, 0)?;
     reports.push(stats(
         name,
         "first-access-diagnostic",
@@ -428,13 +426,13 @@ async fn measure(
         Value::Null,
     ));
     for _ in 0..options.warmup {
-        expected.verify(&call.execute(store).await?, offset)?;
+        expected.verify(&call.execute(store).await?, 0)?;
     }
     let mut times = Vec::with_capacity(options.samples);
     for _ in 0..options.samples {
         let page = call.execute(store).await?;
         times.push(page.duration_ms);
-        expected.verify(&page, offset)?;
+        expected.verify(&page, 0)?;
         require(
             page.through == first.through && page.more == first.more,
             "read-only view cursor changed",
@@ -719,7 +717,6 @@ async fn readonly(
                     mode: DateCountMode::Exact,
                 }),
                 &Expected::Exact(json!({"value": count, "exact": true})),
-                0,
                 &format!("date/{}/exactcount-{index}", zone.name()),
                 "count",
                 options,
@@ -761,7 +758,6 @@ async fn readonly(
                 mode: DateCountMode::Exact,
             }),
             &Expected::Exact(json!({"value": 0, "exact": true})),
-            0,
             &format!("date/{}/strict-first-no-fallback", zone.name()),
             "count",
             options,
@@ -778,7 +774,6 @@ async fn readonly(
                 limit: 128,
             }),
             &Expected::Rows(vec![]),
-            0,
             &format!("date/{}/strict-first-no-fallback", zone.name()),
             "members",
             options,
@@ -843,7 +838,6 @@ async fn readonly(
             store,
             &Call::Lookup(request),
             &expected,
-            0,
             if present {
                 "selection/lookup-hit"
             } else {
@@ -889,7 +883,6 @@ async fn threshold(
                 mode,
             }),
             &Expected::Exact(json!({"value": count, "exact": exact})),
-            0,
             &format!("threshold/{name}/{suffix}"),
             "count",
             options,
@@ -926,7 +919,7 @@ fn file_bytes(fixture: &Fixture) -> Result<Value> {
             }
             Err(error) => return Err(error.into()),
         };
-        files.insert(name.into(), value);
+        files.insert(name, value);
     }
     Ok(json!({"files": files, "temporary_peak_bytes": "unknown",
         "boundary": "live file stat outside query timers; total live database and WAL file bytes"}))

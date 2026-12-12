@@ -168,7 +168,7 @@ fn options() -> Result<Option<Options>> {
     )?;
     for suffix in ["-wal", "-shm", "-journal"] {
         require(
-            output != PathBuf::from(format!("{database_text}{suffix}")),
+            output != Path::new(&format!("{database_text}{suffix}")),
             "output_is_database_sidecar",
         )?;
     }

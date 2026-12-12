@@ -359,12 +359,11 @@ async fn run_with_options(options: Options, timing: Option<&timing::Collector>) 
             },
         },
     };
-    if outcome.is_ok() {
-        if let Some(store) = store.as_ref() {
-            if let Err(error) = transfer::verify_final(store, &mut fixture, &options).await {
-                outcome = Err(error);
-            }
-        }
+    if outcome.is_ok()
+        && let Some(store) = store.as_ref()
+        && let Err(error) = transfer::verify_final(store, &mut fixture, &options).await
+    {
+        outcome = Err(error);
     }
     phases.insert("operation_ms", millis(operation_started));
     let close_started = Instant::now();
@@ -398,12 +397,12 @@ async fn run_with_options(options: Options, timing: Option<&timing::Collector>) 
             .map(ToString::to_string)
     );
     let growth = grow::summary(&fixture);
-    if let (Some(summary), Ok(result)) = (&growth, &mut outcome) {
-        if options.phase == "grow" {
-            let initial = result["growth"]["initial_extra_edges"].clone();
-            result["growth"] = summary.clone();
-            result["growth"]["initial_extra_edges"] = initial;
-        }
+    if options.phase == "grow"
+        && let (Some(summary), Ok(result)) = (&growth, &mut outcome)
+    {
+        let initial = result["growth"]["initial_extra_edges"].clone();
+        result["growth"] = summary.clone();
+        result["growth"]["initial_extra_edges"] = initial;
     }
     let view_phase = matches!(options.phase.as_str(), "view-input" | "view-probe");
     // Only an opened phase can own a new view attempt. The hook also checks
@@ -427,10 +426,8 @@ async fn run_with_options(options: Options, timing: Option<&timing::Collector>) 
         (view_phase && store_opened && (views_owned || views.is_err())).then(|| views.is_ok())
     );
     resources["views_close_error"] = json!(views.as_ref().err().map(ToString::to_string));
-    if view_phase {
-        if let (Ok(summary), Ok(result)) = (&views, &mut outcome) {
-            result["views"] = summary.clone();
-        }
+    if view_phase && let (Ok(summary), Ok(result)) = (&views, &mut outcome) {
+        result["views"] = summary.clone();
     }
     let passed = outcome.is_ok()
         && close.as_ref().is_some_and(|r| r.is_ok())

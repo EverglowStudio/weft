@@ -172,7 +172,7 @@ pub(super) fn authors(work: u64, salt: u64) -> Vec<AuthorFact> {
 pub(super) fn tags(work: u64, salt: u64) -> Vec<u64> {
     let v = variant(work, salt);
     let mut tags = vec![0]; // Hot tag, intentionally low selectivity.
-    if v % 4 != 0 {
+    if !v.is_multiple_of(4) {
         tags.push(1);
     }
     if v.is_multiple_of(7) {

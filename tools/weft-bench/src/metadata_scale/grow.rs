@@ -1181,7 +1181,7 @@ pub(super) async fn run(store: &Store, fixture: &mut Fixture, options: &Options)
         }
         let prior = fixture
             .root()
-            .join(format!("growth-attempt-{}.json", &growth.attempt_id));
+            .join(format!("growth-attempt-{}.json", growth.attempt_id));
         if !prior.try_exists()? {
             write_attempt(
                 fixture,
@@ -1333,7 +1333,7 @@ pub(super) fn finish(
         resources["store_closed"] == true && resources["identity_map_closed"] == true;
     let path = fixture
         .root()
-        .join(format!("growth-attempt-{}.json", &growth.attempt_id));
+        .join(format!("growth-attempt-{}.json", growth.attempt_id));
     // Failure before this invocation established a new attempt must leave its predecessor alone.
     if path.try_exists()? {
         return Ok(());

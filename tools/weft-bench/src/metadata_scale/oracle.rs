@@ -59,7 +59,7 @@ impl Selection {
             Self::AuthorTags => {
                 !v.is_multiple_of(5)
                     && !matches!(v % 8, 1 | 2)
-                    && (v % 4 != 0 || v.is_multiple_of(257))
+                    && (!v.is_multiple_of(4) || v.is_multiple_of(257))
                     && !v.is_multiple_of(7)
                     && work % 3 == 2
                     && (20..90).contains(&(v % 101))
