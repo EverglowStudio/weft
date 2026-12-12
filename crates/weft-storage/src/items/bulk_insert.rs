@@ -12,8 +12,10 @@ use sea_orm::{
 };
 use std::{collections::HashMap, sync::OnceLock};
 
+pub(super) mod owners;
+
 pub(super) const INDEX_LADDER: [usize; 6] = [1024, 256, 64, 16, 4, 1];
-pub(super) const OWNER_LADDER: [usize; 5] = [500, 128, 32, 8, 1];
+const OWNER_LADDER: [usize; 5] = [500, 128, 32, 8, 1];
 
 pub(super) struct InsertLadder<const K: usize> {
     sizes: [usize; K],
@@ -167,7 +169,7 @@ pub(super) fn build_insert<const N: usize>(
     insert
 }
 
-pub(super) fn build_insert_returning_keys<const N: usize>(
+fn build_insert_returning_keys<const N: usize>(
     table: &str,
     public_id: &str,
     columns: [&str; N],
@@ -180,7 +182,7 @@ pub(super) fn build_insert_returning_keys<const N: usize>(
 
 /// RETURNING does not define a row order. Associate the database-assigned
 /// keys with their actual UUIDs before indexing owners or resolving endpoints.
-pub(super) fn returned_local_ids(
+fn returned_local_ids(
     rows: Vec<QueryResult>,
     public_id: &str,
     input: impl ExactSizeIterator<Item = [u8; 16]>,

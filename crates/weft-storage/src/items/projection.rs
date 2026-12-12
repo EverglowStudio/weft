@@ -1,9 +1,7 @@
 //! Incremental projection of native graph events. No whole-space graph or adjacency rewrite.
 use super::{
     apply_timing::{Phase, Timer, timed},
-    bulk_insert::{
-        InsertLadder, OWNER_LADDER, build_insert, build_insert_returning_keys, returned_local_ids,
-    },
+    bulk_insert::owners::{BULK_ROWS, EDGES, EdgeRow, ITEMS, ItemRow},
     cache::{Candidate, Candidates},
     crdt,
     entities::{edge, item, local_file, space},
@@ -12,9 +10,9 @@ use super::{
 };
 use crate::repository::db;
 use sea_orm::{
-    ActiveModelTrait, ColumnTrait, ConnectionTrait, DatabaseTransaction, DbBackend, EntityTrait,
-    QueryFilter, QuerySelect, Set,
-    sea_query::{Alias, Expr, ExprTrait, Func, OnConflict, Query},
+    ActiveModelTrait, ColumnTrait, ConnectionTrait, DatabaseTransaction, EntityTrait, QueryFilter,
+    QuerySelect, Set,
+    sea_query::{Alias, Expr, ExprTrait, OnConflict, Query},
 };
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
@@ -22,101 +20,7 @@ mod rebuild_reads;
 use rebuild_reads::{EdgeOwner, READ_ROWS, RebuildReadChunk};
 
 const MAX_REBUILD_ENDPOINTS: usize = 4096;
-const BULK_INSERT_ROWS: usize = 500;
 const BATCH_IN_LIMIT: usize = 4096;
-
-const ITEM_COLUMNS_SQLITE: [&str; 18] = [
-    "local_id",
-    "space_id",
-    "item_id",
-    "shuffle_key",
-    "doc_id",
-    "created_by",
-    "kind",
-    "types",
-    "alive",
-    "file_hash",
-    "file_size",
-    "media_type",
-    "projected_bytes",
-    "valid_from",
-    "title",
-    "title_sort",
-    "properties",
-    "body_ref",
-];
-
-const ITEM_COLUMNS_PG: [&str; 17] = [
-    "space_id",
-    "item_id",
-    "shuffle_key",
-    "doc_id",
-    "created_by",
-    "kind",
-    "types",
-    "alive",
-    "file_hash",
-    "file_size",
-    "media_type",
-    "projected_bytes",
-    "valid_from",
-    "title",
-    "title_sort",
-    "properties",
-    "body_ref",
-];
-
-const EDGE_COLUMNS_SQLITE: [&str; 17] = [
-    "local_id",
-    "space_id",
-    "edge_id",
-    "doc_id",
-    "created_by",
-    "parent_id",
-    "child_id",
-    "parent_key",
-    "child_key",
-    "relation_id",
-    "types",
-    "position",
-    "alive",
-    "projected_bytes",
-    "valid_from",
-    "name",
-    "properties",
-];
-
-const EDGE_COLUMNS_PG: [&str; 16] = [
-    "space_id",
-    "edge_id",
-    "doc_id",
-    "created_by",
-    "parent_id",
-    "child_id",
-    "parent_key",
-    "child_key",
-    "relation_id",
-    "types",
-    "position",
-    "alive",
-    "projected_bytes",
-    "valid_from",
-    "name",
-    "properties",
-];
-
-static ITEM_INSERT_SQLITE: InsertLadder<5> = InsertLadder::new(OWNER_LADDER, |rows| {
-    build_insert("weft_item", ITEM_COLUMNS_SQLITE, rows)
-});
-static ITEM_INSERT_PG: InsertLadder<5> = InsertLadder::new(OWNER_LADDER, |rows| {
-    build_insert_returning_keys("weft_item", "item_id", ITEM_COLUMNS_PG, rows)
-});
-static EDGE_INSERT_SQLITE: InsertLadder<5> = InsertLadder::new(OWNER_LADDER, |rows| {
-    build_insert("weft_item_edge", EDGE_COLUMNS_SQLITE, rows)
-});
-static EDGE_INSERT_PG: InsertLadder<5> = InsertLadder::new(OWNER_LADDER, |rows| {
-    build_insert_returning_keys("weft_item_edge", "edge_id", EDGE_COLUMNS_PG, rows)
-});
 
 /// Transaction-scoped projection state shared across all shard candidates in one apply.
 pub(super) struct ProjectionContext {
@@ -467,79 +371,23 @@ impl ProjectionContext {
         }
         Ok(())
     }
-
-    async fn next_item_local_id(&mut self, tx: &DatabaseTransaction) -> ItemResult<i64> {
-        if self.next_item_local_id.is_none() {
-            self.next_item_local_id = Some(max_local_id(tx, "weft_item").await? + 1);
-        }
-        let next = self.next_item_local_id.ok_or(ItemError::Schema)?;
-        self.next_item_local_id = Some(next.checked_add(1).ok_or(ItemError::Capacity)?);
-        Ok(next)
-    }
-
-    async fn next_edge_local_id(&mut self, tx: &DatabaseTransaction) -> ItemResult<i64> {
-        if self.next_edge_local_id.is_none() {
-            self.next_edge_local_id = Some(max_local_id(tx, "weft_item_edge").await? + 1);
-        }
-        let next = self.next_edge_local_id.ok_or(ItemError::Schema)?;
-        self.next_edge_local_id = Some(next.checked_add(1).ok_or(ItemError::Capacity)?);
-        Ok(next)
-    }
-}
-
-async fn max_local_id(tx: &DatabaseTransaction, table: &str) -> ItemResult<i64> {
-    let query = Query::select()
-        .expr_as(
-            Func::coalesce([
-                Expr::from(Func::max(Expr::col(Alias::new("local_id")))),
-                Expr::val(0_i64),
-            ]),
-            Alias::new("max_id"),
-        )
-        .from(Alias::new(table))
-        .to_owned();
-    let row = db!(tx.query_one(&query))?.ok_or(ItemError::Schema)?;
-    Ok(row.try_get::<i64>("", "max_id")?)
 }
 
 struct PendingNewItem {
-    item_id: [u8; 16],
+    row: ItemRow,
     public_id: String,
-    doc_id: String,
-    created_by: String,
-    kind: &'static str,
-    types_json: String,
     types: Vec<String>,
-    alive: bool,
-    file: Option<ItemFile>,
-    projected_bytes: i64,
-    title: String,
-    title_sort: Vec<u8>,
-    properties_json: String,
     properties: ItemProperties,
-    body_ref: Option<String>,
 }
 
 struct PendingNewEdge {
-    edge_id: [u8; 16],
+    row: EdgeRow,
     public_id: String,
-    doc_id: String,
-    created_by: String,
-    parent_id: [u8; 16],
     parent_public_id: String,
-    child_id: [u8; 16],
-    parent_key: i64,
-    child_key: i64,
     child_public_id: String,
     relation: String,
     relation_id: i64,
-    types_json: String,
     types: Vec<String>,
-    position: Vec<u8>,
-    alive: bool,
-    projected_bytes: i64,
-    name: String,
-    properties_json: String,
     properties: ItemProperties,
 }
 
@@ -556,80 +404,15 @@ async fn flush_new_items(
         return Ok(());
     }
     let batch = std::mem::take(pending);
-    let backend = tx.get_database_backend();
-    let local_ids = if backend == DbBackend::Sqlite {
-        let mut ids = Vec::with_capacity(batch.len());
-        for _ in 0..batch.len() {
-            ids.push(ctx.next_item_local_id(tx).await?);
-        }
-        let mut index = 0usize;
-        ITEM_INSERT_SQLITE
-            .execute(
-                tx,
-                &batch,
-                ITEM_COLUMNS_SQLITE.len(),
-                Phase::OwnerWrite,
-                |item, values| {
-                    let local_id = ids[index];
-                    index += 1;
-                    let file = item.file.as_ref();
-                    values.extend([
-                        local_id.into(),
-                        space_id.into(),
-                        item.item_id.to_vec().into(),
-                        crate::repository::shuffle::base(&item.item_id).into(),
-                        item.doc_id.clone().into(),
-                        item.created_by.clone().into(),
-                        item.kind.into(),
-                        item.types_json.clone().into(),
-                        item.alive.into(),
-                        file.map(|f| f.hash.clone()).into(),
-                        file.map(|f| f.size as i64).into(),
-                        file.map(|f| f.media_type.clone()).into(),
-                        item.projected_bytes.into(),
-                        next.into(),
-                        item.title.clone().into(),
-                        item.title_sort.clone().into(),
-                        item.properties_json.clone().into(),
-                        item.body_ref.clone().into(),
-                    ]);
-                },
-            )
-            .await?;
-        ids
-    } else {
-        let rows = ITEM_INSERT_PG
-            .query_all(
-                tx,
-                &batch,
-                ITEM_COLUMNS_PG.len(),
-                Phase::OwnerWrite,
-                |item, values| {
-                    let file = item.file.as_ref();
-                    values.extend([
-                        space_id.into(),
-                        item.item_id.to_vec().into(),
-                        crate::repository::shuffle::base(&item.item_id).into(),
-                        item.doc_id.clone().into(),
-                        item.created_by.clone().into(),
-                        item.kind.into(),
-                        item.types_json.clone().into(),
-                        item.alive.into(),
-                        file.map(|f| f.hash.clone()).into(),
-                        file.map(|f| f.size as i64).into(),
-                        file.map(|f| f.media_type.clone()).into(),
-                        item.projected_bytes.into(),
-                        next.into(),
-                        item.title.clone().into(),
-                        item.title_sort.clone().into(),
-                        item.properties_json.clone().into(),
-                        item.body_ref.clone().into(),
-                    ]);
-                },
-            )
-            .await?;
-        returned_local_ids(rows, "item_id", batch.iter().map(|item| item.item_id))?
-    };
+    let local_ids = ITEMS
+        .insert(
+            tx,
+            &mut ctx.next_item_local_id,
+            &batch,
+            |item| item.row.item_id,
+            |item| item.row.values(space_id, next),
+        )
+        .await?;
     let mut file_items: HashMap<&str, &ItemFile> = HashMap::new();
     for (item, &local_id) in batch.iter().zip(&local_ids) {
         indexes
@@ -640,7 +423,7 @@ async fn flush_new_items(
                 &item.properties,
             )
             .await?;
-        if let Some(ref file) = item.file {
+        if let Some(ref file) = item.row.file {
             file_items.insert(item.public_id.as_str(), file);
         }
     }
@@ -665,10 +448,10 @@ async fn flush_new_items(
     drop(file_items);
     for (item, local_id) in batch.into_iter().zip(local_ids) {
         ctx.record_projected_item(
-            uuid::Uuid::from_bytes(item.item_id),
+            uuid::Uuid::from_bytes(item.row.item_id),
             item.public_id,
             OwnerKey::Item(local_id),
-            item.alive,
+            item.row.alive,
             item.types,
             item.properties,
             true,
@@ -689,76 +472,15 @@ async fn flush_new_edges(
         return Ok(());
     }
     let batch = std::mem::take(pending);
-    let backend = tx.get_database_backend();
-    let local_ids = if backend == DbBackend::Sqlite {
-        let mut ids = Vec::with_capacity(batch.len());
-        for _ in 0..batch.len() {
-            ids.push(ctx.next_edge_local_id(tx).await?);
-        }
-        let mut index = 0usize;
-        EDGE_INSERT_SQLITE
-            .execute(
-                tx,
-                &batch,
-                EDGE_COLUMNS_SQLITE.len(),
-                Phase::OwnerWrite,
-                |edge, values| {
-                    let local_id = ids[index];
-                    index += 1;
-                    values.extend([
-                        local_id.into(),
-                        space_id.into(),
-                        edge.edge_id.to_vec().into(),
-                        edge.doc_id.clone().into(),
-                        edge.created_by.clone().into(),
-                        edge.parent_id.to_vec().into(),
-                        edge.child_id.to_vec().into(),
-                        edge.parent_key.into(),
-                        edge.child_key.into(),
-                        edge.relation_id.into(),
-                        edge.types_json.clone().into(),
-                        edge.position.clone().into(),
-                        edge.alive.into(),
-                        edge.projected_bytes.into(),
-                        next.into(),
-                        edge.name.clone().into(),
-                        edge.properties_json.clone().into(),
-                    ]);
-                },
-            )
-            .await?;
-        ids
-    } else {
-        let rows = EDGE_INSERT_PG
-            .query_all(
-                tx,
-                &batch,
-                EDGE_COLUMNS_PG.len(),
-                Phase::OwnerWrite,
-                |edge, values| {
-                    values.extend([
-                        space_id.into(),
-                        edge.edge_id.to_vec().into(),
-                        edge.doc_id.clone().into(),
-                        edge.created_by.clone().into(),
-                        edge.parent_id.to_vec().into(),
-                        edge.child_id.to_vec().into(),
-                        edge.parent_key.into(),
-                        edge.child_key.into(),
-                        edge.relation_id.into(),
-                        edge.types_json.clone().into(),
-                        edge.position.clone().into(),
-                        edge.alive.into(),
-                        edge.projected_bytes.into(),
-                        next.into(),
-                        edge.name.clone().into(),
-                        edge.properties_json.clone().into(),
-                    ]);
-                },
-            )
-            .await?;
-        returned_local_ids(rows, "edge_id", batch.iter().map(|edge| edge.edge_id))?
-    };
+    let local_ids = EDGES
+        .insert(
+            tx,
+            &mut ctx.next_edge_local_id,
+            &batch,
+            |edge| edge.row.edge_id,
+            |edge| edge.row.values(space_id, next, edge.relation_id),
+        )
+        .await?;
     for (edge, &local_id) in batch.iter().zip(&local_ids) {
         indexes
             .project(
@@ -773,7 +495,7 @@ async fn flush_new_edges(
         ctx.record_projected_edge(
             edge.public_id,
             OwnerKey::Edge(local_id),
-            edge.alive,
+            edge.row.alive,
             edge.types,
             edge.properties,
             edge.relation,
@@ -1016,7 +738,7 @@ async fn project_items_batch(
     }
     let mut existing = batch_load_items(tx, space_id, &to_load).await?;
     let mut seen_new = HashSet::<[u8; 16]>::new();
-    let mut pending_new = Vec::<PendingNewItem>::with_capacity(BULK_INSERT_ROWS);
+    let mut pending_new = Vec::<PendingNewItem>::with_capacity(BULK_ROWS);
 
     for (candidate, dirty) in batch_candidates.iter_mut() {
         let root = candidate.root();
@@ -1150,25 +872,25 @@ async fn project_items_batch(
                     false,
                 );
             } else {
-                let title_sort = value.summary.title.as_bytes().to_vec();
                 pending_new.push(PendingNewItem {
-                    item_id: pk_bytes,
+                    row: ItemRow {
+                        item_id: pk_bytes,
+                        doc_id: candidate.id.clone(),
+                        created_by,
+                        kind: crdt::kind_name(value.summary.kind),
+                        types_json,
+                        alive: value.summary.alive,
+                        file: value.summary.file,
+                        projected_bytes: size,
+                        title: value.summary.title,
+                        properties_json,
+                        body_ref: value.body_ref,
+                    },
                     public_id: value.summary.id,
-                    doc_id: candidate.id.clone(),
-                    created_by,
-                    kind: crdt::kind_name(value.summary.kind),
-                    types_json,
                     types: value.summary.types,
-                    alive: value.summary.alive,
-                    file: value.summary.file,
-                    projected_bytes: size,
-                    title: value.summary.title,
-                    title_sort,
-                    properties_json,
                     properties: value.properties,
-                    body_ref: value.body_ref,
                 });
-                if pending_new.len() >= BULK_INSERT_ROWS {
+                if pending_new.len() >= BULK_ROWS {
                     flush_new_items(tx, key, space_id, next, ctx, &mut indexes, &mut pending_new)
                         .await?;
                 }
@@ -1229,7 +951,7 @@ async fn project_entries_batch(
         .await?;
 
     let mut seen_new = HashSet::<[u8; 16]>::new();
-    let mut pending_new = Vec::<PendingNewEdge>::with_capacity(BULK_INSERT_ROWS);
+    let mut pending_new = Vec::<PendingNewEdge>::with_capacity(BULK_ROWS);
 
     for (candidate, dirty) in batch_candidates.iter_mut() {
         let root = candidate.root();
@@ -1364,28 +1086,30 @@ async fn project_entries_batch(
                 );
             } else {
                 pending_new.push(PendingNewEdge {
-                    edge_id: pk_bytes,
+                    row: EdgeRow {
+                        edge_id: pk_bytes,
+                        doc_id: candidate.id.clone(),
+                        created_by,
+                        parent_id: parent_id_bytes,
+                        child_id: child_id_bytes,
+                        parent_key,
+                        child_key,
+                        types_json,
+                        position: placement.position,
+                        alive,
+                        projected_bytes: size,
+                        name,
+                        properties_json,
+                    },
                     public_id,
-                    doc_id: candidate.id.clone(),
-                    created_by,
-                    parent_id: parent_id_bytes,
                     parent_public_id: placement.parent_id,
-                    child_id: child_id_bytes,
-                    parent_key,
-                    child_key,
                     child_public_id: child_uuid.to_string(),
                     relation,
                     relation_id,
-                    types_json,
                     types,
-                    position: placement.position,
-                    alive,
-                    projected_bytes: size,
-                    name,
-                    properties_json,
                     properties: property_values,
                 });
-                if pending_new.len() >= BULK_INSERT_ROWS {
+                if pending_new.len() >= BULK_ROWS {
                     flush_new_edges(tx, space_id, next, ctx, &mut indexes, &mut pending_new)
                         .await?;
                 }

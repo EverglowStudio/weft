@@ -3,8 +3,8 @@ use super::decode::{DecodedEdge, DecodedItem, DecodedItemRegistry};
 use crate::{
     items::{
         ItemError, ItemResult,
-        apply_timing::{Phase, timed},
-        bulk_insert::returned_local_ids,
+        apply_timing::Phase,
+        bulk_insert::owners::{BULK_ROWS, EDGES, ITEMS},
         entities::local_file,
         graph_index::{self, EncodedPropertyRow},
         graph_schema::{EndpointLookup, EndpointView, Registry},
@@ -13,92 +13,10 @@ use crate::{
     repository::db,
 };
 use sea_orm::{
-    ActiveModelTrait, ConnectionTrait, DatabaseTransaction, DbBackend, Set,
-    sea_query::{Alias, Expr, ExprTrait, Func, Query},
+    ActiveModelTrait, ConnectionTrait, DatabaseTransaction, Set,
+    sea_query::{Alias, Expr, ExprTrait, Query},
 };
 use std::collections::{BTreeMap, HashMap, HashSet};
-
-const BULK_ROWS: usize = 500;
-
-const ITEM_COLUMNS_SQLITE: [&str; 18] = [
-    "local_id",
-    "space_id",
-    "item_id",
-    "shuffle_key",
-    "doc_id",
-    "created_by",
-    "kind",
-    "types",
-    "alive",
-    "file_hash",
-    "file_size",
-    "media_type",
-    "projected_bytes",
-    "valid_from",
-    "title",
-    "title_sort",
-    "properties",
-    "body_ref",
-];
-
-const ITEM_COLUMNS_PG: [&str; 17] = [
-    "space_id",
-    "item_id",
-    "shuffle_key",
-    "doc_id",
-    "created_by",
-    "kind",
-    "types",
-    "alive",
-    "file_hash",
-    "file_size",
-    "media_type",
-    "projected_bytes",
-    "valid_from",
-    "title",
-    "title_sort",
-    "properties",
-    "body_ref",
-];
-
-const EDGE_COLUMNS_SQLITE: [&str; 17] = [
-    "local_id",
-    "space_id",
-    "edge_id",
-    "doc_id",
-    "created_by",
-    "parent_id",
-    "child_id",
-    "parent_key",
-    "child_key",
-    "relation_id",
-    "types",
-    "position",
-    "alive",
-    "projected_bytes",
-    "valid_from",
-    "name",
-    "properties",
-];
-
-const EDGE_COLUMNS_PG: [&str; 16] = [
-    "space_id",
-    "edge_id",
-    "doc_id",
-    "created_by",
-    "parent_id",
-    "child_id",
-    "parent_key",
-    "child_key",
-    "relation_id",
-    "types",
-    "position",
-    "alive",
-    "projected_bytes",
-    "valid_from",
-    "name",
-    "properties",
-];
 
 const DEFINITION_COLUMNS: [&str; 7] = [
     "space_id",
@@ -294,14 +212,13 @@ impl RebuildDictionary {
 }
 
 pub(super) struct BulkWriter {
-    backend: DbBackend,
     space_id: i64,
     next: i64,
-    next_item_local_id: i64,
-    next_edge_local_id: i64,
+    next_item_local_id: Option<i64>,
+    next_edge_local_id: Option<i64>,
     dictionary: RebuildDictionary,
     pending_items: Vec<DecodedItem>,
-    pending_edges: Vec<DecodedEdge>,
+    pending_edges: Vec<(DecodedEdge, i64)>,
     seen_edges: HashSet<[u8; 16]>,
     types: Vec<[Expr; 4]>,
     properties: crate::items::eav::Batch,
@@ -312,21 +229,6 @@ pub(super) struct BulkWriter {
     issues: Vec<[Expr; 5]>,
 }
 
-async fn max_local_id(tx: &DatabaseTransaction, table: &str) -> ItemResult<i64> {
-    let query = Query::select()
-        .expr_as(
-            Func::coalesce([
-                Expr::from(Func::max(Expr::col(Alias::new("local_id")))),
-                Expr::val(0_i64),
-            ]),
-            Alias::new("max_id"),
-        )
-        .from(Alias::new(table))
-        .to_owned();
-    let row = db!(tx.query_one(&query))?.ok_or(ItemError::Schema)?;
-    Ok(row.try_get::<i64>("", "max_id")?)
-}
-
 impl BulkWriter {
     pub(super) async fn new(
         tx: &DatabaseTransaction,
@@ -334,26 +236,12 @@ impl BulkWriter {
         next: i64,
         all_cleared: bool,
     ) -> ItemResult<Self> {
-        let backend = tx.get_database_backend();
-        let (next_item_local_id, next_edge_local_id) = if backend == DbBackend::Sqlite {
-            if all_cleared {
-                (1, 1)
-            } else {
-                (
-                    max_local_id(tx, "weft_item").await? + 1,
-                    max_local_id(tx, "weft_item_edge").await? + 1,
-                )
-            }
-        } else {
-            (1, 1)
-        };
         let dictionary = RebuildDictionary::load(tx, space_id).await?;
         Ok(Self {
-            backend,
             space_id,
             next,
-            next_item_local_id,
-            next_edge_local_id,
+            next_item_local_id: all_cleared.then_some(1),
+            next_edge_local_id: all_cleared.then_some(1),
             dictionary,
             pending_items: Vec::with_capacity(BULK_ROWS),
             pending_edges: Vec::with_capacity(BULK_ROWS),
@@ -379,12 +267,12 @@ impl BulkWriter {
         directory: &mut ItemDirectory,
         local_files: &mut HashMap<String, local_file::Model>,
     ) -> ItemResult<()> {
-        if let Some(ref file_hash) = item.file_hash
+        if let Some(ref file) = item.row.file
             && let Some(local) = local_files.remove(&item.public_id)
-            && local.hash != *file_hash
+            && local.hash != file.hash
         {
             let mut active: local_file::ActiveModel = local.into();
-            active.hash = Set(file_hash.clone());
+            active.hash = Set(file.hash.clone());
             active.status = Set("missing".into());
             active.verified_bytes = Set(0);
             db!(active.update(tx))?;
@@ -405,76 +293,23 @@ impl BulkWriter {
             return Ok(());
         }
         let batch = std::mem::take(&mut self.pending_items);
-        let local_ids = if self.backend == DbBackend::Sqlite {
-            let mut insert = Query::insert();
-            insert
-                .into_table(Alias::new("weft_item"))
-                .columns(ITEM_COLUMNS_SQLITE.map(Alias::new));
-            let mut ids = Vec::with_capacity(batch.len());
-            for item in &batch {
-                let local_id = self.next_item_local_id;
-                self.next_item_local_id += 1;
-                ids.push(local_id);
-                insert
-                    .values([
-                        local_id.into(),
-                        self.space_id.into(),
-                        item.item_id.to_vec().into(),
-                        crate::repository::shuffle::base(&item.item_id).into(),
-                        item.doc_id.clone().into(),
-                        item.created_by.clone().into(),
-                        item.kind.into(),
-                        item.types_json.clone().into(),
-                        item.alive.into(),
-                        item.file_hash.clone().into(),
-                        item.file_size.into(),
-                        item.media_type.clone().into(),
-                        item.projected_bytes.into(),
-                        self.next.into(),
-                        item.title.clone().into(),
-                        item.title_sort.clone().into(),
-                        item.properties_json.clone().into(),
-                        item.body_ref.clone().into(),
-                    ])
-                    .map_err(|_| ItemError::Schema)?;
-            }
-            timed!(OwnerWrite, db!(tx.execute(&insert)))?;
-            ids
-        } else {
-            let mut insert = Query::insert();
-            insert
-                .into_table(Alias::new("weft_item"))
-                .columns(ITEM_COLUMNS_PG.map(Alias::new));
-            for item in &batch {
-                insert
-                    .values([
-                        self.space_id.into(),
-                        item.item_id.to_vec().into(),
-                        crate::repository::shuffle::base(&item.item_id).into(),
-                        item.doc_id.clone().into(),
-                        item.created_by.clone().into(),
-                        item.kind.into(),
-                        item.types_json.clone().into(),
-                        item.alive.into(),
-                        item.file_hash.clone().into(),
-                        item.file_size.into(),
-                        item.media_type.clone().into(),
-                        item.projected_bytes.into(),
-                        self.next.into(),
-                        item.title.clone().into(),
-                        item.title_sort.clone().into(),
-                        item.properties_json.clone().into(),
-                        item.body_ref.clone().into(),
-                    ])
-                    .map_err(|_| ItemError::Schema)?;
-            }
-            insert.returning(Query::returning().columns(["item_id", "local_id"].map(Alias::new)));
-            let rows = timed!(OwnerWrite, db!(tx.query_all(&insert)))?;
-            returned_local_ids(rows, "item_id", batch.iter().map(|item| item.item_id))?
-        };
+        let local_ids = ITEMS
+            .insert(
+                tx,
+                &mut self.next_item_local_id,
+                &batch,
+                |item| item.row.item_id,
+                |item| item.row.values(self.space_id, self.next),
+            )
+            .await?;
 
         for (item, local_id) in batch.into_iter().zip(local_ids) {
-            directory.insert(item.item_id, local_id, item.alive, item.types.clone())?;
+            directory.insert(
+                item.row.item_id,
+                local_id,
+                item.row.alive,
+                item.types.clone(),
+            )?;
             let owner = OwnerKey::Item(local_id);
             self.push_owner_types(tx, owner, &item.types).await?;
             self.push_owner_dependencies(tx, owner, &item.presence_names, &item.reference_targets)
@@ -507,19 +342,23 @@ impl BulkWriter {
         cardinality_one: &mut CardinalityOneTracker,
         cardinality_issues: &mut Vec<([u8; 16], Vec<u8>)>,
     ) -> ItemResult<()> {
-        if !self.seen_edges.insert(edge.edge_id) {
+        if !self.seen_edges.insert(edge.row.edge_id) {
             return Err(ItemError::Conflict);
         }
-        if edge.alive && directory.is_alive(&edge.parent_id) && directory.is_alive(&edge.child_id) {
+        if edge.row.alive
+            && directory.is_alive(&edge.row.parent_id)
+            && directory.is_alive(&edge.row.child_id)
+        {
             cardinality_one.record(
-                edge.parent_id,
+                edge.row.parent_id,
                 &edge.relation,
-                edge.edge_id,
+                edge.row.edge_id,
                 reg,
                 cardinality_issues,
             )?;
         }
-        self.pending_edges.push(edge);
+        let relation_id = self.dictionary.name_id(tx, &edge.relation).await?;
+        self.pending_edges.push((edge, relation_id));
         if self.pending_edges.len() >= BULK_ROWS {
             self.flush_edges(tx).await?;
         }
@@ -531,77 +370,17 @@ impl BulkWriter {
             return Ok(());
         }
         let batch = std::mem::take(&mut self.pending_edges);
-        let mut relation_ids = Vec::with_capacity(batch.len());
-        for edge in &batch {
-            relation_ids.push(self.dictionary.name_id(tx, &edge.relation).await?);
-        }
-        let local_ids = if self.backend == DbBackend::Sqlite {
-            let mut insert = Query::insert();
-            insert
-                .into_table(Alias::new("weft_item_edge"))
-                .columns(EDGE_COLUMNS_SQLITE.map(Alias::new));
-            let mut ids = Vec::with_capacity(batch.len());
-            for (edge, &relation_id) in batch.iter().zip(&relation_ids) {
-                let local_id = self.next_edge_local_id;
-                self.next_edge_local_id += 1;
-                ids.push(local_id);
-                insert
-                    .values([
-                        local_id.into(),
-                        self.space_id.into(),
-                        edge.edge_id.to_vec().into(),
-                        edge.doc_id.clone().into(),
-                        edge.created_by.clone().into(),
-                        edge.parent_id.to_vec().into(),
-                        edge.child_id.to_vec().into(),
-                        edge.parent_key.into(),
-                        edge.child_key.into(),
-                        relation_id.into(),
-                        edge.types_json.clone().into(),
-                        edge.position.clone().into(),
-                        edge.alive.into(),
-                        edge.projected_bytes.into(),
-                        self.next.into(),
-                        edge.name.clone().into(),
-                        edge.properties_json.clone().into(),
-                    ])
-                    .map_err(|_| ItemError::Schema)?;
-            }
-            timed!(OwnerWrite, db!(tx.execute(&insert)))?;
-            ids
-        } else {
-            let mut insert = Query::insert();
-            insert
-                .into_table(Alias::new("weft_item_edge"))
-                .columns(EDGE_COLUMNS_PG.map(Alias::new));
-            for (edge, &relation_id) in batch.iter().zip(&relation_ids) {
-                insert
-                    .values([
-                        self.space_id.into(),
-                        edge.edge_id.to_vec().into(),
-                        edge.doc_id.clone().into(),
-                        edge.created_by.clone().into(),
-                        edge.parent_id.to_vec().into(),
-                        edge.child_id.to_vec().into(),
-                        edge.parent_key.into(),
-                        edge.child_key.into(),
-                        relation_id.into(),
-                        edge.types_json.clone().into(),
-                        edge.position.clone().into(),
-                        edge.alive.into(),
-                        edge.projected_bytes.into(),
-                        self.next.into(),
-                        edge.name.clone().into(),
-                        edge.properties_json.clone().into(),
-                    ])
-                    .map_err(|_| ItemError::Schema)?;
-            }
-            insert.returning(Query::returning().columns(["edge_id", "local_id"].map(Alias::new)));
-            let rows = timed!(OwnerWrite, db!(tx.query_all(&insert)))?;
-            returned_local_ids(rows, "edge_id", batch.iter().map(|edge| edge.edge_id))?
-        };
+        let local_ids = EDGES
+            .insert(
+                tx,
+                &mut self.next_edge_local_id,
+                &batch,
+                |(edge, _)| edge.row.edge_id,
+                |(edge, relation_id)| edge.row.values(self.space_id, self.next, *relation_id),
+            )
+            .await?;
 
-        for (edge, local_id) in batch.into_iter().zip(local_ids) {
+        for ((edge, _), local_id) in batch.into_iter().zip(local_ids) {
             let owner = OwnerKey::Edge(local_id);
             self.push_owner_types(tx, owner, &edge.types).await?;
             self.push_owner_dependencies(tx, owner, &edge.presence_names, &edge.reference_targets)
@@ -609,7 +388,7 @@ impl BulkWriter {
             self.push_owner_values(tx, owner, edge.indexed_properties, edge.times)
                 .await?;
             for (schema_id, code) in edge.issues {
-                self.push_issue(tx, "edge", edge.edge_id.to_vec(), schema_id, code)
+                self.push_issue(tx, "edge", edge.row.edge_id.to_vec(), schema_id, code)
                     .await?;
             }
         }

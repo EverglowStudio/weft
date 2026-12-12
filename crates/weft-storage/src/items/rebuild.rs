@@ -646,8 +646,8 @@ impl Store {
                         for shard in decoded {
                             for item in shard.items {
                                 row.item_records += 1;
-                                row.item_count += i64::from(item.alive);
-                                row.projection_bytes += item.projected_bytes;
+                                row.item_count += i64::from(item.row.alive);
+                                row.projection_bytes += item.row.projected_bytes;
                                 replay.check(
                                     project_timer.check(
                                         bulk.push_item(&tx, item, &mut directory, &mut local_files)
@@ -746,8 +746,8 @@ impl Store {
                         for shard in decoded {
                             for edge in shard.edges {
                                 row.edge_records += 1;
-                                row.edge_count += i64::from(edge.alive);
-                                row.projection_bytes += edge.projected_bytes;
+                                row.edge_count += i64::from(edge.row.alive);
+                                row.projection_bytes += edge.row.projected_bytes;
                                 replay.check(
                                     project_timer.check(
                                         bulk.push_edge(
