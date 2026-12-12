@@ -694,21 +694,8 @@ impl MountBridge {
                         .cloned()
                         .collect();
                     for lease_id in directory_leases {
-                        let result = inner
-                            .client
-                            .end_directory(EndDirectoryRequest {
-                                session: inner.session(),
-                                lease_id: lease_id.clone(),
-                            })
-                            .await;
-                        let mut state = lock(&inner.state);
-                        match result {
-                            Ok(()) => {
-                                state.directory_callbacks.remove(&lease_id);
-                            }
-                            Err(error) => state
-                                .reply_failure
-                                .record(FailureStage::BridgeCleanup, error),
+                        if let Err(error) = inner.end_directory_once(&lease_id).await {
+                            inner.record_failure(FailureStage::BridgeCleanup, &error);
                         }
                     }
                     let detached = inner.client.detach(inner.session()).await;

@@ -113,6 +113,39 @@ fn suffix(rows: &[Snapshot], point: &DirectoryCheckpoint, cookie: u64) -> Native
     }
 }
 
+impl Inner {
+    pub(super) async fn end_directory_once(&self, lease_id: &str) -> Result<()> {
+        self.client
+            .end_directory(EndDirectoryRequest {
+                session: self.session(),
+                lease_id: lease_id.to_owned(),
+            })
+            .await?;
+        lock(&self.state).directory_callbacks.remove(lease_id);
+        Ok(())
+    }
+
+    async fn release_directory(&self, lease_id: &str) -> Result<()> {
+        let Err(first) = self.end_directory_once(lease_id).await else {
+            return Ok(());
+        };
+        // Latch the first failure before waiting for another reply. EndDirectory
+        // is idempotent for this session and UUID, even if only the ACK was lost.
+        self.record_failure(FailureStage::BridgeCleanup, &first);
+        if matches!(
+            first,
+            MountError::Failure {
+                code: FailureCode::Unavailable | FailureCode::DeadlineExceeded,
+                ..
+            }
+        ) {
+            // Only an ACK frees the slot. Detach owns any remaining reservation.
+            let _ = self.end_directory_once(lease_id).await;
+        }
+        Err(first)
+    }
+}
+
 impl MountBridge {
     /// FSKit may reclaim between unmount and deactivate. Successful host detach
     /// proves handle drain; a failed detach is never converted to local success.
@@ -199,26 +232,13 @@ impl MountBridge {
                 Ok(_) => Err(stale()),
                 Err(error) => Err(error),
             };
-            if let Err(primary) = &accepted {
-                // The UUID was fixed before RPC admission, so lost responses
-                // still release the exact possible host lease.
-                if let Err(cleanup) = inner
-                    .client
-                    .end_directory(EndDirectoryRequest {
-                        session: inner.session(),
-                        lease_id: id.clone(),
-                    })
-                    .await
-                {
-                    lock(&inner.state)
-                        .reply_failure
-                        .record(FailureStage::BridgeCleanup, cleanup.clone());
-                    let mut failures = ReplyFailures::default();
-                    failures.record(FailureStage::Begin, primary.clone());
-                    failures.record(FailureStage::BridgeCleanup, cleanup);
-                    return Err(failures.error().expect("two recorded failures"));
-                }
-                lock(&inner.state).directory_callbacks.remove(&id);
+            if let Err(primary) = &accepted
+                && let Err(cleanup) = inner.release_directory(&id).await
+            {
+                let mut failures = ReplyFailures::default();
+                failures.record(FailureStage::Begin, primary.clone());
+                failures.record(FailureStage::BridgeCleanup, cleanup);
+                return Err(failures.error().expect("two recorded failures"));
             }
             accepted
         })
@@ -229,15 +249,7 @@ impl MountBridge {
         let inner = self.inner.clone();
         self.inner
             .owned_cleanup(CleanupLane::Directory, async move {
-                inner
-                    .client
-                    .end_directory(EndDirectoryRequest {
-                        session: inner.session(),
-                        lease_id: lease_id.clone(),
-                    })
-                    .await?;
-                lock(&inner.state).directory_callbacks.remove(&lease_id);
-                Ok(())
+                inner.release_directory(&lease_id).await
             })
             .await
     }

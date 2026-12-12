@@ -34,6 +34,7 @@ struct DirectoryFixture {
     info: MountInfo,
     rows: Vec<Snapshot>,
     leases: Mutex<BTreeMap<String, ItemRequest>>,
+    release_ids: Mutex<Vec<String>>,
     retains: Mutex<BTreeMap<String, ItemRequest>>,
     pages: AtomicUsize,
     filtered_prefix: bool,
@@ -115,6 +116,7 @@ impl DirectoryFixture {
             },
             rows,
             leases: Mutex::default(),
+            release_ids: Mutex::default(),
             retains: Mutex::default(),
             pages: AtomicUsize::new(0),
             filtered_prefix: false,
@@ -202,6 +204,7 @@ impl MountService for DirectoryFixture {
     fn end_directory(&self, request: EndDirectoryRequest) -> MountFuture<'_, ()> {
         async move {
             assert_eq!(request.session, self.info.session);
+            lock(&self.release_ids).push(request.lease_id.clone());
             self.releasing.reach().await?;
             lock(&self.leases).remove(&request.lease_id);
             Ok(())
@@ -373,9 +376,13 @@ impl Server {
     }
 
     async fn close(self, bridge: &MountBridge, root: u64) {
+        self.close_with_result(bridge, root, Ok(())).await;
+    }
+
+    async fn close_with_result(self, bridge: &MountBridge, root: u64, expected: Result<()>) {
         bridge.reclaim_item(root).await.unwrap();
         assert!(lock(&bridge.inner.state).evicted_pages.is_empty());
-        bridge.detach().await.unwrap();
+        assert_eq!(bridge.detach().await, expected);
         {
             let state = lock(&bridge.inner.state);
             assert!(state.detached);
@@ -391,6 +398,131 @@ impl Server {
         let _ = self.stop.send(());
         self.task.await.unwrap();
     }
+}
+
+#[tokio::test]
+async fn transient_directory_returns_free_every_slot_and_preserve_the_first_error() {
+    let fixture = DirectoryFixture::with_count(1);
+    let server = Server::start(fixture.clone()).await;
+    let bridge = MountBridge::new(server.client.clone(), fixture.info.clone());
+    let root = bridge
+        .retain_item(bridge.root_item().await.unwrap())
+        .unwrap();
+    let failure = |i| MountError::new(FailureCode::Unavailable, format!("lease return {i}"));
+    for i in 0..=MAX_DIRECTORY_LEASES {
+        let lease = bridge.begin_directory(root, 0, 0).await.unwrap();
+        let page = bridge
+            .enumerate_item(root, lease.clone(), 0, 0, false)
+            .await
+            .unwrap();
+        check_page(&page, &fixture.rows, 0, 1);
+        let (entered, release) = fixture.releasing.hold();
+        let (result, ()) = tokio::join!(bridge.end_directory(lease.clone()), async {
+            entered.await.unwrap();
+            release.send(Err(failure(i))).unwrap();
+        });
+        assert_eq!(result, Err(failure(i)));
+        assert_eq!(
+            std::mem::take(&mut *lock(&fixture.release_ids)),
+            [lease.clone(), lease]
+        );
+        assert!(lock(&fixture.leases).is_empty());
+        assert!(lock(&bridge.inner.state).directory_callbacks.is_empty());
+    }
+    let next = bridge.begin_directory(root, 0, 0).await.unwrap();
+    bridge.end_directory(next.clone()).await.unwrap();
+    server
+        .close_with_result(&bridge, root, Err(failure(0)))
+        .await;
+    assert_eq!(*lock(&fixture.release_ids), [next]);
+}
+
+#[tokio::test]
+async fn unconfirmed_directory_returns_stay_owned_until_detach() {
+    for (code, retry) in [
+        (FailureCode::Unavailable, true),
+        (FailureCode::DeadlineExceeded, true),
+        (FailureCode::Io, false),
+        (FailureCode::PermissionDenied, false),
+    ] {
+        let fixture = DirectoryFixture::with_count(1);
+        let server = Server::start(fixture.clone()).await;
+        let bridge = MountBridge::new(server.client.clone(), fixture.info.clone());
+        let root = bridge
+            .retain_item(bridge.root_item().await.unwrap())
+            .unwrap();
+        let lease = bridge.begin_directory(root, 0, 0).await.unwrap();
+        let page = bridge
+            .enumerate_item(root, lease.clone(), 0, 0, false)
+            .await
+            .unwrap();
+        check_page(&page, &fixture.rows, 0, 1);
+        let first = MountError::new(code, "initial return failed");
+        let (entered, release) = fixture.releasing.hold();
+        let mut ending = std::pin::pin!(bridge.end_directory(lease.clone()));
+        tokio::select! {
+            result = &mut ending => panic!("end returned before release: {result:?}"),
+            result = entered => result.unwrap(),
+        }
+        let replay = retry.then(|| fixture.releasing.hold());
+        release.send(Err(first.clone())).unwrap();
+        if let Some((entered, release)) = replay {
+            tokio::select! {
+                result = &mut ending => panic!("missing retry: {result:?}"),
+                result = entered => result.unwrap(),
+            }
+            assert_eq!(
+                lock(&bridge.inner.state).reply_failure.error(),
+                Some(first.clone())
+            );
+            release
+                .send(Err(MountError::new(
+                    FailureCode::Unavailable,
+                    "still unavailable",
+                )))
+                .unwrap();
+        }
+        assert_eq!(ending.await, Err(first.clone()));
+        let attempts = if retry { 2 } else { 1 };
+        assert_eq!(*lock(&fixture.release_ids), vec![lease.clone(); attempts]);
+        assert!(lock(&fixture.leases).contains_key(&lease));
+        assert!(
+            lock(&bridge.inner.state)
+                .directory_callbacks
+                .contains_key(&lease)
+        );
+        server
+            .close_with_result(&bridge, root, Err(first.clone()))
+            .await;
+        assert_eq!(bridge.detach().await, Err(first));
+        assert_eq!(*lock(&fixture.release_ids), vec![lease; attempts + 1]);
+        assert!(lock(&fixture.leases).is_empty());
+    }
+}
+
+#[tokio::test]
+async fn rejected_directory_resume_keeps_the_primary_error_after_release_replay() {
+    let fixture = DirectoryFixture::with_count(1);
+    let server = Server::start(fixture.clone()).await;
+    let bridge = MountBridge::new(server.client.clone(), fixture.info.clone());
+    let root = bridge
+        .retain_item(bridge.root_item().await.unwrap())
+        .unwrap();
+    let cleanup = MountError::new(FailureCode::Unavailable, "lost lease return");
+    let (entered, release) = fixture.releasing.hold();
+    let (result, lease) = tokio::join!(bridge.begin_directory(root, 1, 1), async {
+        entered.await.unwrap();
+        let lease = lock(&fixture.leases).keys().next().unwrap().clone();
+        release.send(Err(cleanup.clone())).unwrap();
+        lease
+    });
+    let MountError::Failure { code, message, .. } = result.unwrap_err();
+    assert_eq!(code, FailureCode::InvalidDirectoryCookie);
+    assert!(message.contains("bridge cleanup: Unavailable: lost lease return"));
+    assert_eq!(*lock(&fixture.release_ids), [lease.clone(), lease]);
+    assert!(lock(&fixture.leases).is_empty());
+    assert!(lock(&bridge.inner.state).directory_callbacks.is_empty());
+    server.close_with_result(&bridge, root, Err(cleanup)).await;
 }
 
 #[tokio::test]
