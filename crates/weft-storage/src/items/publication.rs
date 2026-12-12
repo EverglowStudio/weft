@@ -3,6 +3,7 @@ use super::{crdt, *};
 use super::{
     entities::{edge, item},
     persistence, queries,
+    query_dsl::{EDGE_SUMMARY, col},
 };
 
 /// Read one already applied native batch in a publication transaction or read snapshot.
@@ -28,9 +29,12 @@ pub async fn applied_publication_manifest(
 use crate::repository::db;
 #[cfg(not(target_arch = "wasm32"))]
 use sea_orm::{
-    ColumnTrait, Condition, ConnectionTrait, DatabaseTransaction, EntityTrait, QueryFilter,
+    ColumnTrait, ConnectionTrait, DatabaseTransaction, EntityTrait, QueryFilter, QueryResult,
     QuerySelect,
-    sea_query::{Alias, CommonTableExpression, Expr, ExprTrait, Order, Query, SelectStatement, WithClause},
+    sea_query::{
+        Alias, CommonTableExpression, Expr, ExprTrait, JoinType, Order, Query, SelectStatement,
+        WithClause,
+    },
 };
 
 pub fn validate_publication_file(file: &ItemFile) -> ItemResult<()> {
@@ -92,14 +96,9 @@ pub async fn publication_edge(
     let Some(space_id) = physical_keys::find_space(tx, key).await? else {
         return Ok(None);
     };
-    let Some(row) = db!(edge::Entity::find()
-        .filter(edge::Column::SpaceId.eq(space_id))
-        .filter(edge::Column::EdgeId.eq(physical_keys::uuid_bytes(id)?))
-        .one(tx))?
-    else {
-        return Ok(None);
-    };
-    projected_edge(tx, space_id, row).await.map(Some)
+    let mut query = projected_edges_query(col("e", "space_id").eq(space_id));
+    query.and_where(col("e", "edge_id").eq(physical_keys::uuid_bytes(id)?));
+    db!(tx.query_one(&query))?.map(projected_edge).transpose()
 }
 
 /// Read retained outgoing assertions under the space lock. Hidden edges and
@@ -285,16 +284,16 @@ async fn retained_edges(
     }
     candidates.sort_by(|left, right| left.0.cmp(&right.0));
     candidates.truncate(limit as usize);
-    let local_ids: Vec<i64> = candidates.iter().map(|(_, local_id)| *local_id).collect();
-    let mut rows = db!(edge::Entity::find()
-        .filter(edge::Column::LocalId.is_in(local_ids))
-        .all(tx))?;
-    rows.sort_by(|left, right| left.edge_id.cmp(&right.edge_id));
-    let mut result = Vec::with_capacity(rows.len());
-    for row in rows {
-        result.push(projected_edge(tx, space_id, row).await?);
-    }
-    Ok(result)
+    // The candidates are already space-scoped in this transaction. Repeating
+    // space_id here can make SQLite scan the whole natural index for a full page.
+    let query =
+        projected_edges_query(col("e", "local_id").is_in(candidates.into_iter().map(|(_, id)| id)));
+    let mut edges = db!(tx.query_all(&query))?
+        .into_iter()
+        .map(projected_edge)
+        .collect::<ItemResult<Vec<_>>>()?;
+    edges.sort_unstable_by(|left, right| left.id.cmp(&right.id));
+    Ok(edges)
 }
 
 /// Complete incident assertions, including hidden and tombstoned ones. The
@@ -314,74 +313,87 @@ pub async fn publication_edges_touching(
     let Some(space_id) = physical_keys::find_space(tx, key).await? else {
         return Ok(Vec::new());
     };
-    let Some(local_id) = db!(item::Entity::find()
-        .select_only()
-        .column(item::Column::LocalId)
-        .filter(item::Column::SpaceId.eq(space_id))
-        .filter(item::Column::ItemId.eq(id))
-        .into_tuple::<i64>()
-        .one(tx))?
-    else {
+    let Some(local_id) = find_item_local_id(tx, space_id, id).await? else {
         return Ok(Vec::new());
     };
-    let rows = db!(edge::Entity::find()
-        .filter(edge::Column::SpaceId.eq(space_id))
-        .filter(
-            Condition::any()
-                .add(edge::Column::ParentKey.eq(local_id))
-                .add(edge::Column::ChildKey.eq(local_id))
+    let mut query = projected_edges_query(col("e", "space_id").eq(space_id));
+    query
+        .and_where(
+            col("e", "parent_key")
+                .eq(local_id)
+                .or(col("e", "child_key").eq(local_id)),
         )
-        .limit(u64::from(limit) + 1)
-        .all(tx))?;
+        .limit(u64::from(limit) + 1);
+    let rows = db!(tx.query_all(&query))?;
     if rows.len() > limit as usize {
         return Err(ItemError::Capacity);
     }
-    let mut result = Vec::with_capacity(rows.len());
-    for row in rows {
-        result.push(projected_edge(tx, space_id, row).await?);
+    rows.into_iter().map(projected_edge).collect()
+}
+
+// Each join uses a unique local key. Keep missing or dead endpoints as hidden
+// edges, and leave a missing relation to fail decoding instead of dropping it.
+// Only retained pages bind an ID list (at most MAX_ITEM_PAGE). Incident reads
+// bind two endpoint keys regardless of the number of edges.
+#[cfg(not(target_arch = "wasm32"))]
+fn projected_edges_query(scope: Expr) -> SelectStatement {
+    let mut query = Query::select();
+    query
+        .from_as(edge::Entity, Alias::new("e"))
+        .columns(EDGE_SUMMARY.map(|name| (Alias::new("e"), Alias::new(name))))
+        .column((Alias::new("e"), edge::Column::Alive))
+        .and_where(scope);
+    for (alias, key) in [("p", "parent_key"), ("c", "child_key")] {
+        query.join_as(
+            JoinType::LeftJoin,
+            item::Entity,
+            Alias::new(alias),
+            physical_keys::same_space(alias, "e")
+                .and(col(alias, "local_id").eq(col("e", key)))
+                .and(col(alias, "alive").eq(true)),
+        );
     }
-    Ok(result)
+    query
+        .join_as(
+            JoinType::LeftJoin,
+            Alias::new("weft_item_name"),
+            Alias::new("r"),
+            physical_keys::same_space("r", "e")
+                .and(col("r", "name_id").eq(col("e", "relation_id"))),
+        )
+        .expr_as(col("r", "name"), "relation")
+        .expr_as(
+            col("p", "local_id")
+                .is_not_null()
+                .and(col("c", "local_id").is_not_null()),
+            "live_endpoints",
+        );
+    query
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-async fn projected_edge(
-    tx: &DatabaseTransaction,
-    space_id: i64,
-    row: edge::Model,
-) -> ItemResult<ItemEdge> {
-    let parent_id = physical_keys::uuid_string(&row.parent_id)?;
-    let child_id = physical_keys::uuid_string(&row.child_id)?;
-    let live_endpoints = db!(item::Entity::find()
-        .select_only()
-        .column(item::Column::LocalId)
-        .filter(item::Column::SpaceId.eq(space_id))
-        .filter(item::Column::LocalId.is_in([row.parent_key, row.child_key]))
-        .filter(item::Column::Alive.eq(true))
-        .into_tuple::<i64>()
-        .all(tx))?;
-    let relation = db!(tx.query_one(Query::select().expr_as(
-        physical_keys::name_value(Expr::val(row.relation_id)),
-        Alias::new("relation")
-    )))?
-    .ok_or(ItemError::Schema)?
-    .try_get("", "relation")?;
+fn projected_edge(row: QueryResult) -> ItemResult<ItemEdge> {
+    let parent = physical_keys::uuid_result(&row, "", "parent_id")?;
+    let child = physical_keys::uuid_result(&row, "", "child_id")?;
+    let relation = row.try_get("", "relation")?;
     let properties: ItemProperties =
-        serde_json::from_str(&row.properties).map_err(|_| ItemError::Schema)?;
+        serde_json::from_str(&row.try_get::<String>("", "properties")?)
+            .map_err(|_| ItemError::Schema)?;
     crdt::properties_json(&properties, MAX_ITEM_SHARD_BYTES)?;
+    let alive: bool = row.try_get("", "alive")?;
     Ok(ItemEdge {
-        id: physical_keys::uuid_string(&row.edge_id)?,
-        parent: parent_id,
-        child: child_id,
+        id: physical_keys::uuid_result(&row, "", "edge_id")?,
+        parent,
+        child,
         relation,
-        types: serde_json::from_str(&row.types).map_err(|_| ItemError::Schema)?,
-        name: row.name,
-        position: crdt::position_bytes(row.position)
+        types: serde_json::from_str(&row.try_get::<String>("", "types")?)
+            .map_err(|_| ItemError::Schema)?,
+        name: row.try_get("", "name")?,
+        position: crdt::position_bytes(row.try_get("", "position")?)
             .map_err(|_| ItemError::Schema)?
             .to_string(),
-        alive: row.alive,
-        visible: row.alive
-            && live_endpoints.contains(&row.parent_key)
-            && live_endpoints.contains(&row.child_key),
+        alive,
+        visible: alive && row.try_get("", "live_endpoints")?,
         properties,
     })
 }
@@ -435,10 +447,185 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn publication_pages_keep_visibility_and_bound_queries_across_rebuild() {
+        use std::sync::{Arc, Mutex};
+
+        let mut store = crate::Store::open("sqlite::memory:").await.unwrap();
+        let key = ItemSpaceKey {
+            app_id: "test-app".into(),
+            workspace_id: "publication-pages".into(),
+        };
+        let file = ItemFile {
+            hash: "a".repeat(64),
+            size: 42,
+            media_type: "text/plain".into(),
+        };
+        let mut seed = vec![
+            ItemMutation::Create {
+                temp_id: "hub".into(),
+                kind: ItemContentKind::Text,
+                types: vec![],
+                title: "Hub".into(),
+                properties: ItemProperties::new(),
+                file: None,
+            },
+            ItemMutation::Create {
+                temp_id: "leaf".into(),
+                kind: ItemContentKind::File,
+                types: vec!["test:leaf".into()],
+                title: "Leaf".into(),
+                properties: ItemProperties::new(),
+                file: Some(file.clone()),
+            },
+        ];
+        let link = |name: String, parent: &str, child: &str, relation: &str| ItemMutation::Link {
+            temp_id: name.clone(),
+            name,
+            parent: ItemRef::Temp(parent.into()),
+            child: ItemRef::Temp(child.into()),
+            relation: relation.into(),
+            types: vec!["test:binding".into()],
+            properties: ItemProperties::from([("rank".into(), 42.into())]),
+            order: ItemOrderTarget::End,
+        };
+        seed.extend((0..MAX_ITEM_PAGE).map(|i| link(format!("e{i}"), "hub", "leaf", "test:out")));
+        seed.push(link("loop".into(), "hub", "hub", "test:loop"));
+        seed.push(link("reverse".into(), "leaf", "hub", "test:in"));
+        let made = store.item_mutate(&key, "seed", None, &seed).await.unwrap();
+        let hub = &made.created_items["hub"];
+        let leaf = &made.created_items["leaf"];
+        let removed = &made.created_edges["e0"];
+        store
+            .item_mutate(
+                &key,
+                "hide",
+                None,
+                &[
+                    ItemMutation::Unlink {
+                        edge_id: removed.clone(),
+                    },
+                    ItemMutation::Delete {
+                        item: ItemRef::Id(leaf.clone()),
+                    },
+                ],
+            )
+            .await
+            .unwrap();
+
+        let binds = Arc::new(Mutex::new(Vec::new()));
+        let stats = Arc::clone(&binds);
+        store.connection.set_metric_callback(move |info| {
+            let n = info
+                .statement
+                .values
+                .as_ref()
+                .map_or(0, |values| values.0.len());
+            stats.lock().unwrap().push(n);
+        });
+        let take = || std::mem::take(&mut *binds.lock().unwrap());
+        let mut before = None;
+        for rebuild in [false, true] {
+            if rebuild {
+                store.item_rebuild(&key).await.unwrap();
+            }
+            let tx = persistence::begin(&store).await.unwrap();
+            publication_state(&tx, &key).await.unwrap();
+            binds.lock().unwrap().clear();
+            let page = publication_edges_from(&tx, &key, hub, "test:out", None, MAX_ITEM_PAGE)
+                .await
+                .unwrap();
+            let counts = take();
+            // Space, relation, parent, two alive partitions and one joined page.
+            assert_eq!(counts.len(), 6);
+            assert!(counts.iter().all(|&n| n <= MAX_ITEM_PAGE as usize + 2));
+            assert_eq!(page.len(), MAX_ITEM_PAGE as usize);
+            assert!(page.windows(2).all(|w| w[0].id < w[1].id));
+            for edge in &page {
+                assert_eq!(edge.id, made.created_edges[&edge.name]);
+                assert_eq!(edge.alive, &edge.id != removed);
+                assert!(!edge.visible);
+                assert_eq!(edge.relation, "test:out");
+                assert_eq!(edge.types, ["test:binding"]);
+                assert_eq!(edge.properties["rank"], 42);
+            }
+
+            let mut incident =
+                publication_edges_touching(&tx, &key, hub, MAX_ITEM_MUTATIONS as u32)
+                    .await
+                    .unwrap();
+            let counts = take();
+            assert_eq!(counts.len(), 3);
+            assert!(counts.iter().all(|&n| n <= 6));
+            assert_eq!(incident.len(), page.len() + 2);
+            incident.sort_unstable_by(|a, b| a.id.cmp(&b.id));
+            let visible: Vec<_> = incident.iter().filter(|edge| edge.visible).collect();
+            assert_eq!(visible.len(), 1);
+            assert_eq!(visible[0].id, made.created_edges["loop"]);
+            assert_eq!(visible[0].relation, "test:loop");
+            assert!(
+                incident
+                    .iter()
+                    .any(|e| e.relation == "test:in" && e.alive && !e.visible)
+            );
+            assert_eq!(
+                publication_edges_touching(&tx, &key, hub, MAX_ITEM_PAGE).await,
+                Err(ItemError::Capacity)
+            );
+            let single = publication_edge(&tx, &key, removed).await.unwrap().unwrap();
+            assert!(page.contains(&single));
+            assert!(incident.contains(&single));
+            let item = publication_item(&tx, &key, leaf).await.unwrap().unwrap();
+            assert_eq!(item.summary.file.as_ref(), Some(&file));
+            let root = publication_item(&tx, &key, hub).await.unwrap().unwrap();
+            assert_eq!(root.body_ref.as_ref(), Some(hub));
+            let snapshot = (page, incident, item, root);
+            if let Some(expected) = &before {
+                assert_eq!(&snapshot, expected);
+            }
+            before = Some(snapshot);
+
+            // The caller's uncommitted restore must affect both endpoint directions.
+            store
+                .item_mutate_in_transaction(
+                    &tx,
+                    &key,
+                    "restore",
+                    None,
+                    &[ItemMutation::Restore {
+                        item: ItemRef::Id(leaf.clone()),
+                    }],
+                )
+                .await
+                .unwrap();
+            let restored = publication_edges_touching(&tx, &key, hub, MAX_ITEM_MUTATIONS as u32)
+                .await
+                .unwrap();
+            assert!(restored.iter().all(|e| e.visible == (&e.id != removed)));
+            tx.rollback().await.unwrap();
+            assert!(
+                !store
+                    .item_get(&key, leaf)
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .summary
+                    .alive
+            );
+        }
+    }
+
+    #[tokio::test]
     async fn retained_edge_ids_query_uses_covering_endpoint_key_indexes_without_analyze() {
         let dir = tempfile::tempdir().unwrap();
         let url = format!("sqlite://{}?mode=rwc", dir.path().join("plan.db").display());
         let store = crate::Store::open(&url).await.unwrap();
+        let page = projected_edges_query(col("e", "local_id").is_in(1..=i64::from(MAX_ITEM_PAGE)));
+        let plan = explain(&store, &page).await;
+        assert!(
+            plan.contains("SEARCH e USING INTEGER PRIMARY KEY")
+                && !plan.contains("weft_item_edge_natural"),
+            "expected primary key lookup for a retained page: {plan}"
+        );
         let after = [0x01u8; 16];
 
         for after_arg in [None, Some(after.as_slice())] {
