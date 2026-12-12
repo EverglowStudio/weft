@@ -122,6 +122,7 @@ pub(crate) struct ItemAccess {
     tx: mpsc::Sender<Operation>,
     pub(crate) sync_extensions: watch::Receiver<Vec<Arc<dyn crate::item_sync::SyncRoundExtension>>>,
     pub(crate) item_pull_pause: Arc<crate::item_sync::PullPauseRegistry>,
+    active_pull: Option<Arc<crate::item_sync::ActiveRemotePullGuard>>,
     pub(crate) auto_select_bodies: watch::Receiver<Option<BodySelectionPolicy>>,
     pub(crate) changed: watch::Receiver<u64>,
     pub(crate) stop: CancellationToken,
@@ -135,6 +136,7 @@ impl Owner {
             tx: self.tx.clone(),
             sync_extensions: self.sync_extensions.subscribe(),
             item_pull_pause: self.item_pull_pause.clone(),
+            active_pull: None,
             auto_select_bodies: self.auto_select_bodies.subscribe(),
             changed: self.change_version.clone(),
             stop: self.stop.clone(),
@@ -145,6 +147,14 @@ impl Owner {
     }
 }
 impl ItemAccess {
+    pub(crate) fn try_begin_pull(&self, key: &ItemSpaceKey) -> Option<Self> {
+        let active = self.item_pull_pause.try_begin_pull(key)?;
+        Some(Self {
+            active_pull: Some(Arc::new(active)),
+            ..self.clone()
+        })
+    }
+
     pub(crate) async fn submit<T, F>(&self, write: bool, operation: F) -> Result<T, ConnectError>
     where
         T: Send + 'static,
@@ -168,14 +178,19 @@ impl ItemAccess {
         {
             return Err(ConnectError::failed_precondition("owner is closed"));
         }
+        // Only started actor work outlives a cancelled pull. A queued request
+        // must not keep the round alive while another operation owns the actor.
+        let pull = self.active_pull.as_ref().map(Arc::downgrade);
         let (reply, receive) = oneshot::channel();
         self.tx
             .send(Operation::Storage(Box::new(move |store| {
                 Box::pin(async move {
-                    if reply.is_closed() {
+                    let active = pull.as_ref().and_then(|guard| guard.upgrade());
+                    if reply.is_closed() || (pull.is_some() && active.is_none()) {
                         return false;
                     }
                     let result = operation(store).await;
+                    drop(active);
                     let changed = result.as_ref().is_ok_and(|(_, changed)| *changed);
                     let _ = reply.send(result.map(|(value, _)| value));
                     changed
@@ -345,24 +360,29 @@ impl ItemAccess {
         key: ItemSpaceKey,
     ) -> Result<ItemSpaceState, ConnectError> {
         self.submit(false, move |store| {
-            Box::pin(async move {
-                store
-                    .item_state_without_recovery(&key)
-                    .await
-                    .map_err(error)
-            })
+            Box::pin(async move { store.item_state_without_recovery(&key).await.map_err(error) })
         })
         .await
     }
     pub(crate) async fn item_state_respecting_pull_pause(
         &self,
         key: ItemSpaceKey,
-    ) -> Result<ItemSpaceState, ConnectError> {
-        if let Some(_active) = self.item_pull_pause.try_begin_pull(&key) {
-            self.item_state(key).await
-        } else {
-            self.item_state_without_recovery(key).await
-        }
+    ) -> Result<(ItemSpaceState, bool), ConnectError> {
+        let pause = self.item_pull_pause.clone();
+        self.submit(false, move |store| {
+            Box::pin(async move {
+                // A cancelled next() can leave the stream waiting for its reply
+                // indefinitely. Only the actor owns the recovery work.
+                let active = pause.try_begin_pull(&key);
+                let state = if active.is_some() {
+                    store.item_state(&key).await
+                } else {
+                    store.item_state_without_recovery(&key).await
+                };
+                Ok((state.map_err(error)?, active.is_none()))
+            })
+        })
+        .await
     }
     pub(crate) async fn item_page(&self, request: PageItems) -> Result<ItemRawPage, ConnectError> {
         self.submit(false, move |store| {
@@ -398,7 +418,7 @@ impl ItemAccess {
         let guard = self.stats.watch();
         Box::pin(async_stream::try_stream! {
             let _guard = guard;
-            let mut last = access.item_state_respecting_pull_pause(key.clone()).await?;
+            let (mut last, _) = access.item_state_respecting_pull_pause(key.clone()).await?;
             let mut emitted = web_time::Instant::now();
             yield last.clone();
             loop {
@@ -409,7 +429,7 @@ impl ItemAccess {
                     value = changed.changed() => { if value.is_err() { break; } true },
                 };
                 if refresh {
-                    let current = access.item_state_respecting_pull_pause(key.clone()).await?;
+                    let (current, _) = access.item_state_respecting_pull_pause(key.clone()).await?;
                     if current == last { continue; }
                     last = current;
                 }

@@ -723,15 +723,10 @@ async fn finish_round(
 ) -> Result<(ItemSpaceState, ItemSpaceState, Duration, bool), ConnectError> {
     let right = source.item_state(key.clone()).await?;
     let (left, round_pull_paused) = match local {
-        SyncClient::Local(access) => {
-            if pull_paused {
-                (access.item_state_without_recovery(key.clone()).await?, true)
-            } else if let Some(_active) = access.item_pull_pause.try_begin_pull(key) {
-                (local.item_state(key.clone()).await?, false)
-            } else {
-                (access.item_state_without_recovery(key.clone()).await?, true)
-            }
+        SyncClient::Local(access) if pull_paused => {
+            (access.item_state_without_recovery(key.clone()).await?, true)
         }
+        SyncClient::Local(access) => access.item_state_respecting_pull_pause(key.clone()).await?,
         _ => (local.item_state(key.clone()).await?, pull_paused),
     };
     validate_state(key, &left)?;
@@ -839,7 +834,8 @@ pub(crate) async fn cycle_client(
             validate_state(key, &right)?;
             pull_paused.borrow_and_update();
             let (mut progress, left, mut pull_was_paused) =
-                if let Some(_active_pull) = access.item_pull_pause.try_begin_pull(key) {
+                if let Some(pulling) = access.try_begin_pull(key) {
+                    let local = SyncClient::Local(pulling);
                     let left = local.item_state(key.clone()).await?;
                     validate_state(key, &left)?;
                     let (pulled, left) =

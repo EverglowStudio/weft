@@ -1,17 +1,28 @@
 //! Round boundaries use real Owner queues, SQLite transactions and native updates.
 use super::*;
 use crate::{ErrorCode, service::Owner};
+use futures::FutureExt;
 use sea_orm::{
     ConnectionTrait, TransactionTrait,
     sea_query::{Alias, Expr, ExprTrait, Query},
 };
 use std::collections::BTreeMap;
 
+const WAIT: Duration = Duration::from_secs(5);
+
 fn key() -> ItemSpaceKey {
     ItemSpaceKey {
         app_id: "platform".into(),
         workspace_id: uuid::Uuid::now_v7().to_string(),
     }
+}
+
+async fn stored_state(owner: &Owner, key: &ItemSpaceKey) -> ItemSpaceState {
+    owner
+        .item_access()
+        .item_state_without_recovery(key.clone())
+        .await
+        .unwrap()
 }
 
 async fn create(owner: &Owner, key: &ItemSpaceKey) -> ItemMutationResult {
@@ -334,15 +345,110 @@ async fn final_state_error_is_returned_without_publishing_success() {
 }
 
 #[tokio::test]
+async fn cancelled_watch_next_drains_after_actor_recovery_without_repolling() {
+    let left = Owner::open("sqlite::memory:").await.unwrap();
+    let right = Owner::open("sqlite::memory:").await.unwrap();
+    for initial in [true, false] {
+        let key = key();
+        let (pending, source, chunk) = missing_chunk(&left, &right, &key).await;
+        let mut watched = left.item_watch(key.clone());
+        if !initial {
+            assert_eq!(next(&mut watched).await.unwrap(), pending);
+        }
+        stage_inbox_chunk(&left, &key, chunk).await;
+        left.notify_storage_changed().await.unwrap();
+
+        // Hold the sole SQLite connection so the actor cannot finish recovery
+        // until we have cancelled next() and observed a waiting pause.
+        let tx = left
+            .storage(|store| Box::pin(async move { Ok(store.connection().begin().await.unwrap()) }))
+            .await
+            .unwrap();
+        let mut active = left.item_pull_pause.gate(&key).active_pulls.subscribe();
+        assert!(futures::poll!(watched.next()).is_pending());
+        tokio::time::timeout(WAIT, active.changed())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(*active.borrow(), 1);
+        let pause = left.pause_remote_item_pull(&key);
+        tokio::pin!(pause);
+        assert!(futures::poll!(pause.as_mut()).is_pending());
+        tx.rollback().await.unwrap();
+        let guard = tokio::time::timeout(WAIT, pause)
+            .await
+            .expect("a parked stream must not retain completed work");
+        let recovered = stored_state(&left, &key).await;
+        assert_eq!(
+            (recovered.change_head, recovered.pending),
+            (pending.change_head + 1, 0)
+        );
+        assert_eq!(recovered.applied_version, source.applied_version);
+        assert_eq!(next(&mut watched).await.unwrap(), recovered);
+        drop(guard);
+        assert!(left.item_pull_pause.try_begin_pull(&key).is_some());
+    }
+    left.close().await.unwrap();
+    right.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn cancelled_pull_drains_started_fragment_but_releases_queued_work() {
+    let left = Owner::open("sqlite::memory:").await.unwrap();
+    let right = Owner::open("sqlite::memory:").await.unwrap();
+    let sibling = key();
+    let key = key();
+    let (pending, source, chunk) = missing_chunk(&left, &right, &key).await;
+    let (entered, started) = tokio::sync::oneshot::channel();
+    let (release, resume) = tokio::sync::oneshot::channel();
+    {
+        let pull = left.item_access().try_begin_pull(&key).unwrap();
+        let space = key.clone();
+        let mut receive = Box::pin(pull.submit(true, move |store| {
+            Box::pin(async move {
+                entered.send(()).unwrap();
+                resume.await.unwrap();
+                store
+                    .item_receive_fragment(&space, &chunk)
+                    .await
+                    .map_err(crate::items::error)
+            })
+        }));
+        assert!(futures::poll!(&mut receive).is_pending());
+        tokio::time::timeout(WAIT, started).await.unwrap().unwrap();
+        let queued = left.item_access().try_begin_pull(&sibling).unwrap();
+        assert!(queued.item_state(sibling.clone()).now_or_never().is_none());
+    }
+    let sibling_guard = left
+        .pause_remote_item_pull(&sibling)
+        .now_or_never()
+        .expect("cancelled queued work must not wait for another space");
+    let pause = left.pause_remote_item_pull(&key);
+    tokio::pin!(pause);
+    assert!(futures::poll!(pause.as_mut()).is_pending());
+    release.send(()).unwrap();
+    let guard = tokio::time::timeout(WAIT, pause).await.unwrap();
+    let state = stored_state(&left, &key).await;
+    assert_eq!(
+        (state.change_head, state.pending),
+        (pending.change_head + 1, 0)
+    );
+    assert_eq!(state.applied_version, source.applied_version);
+    drop((sibling_guard, guard));
+    left.close().await.unwrap();
+    right.close().await.unwrap();
+}
+
+#[tokio::test]
 async fn pause_remote_item_pull_freezes_incoming_sync_and_resumes_immediately_on_drop() {
     let left_owner = Owner::open("sqlite::memory:").await.unwrap();
     let right_owner = Owner::open("sqlite::memory:").await.unwrap();
     let key = key();
     let remote_client = Client::direct(right_owner.clone());
-    let (publish, _status) = watch::channel(PeerStatus::default());
+    let (publish, mut status) = watch::channel(PeerStatus::default());
     let stop = CancellationToken::new();
 
-    // 1. Cancel-safety & active-pull draining on PullPauseRegistry directly.
+    // Cancelling a pending pause restores admission without waiting for the pull.
     {
         let active = left_owner
             .item_pull_pause
@@ -351,12 +457,7 @@ async fn pause_remote_item_pull_freezes_incoming_sync_and_resumes_immediately_on
         {
             let paused_fut = left_owner.pause_remote_item_pull(&key);
             tokio::pin!(paused_fut);
-            assert!(
-                tokio::time::timeout(Duration::from_millis(30), &mut paused_fut)
-                    .await
-                    .is_err(),
-                "pause must wait while an active pull round is in flight"
-            );
+            assert!(futures::poll!(paused_fut.as_mut()).is_pending());
             assert!(left_owner.is_remote_item_pull_paused(&key));
         }
         // Leaving the block drops the pending pause future before active finishes.
@@ -368,8 +469,10 @@ async fn pause_remote_item_pull_freezes_incoming_sync_and_resumes_immediately_on
         );
     }
 
-    // 2. End-to-end cycle_client: remote ops do not advance local change_head while paused,
-    //    local->remote push still succeeds, and dropping the guard resumes immediately.
+    // Start with a remote change already waiting when the first round runs.
+    let guard = left_owner.pause_remote_item_pull(&key).await;
+    let concurrent = left_owner.pause_remote_item_pull(&key).await;
+    create(&right_owner, &key).await;
     let task_access = left_owner.item_access();
     let task_remote = remote_client.clone();
     let task_key = key.clone();
@@ -390,25 +493,15 @@ async fn pause_remote_item_pull_freezes_incoming_sync_and_resumes_immediately_on
         .await
     });
 
-    // Wait for initial sync round to settle, then pause remote pulls on left_owner.
-    let guard = left_owner.pause_remote_item_pull(&key).await;
+    tokio::time::timeout(WAIT, status.wait_for(|s| s.phase == "Connecting"))
+        .await
+        .unwrap()
+        .unwrap();
+    drop(concurrent);
     assert!(left_owner.is_remote_item_pull_paused(&key));
-    let before = left_owner
-        .item_access()
-        .item_state_without_recovery(key.clone())
-        .await
-        .unwrap();
-
-    // Remote commits new operations while left_owner holds the pause guard.
-    let _remote_write = create(&right_owner, &key).await;
-    tokio::time::sleep(Duration::from_millis(200)).await;
-    let during = left_owner
-        .item_access()
-        .item_state_without_recovery(key.clone())
-        .await
-        .unwrap();
+    let during = stored_state(&left_owner, &key).await;
     assert_eq!(
-        during.change_head, before.change_head,
+        during.change_head, 0,
         "remote commits must not advance local change_head while pull pause guard is held"
     );
 
@@ -429,54 +522,33 @@ async fn pause_remote_item_pull_freezes_incoming_sync_and_resumes_immediately_on
         })
         .await
         .unwrap();
-    let pushed = tokio::time::timeout(Duration::from_secs(5), async {
+    let mut remote_watch = right_owner.item_watch(key.clone());
+    let pushed = tokio::time::timeout(WAIT, async {
         loop {
-            let rs = right_owner.item_state(key.clone()).await.unwrap();
-            if rs.item_count >= 2 {
-                return rs;
+            let state = next(&mut remote_watch).await.unwrap();
+            if state.item_count == 2 {
+                break state;
             }
-            tokio::time::sleep(Duration::from_millis(20)).await;
         }
     })
     .await
     .expect("outbound local->remote push must still succeed while pull is paused");
     assert_eq!(pushed.item_count, 2);
+    drop(remote_watch);
 
-    // Local still has only its own item (1), NOT the remote item.
-    assert_eq!(
-        left_owner
-            .item_access()
-            .item_state_without_recovery(key.clone())
-            .await
-            .unwrap()
-            .item_count,
-        1
-    );
+    assert_eq!(stored_state(&left_owner, &key).await.item_count, 1);
 
     // Dropping the pause guard wakes cycle_client immediately (well below the 2s idle delay).
-    let resumed_at = std::time::Instant::now();
     drop(guard);
-    let after = tokio::time::timeout(Duration::from_secs(2), async {
-        loop {
-            let ls = left_owner
-                .item_access()
-                .item_state_without_recovery(key.clone())
-                .await
-                .unwrap();
-            if ls.item_count >= 2 {
-                return ls;
-            }
-            tokio::time::sleep(Duration::from_millis(15)).await;
-        }
-    })
+    tokio::time::timeout(
+        Duration::from_millis(1500),
+        status.wait_for(|s| s.phase == "Ready"),
+    )
     .await
-    .expect("remote ops must pull promptly after pause guard drops");
-    assert_eq!(after.item_count, 2);
-    assert!(
-        resumed_at.elapsed() < Duration::from_millis(1500),
-        "pull resume took too long: {:?}",
-        resumed_at.elapsed()
-    );
+    .expect("remote ops must pull promptly after the last pause drops")
+    .unwrap();
+    let after = stored_state(&left_owner, &key).await;
+    assert_eq!(after.applied_version, pushed.applied_version);
 
     stop.cancel();
     sync_task.await.unwrap().unwrap();
@@ -501,9 +573,14 @@ async fn pause_remote_item_pull_blocks_pending_inbox_recovery_and_preserves_conn
     pull.through = 0;
     push.through = after_pull.head;
 
-    // Pause remote pulls BEFORE staging the completing chunk into the inbox.
-    let guard = left_owner.pause_remote_item_pull(&key).await;
     stage_inbox_chunk(&left_owner, &key, chunk).await;
+    // Queue a watch read, then pause before the actor gets to run it.
+    let mut watched = left_owner.item_watch(key.clone());
+    assert!(futures::poll!(watched.next()).is_pending());
+    let guard = left_owner
+        .pause_remote_item_pull(&key)
+        .now_or_never()
+        .expect("queued reads must not reserve active recovery");
 
     let (publish, status) = watch::channel(PeerStatus::default());
     let (left, _, delay, round_paused) = finish_round(
@@ -535,7 +612,6 @@ async fn pause_remote_item_pull_blocks_pending_inbox_recovery_and_preserves_conn
     );
 
     // item_watch must also observe state without triggering inbox recovery while paused.
-    let mut watched = left_owner.item_watch(key.clone());
     let snap = crate::timeout(Duration::from_secs(5), next(&mut watched))
         .await
         .unwrap()
