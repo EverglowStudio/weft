@@ -823,6 +823,12 @@ impl IngestRuntime {
         }
     }
 
+    /// Returns `(plugin_id, request_id)` pairs for jobs that can still be claimed
+    /// or resumed on this database, so route attempt fences for those jobs are preserved.
+    pub async fn claimable_route_attempts(&self) -> Result<Vec<(String, String)>> {
+        Ok(self.inner.jobs.claimable_route_attempts().await?)
+    }
+
     /// Reclaim unsealed staging scratch files for a permanently settled unsuccessful
     /// or cancelled job owned by this node. Joins any still-draining local worker
     /// before removing scratch files so the staging reservation is freed immediately

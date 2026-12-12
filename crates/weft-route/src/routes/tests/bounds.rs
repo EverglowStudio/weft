@@ -191,3 +191,185 @@ async fn proxy_http_still_validates_target_tls() {
     assert!(matches!(response, Err(RouteClientError::Transport)));
     server.await.unwrap();
 }
+
+#[tokio::test]
+async fn runtime_reclaims_stale_attempts_at_capacity_and_supports_retire_and_prune() {
+    use sea_orm::{
+        ConnectionTrait as _,
+        sea_query::{Alias, Expr, Query},
+    };
+
+    let owner = fixture_store::owner("sqlite::memory:").await.unwrap();
+    // Pre-populate MAX_ROUTE_REQUESTS historical rows before starting RouteRuntime.
+    owner
+        .storage_write(|store| {
+            Box::pin(async move {
+                for start in (0..crate::storage::MAX_ROUTE_REQUESTS).step_by(256) {
+                    let mut insert = Query::insert()
+                        .into_table(Alias::new("weft_route_attempt"))
+                        .columns([
+                            Alias::new("plugin_id"),
+                            Alias::new("request_id"),
+                            Alias::new("attempt"),
+                        ])
+                        .to_owned();
+                    let end = (start + 256).min(crate::storage::MAX_ROUTE_REQUESTS);
+                    for i in start..end {
+                        insert.values_panic([
+                            Expr::val("historical"),
+                            Expr::val(format!("old-{i:06}")),
+                            Expr::val(1i64),
+                        ]);
+                    }
+                    store
+                        .connection()
+                        .execute(&insert)
+                        .await
+                        .map_err(|e| weft_core::ConnectError::internal(e.to_string()))?;
+                }
+                Ok(())
+            })
+        })
+        .await
+        .unwrap();
+
+    let runtime = crate::routes::attach_routes(&owner, None, ProviderCapacity::new(8, 4).unwrap())
+        .await
+        .unwrap();
+
+    // Acquiring on a full table must automatically reclaim stale historical attempts.
+    let active = runtime
+        .acquire(
+            request("provider", "live-job", 1, RouteSelection::Direct),
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+
+    // Refuses to retire an active lease's fence.
+    assert!(
+        !runtime
+            .retire_attempt("provider".into(), "live-job".into(), 1)
+            .await
+            .unwrap()
+    );
+
+    // Ephemeral lease retired atomically on release_and_retire.
+    let ephemeral = runtime
+        .acquire(
+            request("provider", "ephemeral-1", 1, RouteSelection::Direct),
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    ephemeral.release_and_retire().await.unwrap();
+    // Because the ephemeral receipt was retired, retiring again returns false.
+    assert!(
+        !runtime
+            .retire_attempt("provider".into(), "ephemeral-1".into(), 1)
+            .await
+            .unwrap()
+    );
+
+    // Snapshot watermark before another claim lands and releases; prune must preserve it (TOCTOU safe).
+    let watermark = runtime.attempt_watermark();
+    let mid_scan = runtime
+        .acquire(
+            request("provider", "claimed-during-scan", 1, RouteSelection::Direct),
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    mid_scan.release().await.unwrap();
+
+    // prune_attempts_except preserves `keep`, active leases, AND anything claimed after `watermark`.
+    let keep = vec![("historical".to_owned(), "old-004095".to_owned())];
+    let pruned = runtime
+        .prune_attempts_except(keep, watermark)
+        .await
+        .unwrap();
+    assert!(pruned > 0);
+    assert!(matches!(
+        runtime
+            .acquire(
+                request("provider", "claimed-during-scan", 1, RouteSelection::Direct),
+                CancellationToken::new(),
+            )
+            .await,
+        Err(RouteError::StaleAttempt)
+    ));
+
+    // Active lease fence is still durable after release + stale retry check.
+    active.release().await.unwrap();
+    assert!(matches!(
+        runtime
+            .acquire(
+                request("provider", "live-job", 1, RouteSelection::Direct),
+                CancellationToken::new(),
+            )
+            .await,
+        Err(RouteError::StaleAttempt)
+    ));
+    // Now that the job is settled and released, explicit retire removes its fence.
+    assert!(
+        runtime
+            .retire_attempt("provider".into(), "live-job".into(), 1)
+            .await
+            .unwrap()
+    );
+
+    // Queue a stale duplicate waiter while a candidate drain is in progress; release_and_retire
+    // must NOT delete the persisted fence while that waiter sits in Actor::pending.
+    let gated = runtime
+        .acquire(
+            request("provider", "pending-fence", 1, RouteSelection::Direct),
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    runtime
+        .stage_catalog(RouteCatalog::default())
+        .await
+        .unwrap();
+    let queued_runtime = runtime.clone();
+    let stale_waiter = tokio::spawn(async move {
+        queued_runtime
+            .acquire(
+                request("provider", "pending-fence", 1, RouteSelection::Direct),
+                CancellationToken::new(),
+            )
+            .await
+    });
+    let mut status = runtime.status();
+    tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            if status.borrow_and_update().queued_leases >= 1 {
+                break;
+            }
+            status.changed().await.unwrap();
+        }
+    })
+    .await
+    .unwrap();
+    // release_and_retire reaps `gated` without deleting its fence because `stale_waiter` is queued.
+    gated.release_and_retire().await.unwrap();
+    assert!(matches!(
+        tokio::time::timeout(Duration::from_secs(2), stale_waiter)
+            .await
+            .unwrap()
+            .unwrap(),
+        Err(RouteError::StaleAttempt)
+    ));
+
+    owner.close().await.unwrap();
+    assert_eq!(
+        runtime
+            .retire_attempt("provider".into(), "after-close".into(), 1)
+            .await,
+        Err(RouteError::Unavailable)
+    );
+    assert_eq!(
+        runtime.prune_attempts_except(Vec::new(), 0).await,
+        Err(RouteError::Unavailable)
+    );
+}

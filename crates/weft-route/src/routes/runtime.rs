@@ -3,17 +3,20 @@ use super::{
     RouteEndpoint, RouteEngineConfig, RouteError, RouteLease,
     engine::{Engine, EngineSource},
 };
-use crate::storage::RouteStore;
-use crate::storage::validate_route_id;
+use crate::storage::{MAX_ROUTE_REQUESTS, RouteStore, RouteStoreError, validate_route_id};
 use std::{
-    collections::{BTreeMap, VecDeque},
-    sync::{Arc, Weak},
+    collections::{BTreeMap, HashMap, HashSet, VecDeque},
+    sync::{
+        Arc, Weak,
+        atomic::{AtomicU64, Ordering},
+    },
     time::Duration,
 };
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc, oneshot, watch};
 use weft_core::service::{Owner, OwnerCloseHook, StorageFuture};
 
 pub const MAX_QUEUED_LEASES: usize = 128;
+const RECENT_CLAIM_WINDOW: usize = (MAX_ROUTE_REQUESTS / 2) as usize;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum RouteSelection {
@@ -56,15 +59,35 @@ impl RoutePermit {
     pub fn client(&self) -> Result<RouteClient, weft_route_client::RouteClientError> {
         RouteClient::new(self.lease.clone(), self.cancellation.clone())
     }
-    pub async fn release(mut self) -> Result<(), RouteError> {
+    pub async fn release(self) -> Result<(), RouteError> {
+        self.release_inner(false).await
+    }
+    /// Release the lease and retire its persisted attempt fence once reaped.
+    /// Safe only for single-shot ephemeral requests whose `request_id` cannot be
+    /// replayed after completion.
+    pub async fn release_and_retire(self) -> Result<(), RouteError> {
+        self.release_inner(true).await
+    }
+    async fn release_inner(mut self, retire: bool) -> Result<(), RouteError> {
         self.cancellation.cancel();
         let Some(tx) = self.release.take() else {
             return Ok(());
         };
         let (reply, receive) = oneshot::channel();
-        tx.send(Command::Release(self.lease.lease_id.clone(), Some(reply)))
-            .await
-            .map_err(|_| RouteError::Unavailable)?;
+        let retire = retire.then(|| {
+            (
+                self.lease.plugin_id.clone(),
+                self.lease.request_id.clone(),
+                self.lease.attempt,
+            )
+        });
+        tx.send(Command::Release {
+            id: self.lease.lease_id.clone(),
+            retire,
+            reply: Some(reply),
+        })
+        .await
+        .map_err(|_| RouteError::Unavailable)?;
         receive.await.map_err(|_| RouteError::Unavailable)?
     }
 }
@@ -72,7 +95,11 @@ impl Drop for RoutePermit {
     fn drop(&mut self) {
         if let Some(tx) = self.release.take() {
             self.cancellation.cancel();
-            let _ = tx.try_send(Command::Release(self.lease.lease_id.clone(), None));
+            let _ = tx.try_send(Command::Release {
+                id: self.lease.lease_id.clone(),
+                retire: None,
+                reply: None,
+            });
         }
     }
 }
@@ -81,6 +108,7 @@ pub struct RouteRuntime {
     tx: mpsc::Sender<Command>,
     admission: Arc<Semaphore>,
     stop: CancellationToken,
+    claim_seq: Arc<AtomicU64>,
     status: watch::Receiver<RouteStatus>,
     done: weft_core::task::Owned<Result<(), RouteError>>,
 }
@@ -98,7 +126,22 @@ struct Active {
 }
 enum Command {
     Acquire(Pending),
-    Release(String, Option<oneshot::Sender<Result<(), RouteError>>>),
+    Release {
+        id: String,
+        retire: Option<(String, String, u64)>,
+        reply: Option<oneshot::Sender<Result<(), RouteError>>>,
+    },
+    RetireAttempt {
+        plugin_id: String,
+        request_id: String,
+        max_attempt: u64,
+        reply: oneshot::Sender<Result<bool, RouteError>>,
+    },
+    PruneAttempts {
+        keep: Vec<(String, String)>,
+        watermark: u64,
+        reply: oneshot::Sender<Result<u64, RouteError>>,
+    },
     Stage(RouteCatalog, oneshot::Sender<Result<(), RouteError>>),
     Import {
         subscription_id: String,
@@ -140,10 +183,12 @@ impl RouteRuntime {
             weft_core::task::Owned::channel(weft_core::CancellationToken::new(), || {
                 Err(RouteError::Engine)
             });
+        let claim_seq = Arc::new(AtomicU64::new(0));
         let runtime = Arc::new(Self {
             tx: tx.clone(),
             admission: Arc::new(Semaphore::new(MAX_QUEUED_LEASES)),
             stop: stop.clone(),
+            claim_seq: claim_seq.clone(),
             status,
             done,
         });
@@ -163,6 +208,10 @@ impl RouteRuntime {
                 finished: VecDeque::new(),
                 active: BTreeMap::new(),
                 pending: VecDeque::new(),
+                claim_seq,
+                evicted_through_seq: 0,
+                recent_claims: VecDeque::new(),
+                recent_seq: HashMap::new(),
                 status: status_tx,
             };
             let initialized = actor.rebuild().await;
@@ -287,7 +336,12 @@ impl RouteRuntime {
 
     pub async fn release(&self, lease_id: String) -> Result<(), RouteError> {
         let (reply, receive) = oneshot::channel();
-        self.send(Command::Release(lease_id, Some(reply))).await?;
+        self.send(Command::Release {
+            id: lease_id,
+            retire: None,
+            reply: Some(reply),
+        })
+        .await?;
         receive.await.map_err(|_| RouteError::Unavailable)?
     }
 
@@ -295,6 +349,54 @@ impl RouteRuntime {
     pub async fn watch_lease(&self, lease_id: String) -> Result<CancellationToken, RouteError> {
         let (reply, receive) = oneshot::channel();
         self.send(Command::Watch(lease_id, reply)).await?;
+        receive.await.map_err(|_| RouteError::Unavailable)?
+    }
+
+    /// Retire a persisted route attempt fence after the owning request has permanently settled.
+    /// Never removes an attempt belonging to a currently active lease or a newer attempt number.
+    pub async fn retire_attempt(
+        &self,
+        plugin_id: String,
+        request_id: String,
+        max_attempt: u64,
+    ) -> Result<bool, RouteError> {
+        validate_route_id(&plugin_id)?;
+        validate_route_id(&request_id)?;
+        if max_attempt == 0 || max_attempt > i64::MAX as u64 {
+            return Err(RouteError::Invalid);
+        }
+        let (reply, receive) = oneshot::channel();
+        self.send(Command::RetireAttempt {
+            plugin_id,
+            request_id,
+            max_attempt,
+            reply,
+        })
+        .await?;
+        receive.await.map_err(|_| RouteError::Unavailable)?
+    }
+
+    /// Snapshot the monotonic claim watermark before building a `keep` list for
+    /// [`Self::prune_attempts_except`] so any attempt claimed during that scan is protected.
+    pub fn attempt_watermark(&self) -> u64 {
+        self.claim_seq.load(Ordering::Acquire)
+    }
+
+    /// Reclaim persisted route attempt fences except `keep`, any currently active or queued
+    /// leases, and any attempts claimed after `watermark`.
+    /// Fails closed (`Ok(0)`) if more than `MAX_ROUTE_REQUESTS / 2` claims elapsed since `watermark`.
+    pub async fn prune_attempts_except(
+        &self,
+        keep: Vec<(String, String)>,
+        watermark: u64,
+    ) -> Result<u64, RouteError> {
+        let (reply, receive) = oneshot::channel();
+        self.send(Command::PruneAttempts {
+            keep,
+            watermark,
+            reply,
+        })
+        .await?;
         receive.await.map_err(|_| RouteError::Unavailable)?
     }
 
@@ -350,6 +452,10 @@ struct Actor {
     finished: VecDeque<(String, Result<(), RouteError>)>,
     active: BTreeMap<String, Active>,
     pending: VecDeque<Pending>,
+    claim_seq: Arc<AtomicU64>,
+    evicted_through_seq: u64,
+    recent_claims: VecDeque<(String, String)>,
+    recent_seq: HashMap<(String, String), u64>,
     status: watch::Sender<RouteStatus>,
 }
 impl Actor {
@@ -499,7 +605,7 @@ impl Actor {
     async fn handle(&mut self, command: Command) -> Result<(), RouteError> {
         match command {
             Command::Acquire(pending) => self.pending.push_back(pending),
-            Command::Release(id, reply) => {
+            Command::Release { id, retire, reply } => {
                 let result = self.release(&id).await;
                 let fatal = matches!(result, Err(RouteError::Shutdown | RouteError::Storage));
                 if let Err(error) = &result {
@@ -508,12 +614,46 @@ impl Actor {
                 if fatal {
                     self.fail_closed().await;
                 }
+                let final_result = if result.is_ok()
+                    && let Some((plugin_id, request_id, max_attempt)) = retire
+                {
+                    self.retire_attempt(&plugin_id, &request_id, max_attempt)
+                        .await
+                        .map(|_| ())
+                } else {
+                    result.clone()
+                };
                 if let Some(reply) = reply {
-                    let _ = reply.send(result.clone());
+                    let _ = reply.send(final_result);
                 }
                 if fatal {
                     result?;
                 }
+            }
+            Command::RetireAttempt {
+                plugin_id,
+                request_id,
+                max_attempt,
+                reply,
+            } => {
+                if reply.is_closed() {
+                    return Ok(());
+                }
+                let result = self
+                    .retire_attempt(&plugin_id, &request_id, max_attempt)
+                    .await;
+                let _ = reply.send(result);
+            }
+            Command::PruneAttempts {
+                keep,
+                watermark,
+                reply,
+            } => {
+                if reply.is_closed() {
+                    return Ok(());
+                }
+                let result = self.prune_attempts(keep, watermark).await;
+                let _ = reply.send(result);
             }
             Command::Watch(id, reply) => {
                 let _ = reply.send(
@@ -878,6 +1018,192 @@ impl Actor {
         Ok(generation)
     }
 
+    fn live_pending_keys(&self) -> impl Iterator<Item = (&str, &str)> {
+        self.pending
+            .iter()
+            .filter(|pending| !pending.reply.is_closed() && !pending.cancellation.is_cancelled())
+            .map(|pending| {
+                (
+                    pending.request.plugin_id.as_str(),
+                    pending.request.request_id.as_str(),
+                )
+            })
+    }
+
+    fn touch_recent(&mut self, plugin_id: &str, request_id: &str) {
+        let seq = self.claim_seq.fetch_add(1, Ordering::AcqRel) + 1;
+        let key = (plugin_id.to_owned(), request_id.to_owned());
+        if self.recent_seq.insert(key.clone(), seq).is_some() {
+            if let Some(pos) = self.recent_claims.iter().position(|entry| entry == &key) {
+                self.recent_claims.remove(pos);
+            }
+            self.recent_claims.push_back(key);
+            return;
+        }
+        while self.recent_claims.len() >= RECENT_CLAIM_WINDOW {
+            if let Some(evicted) = self.recent_claims.pop_front()
+                && let Some(evicted_seq) = self.recent_seq.remove(&evicted)
+            {
+                self.evicted_through_seq = self.evicted_through_seq.max(evicted_seq);
+            }
+        }
+        self.recent_claims.push_back(key);
+    }
+
+    fn remove_recent(&mut self, plugin_id: &str, request_id: &str) {
+        let key = (plugin_id.to_owned(), request_id.to_owned());
+        if self.recent_seq.remove(&key).is_some() {
+            self.recent_claims.retain(|entry| entry != &key);
+        }
+    }
+
+    fn protected_attempts(&self) -> Vec<(String, String)> {
+        let mut seen = HashSet::new();
+        let mut protected = Vec::new();
+        for active in self.active.values() {
+            let key = (
+                active.lease.plugin_id.clone(),
+                active.lease.request_id.clone(),
+            );
+            if seen.insert(key.clone()) {
+                protected.push(key);
+            }
+        }
+        for (plugin_id, request_id) in self.live_pending_keys() {
+            let key = (plugin_id.to_owned(), request_id.to_owned());
+            if seen.insert(key.clone()) {
+                protected.push(key);
+            }
+        }
+        let max_protected = (MAX_ROUTE_REQUESTS - 1) as usize;
+        for key in self.recent_claims.iter().rev() {
+            if protected.len() >= max_protected {
+                break;
+            }
+            if seen.insert(key.clone()) {
+                protected.push(key.clone());
+            }
+        }
+        protected
+    }
+
+    async fn retire_attempt(
+        &mut self,
+        plugin_id: &str,
+        request_id: &str,
+        max_attempt: u64,
+    ) -> Result<bool, RouteError> {
+        validate_route_id(plugin_id)?;
+        validate_route_id(request_id)?;
+        if max_attempt == 0 || max_attempt > i64::MAX as u64 {
+            return Err(RouteError::Invalid);
+        }
+        if self.stop.is_cancelled() {
+            return Err(RouteError::Unavailable);
+        }
+        if self.active.values().any(|active| {
+            active.lease.plugin_id == plugin_id && active.lease.request_id == request_id
+        }) || self
+            .live_pending_keys()
+            .any(|(plugin, request)| plugin == plugin_id && request == request_id)
+        {
+            return Ok(false);
+        }
+        let owner = self.owner()?;
+        let plugin = plugin_id.to_owned();
+        let request = request_id.to_owned();
+        let write = owner.storage_write(move |store| {
+            Box::pin(async move {
+                Ok(store
+                    .route_retire_attempt(&plugin, &request, max_attempt)
+                    .await)
+            })
+        });
+        let deleted = tokio::select! { biased;
+            _ = self.stop.cancelled() => return Err(RouteError::Unavailable),
+            result = write => result.map_err(|_| {
+                if self.stop.is_cancelled() {
+                    RouteError::Unavailable
+                } else {
+                    RouteError::Storage
+                }
+            })??,
+        };
+        if deleted {
+            self.remove_recent(plugin_id, request_id);
+        }
+        Ok(deleted)
+    }
+
+    async fn prune_attempts(
+        &mut self,
+        keep: Vec<(String, String)>,
+        watermark: u64,
+    ) -> Result<u64, RouteError> {
+        if self.stop.is_cancelled() {
+            return Err(RouteError::Unavailable);
+        }
+        if self.evicted_through_seq > watermark {
+            return Ok(0);
+        }
+        let mut seen = HashSet::new();
+        let mut protected = Vec::with_capacity(keep.len() + self.active.len() + self.pending.len());
+        for key in keep {
+            if seen.insert(key.clone()) {
+                protected.push(key);
+            }
+        }
+        for active in self.active.values() {
+            let key = (
+                active.lease.plugin_id.clone(),
+                active.lease.request_id.clone(),
+            );
+            if seen.insert(key.clone()) {
+                protected.push(key);
+            }
+        }
+        for (plugin_id, request_id) in self.live_pending_keys() {
+            let key = (plugin_id.to_owned(), request_id.to_owned());
+            if seen.insert(key.clone()) {
+                protected.push(key);
+            }
+        }
+        for (key, &seq) in &self.recent_seq {
+            if seq > watermark && seen.insert(key.clone()) {
+                protected.push(key.clone());
+            }
+        }
+        let owner = self.owner()?;
+        let protected_for_store = protected.clone();
+        let write = owner.storage_write(move |store| {
+            Box::pin(async move {
+                Ok(store
+                    .route_prune_attempts_except(&protected_for_store)
+                    .await)
+            })
+        });
+        let deleted = tokio::select! { biased;
+            _ = self.stop.cancelled() => return Err(RouteError::Unavailable),
+            result = write => result.map_err(|_| {
+                if self.stop.is_cancelled() {
+                    RouteError::Unavailable
+                } else {
+                    RouteError::Storage
+                }
+            })??,
+        };
+        let mut retained_deque = VecDeque::with_capacity(self.recent_claims.len());
+        for entry in self.recent_claims.drain(..) {
+            if seen.contains(&entry) {
+                retained_deque.push_back(entry);
+            } else if let Some(evicted_seq) = self.recent_seq.remove(&entry) {
+                self.evicted_through_seq = self.evicted_through_seq.max(evicted_seq);
+            }
+        }
+        self.recent_claims = retained_deque;
+        Ok(deleted)
+    }
+
     async fn grant(&mut self, pending: &Pending) -> Result<RoutePermit, RouteError> {
         let (node_id, revision) = self.resolve(&pending.request.selection)?;
         let request = pending.request.clone();
@@ -895,7 +1221,46 @@ impl Actor {
             _ = pending.cancellation.cancelled() => return Err(RouteError::Cancelled),
             result = claim => result.map_err(|_| RouteError::Storage)?,
         };
+        let result = match result {
+            Err(RouteStoreError::Capacity) => {
+                let protected = self.protected_attempts();
+                let protected_set: HashSet<(String, String)> = protected.iter().cloned().collect();
+                let request = pending.request.clone();
+                let reclaim = owner.storage_write(move |store| {
+                    Box::pin(async move {
+                        Ok(store
+                            .route_claim_attempt_reclaiming(
+                                &request.plugin_id,
+                                &request.request_id,
+                                request.attempt,
+                                &protected,
+                                MAX_ROUTE_REQUESTS / 2,
+                            )
+                            .await)
+                    })
+                });
+                let reclaimed = tokio::select! { biased;
+                    _ = self.stop.cancelled() => return Err(RouteError::Cancelled),
+                    _ = pending.cancellation.cancelled() => return Err(RouteError::Cancelled),
+                    result = reclaim => result.map_err(|_| RouteError::Storage)?,
+                };
+                if reclaimed.is_ok() {
+                    let mut retained_deque = VecDeque::with_capacity(self.recent_claims.len());
+                    for entry in self.recent_claims.drain(..) {
+                        if protected_set.contains(&entry) {
+                            retained_deque.push_back(entry);
+                        } else if let Some(evicted_seq) = self.recent_seq.remove(&entry) {
+                            self.evicted_through_seq = self.evicted_through_seq.max(evicted_seq);
+                        }
+                    }
+                    self.recent_claims = retained_deque;
+                }
+                reclaimed
+            }
+            other => other,
+        };
         result?;
+        self.touch_recent(&pending.request.plugin_id, &pending.request.request_id);
         let superseded: Vec<_> = self
             .active
             .iter()

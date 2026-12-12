@@ -3,9 +3,11 @@ use super::{
     *,
 };
 use sea_orm::{
-    ActiveModelTrait, ConnectionTrait, EntityTrait, IntoActiveModel, PaginatorTrait, Schema, Set,
-    TransactionTrait, sea_query::OnConflict,
+    ActiveModelTrait, ColumnTrait, Condition, ConnectionTrait, DatabaseTransaction, EntityTrait,
+    IntoActiveModel, PaginatorTrait, QueryFilter, Schema, Set, TransactionTrait,
+    sea_query::OnConflict,
 };
+use std::collections::HashSet;
 use weft_storage::{Store, StoreError, db};
 
 pub async fn ensure_schema(connection: &impl ConnectionTrait) -> Result<(), StoreError> {
@@ -104,6 +106,24 @@ pub trait RouteStore {
         request_id: &str,
         next: u64,
     ) -> impl std::future::Future<Output = Result<(), RouteStoreError>> + Send;
+    fn route_claim_attempt_reclaiming(
+        &self,
+        plugin_id: &str,
+        request_id: &str,
+        next: u64,
+        protected: &[(String, String)],
+        prune_to: u64,
+    ) -> impl std::future::Future<Output = Result<(), RouteStoreError>> + Send;
+    fn route_retire_attempt(
+        &self,
+        plugin_id: &str,
+        request_id: &str,
+        max_attempt: u64,
+    ) -> impl std::future::Future<Output = Result<bool, RouteStoreError>> + Send;
+    fn route_prune_attempts_except(
+        &self,
+        protected: &[(String, String)],
+    ) -> impl std::future::Future<Output = Result<u64, RouteStoreError>> + Send;
 }
 impl RouteStore for Store {
     async fn route_catalog(&self) -> Result<RouteCatalogState, RouteStoreError> {
@@ -243,44 +263,165 @@ impl RouteStore for Store {
         request_id: &str,
         next: u64,
     ) -> Result<(), RouteStoreError> {
+        claim_attempt_inner(self, plugin_id, request_id, next, None).await
+    }
+
+    async fn route_claim_attempt_reclaiming(
+        &self,
+        plugin_id: &str,
+        request_id: &str,
+        next: u64,
+        protected: &[(String, String)],
+        prune_to: u64,
+    ) -> Result<(), RouteStoreError> {
+        claim_attempt_inner(
+            self,
+            plugin_id,
+            request_id,
+            next,
+            Some((protected, prune_to)),
+        )
+        .await
+    }
+
+    async fn route_retire_attempt(
+        &self,
+        plugin_id: &str,
+        request_id: &str,
+        max_attempt: u64,
+    ) -> Result<bool, RouteStoreError> {
         validate_route_id(plugin_id)?;
         validate_route_id(request_id)?;
-        if next == 0 || next > i64::MAX as u64 {
+        if max_attempt == 0 || max_attempt > i64::MAX as u64 {
             return Err(RouteStoreError::Invalid);
         }
-        // Take SQLite's writer reservation before reading the attempt fence. A deferred
-        // read cannot upgrade while another pool owns a `weft-ingest` write transaction.
-        let transaction = db!(self
-            .connection()
-            .begin_with_options(sea_orm::TransactionOptions {
-                sqlite_transaction_mode: (self.connection().get_database_backend()
-                    == sea_orm::DbBackend::Sqlite)
-                    .then_some(sea_orm::SqliteTransactionMode::Immediate),
-                ..Default::default()
-            }))?;
-        let key = (plugin_id.to_owned(), request_id.to_owned());
-        match db!(attempt::Entity::find_by_id(key).one(&transaction))? {
-            Some(row) => {
-                if next <= row.attempt as u64 {
-                    return Err(RouteStoreError::StaleAttempt);
-                }
-                let mut row = row.into_active_model();
-                row.attempt = Set(next as i64);
-                db!(row.update(&transaction))?;
+        let transaction = begin_immediate(self).await?;
+        let deleted = db!(attempt::Entity::delete_many()
+            .filter(attempt::Column::PluginId.eq(plugin_id))
+            .filter(attempt::Column::RequestId.eq(request_id))
+            .filter(attempt::Column::Attempt.lte(max_attempt as i64))
+            .exec(&transaction))?;
+        db!(transaction.commit())?;
+        Ok(deleted.rows_affected > 0)
+    }
+
+    async fn route_prune_attempts_except(
+        &self,
+        protected: &[(String, String)],
+    ) -> Result<u64, RouteStoreError> {
+        let transaction = begin_immediate(self).await?;
+        let protected_set: HashSet<(&str, &str)> = protected
+            .iter()
+            .map(|(plugin, request)| (plugin.as_str(), request.as_str()))
+            .collect();
+        let evict: Vec<(String, String)> = db!(attempt::Entity::find().all(&transaction))?
+            .into_iter()
+            .filter(|row| {
+                !protected_set.contains(&(row.plugin_id.as_str(), row.request_id.as_str()))
+            })
+            .map(|row| (row.plugin_id, row.request_id))
+            .collect();
+        let deleted = delete_attempt_keys(&transaction, &evict).await?;
+        db!(transaction.commit())?;
+        Ok(deleted)
+    }
+}
+
+const DELETE_BATCH_SIZE: usize = 128;
+
+async fn begin_immediate(store: &Store) -> Result<DatabaseTransaction, RouteStoreError> {
+    // Take SQLite's writer reservation before reading the attempt fence. A deferred
+    // read cannot upgrade while another pool owns a `weft-ingest` write transaction.
+    db!(store
+        .connection()
+        .begin_with_options(sea_orm::TransactionOptions {
+            sqlite_transaction_mode: (store.connection().get_database_backend()
+                == sea_orm::DbBackend::Sqlite)
+                .then_some(sea_orm::SqliteTransactionMode::Immediate),
+            ..Default::default()
+        }))
+    .map_err(Into::into)
+}
+
+async fn delete_attempt_keys(
+    transaction: &DatabaseTransaction,
+    keys: &[(String, String)],
+) -> Result<u64, RouteStoreError> {
+    let mut deleted = 0u64;
+    for chunk in keys.chunks(DELETE_BATCH_SIZE) {
+        let mut any = Condition::any();
+        for (plugin_id, request_id) in chunk {
+            any = any.add(
+                Condition::all()
+                    .add(attempt::Column::PluginId.eq(plugin_id.as_str()))
+                    .add(attempt::Column::RequestId.eq(request_id.as_str())),
+            );
+        }
+        let result = db!(attempt::Entity::delete_many().filter(any).exec(transaction))?;
+        deleted = deleted.saturating_add(result.rows_affected);
+    }
+    Ok(deleted)
+}
+
+async fn claim_attempt_inner(
+    store: &Store,
+    plugin_id: &str,
+    request_id: &str,
+    next: u64,
+    reclaim: Option<(&[(String, String)], u64)>,
+) -> Result<(), RouteStoreError> {
+    validate_route_id(plugin_id)?;
+    validate_route_id(request_id)?;
+    if next == 0 || next > i64::MAX as u64 {
+        return Err(RouteStoreError::Invalid);
+    }
+    let transaction = begin_immediate(store).await?;
+    let key = (plugin_id.to_owned(), request_id.to_owned());
+    match db!(attempt::Entity::find_by_id(key).one(&transaction))? {
+        Some(row) => {
+            if next <= row.attempt as u64 {
+                return Err(RouteStoreError::StaleAttempt);
             }
-            None => {
-                if db!(attempt::Entity::find().count(&transaction))? >= MAX_ROUTE_REQUESTS {
+            let mut row = row.into_active_model();
+            row.attempt = Set(next as i64);
+            db!(row.update(&transaction))?;
+        }
+        None => {
+            let count = db!(attempt::Entity::find().count(&transaction))?;
+            if count >= MAX_ROUTE_REQUESTS {
+                let Some((protected, prune_to)) = reclaim else {
+                    return Err(RouteStoreError::Capacity);
+                };
+                let target = prune_to.min(MAX_ROUTE_REQUESTS - 1);
+                let need = count - target;
+                let protected_set: HashSet<(&str, &str)> = protected
+                    .iter()
+                    .map(|(plugin, request)| (plugin.as_str(), request.as_str()))
+                    .collect();
+                let mut candidates: Vec<(String, String)> =
+                    db!(attempt::Entity::find().all(&transaction))?
+                        .into_iter()
+                        .filter(|row| {
+                            !protected_set
+                                .contains(&(row.plugin_id.as_str(), row.request_id.as_str()))
+                        })
+                        .map(|row| (row.plugin_id, row.request_id))
+                        .collect();
+                candidates.sort_by(|a, b| a.1.cmp(&b.1).then_with(|| a.0.cmp(&b.0)));
+                candidates.truncate(need as usize);
+                let deleted = delete_attempt_keys(&transaction, &candidates).await?;
+                if count.saturating_sub(deleted) >= MAX_ROUTE_REQUESTS {
                     return Err(RouteStoreError::Capacity);
                 }
-                db!(attempt::Entity::insert(attempt::ActiveModel {
-                    plugin_id: Set(plugin_id.to_owned()),
-                    request_id: Set(request_id.to_owned()),
-                    attempt: Set(next as i64),
-                })
-                .exec_without_returning(&transaction))?;
             }
+            db!(attempt::Entity::insert(attempt::ActiveModel {
+                plugin_id: Set(plugin_id.to_owned()),
+                request_id: Set(request_id.to_owned()),
+                attempt: Set(next as i64),
+            })
+            .exec_without_returning(&transaction))?;
         }
-        db!(transaction.commit())?;
-        Ok(())
     }
+    db!(transaction.commit())?;
+    Ok(())
 }

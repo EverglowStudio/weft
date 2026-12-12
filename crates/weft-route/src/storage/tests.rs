@@ -544,3 +544,126 @@ async fn sqlite_generation_capacity_failure_releases_writer_without_partial_chan
     assert!(reopened.route_catalog().await.unwrap() == released);
     reopened.close().await.unwrap();
 }
+
+#[tokio::test]
+async fn attempt_reclaim_retire_and_prune_respect_fences_and_capacity() {
+    use super::entities::attempt;
+    use sea_orm::PaginatorTrait as _;
+
+    let store = fixture_store::open("sqlite::memory:").await.unwrap();
+    store
+        .route_claim_attempt("provider", "active-fence", 2)
+        .await
+        .unwrap();
+    assert_eq!(
+        store
+            .route_retire_attempt("provider", "active-fence", 0)
+            .await,
+        Err(RouteStoreError::Invalid)
+    );
+    assert!(
+        !store
+            .route_retire_attempt("provider", "active-fence", 1)
+            .await
+            .unwrap(),
+        "retire must not delete a newer attempt"
+    );
+    assert_eq!(
+        store
+            .route_claim_attempt("provider", "active-fence", 2)
+            .await,
+        Err(RouteStoreError::StaleAttempt)
+    );
+
+    // Fill the table to MAX_ROUTE_REQUESTS (1 already inserted above).
+    let remaining = (MAX_ROUTE_REQUESTS - 1) as usize;
+    let mut batch = Vec::with_capacity(256);
+    for i in 0..remaining {
+        batch.push(attempt::ActiveModel {
+            plugin_id: Set("legacy".into()),
+            request_id: Set(format!("req-{i:06}")),
+            attempt: Set(1),
+        });
+        if batch.len() == 256 || i + 1 == remaining {
+            attempt::Entity::insert_many(std::mem::take(&mut batch))
+                .exec(store.connection())
+                .await
+                .unwrap();
+        }
+    }
+    assert_eq!(
+        attempt::Entity::find()
+            .count(store.connection())
+            .await
+            .unwrap(),
+        MAX_ROUTE_REQUESTS
+    );
+    assert_eq!(
+        store.route_claim_attempt("provider", "brand-new", 1).await,
+        Err(RouteStoreError::Capacity)
+    );
+    // Updating an existing attempt at full capacity must still succeed without pruning.
+    store
+        .route_claim_attempt("provider", "active-fence", 3)
+        .await
+        .unwrap();
+
+    // Reclaiming claim protects the specified active/recent keys and brings the table down.
+    let protected = vec![
+        ("provider".to_owned(), "active-fence".to_owned()),
+        ("legacy".to_owned(), "req-000000".to_owned()),
+    ];
+    store
+        .route_claim_attempt_reclaiming(
+            "provider",
+            "brand-new",
+            1,
+            &protected,
+            MAX_ROUTE_REQUESTS / 2,
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        attempt::Entity::find()
+            .count(store.connection())
+            .await
+            .unwrap(),
+        MAX_ROUTE_REQUESTS / 2 + 1
+    );
+    assert_eq!(
+        store
+            .route_claim_attempt("provider", "active-fence", 3)
+            .await,
+        Err(RouteStoreError::StaleAttempt)
+    );
+    assert_eq!(
+        store.route_claim_attempt("legacy", "req-000000", 1).await,
+        Err(RouteStoreError::StaleAttempt)
+    );
+
+    // Retire removes matching attempt <= max_attempt.
+    assert!(
+        store
+            .route_retire_attempt("provider", "brand-new", 1)
+            .await
+            .unwrap()
+    );
+    assert!(
+        !store
+            .route_retire_attempt("provider", "brand-new", 1)
+            .await
+            .unwrap()
+    );
+
+    // Prune except keeps only protected keys.
+    let deleted = store.route_prune_attempts_except(&protected).await.unwrap();
+    assert_eq!(deleted, MAX_ROUTE_REQUESTS / 2 - 2);
+    assert_eq!(
+        attempt::Entity::find()
+            .count(store.connection())
+            .await
+            .unwrap(),
+        2
+    );
+    store.close().await.unwrap();
+}

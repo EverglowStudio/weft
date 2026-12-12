@@ -58,6 +58,25 @@ impl JobStore {
         self.is_settled_unsuccessful_inner(key, None).await
     }
 
+    /// Returns `(plugin_id, request_id)` pairs for jobs that can still be claimed
+    /// or resumed (`full`/`retained` in `pending`/`running`/`paused`/`failed` state).
+    pub async fn claimable_route_attempts(&self) -> JobResult<Vec<(String, String)>> {
+        let rows = job::Entity::find()
+            .filter(job::Column::Details.is_in(["full", super::compact::RETAINED]))
+            .filter(job::Column::State.is_in(["pending", "running", "paused", "failed"]))
+            .all(&self.connection)
+            .await?;
+        let mut attempts = Vec::with_capacity(rows.len());
+        for row in rows {
+            let key = JobKey {
+                namespace: row.namespace,
+                command_id: row.command_id,
+            };
+            attempts.push((row.plugin_id, key.request_id()?));
+        }
+        Ok(attempts)
+    }
+
     pub(crate) async fn is_settled_unsuccessful_for_node(
         &self,
         key: &JobKey,
