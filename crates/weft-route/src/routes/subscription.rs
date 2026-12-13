@@ -1,7 +1,7 @@
 use super::{RouteCatalog, RouteError, RouteNode, RouteSubscription, TrojanNode};
 use crate::storage::{MAX_ROUTE_NODES, validate_route_id};
 use serde::Deserialize;
-use std::{collections::BTreeSet, time::Duration};
+use std::collections::BTreeSet;
 
 pub const MAX_SUBSCRIPTION_BYTES: usize = 1024 * 1024;
 
@@ -129,7 +129,44 @@ pub fn parse_subscription(
         pool.node_ids.retain(|id| remaining.contains(id));
     }
     catalog.validate()?;
+    // Identity is derived from the original label above. Keep a nonempty, safe
+    // label in storage without changing the ID, pool references or listener.
+    for node in &mut catalog.nodes {
+        if node.subscription_id == subscription_id
+            && public_name(node, &catalog.subscriptions).is_none()
+        {
+            node.name.clone_from(&node.id);
+        }
+    }
     Ok(catalog)
+}
+
+/// Apply the same check to previously stored labels before listing them.
+pub fn public_name<'a>(
+    node: &'a RouteNode,
+    subscriptions: &[RouteSubscription],
+) -> Option<&'a str> {
+    let name = &node.name;
+    if name == &node.id
+        || name.contains("://")
+        || name.contains(&node.trojan.password)
+        || name.contains(&node.trojan.server)
+        || name.to_ascii_lowercase().contains("token=")
+    {
+        return None;
+    }
+    let feed = subscriptions
+        .iter()
+        .find(|feed| feed.id == node.subscription_id)?;
+    let url = reqwest::Url::parse(&feed.url).ok()?;
+    if url.query_pairs().any(|(key, value)| {
+        key.to_ascii_lowercase().contains("token")
+            && !value.is_empty()
+            && name.contains(value.as_ref())
+    }) {
+        return None;
+    }
+    Some(name)
 }
 
 fn validate_url(value: &str) -> Result<reqwest::Url, RouteError> {
@@ -144,70 +181,4 @@ fn validate_url(value: &str) -> Result<reqwest::Url, RouteError> {
         return Err(RouteError::Invalid);
     }
     Ok(url)
-}
-
-/// Explicit direct refresh, regardless of HTTP_PROXY/HTTPS_PROXY/NO_PROXY.
-/// The total deadline covers redirects and the bounded body, regardless of Content-Type.
-pub async fn refresh_subscription(
-    url: &str,
-    cancellation: &super::CancellationToken,
-) -> Result<Vec<u8>, RouteError> {
-    let url = validate_url(url)?;
-    let client = reqwest::Client::builder()
-        .no_proxy()
-        .retry(reqwest::retry::never())
-        .redirect(reqwest::redirect::Policy::none())
-        .timeout(Duration::from_secs(20))
-        .build()
-        .map_err(|_| RouteError::Subscription)?;
-    let fetch = async {
-        let mut url = url;
-        for redirects in 0..=2 {
-            let mut response = client
-                .get(url.clone())
-                .send()
-                .await
-                .map_err(|_| RouteError::Subscription)?;
-            if response.status().is_redirection() {
-                if redirects == 2 {
-                    return Err(RouteError::Subscription);
-                }
-                let location = response
-                    .headers()
-                    .get(reqwest::header::LOCATION)
-                    .and_then(|value| value.to_str().ok())
-                    .ok_or(RouteError::Subscription)?;
-                url = validate_url(
-                    url.join(location)
-                        .map_err(|_| RouteError::Subscription)?
-                        .as_str(),
-                )?;
-                continue;
-            }
-            if !response.status().is_success()
-                || response
-                    .content_length()
-                    .is_some_and(|length| length > MAX_SUBSCRIPTION_BYTES as u64)
-            {
-                return Err(RouteError::Subscription);
-            }
-            let mut bytes = Vec::new();
-            while let Some(chunk) = response
-                .chunk()
-                .await
-                .map_err(|_| RouteError::Subscription)?
-            {
-                if chunk.len() > MAX_SUBSCRIPTION_BYTES - bytes.len() {
-                    return Err(RouteError::Subscription);
-                }
-                bytes.extend_from_slice(&chunk);
-            }
-            return Ok(bytes);
-        }
-        Err(RouteError::Subscription)
-    };
-    tokio::select! { biased;
-        _ = cancellation.cancelled() => Err(RouteError::Cancelled),
-        result = tokio::time::timeout(Duration::from_secs(20), fetch) => result.map_err(|_| RouteError::Subscription)?,
-    }
 }

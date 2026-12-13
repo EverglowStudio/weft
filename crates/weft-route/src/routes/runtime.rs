@@ -299,6 +299,7 @@ impl RouteRuntime {
     }
 
     /// Parsing and catalog replacement are serialized with pool changes and stop operations.
+    /// Hosts without an engine store imported nodes disabled, preserving the direct switch.
     pub async fn import_subscription(
         &self,
         subscription_id: String,
@@ -438,6 +439,15 @@ impl Drop for RouteRuntime {
     }
 }
 
+fn has_enabled_proxy(catalog: &RouteCatalog) -> bool {
+    catalog.nodes.iter().any(|node| node.enabled)
+}
+
+fn requires_engine(state: &RouteCatalogState) -> bool {
+    // Even a disabled candidate must not mask an active proxy configuration.
+    has_enabled_proxy(&state.active) || state.candidate.as_ref().is_some_and(has_enabled_proxy)
+}
+
 struct Actor {
     capacity: ProviderCapacity,
     owner: Weak<Owner>,
@@ -494,8 +504,12 @@ impl Actor {
         // Validation runs only after every lease process has been reaped. It is
         // not retained as a pool or used to serve a subsequent business request.
         let catalog = state.candidate.as_ref().unwrap_or(&state.active);
-        if !catalog.nodes.is_empty() {
-            let options = self.options.as_ref().ok_or(RouteError::Unavailable)?;
+        if self.options.is_none() && requires_engine(&state) {
+            return Err(RouteError::Unavailable);
+        }
+        if let Some(options) = &self.options
+            && !catalog.nodes.is_empty()
+        {
             self.validation = Some(options.start(catalog, &self.stop).await?);
             self.close_engines().await?;
         }
@@ -604,7 +618,13 @@ impl Actor {
 
     async fn handle(&mut self, command: Command) -> Result<(), RouteError> {
         match command {
-            Command::Acquire(pending) => self.pending.push_back(pending),
+            Command::Acquire(pending) => {
+                if self.options.is_none() && pending.request.selection != RouteSelection::Direct {
+                    let _ = pending.reply.send(Err(RouteError::Unavailable));
+                } else {
+                    self.pending.push_back(pending);
+                }
+            }
             Command::Release { id, retire, reply } => {
                 let result = self.release(&id).await;
                 let fatal = matches!(result, Err(RouteError::Shutdown | RouteError::Storage));
@@ -689,7 +709,16 @@ impl Actor {
                     first_port,
                 );
                 let result = match catalog {
-                    Ok(catalog) => self.stage(catalog).await,
+                    Ok(mut catalog) => {
+                        if self.options.is_none() {
+                            for node in &mut catalog.nodes {
+                                if node.subscription_id == subscription_id {
+                                    node.enabled = false;
+                                }
+                            }
+                        }
+                        self.stage(catalog).await
+                    }
                     Err(error) => Err(error),
                 };
                 let _ = reply.send(result);
@@ -736,28 +765,44 @@ impl Actor {
         catalog.validate()?;
         if let Some(source) = &self.options {
             source.validate_catalog(&catalog)?;
-        } else if !catalog.nodes.is_empty() {
+        } else if has_enabled_proxy(&catalog) {
             return Err(RouteError::Unavailable);
         }
+        let direct_only = self.options.is_none();
         let copy = catalog.clone();
         self.owner()?
-            .storage_write(move |store| {
+            .storage_changed(move |store| {
                 Box::pin(async move {
+                    // Check inside the owner operation so an already staged proxy
+                    // configuration cannot be overwritten by a stale direct host.
+                    if direct_only {
+                        let current = store
+                            .route_catalog()
+                            .await
+                            .map_err(|error| super::connect_error(error.into()))?;
+                        if requires_engine(&current) {
+                            return Ok((Err(RouteError::Unavailable), false));
+                        }
+                    }
                     store
                         .route_stage_catalog(copy)
                         .await
-                        .map_err(|error| super::connect_error(error.into()))
+                        .map_err(|error| super::connect_error(error.into()))?;
+                    Ok((Ok(()), true))
                 })
             })
             .await
-            .map_err(|_| RouteError::Storage)?;
+            .map_err(|_| RouteError::Storage)??;
         self.state.as_mut().ok_or(RouteError::Storage)?.candidate = Some(catalog);
         Ok(())
     }
 
     async fn enable(&mut self, id: &str, enabled: bool) -> Result<(), RouteError> {
         let state = self.state.as_mut().ok_or(RouteError::Storage)?;
-        if id != "direct" && !state.active.nodes.iter().any(|node| node.id == id) {
+        if id != "direct"
+            && ((enabled && self.options.is_none())
+                || !state.active.nodes.iter().any(|node| node.id == id))
+        {
             return Err(RouteError::Unavailable);
         }
         if !enabled {

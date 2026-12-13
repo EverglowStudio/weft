@@ -1,6 +1,4 @@
-use super::{
-    AcquireRoute, CancellationToken, RouteEndpoint, RouteError, RouteSelection, connect_error,
-};
+use super::{AcquireRoute, CancellationToken, RouteEndpoint, RouteSelection, connect_error};
 use crate::proto::weft::routes::v1::*;
 use connectrpc::{
     Encodable, RequestContext, Response, ServiceRequest, ServiceResult, ServiceStream,
@@ -123,9 +121,11 @@ impl RouteService for Service {
                 .nodes
                 .into_iter()
                 .map(|node| RouteNode {
+                    name: super::subscription::public_name(&node, &state.active.subscriptions)
+                        .unwrap_or_default()
+                        .to_owned(),
                     id: node.id,
                     subscription_id: node.subscription_id,
-                    name: node.name,
                     revision: node.revision,
                     enabled: node.enabled,
                     ..Default::default()
@@ -152,20 +152,14 @@ impl RouteService for Service {
     async fn refresh<'a>(
         &'a self,
         context: RequestContext,
-        request: ServiceRequest<'_, RefreshRouteRequest>,
+        _: ServiceRequest<'_, RefreshRouteRequest>,
     ) -> ServiceResult<impl Encodable<RouteResult> + Send + use<'a>> {
-        let owner = local(&self.0, &context)?;
-        let request = request.to_owned_message();
-        let port = u16::try_from(request.first_mixed_port)
-            .map_err(|_| connect_error(RouteError::Invalid))?;
-        let bytes = super::refresh_subscription(&request.https_url, &CancellationToken::new())
-            .await
-            .map_err(connect_error)?;
-        super::routes(&owner)?
-            .import_subscription(request.subscription_id, request.https_url, bytes, port)
-            .await
-            .map_err(connect_error)?;
-        Ok(Response::new(RouteResult::default()))
+        local(&self.0, &context)?;
+        // RefreshRouteRequest carries neither a route choice nor a lease.
+        // Only the host can fetch through an explicitly selected, revocable route.
+        Err::<Response<RouteResult>, _>(ConnectError::failed_precondition(
+            "subscription refresh requires an explicit route",
+        ))
     }
 
     async fn set_enabled<'a>(

@@ -11,6 +11,7 @@ use weft_core::service::Owner;
 mod bounds;
 #[cfg(target_os = "linux")]
 mod controller;
+mod import;
 #[cfg(unix)]
 mod isolation;
 #[cfg(unix)]

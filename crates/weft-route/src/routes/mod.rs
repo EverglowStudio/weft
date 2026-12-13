@@ -17,7 +17,9 @@ pub use runtime::{
     AcquireRoute, MAX_QUEUED_LEASES, RoutePermit, RouteRuntime, RouteSelection, RouteStatus,
     attach_routes, route_catalog, route_worker_failure, routes,
 };
-pub use subscription::{MAX_SUBSCRIPTION_BYTES, parse_subscription, refresh_subscription};
+pub use subscription::{
+    MAX_SUBSCRIPTION_BYTES, parse_subscription, public_name as public_route_name,
+};
 pub use weft_route_client::{
     CancellationToken, ProviderCapacity, RouteClient, RouteEndpoint, RouteLease,
 };
