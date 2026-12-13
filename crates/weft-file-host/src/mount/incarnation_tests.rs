@@ -1033,6 +1033,89 @@ async fn db_failure_native_read_pool_timeout_is_retryable_in_the_same_session() 
 }
 
 #[tokio::test(flavor = "current_thread")]
+async fn db_failure_native_set_attributes_pool_timeout_is_retryable_before_mutation() {
+    use std::time::Duration;
+    use weft_host_logging::{Counts, Logging};
+
+    const WAIT: Duration = Duration::from_secs(15);
+    let logs = tempfile::tempdir().unwrap();
+    let logging = Logging::open(logs.path(), "off,weft::db_failure=warn").unwrap();
+    let dispatch = logging.dispatch();
+    let _default = tracing::dispatcher::set_default(&dispatch);
+    let f = Fixture::new().await;
+    let inner = &f.mount.inner;
+    inner.scheduler_stop.cancel();
+    inner.background.close();
+    inner.background.wait().await;
+
+    let target = target(&f.session, &f.first);
+    // Exhaust the read pool during checked(), then the write pool during
+    // metadata checkout and during resize validation before opening a writer.
+    for (connection, size, mtime) in [
+        (inner.store.read_connection(), Some(4), 123),
+        (inner.store.connection(), None, 456),
+        (inner.store.connection(), Some(2), 789),
+    ] {
+        let before = f.mount.get(target.clone()).await.unwrap();
+        let request = wire::SetAttributesRequest {
+            target: target.clone(),
+            operation_id: id(),
+            update: wire::AttributeUpdate {
+                size,
+                modify_time_ns: Some(mtime),
+                ..Default::default()
+            },
+        };
+        let pool = connection.get_sqlite_connection_pool();
+        let mut held = Vec::new();
+        for _ in 0..pool.options().get_max_connections() {
+            held.push(
+                tokio::time::timeout(WAIT, pool.acquire())
+                    .await
+                    .unwrap()
+                    .unwrap(),
+            );
+        }
+        let error = tokio::time::timeout(WAIT, f.mount.set_attributes(request.clone()))
+            .await
+            .unwrap()
+            .unwrap_err();
+        assert!(matches!(
+            error,
+            wire::MountError::Failure {
+                code: wire::FailureCode::Capacity,
+                ..
+            }
+        ));
+        assert!(inner.failure.borrow().is_none());
+        assert!(inner.host_failure.borrow().is_none());
+        assert!(!inner.admission.lock().unwrap().closing);
+        drop(held);
+
+        let unchanged = f.mount.get(target.clone()).await.unwrap();
+        assert_eq!(unchanged.entry, before.entry);
+        assert_eq!(unchanged.attributes, before.attributes);
+        let retried = f.mount.set_attributes(request).await.unwrap();
+        assert_eq!(
+            retried.attributes.size,
+            size.unwrap_or(before.attributes.size)
+        );
+        assert_eq!(retried.attributes.modify_time_ns, mtime);
+        assert_eq!(retried.native_incarnation, before.native_incarnation);
+        assert_eq!(
+            f.mount.get(target.clone()).await.unwrap().attributes,
+            retried.attributes
+        );
+    }
+    tokio::time::timeout(WAIT, f.finish()).await.unwrap();
+    assert_eq!(logging.close().await.unwrap(), Counts::default());
+    assert_db_failure_pool_timeout_records(
+        logs.path(),
+        &[["native", "set_attributes", "platform", "native_work"]; 3],
+    );
+}
+
+#[tokio::test(flavor = "current_thread")]
 async fn db_failure_native_write_pool_timeout_remains_fatal() {
     use std::time::Duration;
     use weft_host_logging::{Counts, Logging};

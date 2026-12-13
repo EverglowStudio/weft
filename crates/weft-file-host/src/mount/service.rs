@@ -896,22 +896,27 @@ impl MountService for MountHost {
         &self,
         request: wire::SetAttributesRequest,
     ) -> MountFuture<'_, wire::Snapshot> {
+        let op = "set_attributes";
         call(
             self.inner.clone(),
             Some(request.target.session.clone()),
-            "set_attributes",
-            |inner| {
+            op,
+            move |inner| {
                 async move {
+                    let started = Instant::now();
+                    let retry = |error| retry_catalog_acquire(op, started, error);
                     let file_use = inner.acquire_writeback_use().await?;
                     let order = inner.snapshots.write().await;
-                    inner.checked(&request.target).await?;
-                    if let Some(size) = request.update.size {
+                    inner.checked(&request.target).await.map_err(retry)?;
+                    let size = request.update.size;
+                    if let Some(size) = size {
                         inner
                             .resize(
                                 &request.target,
                                 request.operation_id.clone(),
                                 size,
                                 &file_use,
+                                retry,
                             )
                             .await?;
                     }
@@ -925,7 +930,15 @@ impl MountService for MountHost {
                             update: snapshot::update(request.update),
                         })
                         .await
-                        .map_err(Error::from);
+                        .map_err(|error| match size {
+                            // The catalog only checks out a connection at begin().
+                            // A prior resize may already have changed the file.
+                            None => retry(error.into()),
+                            Some(_) => error.into(),
+                        });
+                    if matches!(result, Err(Error::Capacity)) {
+                        return Err(Error::Capacity);
+                    }
                     Error::combine(result, refresh(&inner.owner).await)?;
                     // An idempotent metadata receipt can be old. Never attach a fresh
                     // native sequence to that old snapshot; query the current transaction.

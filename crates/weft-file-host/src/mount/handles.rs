@@ -857,8 +857,9 @@ impl Inner {
         operation: String,
         size: u64,
         file_use: &Arc<FileUse>,
+        retry_preflight: impl FnOnce(Error) -> Error,
     ) -> Result<()> {
-        let entry = self.current_entry(target).await?;
+        let entry = self.current_entry(target).await.map_err(retry_preflight)?;
         let item = &target.item;
         // FSKit specifies that size on a non-file is ignored.
         if entry.kind != weft_mount_catalog::EntryKind::File {
