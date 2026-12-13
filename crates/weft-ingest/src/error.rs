@@ -7,6 +7,8 @@ use weft_storage::items::ItemError;
 pub enum Error {
     #[error("ingest runtime is closing")]
     Closed,
+    #[error("provider process exited after a recoverable read checkpoint")]
+    ProviderLost,
     #[error("ingest attempt was interrupted")]
     Cancelled,
     #[error("ingest scheduling or staging budget exhausted")]
@@ -132,10 +134,23 @@ impl Error {
         }
     }
 
+    /// A lost transport can also make the final Cancel or Observe RPC fail.
+    /// Never hide a disk, SQL, heartbeat, or protocol failure in that case.
+    pub(crate) fn only_provider_errors(&self) -> bool {
+        match self {
+            Self::Provider(error) => !error.is_protocol(),
+            Self::Cleanup { cause, cleanup } => {
+                cause.only_provider_errors() && cleanup.only_provider_errors()
+            }
+            _ => false,
+        }
+    }
+
     pub(crate) fn interrupted(&self) -> bool {
         matches!(
             self,
             Self::Cancelled
+                | Self::ProviderLost
                 | Self::Closed
                 | Self::Job(JobError::LeaseLost)
                 | Self::Provider(

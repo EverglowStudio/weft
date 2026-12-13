@@ -92,7 +92,8 @@ pub type ContextPreparation = Arc<
 
 enum ContextInput {
     Fixed(Vec<u8>),
-    Prepared(ContextPreparation, Option<TargetExclusion>),
+    Prepared(ContextPreparation),
+    Resumable(ContextPreparation, TargetExclusion),
 }
 
 #[derive(Clone, Debug)]
@@ -403,14 +404,15 @@ impl IngestRuntime {
         self.start_inner(
             key,
             plugin,
-            ContextInput::Prepared(prepare, None),
+            ContextInput::Prepared(prepare),
             &self.inner.downloads,
         )
         .await
     }
 
-    /// Use the host's current member exclusions on this incremental attempt.
-    pub async fn start_with_target_exclusion(
+    /// Run a read-only import with live exclusions. A confirmed process exit
+    /// pauses the job after cleanup and returns ProviderLost to its owner.
+    pub async fn start_resumable(
         &self,
         key: &JobKey,
         plugin: PluginHandle,
@@ -420,7 +422,7 @@ impl IngestRuntime {
         self.start_inner(
             key,
             plugin,
-            ContextInput::Prepared(prepare, Some(exclusion)),
+            ContextInput::Resumable(prepare, exclusion),
             &self.inner.downloads,
         )
         .await
@@ -1204,7 +1206,7 @@ impl Inner {
             })
             .await?;
         let claim = match &context {
-            ContextInput::Prepared(_, Some(exclusion)) => claim.with_target_exclusion(*exclusion),
+            ContextInput::Resumable(_, exclusion) => claim.with_target_exclusion(*exclusion),
             _ => claim,
         };
         progress.claimed(claim.snapshot(), claim.transfer());
@@ -1228,6 +1230,7 @@ impl Inner {
         stop: &CancellationToken,
         progress: &ProgressState,
     ) -> Result<JobSnapshot> {
+        let resumable = matches!(context, ContextInput::Resumable(..));
         let attempt = Attempt::new(
             claim.snapshot().request.key.request_id()?,
             claim.snapshot().attempt,
@@ -1241,7 +1244,7 @@ impl Inner {
         let work = async {
             let context = match context {
                 ContextInput::Fixed(bytes) => bytes,
-                ContextInput::Prepared(prepare, _) => {
+                ContextInput::Prepared(prepare) | ContextInput::Resumable(prepare, _) => {
                     file_io::phase(Phase::ContextPreparation, WaitReason::Provider)
                         .observe(prepare(attempt.clone(), context_stop.clone()))
                         .await
@@ -1324,6 +1327,18 @@ impl Inner {
             && interrupted.is_none()
         {
             interrupted = Some(error);
+        }
+        if resumable
+            && interrupted.is_none()
+            && result.as_ref().is_err_and(|e| e.only_provider_errors())
+            && matches!(
+                tokio::time::timeout(Duration::from_millis(500), plugin.wait_exit()).await,
+                Ok(Err(weft_plugin_host::Error::Crashed(_)))
+            )
+        {
+            let paused = self.jobs.pause(claim).await?;
+            progress.durable(paused.state);
+            return Err(Error::ProviderLost);
         }
         let error = match (result, interrupted) {
             (Ok(()), None) => match file_io::phase(Phase::Sql, WaitReason::Database)
