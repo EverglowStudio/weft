@@ -24,7 +24,7 @@ use weft_core::{
     managed_files::ManagedFiles,
 };
 use weft_plugin_host::{Attempt, PluginHandle};
-use weft_plugin_sdk::{CancellationToken, MAX_QUEUED, ProviderCapacity};
+use weft_plugin_sdk::{CancellationToken, MAX_QUEUED, Manifest, ProviderCapacity};
 use weft_storage::Store;
 
 tokio::task_local! { static IN_COMPLETION_OBSERVER: (); }
@@ -56,11 +56,46 @@ impl WorkPool {
     }
 }
 
+struct RunSlots {
+    artifact: Arc<Semaphore>,
+    provider: Arc<Semaphore>,
+    running: Arc<Semaphore>,
+}
+
+type RunPermits = [OwnedSemaphorePermit; 3];
+
+impl RunSlots {
+    // Wait for the narrowest limit before consuming shared capacity.
+    fn try_acquire(&self) -> Option<RunPermits> {
+        Some([
+            self.artifact.clone().try_acquire_owned().ok()?,
+            self.provider.clone().try_acquire_owned().ok()?,
+            self.running.clone().try_acquire_owned().ok()?,
+        ])
+    }
+
+    async fn acquire(self) -> Result<RunPermits> {
+        Ok([
+            self.artifact
+                .acquire_owned()
+                .await
+                .map_err(|_| Error::Closed)?,
+            self.provider
+                .acquire_owned()
+                .await
+                .map_err(|_| Error::Closed)?,
+            self.running
+                .acquire_owned()
+                .await
+                .map_err(|_| Error::Closed)?,
+        ])
+    }
+}
+
 struct QueuedRun {
     waiting: OwnedSemaphorePermit,
-    running: Arc<Semaphore>,
-    provider: Arc<Semaphore>,
-    ready: Option<(OwnedSemaphorePermit, OwnedSemaphorePermit, ClaimInspection)>,
+    slots: RunSlots,
+    ready: Option<(RunPermits, ClaimInspection)>,
     observation: file_io::PhaseGuard,
     check: Option<DownloadAdmission>,
 }
@@ -156,10 +191,42 @@ pub(crate) struct Inner {
 
 #[derive(Default)]
 struct Admission {
-    plugin_slots: HashMap<String, Weak<Semaphore>>,
+    plugin_slots: HashMap<(String, Option<String>), Weak<Semaphore>>,
     active: HashMap<JobKey, Active>,
     submissions: Vec<Completion>,
     pending_submissions: Option<SubmissionBatch>,
+}
+
+impl Admission {
+    fn run_slots(
+        &mut self,
+        manifest: &Manifest,
+        capacity: usize,
+        running: Arc<Semaphore>,
+    ) -> RunSlots {
+        self.plugin_slots
+            .retain(|_, slots| slots.strong_count() != 0);
+        // Executor and process identities must not multiply either quota.
+        let mut slots = |artifact, limit| {
+            let entry = self
+                .plugin_slots
+                .entry((manifest.plugin_id.clone(), artifact))
+                .or_default();
+            entry.upgrade().unwrap_or_else(|| {
+                let slots = Arc::new(Semaphore::new(limit));
+                *entry = Arc::downgrade(&slots);
+                slots
+            })
+        };
+        let limit = manifest
+            .max_concurrent_jobs
+            .map_or(capacity, |limit| (limit as usize).min(capacity));
+        RunSlots {
+            artifact: slots(Some(manifest.artifact.clone()), limit),
+            provider: slots(None, capacity),
+            running,
+        }
+    }
 }
 
 struct Active {
@@ -438,27 +505,26 @@ impl IngestRuntime {
         // Acquire CAS use before opening a job transaction. Only an immediately runnable
         // job retains its inspection through claim; waiting workers hold no SQL connection.
         let file_use = self.inner.files.acquire_use().await?;
-        let provider = self.inner.plugin_slots(&plugin);
+        let slots = self
+            .inner
+            .admission
+            .lock()
+            .expect("ingest admission")
+            .run_slots(
+                plugin.manifest(),
+                self.inner.config.provider_capacity.per_provider(),
+                pool.running.clone(),
+            );
         // A host check can do filesystem IO. Only the unchecked fast path
         // retains its SQL inspection through claim.
         let permits = if pool.check.is_some() {
             None
         } else {
-            provider
-                .clone()
-                .try_acquire_owned()
-                .ok()
-                .and_then(|provider| {
-                    pool.running
-                        .clone()
-                        .try_acquire_owned()
-                        .ok()
-                        .map(|host| (provider, host))
-                })
+            slots.try_acquire()
         };
-        let (record, transfer, ready) = if let Some((provider, host)) = permits {
+        let (record, transfer, ready) = if let Some(permits) = permits {
             let (record, transfer, tx) = self.inner.jobs.query_for_claim(key).await?;
-            (record, transfer, Some((provider, host, tx)))
+            (record, transfer, Some((permits, tx)))
         } else {
             let (record, transfer) = self.inner.jobs.query_with_transfer(key).await?;
             (record, transfer, None)
@@ -494,7 +560,6 @@ impl IngestRuntime {
             .clone()
             .try_acquire_owned()
             .map_err(|_| Error::Capacity)?;
-        let running = pool.running.clone();
         let check = pool.check.clone();
         let stop = CancellationToken::new();
         let inner = self.inner.clone();
@@ -544,8 +609,7 @@ impl IngestRuntime {
                                 task_stop,
                                 QueuedRun {
                                     waiting: queued,
-                                    running,
-                                    provider,
+                                    slots,
                                     ready,
                                     observation: queue,
                                     check,
@@ -1134,27 +1198,6 @@ impl Inner {
         }
     }
 
-    fn plugin_slots(&self, plugin: &PluginHandle) -> Arc<Semaphore> {
-        let mut admission = self.admission.lock().expect("ingest admission");
-        admission
-            .plugin_slots
-            .retain(|_, slots| slots.strong_count() != 0);
-        let entry = admission
-            .plugin_slots
-            .entry(plugin.manifest().plugin_id.clone())
-            .or_default();
-        entry.upgrade().unwrap_or_else(|| {
-            let capacity = self.config.provider_capacity.per_provider();
-            let limit = plugin
-                .manifest()
-                .max_concurrent_jobs
-                .map_or(capacity, |limit| (limit as usize).min(capacity));
-            let slots = Arc::new(Semaphore::new(limit));
-            *entry = Arc::downgrade(&slots);
-            slots
-        })
-    }
-
     async fn execute(
         self: Arc<Self>,
         key: JobKey,
@@ -1165,20 +1208,21 @@ impl Inner {
         progress: &ProgressState,
     ) -> Result<JobSnapshot> {
         // A slow provider may queue for its own limit without occupying host capacity.
-        let (_provider, _host, inspection) = queued.observation.observe(async {
-            tokio::select! { biased;
-                _ = self.stop.cancelled() => Err(Error::Cancelled),
-                _ = stop.cancelled() => Err(Error::Cancelled),
-                permits = async {
-                    if let Some((provider, host, tx)) = queued.ready {
-                        return Ok((provider, host, Some(tx)));
-                    }
-                    let provider = queued.provider.acquire_owned().await.map_err(|_| Error::Closed)?;
-                    let host = queued.running.acquire_owned().await.map_err(|_| Error::Closed)?;
-                    Ok((provider, host, None))
-                } => permits,
-            }
-        }).await?;
+        let (_permits, inspection) = queued
+            .observation
+            .observe(async {
+                tokio::select! { biased;
+                    _ = self.stop.cancelled() => Err(Error::Cancelled),
+                    _ = stop.cancelled() => Err(Error::Cancelled),
+                    permits = async {
+                        if let Some((permits, tx)) = queued.ready {
+                            return Ok((permits, Some(tx)));
+                        }
+                        Ok((queued.slots.acquire().await?, None))
+                    } => permits,
+                }
+            })
+            .await?;
         drop(queued.waiting);
         if let Some(check) = queued.check {
             let result = tokio::task::spawn_blocking(move || check()).await?;
@@ -1257,7 +1301,7 @@ impl Inner {
             // A callback can finish successfully after cancellation was signalled.
             // That must never authorize the first Resolve or any later provider IO.
             attempt.ensure_current()?;
-            pipeline::run(
+            let result = pipeline::run(
                 self,
                 (claim, &renewed),
                 plugin,
@@ -1266,7 +1310,20 @@ impl Inner {
                 &disk_stop,
                 &writer_stop,
             )
-            .await
+            .await;
+            // Reaping can take longer than the entire lease. Keep the heartbeat
+            // and cancellation select active until the supervisor has answered.
+            if resumable && result.as_ref().is_err_and(Error::provider_disconnected) {
+                tokio::select! { biased;
+                    _ = context_stop.cancelled() => return Err(Error::Cancelled),
+                    exit = tokio::time::timeout(Duration::from_millis(500), plugin.wait_exit()) => {
+                        if matches!(exit, Ok(Err(weft_plugin_host::Error::Crashed(_)))) {
+                            return Err(Error::ProviderLost);
+                        }
+                    }
+                }
+            }
+            result
         };
         tokio::pin!(work);
         let heartbeat_stop = CancellationToken::new();
@@ -1328,14 +1385,7 @@ impl Inner {
         {
             interrupted = Some(error);
         }
-        if resumable
-            && interrupted.is_none()
-            && result.as_ref().is_err_and(|e| e.only_provider_errors())
-            && matches!(
-                tokio::time::timeout(Duration::from_millis(500), plugin.wait_exit()).await,
-                Ok(Err(weft_plugin_host::Error::Crashed(_)))
-            )
-        {
+        if interrupted.is_none() && matches!(result, Err(Error::ProviderLost)) {
             let paused = self.jobs.pause(claim).await?;
             progress.durable(paused.state);
             return Err(Error::ProviderLost);
@@ -1397,4 +1447,46 @@ fn tracked_completion(
         },
         || Err(Error::Closed),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn versions_share_provider_capacity_and_executors_share_artifact_capacity() {
+        let mut admission = Admission::default();
+        let global = Arc::new(Semaphore::new(12));
+        let mut slots = |artifact: &str, instance: &str, limit| {
+            admission.run_slots(
+                &Manifest {
+                    plugin_id: "provider".into(),
+                    artifact: artifact.into(),
+                    instance_id: instance.into(),
+                    max_concurrent_jobs: limit,
+                    ..Default::default()
+                },
+                4,
+                global.clone(),
+            )
+        };
+        let old = slots("v1", "old", None);
+        let first = old.try_acquire().unwrap();
+        let new = slots("v2", "a", Some(1)).try_acquire().unwrap();
+        let other_executor = slots("v2", "b", Some(1));
+        assert!(other_executor.try_acquire().is_none());
+        let mut queued = Box::pin(other_executor.acquire());
+        assert!(futures::poll!(&mut queued).is_pending());
+
+        // Queuing on v2 must leave the two remaining provider permits to v1.
+        let second = old.try_acquire().unwrap();
+        let third = old.try_acquire().unwrap();
+        assert!(old.try_acquire().is_none());
+        drop(new);
+        let resumed = futures::poll!(&mut queued);
+        assert!(matches!(resumed, std::task::Poll::Ready(Ok(_))));
+        assert!(old.try_acquire().is_none());
+        drop((first, second, third, resumed));
+        assert_eq!(global.available_permits(), 12);
+    }
 }

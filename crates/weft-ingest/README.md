@@ -261,10 +261,11 @@ Recovery is explicit:
 | SQL committed, acknowledgement lost | Read the exact historical result and return its original UUIDs/receipt without another mutation or count. |
 | Old response buffered after cancellation/takeover | The SQL guard rejects its old token/attempt even if all bytes and CAS checks succeeded. |
 
-The runtime acquires a provider permit before a worker permit. Pass one
+The runtime acquires artifact, provider and worker permits in that order. Pass one
 `ProviderCapacity` to ingest, the plugin host and `weft_route::attach_routes`.
 Downloads admit 12 running jobs by default, up to four per provider, and
-128 waiters. The manifest may lower its provider's running job limit. Directory
+128 waiters. All versions share the provider limit. Each artifact's
+`max_concurrent_jobs` also applies across all its executors. Directory
 listings have their own call slots and waiting queue so file reads can proceed
 while listings await the next page. A Direct route counts against the global
 and provider limits. A proxy lease also counts against a per-node limit equal
@@ -273,7 +274,7 @@ media workers retain two independent processing slots and 32 waiters.
 Read credit is eight frames per stream, with at most 256 KiB per data frame.
 
 `IngestRuntime::open_with_hooks` accepts an optional `DownloadAdmission`
-callback. A download acquires both job permits, runs the synchronous host check
+callback. A download acquires all job permits, runs the synchronous host check
 on the blocking pool, then claims its job. During the check it holds no SQL
 transaction or lease. A low-space check returns a ResourceExhausted Connect
 error through `RunHandle::wait()` as `Error::DownloadAdmission`. The job keeps

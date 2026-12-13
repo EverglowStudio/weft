@@ -84,6 +84,59 @@ async fn concurrent_directory_targets_use_the_same_prepared_job_identity() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn resumable_denial_is_persisted_with_the_shortest_lease() {
+    let h = Harness::database_config(
+        "bound-account",
+        Config {
+            lease_ms: weft_ingest::jobs::MIN_LEASE_MS,
+            call_timeout: WAIT,
+            provider_capacity: Default::default(),
+            max_staging_bytes: SIZE * 4,
+        },
+        None,
+    )
+    .await;
+    let request = h.request("a").await;
+    h.runtime.submit(request.clone()).await.unwrap();
+    let run = h
+        .runtime
+        .start_resumable(
+            &request.key,
+            h.plugin.clone(),
+            Arc::new(|_, _| Box::pin(async { Ok(Vec::new()) })),
+            weft_ingest::jobs::TargetExclusion {
+                identity: |_, _| Ok(None),
+                excluded: |_, _, _| Box::pin(async { Ok(false) }),
+                before_publish: None,
+            },
+        )
+        .await
+        .unwrap();
+    let error = tokio::time::timeout(WAIT, run.wait())
+        .await
+        .unwrap()
+        .unwrap_err();
+    assert!(
+        matches!(error, Error::Provider(weft_plugin_host::Error::Rpc(rpc))
+        if rpc.code == ErrorCode::PermissionDenied)
+    );
+    let failed = h
+        .runtime
+        .jobs()
+        .query(&request.key)
+        .await
+        .unwrap()
+        .into_full()
+        .unwrap();
+    assert_eq!(
+        (failed.state, failed.lease_until_ms),
+        (JobState::Failed, None)
+    );
+    assert_eq!(failed.failure.unwrap().kind, FailureKind::Authentication);
+    h.close(true).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn lost_heartbeat_drains_preparation_and_preserves_durable_cancellation() {
     let h = Harness::open("normal", WAIT, SIZE * 4).await;
     let request = h.request("a").await;

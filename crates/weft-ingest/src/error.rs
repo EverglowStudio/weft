@@ -134,13 +134,13 @@ impl Error {
         }
     }
 
-    /// A lost transport can also make the final Cancel or Observe RPC fail.
-    /// Never hide a disk, SQL, heartbeat, or protocol failure in that case.
-    pub(crate) fn only_provider_errors(&self) -> bool {
+    /// Only a lost call can be attributed to a subsequently confirmed process
+    /// exit. A sibling's crash cannot turn an explicit RPC refusal into a retry.
+    pub(crate) fn provider_disconnected(&self) -> bool {
         match self {
-            Self::Provider(error) => !error.is_protocol(),
+            Self::Provider(error) => call_disconnected(error),
             Self::Cleanup { cause, cleanup } => {
-                cause.only_provider_errors() && cleanup.only_provider_errors()
+                cause.provider_disconnected() && cleanup.provider_disconnected()
             }
             _ => false,
         }
@@ -279,9 +279,91 @@ impl Error {
     }
 }
 
+fn call_disconnected(error: &weft_plugin_host::Error) -> bool {
+    use weft_plugin_host::Error as Host;
+    use weft_plugin_sdk::ErrorCode;
+    match error {
+        Host::Crashed(_) => true,
+        // Connect never deserializes a source from a peer. In particular a
+        // provider's own Unavailable or Internal response has no local cause.
+        Host::Rpc(rpc) => {
+            matches!(rpc.code, ErrorCode::Unavailable | ErrorCode::Internal)
+                && rpc.source_arc().is_some()
+        }
+        Host::Cleanup(cleanup) => call_disconnected(cleanup),
+        Host::CallCleanup { cause, cleanup } => {
+            call_disconnected(cause) && call_disconnected(cleanup)
+        }
+        Host::CallObservation { cause, observation } => {
+            // The pinned Connect reader flattens Hyper's body error to text.
+            // Both streams can break before waitpid wins. A single matching
+            // business response is never evidence of a disconnect.
+            let broken_body = |error: &Host| {
+                matches!(error, Host::Rpc(rpc)
+                    if rpc.code == ErrorCode::Internal && rpc.message.as_deref()
+                        == Some("failed to read response body: error reading a body from connection"))
+            };
+            if broken_body(observation) {
+                call_disconnected(cause) || broken_body(cause)
+            } else {
+                call_disconnected(cause) && call_disconnected(observation)
+            }
+        }
+        _ => false,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn exit_recovery_requires_loss_of_the_call_and_all_cleanup_branches() {
+        use std::{io, os::unix::process::ExitStatusExt, process::ExitStatus};
+        use weft_plugin_host::Error as Host;
+        use weft_plugin_sdk::ConnectError;
+
+        let crash = Host::Crashed(ExitStatus::from_raw(42 << 8));
+        let refused = Host::from(ConnectError::unavailable_from_transport(
+            "connect",
+            io::Error::from(io::ErrorKind::ConnectionRefused),
+        ));
+        let body = ConnectError::internal(
+            "failed to read response body: error reading a body from connection",
+        );
+        let lost = |cause: Host, observation: Host| {
+            Error::combine(
+                Error::Provider(crash.clone()),
+                Error::Provider(Host::CallCleanup {
+                    cause: Arc::new(Host::CallObservation {
+                        cause: Arc::new(cause),
+                        observation: Arc::new(observation),
+                    }),
+                    cleanup: Arc::new(refused.clone()),
+                }),
+            )
+        };
+        for observation in [
+            body.clone(),
+            body.clone()
+                .with_source(io::Error::from(io::ErrorKind::UnexpectedEof)),
+        ] {
+            assert!(lost(crash.clone(), observation.into()).provider_disconnected());
+        }
+        assert!(lost(body.clone().into(), body.clone().into()).provider_disconnected());
+        for rejection in [
+            ConnectError::permission_denied("denied"),
+            ConnectError::unavailable("service refusal"),
+            body,
+        ] {
+            assert!(!lost(rejection.into(), refused.clone()).provider_disconnected());
+        }
+        let protocol = Host::Protocol(Arc::new(ConnectError::data_loss("invalid frame")));
+        assert!(!lost(crash.clone(), protocol).provider_disconnected());
+        let sql = JobError::from(sea_orm::DbErr::Custom("storage failure".into()));
+        let mixed = Error::combine(lost(crash.clone(), refused.clone()), sql.into());
+        assert!(!mixed.provider_disconnected());
+    }
 
     #[test]
     fn file_denial_requires_an_explicit_provider_marker() {
