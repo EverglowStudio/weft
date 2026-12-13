@@ -67,6 +67,41 @@ pub enum Error {
     WorkerStopped,
 }
 impl Error {
+    /// The call and its cleanup lost their transport. Confirm an actual process
+    /// exit separately before deciding whether a read can be resumed.
+    pub fn is_disconnected(&self) -> bool {
+        use weft_plugin_sdk::ErrorCode;
+        match self {
+            Self::Crashed(_) => true,
+            // Connect never deserializes a source from a peer. In particular a
+            // provider's own Unavailable or Internal response has no local cause.
+            Self::Rpc(rpc) => {
+                matches!(rpc.code, ErrorCode::Unavailable | ErrorCode::Internal)
+                    && rpc.source_arc().is_some()
+            }
+            Self::Cleanup(cleanup) => cleanup.is_disconnected(),
+            Self::CallCleanup { cause, cleanup } => {
+                cause.is_disconnected() && cleanup.is_disconnected()
+            }
+            Self::CallObservation { cause, observation } => {
+                // The pinned Connect reader flattens Hyper's body error to text.
+                // Both streams can break before waitpid wins. A single matching
+                // business response is never evidence of a disconnect.
+                let broken_body = |error: &Self| {
+                    matches!(error, Self::Rpc(rpc)
+                    if rpc.code == ErrorCode::Internal && rpc.message.as_deref()
+                        == Some("failed to read response body: error reading a body from connection"))
+                };
+                if broken_body(observation) {
+                    cause.is_disconnected() || broken_body(cause)
+                } else {
+                    cause.is_disconnected() && observation.is_disconnected()
+                }
+            }
+            _ => false,
+        }
+    }
+
     fn is_unmarked_wire_failure(error: &ConnectError) -> bool {
         use weft_plugin_sdk::{ErrorCode, REQUEST_CAPACITY_DETAIL, REQUEST_DATA_LOSS_DETAIL};
         let detail = match error.code {

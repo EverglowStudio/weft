@@ -138,7 +138,7 @@ impl Error {
     /// exit. A sibling's crash cannot turn an explicit RPC refusal into a retry.
     pub(crate) fn provider_disconnected(&self) -> bool {
         match self {
-            Self::Provider(error) => call_disconnected(error),
+            Self::Provider(error) => error.is_disconnected(),
             Self::Cleanup { cause, cleanup } => {
                 cause.provider_disconnected() && cleanup.provider_disconnected()
             }
@@ -276,40 +276,6 @@ impl Error {
             operation: "ingest".into(),
             detail,
         }
-    }
-}
-
-fn call_disconnected(error: &weft_plugin_host::Error) -> bool {
-    use weft_plugin_host::Error as Host;
-    use weft_plugin_sdk::ErrorCode;
-    match error {
-        Host::Crashed(_) => true,
-        // Connect never deserializes a source from a peer. In particular a
-        // provider's own Unavailable or Internal response has no local cause.
-        Host::Rpc(rpc) => {
-            matches!(rpc.code, ErrorCode::Unavailable | ErrorCode::Internal)
-                && rpc.source_arc().is_some()
-        }
-        Host::Cleanup(cleanup) => call_disconnected(cleanup),
-        Host::CallCleanup { cause, cleanup } => {
-            call_disconnected(cause) && call_disconnected(cleanup)
-        }
-        Host::CallObservation { cause, observation } => {
-            // The pinned Connect reader flattens Hyper's body error to text.
-            // Both streams can break before waitpid wins. A single matching
-            // business response is never evidence of a disconnect.
-            let broken_body = |error: &Host| {
-                matches!(error, Host::Rpc(rpc)
-                    if rpc.code == ErrorCode::Internal && rpc.message.as_deref()
-                        == Some("failed to read response body: error reading a body from connection"))
-            };
-            if broken_body(observation) {
-                call_disconnected(cause) || broken_body(cause)
-            } else {
-                call_disconnected(cause) && call_disconnected(observation)
-            }
-        }
-        _ => false,
     }
 }
 
