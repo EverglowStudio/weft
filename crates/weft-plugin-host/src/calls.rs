@@ -583,6 +583,7 @@ impl PluginHandle {
         mut request: ActionRequest,
         timeout: Duration,
     ) -> Result<ActionResponse, Error> {
+        let _holder = self.holders.clone();
         request.invocation = Some(attempt.invocation()).into();
         check_action_request(&request)?;
         if !self
@@ -645,6 +646,7 @@ impl PluginHandle {
         request: DiscoverRequest,
         timeout: Duration,
     ) -> Result<DiscoveryStream, Error> {
+        let _holder = self.holders.clone();
         let admission = self
             .runtime
             .wait_for_admission(attempt, !request.describe_only, timeout)
@@ -700,6 +702,7 @@ impl PluginHandle {
         Ok(FrameStream {
             sequence: |frame: &DiscoveryFrame| frame.sequence,
             runtime: self.runtime.clone(),
+            holder: Some(self.holders.clone()),
             attempt: attempt.clone(),
             cancelled,
             receive,
@@ -731,6 +734,7 @@ impl PluginHandle {
         request: ReadRequest,
         timeout: Duration,
     ) -> Result<ReadStream, Error> {
+        let _holder = self.holders.clone();
         let admission = self
             .runtime
             .wait_for_admission(attempt, false, timeout)
@@ -799,6 +803,7 @@ impl PluginHandle {
         Ok(FrameStream {
             sequence: |frame: &ReadFrame| frame.sequence,
             runtime: self.runtime.clone(),
+            holder: Some(self.holders.clone()),
             attempt: attempt.clone(),
             cancelled,
             receive,
@@ -821,6 +826,8 @@ pub type DiscoveryStream = FrameStream<DiscoveryFrame>;
 pub struct FrameStream<F> {
     sequence: fn(&F) -> u64,
     runtime: Arc<Runtime>,
+    // A worker can finish before the caller consumes its buffered frames and final ACK.
+    holder: Option<Arc<()>>,
     attempt: Attempt,
     cancelled: CancellationToken,
     receive: mpsc::Receiver<F>,
@@ -876,6 +883,9 @@ impl<F> FrameStream<F> {
                 self.terminal = Some(Err(error.clone()));
             }
             Ok(Some(_)) => {}
+        }
+        if self.terminal.is_some() {
+            self.holder.take();
         }
         result
     }
@@ -936,6 +946,7 @@ impl<F> FrameStream<F> {
         if self.terminal.is_none() || result.as_ref().is_err_and(Error::has_cleanup) {
             self.terminal = Some(Err(result.clone().err().unwrap_or(Error::Cancelled)));
         }
+        self.holder.take();
         match result {
             Err(Error::Cancelled) => Ok(()),
             other => other,

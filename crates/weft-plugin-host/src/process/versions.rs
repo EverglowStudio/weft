@@ -1,0 +1,385 @@
+//! Exercise the host against separate SDK processes with independently pinned manifests.
+use super::*;
+use crate::{Attempt, DiscoveryStream, ReadStream};
+use std::path::Path;
+use tokio::{
+    io::AsyncReadExt,
+    net::{UnixListener, UnixStream},
+    time::timeout,
+};
+use weft_plugin_sdk::{self as sdk, Call, ConnectError, DiscoverRequest, ReadRequest, Target};
+
+const WAIT: Duration = Duration::from_secs(5);
+
+struct Fixture(Manifest);
+
+async fn hold() {
+    let mut stream = UnixStream::connect(std::env::var_os("GATE").unwrap())
+        .await
+        .unwrap();
+    // Closing the parent end releases this exact call.
+    assert_eq!(stream.read(&mut [0]).await.unwrap(), 0);
+}
+
+impl sdk::Plugin for Fixture {
+    fn manifest(&self) -> Manifest {
+        self.0.clone()
+    }
+
+    async fn discover_stream(
+        &self,
+        call: Call,
+        request: DiscoverRequest,
+    ) -> Result<sdk::DiscoveryStream, ConnectError> {
+        match request.target.as_str() {
+            "hold" => hold().await,
+            "crash" => std::process::exit(73),
+            _ => {}
+        }
+        Ok(Box::pin(connectrpc::stream_iter([Ok(
+            sdk::DiscoveryFrame {
+                invocation: Some(call.invocation).into(),
+                sequence: 1,
+                entry: Some(Target {
+                    id: request.target,
+                    directory: true,
+                    version: self.0.artifact.clone(),
+                    ..Default::default()
+                })
+                .into(),
+                r#final: true,
+                ..Default::default()
+            },
+        )])))
+    }
+
+    async fn read(&self, call: Call, _: ReadRequest) -> Result<sdk::PluginStream, ConnectError> {
+        if call.invocation.request_id == "hold" {
+            hold().await;
+        }
+        let data = self.0.artifact.as_bytes().to_vec();
+        let offset = data.len() as u64;
+        Ok(Box::pin(connectrpc::stream_iter([
+            Ok(sdk::ReadFrame {
+                invocation: Some(call.invocation.clone()).into(),
+                sequence: 1,
+                data,
+                ..Default::default()
+            }),
+            Ok(sdk::ReadFrame {
+                invocation: Some(call.invocation).into(),
+                sequence: 2,
+                offset,
+                complete: true,
+                ..Default::default()
+            }),
+        ])))
+    }
+
+    async fn finish_call(&self, call: Call) -> Result<(), ConnectError> {
+        if call.invocation.request_id == "cleanup" {
+            hold().await;
+        }
+        Ok(())
+    }
+}
+
+#[tokio::test]
+#[ignore = "spawned by the version tests as a plugin executable"]
+async fn worker() {
+    let artifact = std::env::var("ARTIFACT").unwrap();
+    if artifact == "stall" {
+        hold().await;
+    }
+    let fixture = Fixture(Manifest {
+        protocol_version: PROTOCOL_VERSION,
+        plugin_id: std::env::var("PLUGIN_ID").unwrap(),
+        artifact,
+        capabilities: vec!["discover".into(), "read".into()],
+        ..Default::default()
+    });
+    let listener = UnixListener::bind(std::env::var_os("WEFT_PLUGIN_SOCKET").unwrap()).unwrap();
+    sdk::Server::new(fixture)
+        .unwrap()
+        .serve(listener, CancellationToken::new())
+        .await
+        .unwrap();
+}
+
+fn registration(id: &str, artifact: &str, gate: &Path) -> Registration {
+    let mut registration = Registration::executable(id, artifact, std::env::current_exe().unwrap());
+    let Endpoint::Executable(executable) = &mut registration.endpoint else {
+        unreachable!()
+    };
+    executable.args = ["--ignored", "--exact", "process::versions::worker"]
+        .map(Into::into)
+        .into();
+    executable.env.insert("PLUGIN_ID".into(), id.into());
+    executable.env.insert("ARTIFACT".into(), artifact.into());
+    executable.env.insert("GATE".into(), gate.into());
+    registration.shutdown_timeout = Duration::from_millis(300);
+    registration
+}
+
+async fn held(listener: &UnixListener) -> UnixStream {
+    timeout(WAIT, listener.accept()).await.unwrap().unwrap().0
+}
+
+fn read_request() -> ReadRequest {
+    ReadRequest {
+        target: Some(Target {
+            id: "file".into(),
+            version: "pinned".into(),
+            ..Default::default()
+        })
+        .into(),
+        ..Default::default()
+    }
+}
+
+fn read(plugin: &PluginHandle, id: &str) -> ReadStream {
+    plugin
+        .read(&Attempt::new(id, 1).unwrap(), read_request(), WAIT)
+        .unwrap()
+}
+
+fn list(plugin: &PluginHandle, target: &str) -> DiscoveryStream {
+    plugin
+        .discover_stream(
+            &Attempt::new("list", 1).unwrap(),
+            DiscoverRequest {
+                target: target.into(),
+                page_size: 1,
+                ..Default::default()
+            },
+            WAIT,
+        )
+        .unwrap()
+}
+
+async fn check_read(mut stream: ReadStream, artifact: &str) {
+    assert_eq!(
+        stream.message().await.unwrap().unwrap().data,
+        artifact.as_bytes()
+    );
+    assert!(stream.message().await.unwrap().unwrap().complete);
+    assert!(stream.message().await.unwrap().is_none());
+}
+
+async fn check_list(mut stream: DiscoveryStream, artifact: &str) {
+    assert_eq!(
+        stream.message().await.unwrap().unwrap().entry.version,
+        artifact
+    );
+    assert!(stream.message().await.unwrap().is_none());
+}
+
+#[tokio::test]
+async fn versions_share_both_lanes_while_original_calls_finish_on_their_own_process() {
+    let dir = tempfile::tempdir().unwrap();
+    let gate = dir.path().join("gate");
+    let listener = UnixListener::bind(&gate).unwrap();
+    let host = Host::with_capacity(ProviderCapacity::new(2, 1).unwrap());
+    let old = host
+        .register(registration("provider", "old", &gate))
+        .await
+        .unwrap();
+    let old_read = read(&old, "hold");
+    let file_gate = held(&listener).await;
+    let old_list = list(&old, "hold");
+    let list_gate = held(&listener).await;
+    assert!(!old.is_exclusively_held());
+
+    let next = || registration("provider", "new", &gate);
+    assert!(matches!(
+        host.register(next()).await,
+        Err(Error::Invalid(_))
+    ));
+    let new = host.register_version(next()).await.unwrap();
+    assert!(matches!(
+        host.register_version(next()).await,
+        Err(Error::Invalid(_))
+    ));
+    assert!(matches!(
+        host.remove("provider").await,
+        Err(Error::Invalid(_))
+    ));
+    assert!(matches!(
+        host.remove_version("provider", "unknown").await,
+        Err(Error::Invalid(_))
+    ));
+    assert!(new.is_exclusively_held());
+    assert_eq!(new.runtime.listings.available_permits(), 0);
+    let new_read = read(&new, "next");
+    let new_list = list(&new, "next");
+    let mut status = host.file_slot_status();
+    timeout(WAIT, status.wait_for(|s| s.active == 1 && s.queued == 1))
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(!new.is_exclusively_held());
+
+    // Neither queued call can take the last global slot away from another provider.
+    let other = host
+        .register(registration("another", "new", &gate))
+        .await
+        .unwrap();
+    let other_read = read(&other, "hold");
+    let other_file_gate = held(&listener).await;
+    let other_list = list(&other, "hold");
+    let other_list_gate = held(&listener).await;
+    assert_eq!(
+        *status.borrow(),
+        FileSlotStatus {
+            active: 2,
+            queued: 1
+        }
+    );
+    assert_eq!(host.scheduler.listings.available_permits(), 0);
+
+    drop((file_gate, list_gate));
+    check_read(old_read, "old").await;
+    check_list(old_list, "old").await;
+    assert!(old.is_exclusively_held());
+    host.remove_version("provider", "old").await.unwrap();
+    assert!(old.is_stopped());
+    check_read(new_read, "new").await;
+    check_list(new_list, "new").await;
+    drop((other_file_gate, other_list_gate));
+    check_read(other_read, "new").await;
+    check_list(other_list, "new").await;
+    host.remove("provider").await.unwrap();
+    assert!(new.is_stopped());
+    host.close().await.unwrap();
+    assert!(other.is_stopped());
+}
+
+#[tokio::test]
+async fn candidate_startup_failure_cancellation_and_crash_leave_the_original_available() {
+    let dir = tempfile::tempdir().unwrap();
+    let gate = dir.path().join("gate");
+    let listener = UnixListener::bind(&gate).unwrap();
+    let host = Host::new();
+    let old = host
+        .register_version(registration("p", "old", &gate))
+        .await
+        .unwrap();
+    let candidate = |actual| {
+        let mut value = registration("p", actual, &gate);
+        value.artifact = "new".into();
+        value
+    };
+    assert!(matches!(
+        host.register_version(candidate("wrong")).await,
+        Err(Error::Identity)
+    ));
+    check_list(list(&old, "first"), "old").await;
+    let mut stalled = tokio::select! {
+        _ = host.register_version(candidate("stall")) => panic!("stalled startup returned"),
+        socket = held(&listener) => socket,
+    };
+    let new = host.register_version(candidate("new")).await.unwrap();
+    assert_eq!(
+        timeout(WAIT, stalled.read(&mut [0]))
+            .await
+            .unwrap()
+            .unwrap(),
+        0
+    );
+    assert!(list(&new, "crash").message().await.is_err());
+    assert!(
+        matches!(host.remove_version("p", "new").await, Err(Error::Crashed(status)) if status.code() == Some(73))
+    );
+    check_read(read(&old, "survivor"), "old").await;
+    let replacement = host.register_version(candidate("new")).await.unwrap();
+    assert_ne!(
+        replacement.manifest().instance_id,
+        new.manifest().instance_id
+    );
+    check_list(list(&replacement, "retry"), "new").await;
+    host.close().await.unwrap();
+    assert!(old.is_stopped() && replacement.is_stopped());
+}
+
+#[tokio::test]
+async fn a_late_remover_cannot_forget_a_new_process_with_the_same_identity() {
+    let dir = tempfile::tempdir().unwrap();
+    let host = Host::new();
+    let version = || registration("p", "same", dir.path());
+    let first = host.register_version(version()).await.unwrap();
+    let mut late = std::pin::pin!(host.remove_version("p", "same"));
+    // Stop the original and pause this waiter before the supervisor gets to run.
+    tokio::select! {
+        biased;
+        _ = &mut late => panic!("removal completed before reaping"),
+        _ = std::future::ready(()) => {}
+    }
+    assert!(first.is_stopped());
+    host.remove_version("p", "same").await.unwrap();
+    let replacement = host.register_version(version()).await.unwrap();
+    late.await.unwrap();
+    check_read(read(&replacement, "still-running"), "same").await;
+    host.remove("p").await.unwrap();
+    assert!(replacement.is_stopped());
+    host.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn retirement_counts_handles_pending_delivery_and_cleanup_after_stream_drop() {
+    let dir = tempfile::tempdir().unwrap();
+    let gate = dir.path().join("gate");
+    let listener = UnixListener::bind(&gate).unwrap();
+    let host = Host::new();
+    let plugin = host
+        .register_version(registration("p", "old", &gate))
+        .await
+        .unwrap();
+    let borrower = plugin.clone();
+    assert!(!plugin.is_exclusively_held());
+    drop(borrower);
+    assert!(plugin.is_exclusively_held());
+
+    // Before launch there is no tracked worker. The admission future still borrows the version.
+    {
+        let _full = host
+            .scheduler
+            .queue
+            .acquire_many(MAX_QUEUED as u32)
+            .await
+            .unwrap();
+        let attempt = Attempt::new("waiting", 1).unwrap();
+        let mut waiting = std::pin::pin!(plugin.read_when_ready(&attempt, read_request(), WAIT));
+        tokio::select! {
+            biased;
+            _ = &mut waiting => panic!("unexpected admission to a full queue"),
+            _ = std::future::ready(()) => {}
+        }
+        assert!(!plugin.is_exclusively_held());
+    }
+    assert!(plugin.is_exclusively_held());
+    let mut listing = list(&plugin, "one");
+    assert!(listing.message().await.unwrap().unwrap().r#final);
+    timeout(WAIT, async {
+        while !plugin.runtime.tracker.is_empty() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    assert!(!plugin.is_exclusively_held());
+    assert!(listing.message().await.unwrap().is_none());
+    assert!(plugin.is_exclusively_held());
+
+    let mut stream = read(&plugin, "cleanup");
+    assert!(stream.message().await.unwrap().is_some());
+    let cleanup = held(&listener).await;
+    drop(stream);
+    assert!(!plugin.is_exclusively_held());
+    drop(cleanup);
+    timeout(WAIT, host.file_slot_status().wait_for(|s| s.active == 0))
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(plugin.is_exclusively_held());
+    host.close().await.unwrap();
+}

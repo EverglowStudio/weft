@@ -1,15 +1,18 @@
 # Weft plugin host
 
-The native Unix host depends on the plugin SDK and process/transport support,
-not platform storage or a concrete provider. It supervises one registered
-process per plugin ID. `Host::with_capacity(ProviderCapacity::new(global,
-per_provider)?)` sets the file-operation and directory-listing limits. Each
+The native Unix host uses the plugin SDK and process/transport support
+independently of platform storage and concrete providers. It supervises one
+registered process per plugin ID and artifact pair.
+
+`Host::with_capacity(ProviderCapacity::new(global, per_provider)?)`
+sets the file-operation and directory-listing limits. Each
 pool independently admits up to `global` calls across the host, up to
-`per_provider` calls per plugin and 128 waiters across the host. The host
-sets `WEFT_PLUGIN_SLOTS` on the owned executable, overriding registration
-environment entries. For development sockets, set that value when starting
-the server. `Host::new()` defaults to 12 global and four per provider in each
-pool. At most 64 plugin processes can be registered at once.
+`per_provider` calls across all versions of one plugin ID and 128 waiters
+across the host. The host sets `WEFT_PLUGIN_SLOTS` on the owned executable,
+overriding registration environment entries. For development sockets,
+set that value when starting the server. `Host::new()` defaults to 12 global
+and four per provider in each pool. At most 64 plugin processes can be
+registered at once.
 
 External calls return `Error::Capacity` immediately when their queue is full.
 Ingest uses `describe_when_ready`, `discover_stream_when_ready` and
@@ -114,9 +117,24 @@ Drop initiates asynchronous cleanup; explicit close is required to wait for
 it before the Tokio runtime exits. As with other local async code, panic,
 host SIGKILL and runtime destruction cannot guarantee a completed close.
 
-Use `host.remove(id).await` to wait for/release the old process before
-registering a replacement. Removal still removes an already failed instance
-after reaping it, while returning its failure. The old handle stays closed.
+`host.register(registration).await` rejects an already registered plugin ID.
+For a rolling upgrade, use `host.register_version(registration).await` to
+start another artifact under that ID. Each successful handshake returns a
+handle pinned to that process. Failed or cancelled starts leave other artifacts
+running. Retrying a cancelled start of the same artifact waits for reaping.
+
+The caller selects which handle to lend to new work and tracks durable pins.
+While preventing new borrows, check `handle.is_exclusively_held()` before
+retiring a version. It accounts for handle clones, queued and running calls,
+unconsumed streams and pending worker cleanup. It cannot detect durable pins or
+owners sharing the same handle through an outer pointer.
+
+`host.remove_version(id, artifact).await` stops and reaps that process.
+`host.remove(id).await` rejects an ambiguous ID. Both operations stop active
+calls, so a graceful upgrade requires checking for borrowers first.
+Both remove a failed instance after reaping it and return its failure.
+The old handle stays closed.
+
 Buffered discovery frames and action responses recheck the current attempt and process
 instance at delivery, so resuming an old call after replacement rejects its
 previously buffered success. No retries or restarts are automatic. A

@@ -4,7 +4,7 @@ use crate::{
 };
 use connectrpc::client::CallOptions;
 use std::{
-    collections::{BTreeMap, HashMap},
+    collections::BTreeMap,
     ffi::OsString,
     os::{
         fd::{AsRawFd, FromRawFd, OwnedFd},
@@ -12,10 +12,7 @@ use std::{
     },
     path::PathBuf,
     process::{ExitStatus, Stdio},
-    sync::{
-        Arc, Mutex, OnceLock,
-        atomic::{AtomicU64, Ordering},
-    },
+    sync::{Arc, Mutex, OnceLock},
     time::Duration,
 };
 use tokio::{
@@ -143,14 +140,80 @@ pub struct ExitReport {
 pub(crate) struct Scheduler {
     capacity: ProviderCapacity,
     pub file_slots: Arc<FileSlotCoordinator>,
-    pub next_plugin_key: AtomicU64,
     pub listings: Arc<Semaphore>,
     pub queue: Arc<Semaphore>,
     pub listing_queue: Arc<Semaphore>,
 }
+struct Registered {
+    plugin_id: String,
+    artifact: String,
+    runtime: Arc<Runtime>,
+    abandoned: bool,
+}
 struct Registry {
     closing: bool,
-    plugins: HashMap<String, Arc<Runtime>>,
+    next_plugin_key: u64,
+    // Bounded by MAX_REGISTERED. Keep reservations visible during handshake and reaping.
+    plugins: Vec<Registered>,
+}
+impl Registry {
+    // A cancelled startup remains joinable by close and counts against the
+    // process bound until the supervisor publishes its one terminal result.
+    fn discard_reaped_starts(&mut self) {
+        self.plugins
+            .retain(|p| !p.abandoned || matches!(p.runtime.done.has_changed(), Ok(false)));
+    }
+
+    fn forget(&mut self, runtime: &Arc<Runtime>) {
+        self.plugins.retain(|p| !Arc::ptr_eq(&p.runtime, runtime));
+    }
+
+    fn reserve(
+        &mut self,
+        registration: &Registration,
+        scheduler: &Arc<Scheduler>,
+        done: watch::Receiver<Option<Result<ExitReport, Error>>>,
+    ) -> Result<Arc<Runtime>, Error> {
+        if self.plugins.len() >= MAX_REGISTERED {
+            return Err(Error::Capacity);
+        }
+        // All live versions share the file coordinator key and the listing semaphore.
+        let (plugin_key, listings) = match self
+            .plugins
+            .iter()
+            .find(|p| p.plugin_id == registration.plugin_id)
+        {
+            Some(p) => (p.runtime.plugin_key, p.runtime.listings.clone()),
+            None => {
+                let key = self.next_plugin_key;
+                self.next_plugin_key += 1;
+                (
+                    key,
+                    Arc::new(Semaphore::new(scheduler.capacity.per_provider())),
+                )
+            }
+        };
+        let runtime = Arc::new(Runtime {
+            gate: Mutex::new(false),
+            stop: CancellationToken::new(),
+            tracker: TaskTracker::new(),
+            client: Mutex::new(None),
+            manifest: OnceLock::new(),
+            listings,
+            scheduler: scheduler.clone(),
+            plugin_key,
+            failure: Mutex::new(None),
+            cache_stats: Mutex::new(None),
+            done,
+        });
+        self.plugins.push(Registered {
+            plugin_id: registration.plugin_id.clone(),
+            artifact: registration.artifact.clone(),
+            runtime: runtime.clone(),
+            abandoned: false,
+        });
+        Ok(runtime)
+    }
 }
 pub struct Host {
     registry: Mutex<Registry>,
@@ -159,6 +222,8 @@ pub struct Host {
 #[derive(Clone)]
 pub struct PluginHandle {
     pub(crate) runtime: Arc<Runtime>,
+    // The registry and supervisor own the runtime but never borrow the plugin.
+    pub(crate) holders: Arc<()>,
 }
 pub(crate) struct Runtime {
     pub gate: Mutex<bool>,
@@ -457,7 +522,8 @@ impl Host {
         Self {
             registry: Mutex::new(Registry {
                 closing: false,
-                plugins: HashMap::new(),
+                next_plugin_key: 1,
+                plugins: Vec::new(),
             }),
             scheduler: Arc::new(Scheduler {
                 capacity,
@@ -465,7 +531,6 @@ impl Host {
                     capacity.global(),
                     capacity.per_provider(),
                 )),
-                next_plugin_key: AtomicU64::new(1),
                 listings: Arc::new(Semaphore::new(capacity.global())),
                 queue: Arc::new(Semaphore::new(MAX_QUEUED)),
                 listing_queue: Arc::new(Semaphore::new(MAX_QUEUED)),
@@ -483,7 +548,25 @@ impl Host {
         self.scheduler.file_slots.subscribe()
     }
 
+    /// Register the only process for this plugin ID, rejecting any existing version.
     pub async fn register(&self, registration: Registration) -> Result<PluginHandle, Error> {
+        self.register_inner(registration, false).await
+    }
+
+    /// Register a distinct artifact alongside other versions of the same plugin.
+    /// The handle is bound to this process and is returned only after handshake.
+    pub async fn register_version(
+        &self,
+        registration: Registration,
+    ) -> Result<PluginHandle, Error> {
+        self.register_inner(registration, true).await
+    }
+
+    async fn register_inner(
+        &self,
+        registration: Registration,
+        allow_versions: bool,
+    ) -> Result<PluginHandle, Error> {
         if registration.plugin_id.is_empty()
             || registration.plugin_id.len() > 256
             || registration.artifact.is_empty()
@@ -501,86 +584,103 @@ impl Host {
         }
         let (done_tx, done) = watch::channel(None);
         let (ready_tx, ready) = oneshot::channel();
-        let plugin_key = self
-            .scheduler
-            .next_plugin_key
-            .fetch_add(1, Ordering::Relaxed);
-        let runtime = Arc::new(Runtime {
-            gate: Mutex::new(false),
-            stop: CancellationToken::new(),
-            tracker: TaskTracker::new(),
-            client: Mutex::new(None),
-            manifest: OnceLock::new(),
-            listings: Arc::new(Semaphore::new(self.scheduler.capacity.per_provider())),
-            scheduler: self.scheduler.clone(),
-            plugin_key,
-            failure: Mutex::new(None),
-            cache_stats: Mutex::new(None),
-            done,
-        });
-        {
-            let mut registry = self.registry.lock().expect("plugin registry lock");
-            if registry.closing {
-                return Err(Error::Closed);
-            }
-            if registry.plugins.contains_key(&registration.plugin_id) {
-                return Err(Error::Invalid(
-                    "plugin is already registered; remove it before replacement",
-                ));
-            }
-            if registry.plugins.len() >= MAX_REGISTERED {
-                return Err(Error::Capacity);
-            }
-            registry
-                .plugins
-                .insert(registration.plugin_id.clone(), runtime.clone());
-        }
-        let plugin_id = registration.plugin_id.clone();
+        let runtime = loop {
+            let abandoned = {
+                let mut registry = self.registry.lock().expect("plugin registry lock");
+                if registry.closing {
+                    return Err(Error::Closed);
+                }
+                registry.discard_reaped_starts();
+                let mut conflicts = registry.plugins.iter().filter(|p| {
+                    p.plugin_id == registration.plugin_id
+                        && (!allow_versions || p.artifact == registration.artifact)
+                });
+                if conflicts.clone().any(|p| !p.abandoned) {
+                    return Err(Error::Invalid(
+                        "plugin is already registered; remove it before replacement",
+                    ));
+                }
+                match conflicts.next() {
+                    None => break registry.reserve(&registration, &self.scheduler, done)?,
+                    Some(p) => p.runtime.clone(),
+                }
+            };
+            // A retry may race a cancelled startup of this exact version.
+            let _ = self.retire(&abandoned).await;
+        };
         let worker = runtime.clone();
         tokio::spawn(async move {
             supervise(worker, registration, ready_tx, done_tx).await;
         });
         // Cancelling registration still terminates and reaps its spawned child.
-        let mut guard = RegisterGuard(Some(runtime.clone()));
-        match ready.await.map_err(|_| Error::WorkerStopped)? {
-            Ok(()) => {
-                guard.0.take();
-                Ok(PluginHandle { runtime })
+        let mut guard = RegisterGuard {
+            host: self,
+            pending: Some(runtime.clone()),
+        };
+        let startup = ready.await.unwrap_or(Err(Error::WorkerStopped));
+        match startup {
+            Ok(()) if !runtime.stop.is_cancelled() => {
+                guard.pending.take();
+                Ok(PluginHandle {
+                    runtime,
+                    holders: Arc::new(()),
+                })
             }
-            Err(error) => {
-                runtime.stop();
-                let _ = runtime.wait().await;
-                let mut registry = self.registry.lock().expect("plugin registry lock");
-                if registry
-                    .plugins
-                    .get(&plugin_id)
-                    .is_some_and(|value| Arc::ptr_eq(value, &runtime))
-                {
-                    registry.plugins.remove(&plugin_id);
-                }
+            other => {
+                let error = other.err().unwrap_or_else(|| runtime.stopped_error());
+                let _ = self.retire(&runtime).await;
+                guard.pending.take();
                 Err(error)
             }
         }
     }
+
+    /// Remove the only registered version. Ambiguous IDs leave all versions running.
     pub async fn remove(&self, plugin_id: &str) -> Result<ExitReport, Error> {
-        let runtime = self
-            .registry
-            .lock()
-            .expect("plugin registry lock")
-            .plugins
-            .get(plugin_id)
-            .cloned()
-            .ok_or(Error::Invalid("plugin is not registered"))?;
+        self.remove_inner(plugin_id, None).await
+    }
+
+    /// Stop and reap exactly the selected artifact without disturbing other versions.
+    pub async fn remove_version(
+        &self,
+        plugin_id: &str,
+        artifact: &str,
+    ) -> Result<ExitReport, Error> {
+        self.remove_inner(plugin_id, Some(artifact)).await
+    }
+
+    async fn remove_inner(
+        &self,
+        plugin_id: &str,
+        artifact: Option<&str>,
+    ) -> Result<ExitReport, Error> {
+        let runtime = {
+            let mut registry = self.registry.lock().expect("plugin registry lock");
+            registry.discard_reaped_starts();
+            let mut matches = registry
+                .plugins
+                .iter()
+                .filter(|p| p.plugin_id == plugin_id && artifact.is_none_or(|a| p.artifact == a));
+            let plugin = matches
+                .next()
+                .ok_or(Error::Invalid("plugin is not registered"))?;
+            if matches.next().is_some() {
+                return Err(Error::Invalid(
+                    "multiple plugin versions; specify an artifact",
+                ));
+            }
+            plugin.runtime.clone()
+        };
+        self.retire(&runtime).await
+    }
+
+    async fn retire(&self, runtime: &Arc<Runtime>) -> Result<ExitReport, Error> {
         runtime.stop();
         let result = runtime.wait().await;
-        let mut registry = self.registry.lock().expect("plugin registry lock");
-        if registry
-            .plugins
-            .get(plugin_id)
-            .is_some_and(|value| Arc::ptr_eq(value, &runtime))
-        {
-            registry.plugins.remove(plugin_id);
-        }
+        self.registry
+            .lock()
+            .expect("plugin registry lock")
+            .forget(runtime);
         result
     }
     /// Idempotent and cancellation-safe: every caller waits for process reaping,
@@ -589,7 +689,7 @@ impl Host {
         let plugins: Vec<_> = {
             let mut registry = self.registry.lock().expect("plugin registry lock");
             registry.closing = true;
-            registry.plugins.values().cloned().collect()
+            registry.plugins.iter().map(|p| p.runtime.clone()).collect()
         };
         for plugin in &plugins {
             plugin.stop();
@@ -610,21 +710,38 @@ impl Drop for Host {
             .get_mut()
             .expect("plugin registry lock")
             .plugins
-            .values()
+            .iter()
         {
-            plugin.stop();
+            plugin.runtime.stop();
         }
     }
 }
-struct RegisterGuard(Option<Arc<Runtime>>);
-impl Drop for RegisterGuard {
+struct RegisterGuard<'a> {
+    host: &'a Host,
+    pending: Option<Arc<Runtime>>,
+}
+impl Drop for RegisterGuard<'_> {
     fn drop(&mut self) {
-        if let Some(runtime) = &self.0 {
+        if let Some(runtime) = &self.pending {
             runtime.stop();
+            let mut registry = self.host.registry.lock().expect("plugin registry lock");
+            if let Some(p) = registry
+                .plugins
+                .iter_mut()
+                .find(|p| Arc::ptr_eq(&p.runtime, runtime))
+            {
+                p.abandoned = true;
+            }
         }
     }
 }
 impl PluginHandle {
+    /// True when this is the only handle and no calls or stream deliveries remain.
+    /// Callers must prevent new borrows from this check through removal.
+    pub fn is_exclusively_held(&self) -> bool {
+        Arc::strong_count(&self.holders) == 1 && self.runtime.tracker.is_empty()
+    }
+
     pub fn manifest(&self) -> &Manifest {
         self.runtime
             .manifest
@@ -909,6 +1026,9 @@ async fn reap(
 }
 
 #[cfg(test)]
+mod versions;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use weft_plugin_sdk::{ConnectError, Invocation};
@@ -1142,6 +1262,7 @@ mod tests {
             .unwrap();
         let handle = PluginHandle {
             runtime: runtime.clone(),
+            holders: Arc::new(()),
         };
 
         #[derive(Default)]
