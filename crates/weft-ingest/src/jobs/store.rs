@@ -6,7 +6,10 @@ use super::{
 use sea_orm::{
     ColumnTrait, Condition, ConnectionTrait, DatabaseConnection, DatabaseTransaction, DbBackend,
     EntityTrait, QueryFilter, QueryOrder, QuerySelect, QueryTrait, Set, TransactionTrait,
-    sea_query::{Alias, Expr, ExprTrait, Func, LockBehavior, LockType, OnConflict, Query},
+    UpdateMany,
+    sea_query::{
+        Alias, Expr, ExprTrait, Func, IntoIden, LockBehavior, LockType, OnConflict, Query, TableRef,
+    },
 };
 use std::sync::{
     Arc,
@@ -247,6 +250,7 @@ impl JobStore {
             attempt: Set(0),
             claim_token: Set(None),
             worker_id: Set(None),
+            lease_started_ms: Set(None),
             lease_until_ms: Set(None),
             revision: Set(1),
             root_target: Set(None),
@@ -299,11 +303,7 @@ impl JobStore {
     pub async fn recover_worker(&self, node: &str, worker: &str) -> JobResult<()> {
         validate_text(node, 256)?;
         super::types::validate_uuid(worker)?;
-        E::update_many()
-            .col_expr(C::State, Expr::val("paused"))
-            .col_expr(C::ClaimToken, Expr::val(Option::<String>::None))
-            .col_expr(C::LeaseUntilMs, Expr::val(Option::<i64>::None))
-            .col_expr(C::Revision, Expr::col(C::Revision).add(1))
+        clear_claim("paused")
             .filter(C::State.eq("running"))
             .filter(C::TargetNode.eq(node))
             .filter(C::WorkerId.eq(worker))
@@ -349,22 +349,43 @@ impl JobStore {
         let token = weft_storage::random_secret_hex()
             .map_err(|_| JobError::Invalid("claim randomness unavailable"))?;
         let result = async {
+            let backend = tx.get_database_backend();
+            let mut update = E::update_many();
+            let now = if backend == DbBackend::Postgres {
+                // Sample the volatile clock once, after any wait for the job row lock.
+                let mut locked = Query::select();
+                locked
+                    .column(C::Revision)
+                    .from(E)
+                    .cond_where(job_filter.clone())
+                    .lock_exclusive();
+                let mut clock = Query::select();
+                clock
+                    .expr_as(now_ms(backend), "started_ms")
+                    .from_subquery(locked, "locked_job");
+                QueryTrait::query(&mut update).from(TableRef::SubQuery(
+                    Box::new(clock),
+                    "claim_clock".into_iden(),
+                ));
+                Expr::col(("claim_clock", "started_ms"))
+            } else {
+                // SQLite keeps 'now' stable throughout the UPDATE.
+                now_ms(backend)
+            };
             let eligible = Condition::any()
                 .add(C::State.is_in(["pending", "paused", "failed"]))
                 .add(
                     Condition::all()
                         .add(C::State.eq("running"))
-                        .add(Expr::col(C::LeaseUntilMs).lte(now_ms(tx.get_database_backend()))),
+                        .add(Expr::col(C::LeaseUntilMs).lte(now.clone())),
                 );
-            let row = E::update_many()
+            let row = update
                 .col_expr(C::State, Expr::val("running"))
                 .col_expr(C::Attempt, Expr::col(C::Attempt).add(1))
                 .col_expr(C::ClaimToken, Expr::val(token.clone()))
                 .col_expr(C::WorkerId, Expr::val(worker))
-                .col_expr(
-                    C::LeaseUntilMs,
-                    now_ms(tx.get_database_backend()).add(i64::from(lease_ms)),
-                )
+                .col_expr(C::LeaseStartedMs, now.clone())
+                .col_expr(C::LeaseUntilMs, now.add(i64::from(lease_ms)))
                 .col_expr(C::Revision, Expr::col(C::Revision).add(1))
                 .filter(job_filter)
                 .filter(C::TargetNode.eq(node))
@@ -525,12 +546,8 @@ impl JobStore {
         key.validate()?;
         let tx = self.begin_reference_write().await?;
         let result = async {
-            E::update_many()
-                .col_expr(C::State, Expr::val("cancelled"))
+            clear_claim("cancelled")
                 .col_expr(C::PausedByUser, Expr::val(false))
-                .col_expr(C::ClaimToken, Expr::val(Option::<String>::None))
-                .col_expr(C::LeaseUntilMs, Expr::val(Option::<i64>::None))
-                .col_expr(C::Revision, Expr::col(C::Revision).add(1))
                 .filter(job_key(key))
                 .filter(C::State.is_in(["pending", "running", "paused", "failed"]))
                 .filter(C::Details.is_in(["full", super::compact::RETAINED]))
@@ -547,12 +564,8 @@ impl JobStore {
         key.validate()?;
         let tx = self.begin_reference_write().await?;
         let result = async {
-            E::update_many()
-                .col_expr(C::State, Expr::val("paused"))
+            clear_claim("paused")
                 .col_expr(C::PausedByUser, Expr::val(true))
-                .col_expr(C::ClaimToken, Expr::val(Option::<String>::None))
-                .col_expr(C::LeaseUntilMs, Expr::val(Option::<i64>::None))
-                .col_expr(C::Revision, Expr::col(C::Revision).add(1))
                 .filter(job_key(key))
                 .filter(C::State.is_in(["pending", "running", "paused"]))
                 .filter(C::PausedByUser.eq(false))
@@ -714,13 +727,9 @@ impl JobStore {
         failure: Option<&JobFailure>,
         result: Option<Vec<u8>>,
     ) -> JobResult<JobSnapshot> {
-        let ended = E::update_many()
-            .col_expr(C::State, Expr::val(state))
-            .col_expr(C::ClaimToken, Expr::val(Option::<String>::None))
-            .col_expr(C::LeaseUntilMs, Expr::val(Option::<i64>::None))
+        let ended = clear_claim(state)
             .col_expr(C::Failure, Expr::val(failure.map(encode).transpose()?))
             .col_expr(C::Result, Expr::val(result))
-            .col_expr(C::Revision, Expr::col(C::Revision).add(1))
             .filter(claim_row(claim))
             .filter(Expr::col(C::LeaseUntilMs).gt(now_ms(tx.get_database_backend())))
             .exec(tx)
@@ -766,6 +775,15 @@ pub(super) fn job_key(key: &JobKey) -> Condition {
     Condition::all()
         .add(C::Namespace.eq(&key.namespace))
         .add(C::CommandId.eq(&key.command_id))
+}
+
+pub(super) fn clear_claim(state: &str) -> UpdateMany<E> {
+    E::update_many()
+        .col_expr(C::State, Expr::val(state))
+        .col_expr(C::ClaimToken, Expr::val(Option::<String>::None))
+        .col_expr(C::LeaseStartedMs, Expr::val(Option::<i64>::None))
+        .col_expr(C::LeaseUntilMs, Expr::val(Option::<i64>::None))
+        .col_expr(C::Revision, Expr::col(C::Revision).add(1))
 }
 
 fn claim_row(claim: &JobClaim) -> Condition {

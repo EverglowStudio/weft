@@ -22,6 +22,7 @@ pub(super) mod job {
         pub attempt: i64,
         pub claim_token: Option<String>,
         pub worker_id: Option<String>,
+        pub lease_started_ms: Option<i64>,
         pub lease_until_ms: Option<i64>,
         pub revision: i64,
         pub root_target: Option<String>,

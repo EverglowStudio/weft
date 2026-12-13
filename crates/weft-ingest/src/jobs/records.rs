@@ -115,6 +115,7 @@ pub(super) fn record(row: job::Model) -> JobResult<JobRecord> {
         "compacting" | "compacted"
             if row.request.is_none()
                 && row.claim_token.is_none()
+                && row.lease_started_ms.is_none()
                 && row.lease_until_ms.is_none()
                 && row.failure.is_none() =>
         {
@@ -154,7 +155,7 @@ pub(super) fn full(row: job::Model) -> JobResult<JobSnapshot> {
     if let Some(worker) = &row.worker_id {
         validate_text(worker, 256)?;
     }
-    if row.lease_until_ms.is_some_and(|v| v < 0) {
+    if row.lease_started_ms.is_some_and(|v| v < 0) || row.lease_until_ms.is_some_and(|v| v < 0) {
         return Err(JobError::Schema);
     }
     if let Some(root) = &row.root_target
@@ -181,15 +182,12 @@ pub(super) fn full(row: job::Model) -> JobResult<JobSnapshot> {
     if row.paused_by_user && state != JobState::Paused {
         return Err(JobError::Schema);
     }
-    if state == JobState::Running
-        && (row.attempt == 0 || row.claim_token.is_none() || row.lease_until_ms.is_none())
-    {
-        return Err(JobError::Schema);
-    }
-    if (state == JobState::Running) != row.claim_token.is_some()
-        || (state == JobState::Running) != row.lease_until_ms.is_some()
+    let running = state == JobState::Running;
+    if running != row.claim_token.is_some()
+        || running != row.lease_started_ms.is_some()
+        || running != row.lease_until_ms.is_some()
         || row.claim_token.as_ref().is_some_and(|v| !valid_digest(v))
-        || (state == JobState::Running && row.worker_id.is_none())
+        || (running && (row.attempt == 0 || row.worker_id.is_none()))
     {
         return Err(JobError::Schema);
     }

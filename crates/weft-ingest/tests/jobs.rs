@@ -2,6 +2,8 @@
 //! Durable scheduling primitives, independently of any provider implementation.
 #[path = "support/store.rs"]
 mod fixture_store;
+#[path = "jobs/lease.rs"]
+mod lease;
 #[path = "jobs/pull.rs"]
 mod pull;
 use weft_ingest::jobs::*;
@@ -1266,9 +1268,9 @@ async fn job_schema_requires_current_version() {
         .unwrap()
         .try_get("", "schema_version")
         .unwrap();
-    assert_eq!(version, 12);
+    assert_eq!(version, 13);
 
-    for old_version in [3, 4, 5, 6, 7, 8, 9, 10, 11, 13] {
+    for old_version in [3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 14] {
         conn.execute(
             Query::update()
                 .table(Alias::new("weft_ingest_quota"))

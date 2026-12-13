@@ -1,12 +1,12 @@
 use super::{
     entities::job,
     records,
-    store::{finish, job_key},
+    store::{clear_claim, finish, job_key},
     *,
 };
 use sea_orm::{
     ColumnTrait, Condition, DatabaseConnection, EntityTrait, QueryFilter, QueryOrder, QuerySelect,
-    sea_query::{Expr, ExprTrait},
+    sea_query::Expr,
 };
 use weft_storage::Store;
 
@@ -111,12 +111,8 @@ pub async fn recover_offline_job_claims(
                 return Err(JobError::Conflict);
             }
             let key = record.request.key;
-            let changed = E::update_many()
-                .col_expr(C::State, Expr::val("paused"))
-                .col_expr(C::ClaimToken, Expr::val(Option::<String>::None))
+            let changed = clear_claim("paused")
                 .col_expr(C::WorkerId, Expr::val(Option::<String>::None))
-                .col_expr(C::LeaseUntilMs, Expr::val(Option::<i64>::None))
-                .col_expr(C::Revision, Expr::col(C::Revision).add(1))
                 .filter(job_key(&key))
                 .filter(C::State.eq("running"))
                 .filter(C::Revision.eq(row.revision))
