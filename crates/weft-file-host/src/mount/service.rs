@@ -1006,15 +1006,18 @@ impl MountService for MountHost {
     }
 
     fn set_xattr(&self, request: wire::SetXattrRequest) -> MountFuture<'_, wire::Snapshot> {
+        let op = "set_xattr";
         call(
             self.inner.clone(),
             Some(request.target.session.clone()),
-            "set_xattr",
-            |inner| {
+            op,
+            move |inner| {
                 async move {
+                    let started = Instant::now();
+                    let retry = |error| retry_catalog_acquire(op, started, error);
                     let file_use = inner.acquire_writeback_use().await?;
                     let order = inner.snapshots.write().await;
-                    inner.checked(&request.target).await?;
+                    inner.checked(&request.target).await.map_err(retry)?;
                     let result = inner
                         .catalog
                         .set_xattr(&catalog::SetXattr {
@@ -1032,7 +1035,12 @@ impl MountService for MountHost {
                             },
                         })
                         .await
-                        .map_err(Error::from);
+                        // The only checkout in the catalog mutation is begin().
+                        // Never classify refresh or snapshot errors after a commit as busy.
+                        .map_err(|error| retry(error.into()));
+                    if matches!(result, Err(Error::Capacity)) {
+                        return Err(Error::Capacity);
+                    }
                     Error::combine(result, refresh(&inner.owner).await)?;
                     inner
                         .snapshot_at(

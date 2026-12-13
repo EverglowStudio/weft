@@ -1116,7 +1116,81 @@ async fn db_failure_native_set_attributes_pool_timeout_is_retryable_before_mutat
 }
 
 #[tokio::test(flavor = "current_thread")]
-async fn db_failure_native_write_pool_timeout_remains_fatal() {
+async fn db_failure_native_set_xattr_checkout_is_retryable_before_mutation() {
+    use std::time::Duration;
+    use weft_host_logging::{Counts, Logging};
+
+    const WAIT: Duration = Duration::from_secs(15);
+    let logs = tempfile::tempdir().unwrap();
+    let logging = Logging::open(logs.path(), "off,weft::db_failure=warn").unwrap();
+    let dispatch = logging.dispatch();
+    let _default = tracing::dispatcher::set_default(&dispatch);
+    let f = Fixture::new().await;
+    let inner = &f.mount.inner;
+    inner.scheduler_stop.cancel();
+    inner.background.close();
+    inner.background.wait().await;
+    let request = target(&f.session, &f.first);
+    for (connection, policy) in [
+        (inner.store.read_connection(), wire::XattrPolicy::Create),
+        (inner.store.connection(), wire::XattrPolicy::Replace),
+    ] {
+        let mutation = wire::SetXattrRequest {
+            target: request.clone(),
+            operation_id: id(),
+            name: "user.retry".into(),
+            value: if matches!(policy, wire::XattrPolicy::Create) {
+                vec![1]
+            } else {
+                vec![2]
+            },
+            policy,
+        };
+        let attribute = wire::XattrRequest {
+            target: request.clone(),
+            name: mutation.name.clone(),
+        };
+        let before = f.mount.get_xattr(attribute.clone()).await;
+        let pool = connection.get_sqlite_connection_pool();
+        let mut held = Vec::new();
+        for _ in 0..pool.options().get_max_connections() {
+            held.push(
+                tokio::time::timeout(WAIT, pool.acquire())
+                    .await
+                    .unwrap()
+                    .unwrap(),
+            );
+        }
+        let error = tokio::time::timeout(WAIT, f.mount.set_xattr(mutation.clone()))
+            .await
+            .unwrap()
+            .unwrap_err();
+        assert!(matches!(
+            error,
+            wire::MountError::Failure {
+                code: wire::FailureCode::Capacity,
+                ..
+            }
+        ));
+        assert!(inner.failure.borrow().is_none());
+        assert!(inner.host_failure.borrow().is_none());
+        assert!(!inner.admission.lock().unwrap().closing);
+        drop(held);
+        assert_eq!(f.mount.get_xattr(attribute.clone()).await, before);
+        let expected = mutation.value.clone();
+        f.mount.set_xattr(mutation).await.unwrap();
+        assert_eq!(f.mount.get_xattr(attribute).await.unwrap(), expected);
+    }
+    tokio::time::timeout(WAIT, f.finish()).await.unwrap();
+    assert_eq!(logging.close().await.unwrap(), Counts::default());
+    assert_db_failure_pool_timeout_records(
+        logs.path(),
+        &[["native", "set_xattr", "platform", "native_work"]; 2],
+    );
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn db_failure_native_snapshot_pool_timeout_after_xattr_commit_remains_fatal() {
     use std::time::Duration;
     use weft_host_logging::{Counts, Logging};
     use weft_storage::{DatabaseCategory, DatabaseError};
@@ -1146,13 +1220,23 @@ async fn db_failure_native_write_pool_timeout_remains_fatal() {
     inner.scheduler_stop.cancel();
     inner.background.close();
     inner.background.wait().await;
-    let pool = inner.store.connection().get_sqlite_connection_pool();
-    assert_eq!(pool.options().get_max_connections(), 1);
-    assert_eq!(pool.options().get_acquire_timeout(), Duration::from_secs(5));
-    let held = tokio::time::timeout(WAIT, pool.acquire())
-        .await
-        .unwrap()
-        .unwrap();
+    // Park the Owner's notification queue. Catalog writes are independent of it,
+    // so we can witness the commit before starving the final snapshot's pool.
+    let (ready, waiting) = tokio::sync::oneshot::channel();
+    let (release, resume) = tokio::sync::oneshot::channel();
+    let owner = inner.owner.clone();
+    let gate = tokio::spawn(async move {
+        owner
+            .storage(move |_| {
+                Box::pin(async move {
+                    ready.send(()).unwrap();
+                    resume.await.unwrap();
+                    Ok(())
+                })
+            })
+            .await
+    });
+    tokio::time::timeout(WAIT, waiting).await.unwrap().unwrap();
     let mutation = wire::SetXattrRequest {
         target: request.clone(),
         operation_id: id(),
@@ -1160,8 +1244,46 @@ async fn db_failure_native_write_pool_timeout_remains_fatal() {
         value: vec![1],
         policy: wire::XattrPolicy::Create,
     };
-    let error = tokio::time::timeout(WAIT, f.mount.set_xattr(mutation))
+    let mount = f.mount.clone();
+    let write = tokio::spawn(async move { mount.set_xattr(mutation).await });
+    let held = tokio::time::timeout(WAIT, async {
+        loop {
+            match inner
+                .catalog
+                .get_xattr(
+                    &inner.options.catalog.mount_id,
+                    catalog::OccurrenceId(request.item.occurrence_id),
+                    "user.pool-timeout",
+                )
+                .await
+            {
+                Ok(value) => {
+                    assert_eq!(value, [1]);
+                    break;
+                }
+                Err(catalog::CatalogError::NoAttribute) => tokio::task::yield_now().await,
+                Err(error) => panic!("unexpected catalog read error: {error:?}"),
+            }
+        }
+        let pool = inner.store.read_connection().get_sqlite_connection_pool();
+        assert_eq!(pool.options().get_acquire_timeout(), Duration::from_secs(5));
+        let mut held = Vec::new();
+        for _ in 0..pool.options().get_max_connections() {
+            held.push(pool.acquire().await.unwrap());
+        }
+        held
+    })
+    .await
+    .unwrap();
+    release.send(()).unwrap();
+    tokio::time::timeout(WAIT, gate)
         .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    let error = tokio::time::timeout(WAIT, write)
+        .await
+        .unwrap()
         .unwrap()
         .unwrap_err();
     assert!(matches!(
