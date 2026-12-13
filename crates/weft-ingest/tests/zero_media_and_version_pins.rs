@@ -42,6 +42,26 @@ struct MockNode {
 #[derive(Default)]
 struct ProviderState {
     nodes: BTreeMap<String, MockNode>,
+    opt_in: bool,
+    unversioned: bool,
+    refuse_release: bool,
+    pending: Option<(Invocation, Target, Vec<u8>)>,
+    released: Vec<u64>,
+}
+
+impl ProviderState {
+    fn consume(&mut self, call: &Call, target: &Target, context: &[u8]) {
+        let (original, described, expected_context) =
+            self.pending.take().expect("live description");
+        assert_eq!(&described, target);
+        assert_eq!(expected_context, context);
+        assert_eq!(original.attempt, call.invocation.attempt);
+        assert_eq!(original.request_id, call.invocation.request_id);
+        assert_eq!(original.instance_id, call.invocation.instance_id);
+        assert_eq!(original.account_ref, call.invocation.account_ref);
+        assert_eq!(original.lease_id, target.release_lease_id);
+        assert_ne!(original.lease_id, call.invocation.lease_id);
+    }
 }
 
 struct MockProvider {
@@ -68,14 +88,25 @@ impl Plugin for MockProvider {
         call: Call,
         request: DiscoverRequest,
     ) -> Result<DiscoveryStream, ConnectError> {
+        let checkpoint = if request.incremental.is_set() && self.state.lock().unwrap().opt_in {
+            b"next".to_vec()
+        } else {
+            Vec::new()
+        };
         let (entry, targets) = if request.describe_only {
             self.describe_calls.fetch_add(1, Ordering::SeqCst);
-            let state = self.state.lock().unwrap();
-            let entry = state
+            let mut state = self.state.lock().unwrap();
+            let mut entry = state
                 .nodes
                 .get(&request.target)
                 .map(|node| node.target.clone())
                 .ok_or_else(|| ConnectError::not_found("target not found"))?;
+            if state.opt_in && !entry.directory {
+                assert!(state.pending.is_none(), "duplicate Describe");
+                entry.release_lease_id = call.invocation.lease_id;
+                entry.metadata = call.invocation.lease_id.to_le_bytes().to_vec();
+                state.pending = Some((call.invocation.clone(), entry.clone(), request.context));
+            }
             (entry, Vec::new())
         } else {
             self.discover_calls.fetch_add(1, Ordering::SeqCst);
@@ -87,7 +118,14 @@ impl Plugin for MockProvider {
             let children = if node.target.directory {
                 node.children
                     .iter()
-                    .map(|id| state.nodes[id].target.clone())
+                    .map(|id| {
+                        let mut child = state.nodes[id].target.clone();
+                        if state.unversioned {
+                            child.version.clear();
+                            child.public_metadata.clear();
+                        }
+                        child
+                    })
                     .collect::<Vec<_>>()
             } else {
                 Vec::new()
@@ -99,6 +137,7 @@ impl Plugin for MockProvider {
                 invocation: Some(call.invocation).into(),
                 entry: Some(entry).into(),
                 targets,
+                candidate_checkpoint: checkpoint,
                 r#final: true,
                 sequence: 1,
                 ..Default::default()
@@ -106,10 +145,23 @@ impl Plugin for MockProvider {
         }))
     }
 
+    async fn release(&self, call: Call, request: ReleaseRequest) -> Result<(), ConnectError> {
+        let mut state = self.state.lock().unwrap();
+        state.consume(&call, &request.target, &request.context);
+        state.released.push(request.target.release_lease_id);
+        if state.refuse_release {
+            return Err(ConnectError::unavailable("release acknowledgement lost"));
+        }
+        Ok(())
+    }
+
     async fn read(&self, call: Call, request: ReadRequest) -> Result<PluginStream, ConnectError> {
         self.read_calls.fetch_add(1, Ordering::SeqCst);
         let payload = {
-            let state = self.state.lock().unwrap();
+            let mut state = self.state.lock().unwrap();
+            if state.opt_in {
+                state.consume(&call, &request.target, &request.context);
+            }
             state
                 .nodes
                 .get(&request.target.id)
@@ -325,6 +377,185 @@ fn make_request(
         name: source.into(),
         max_file_bytes: 1024 * 1024,
     }
+}
+
+async fn release_fixture() -> (RuntimeHarness, SubmitJob, SubmitJob) {
+    let h = RuntimeHarness::open().await;
+    let node = h.store.identity().await.unwrap();
+    let space = ItemSpaceKey {
+        app_id: "test-app".into(),
+        workspace_id: uuid::Uuid::now_v7().to_string(),
+    };
+    {
+        let mut state = h.state.lock().unwrap();
+        state.opt_in = true;
+        state.nodes.insert(
+            "root".into(),
+            MockNode {
+                target: dir_target("root", "root", "r1", vec![]),
+                children: vec!["file".into()],
+                payload: vec![],
+            },
+        );
+        state.nodes.insert(
+            "file".into(),
+            MockNode {
+                target: file_target("file", "file", "v1", 4, b"member".to_vec()),
+                children: vec![],
+                payload: b"data".to_vec(),
+            },
+        );
+    }
+    let single = make_request(&node, &space, "release", "file", None);
+    let listing = make_request(
+        &node,
+        &space,
+        "release",
+        "root",
+        Some(IncrementalDiscovery::Initial),
+    );
+    (h, single, listing)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn release_only_consumes_fresh_descriptions_skipped_by_ready_reuse() {
+    let (h, mut single, mut listing) = release_fixture().await;
+    let original = h.run_job(&single).await;
+    let key = original.root_target.unwrap();
+    let first = h.runtime.jobs().target(&single.key, &key).await.unwrap();
+    assert!(first.publication.is_some());
+    assert!(h.state.lock().unwrap().pending.is_none());
+
+    single.key.command_id = uuid::Uuid::now_v7().to_string();
+    h.run_job(&single).await;
+    let reused = h.runtime.jobs().target(&single.key, &key).await.unwrap();
+    assert_eq!(reused.item_id, first.item_id);
+    assert_eq!(
+        reused.publication.unwrap().effect,
+        PublicationEffect::Unchanged
+    );
+    assert_eq!(h.state.lock().unwrap().released.len(), 1);
+
+    // Known versions skip both Describe and Release. A listing without a
+    // version must first pin the version, then release that exact description.
+    h.run_job(&listing).await;
+    assert_eq!(h.state.lock().unwrap().released.len(), 1);
+    h.state.lock().unwrap().unversioned = true;
+    listing.key.command_id = uuid::Uuid::now_v7().to_string();
+    h.run_job(&listing).await;
+    let reused = h.runtime.jobs().target(&listing.key, &key).await.unwrap();
+    assert_eq!(reused.item_id, first.item_id);
+    assert_eq!(reused.source.public_metadata, b"member");
+    assert_eq!(h.state.lock().unwrap().released.len(), 2);
+    assert!(h.state.lock().unwrap().pending.is_none());
+
+    h.state.lock().unwrap().opt_in = false;
+    single.key.command_id = uuid::Uuid::now_v7().to_string();
+    h.run_job(&single).await;
+    assert_eq!(h.state.lock().unwrap().released.len(), 2);
+    assert_eq!(h.read_calls.load(Ordering::SeqCst), 1);
+    h.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn release_rejected_root_without_reading_or_recording_it() {
+    let (h, mut single, _) = release_fixture().await;
+    single.expected_root = Some(SourceTarget {
+        id: "file".into(),
+        name: "file".into(),
+        version: "prior".into(),
+        size: Some(4),
+        directory: false,
+        public_metadata: Vec::new(),
+    });
+    assert!(matches!(
+        h.run_job_result(&single).await,
+        Err(weft_ingest::Error::Job(JobError::SourceChanged))
+    ));
+    let failed = h
+        .runtime
+        .jobs()
+        .query(&single.key)
+        .await
+        .unwrap()
+        .into_full()
+        .unwrap();
+    assert_eq!(failed.state, JobState::Failed);
+    assert!(failed.root_target.is_none());
+    assert_eq!(h.read_calls.load(Ordering::SeqCst), 0);
+    assert_eq!(h.state.lock().unwrap().released.len(), 1);
+    assert!(h.state.lock().unwrap().pending.is_none());
+    h.close_with_failed(true).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn release_failure_cannot_retry_past_the_ready_check_or_publish() {
+    let (h, single, listing) = release_fixture().await;
+    let key = h.run_job(&single).await.root_target.unwrap();
+    {
+        let mut state = h.state.lock().unwrap();
+        state.unversioned = true;
+        state.refuse_release = true;
+    }
+    h.run_job_result(&listing).await.unwrap_err();
+    let jobs = h.runtime.jobs();
+    let failed = jobs.query(&listing.key).await.unwrap().into_full().unwrap();
+    assert_eq!(
+        (failed.state, failed.published_files),
+        (JobState::Failed, 0)
+    );
+    let target = jobs.target(&listing.key, &key).await.unwrap();
+    assert!(target.intent.is_none() && target.publication.is_none());
+    assert_eq!(target.source.version, "v1");
+    // The listing may propose a checkpoint, but no completion can acknowledge it.
+    assert_eq!(
+        failed.candidate_checkpoint.as_deref(),
+        Some(b"next".as_slice())
+    );
+    assert!(matches!(
+        jobs.compact_completed(&listing.key).await,
+        Err(JobError::Invalid("only completed jobs can be compacted"))
+    ));
+    assert_eq!(h.state.lock().unwrap().released.len(), 1);
+
+    // A new claim has only the pinned source. Never replay a prior lease.
+    let resumed = h.run_job(&listing).await;
+    assert_eq!((resumed.attempt, resumed.published_files), (2, 1));
+    assert_eq!(h.state.lock().unwrap().released.len(), 1);
+    assert_eq!(h.read_calls.load(Ordering::SeqCst), 1);
+    h.close_with_failed(true).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn release_after_resolution_exposes_excluded_member() {
+    let (h, _, listing) = release_fixture().await;
+    h.state.lock().unwrap().unversioned = true;
+    h.runtime.submit(listing.clone()).await.unwrap();
+    let run = h
+        .runtime
+        .start_resumable(
+            &listing.key,
+            h.plugin.clone(),
+            Arc::new(|_, _| Box::pin(async { Ok(b"attempt context".to_vec()) })),
+            weft_ingest::jobs::TargetExclusion {
+                identity: |_, source| {
+                    Ok((source.public_metadata == b"member").then(|| source.id.clone()))
+                },
+                excluded: |_, _, _| Box::pin(async { Ok(true) }),
+                before_publish: None,
+            },
+        )
+        .await
+        .unwrap();
+    let done = tokio::time::timeout(WAIT, run.wait())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!((done.confirmed_skips, done.published_files), (1, 0));
+    assert_eq!(h.read_calls.load(Ordering::SeqCst), 0);
+    assert_eq!(h.state.lock().unwrap().released.len(), 1);
+    assert!(h.state.lock().unwrap().pending.is_none());
+    h.close().await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

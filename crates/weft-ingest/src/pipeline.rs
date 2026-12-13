@@ -11,9 +11,13 @@ use weft_core::files::OwnedFile;
 use weft_plugin_host::{Attempt, PluginHandle};
 use weft_plugin_sdk::{
     CancellationToken, DiscoverRequest, DiscoveryFrame, ProgressPhase, ProgressStageState,
-    ReadRequest, Target,
+    ReadRequest, ReleaseRequest, Target,
 };
 use weft_storage::items::{ItemError, ItemFile};
+
+// Only an opt-in file root arrives with its own Describe result. Never persist
+// the wire target or carry it across a retry.
+type PendingFile = (TargetSnapshot, Option<Target>);
 
 pub(crate) async fn run(
     inner: &Arc<Inner>,
@@ -40,9 +44,19 @@ pub(crate) async fn run(
             progress,
         )
         .await?;
-        let root = sql(inner.jobs.record_root(claim, source(&target))).await?;
+        let root = match sql(inner.jobs.record_root(claim, source(&target))).await {
+            Ok(root) => root,
+            Err(error) => {
+                let cleanup = release_unused(inner, plugin, context, attempt, Some(target)).await;
+                return Err(with_cleanup(error.into(), cleanup.err()));
+            }
+        };
         progress.discovered([&root.source]);
-        (root.key.clone(), (!root.source.directory).then_some(root))
+        let description = (target.release_lease_id != 0).then_some(target);
+        (
+            root.key.clone(),
+            (!root.source.directory).then_some((root, description)),
+        )
     };
     let may_have_placements = claim.snapshot().placements != 0
         || (first_file.is_none()
@@ -130,8 +144,8 @@ impl Pipeline<'_> {
 
     async fn discover(
         &self,
-        files: mpsc::Sender<TargetSnapshot>,
-        first_file: Option<TargetSnapshot>,
+        files: mpsc::Sender<PendingFile>,
+        first_file: Option<PendingFile>,
     ) -> Result<()> {
         if let Some(file) = first_file {
             files.send(file).await.map_err(|_| Error::Cancelled)?;
@@ -146,14 +160,17 @@ impl Pipeline<'_> {
             after.clone_from(&last.key);
             for target in page {
                 self.attempt.ensure_current()?;
-                files.send(target).await.map_err(|_| Error::Cancelled)?;
+                files
+                    .send((target, None))
+                    .await
+                    .map_err(|_| Error::Cancelled)?;
             }
         }
         while let Some(directory) = sql(self.inner.jobs.next_directory(key)).await? {
             self.attempt.ensure_current()?;
             let progress = self.progress.for_target(&directory.key);
             if directory.item_id.is_none()
-                && let Some(target) = self.prepare_target(directory.clone()).await?
+                && let Some(target) = self.prepare_target(directory.clone(), None).await?
             {
                 self.commit_targets(std::slice::from_ref(&target)).await?;
             }
@@ -232,7 +249,7 @@ impl Pipeline<'_> {
 
     async fn record_batch(
         &self,
-        files: &mpsc::Sender<TargetSnapshot>,
+        files: &mpsc::Sender<PendingFile>,
         progress: &ProgressState,
         directory: &str,
         cursor: &[u8],
@@ -257,12 +274,15 @@ impl Pipeline<'_> {
             .into_iter()
             .filter(|target| !target.source.directory)
         {
-            files.send(target).await.map_err(|_| Error::Cancelled)?;
+            files
+                .send((target, None))
+                .await
+                .map_err(|_| Error::Cancelled)?;
         }
         Ok(())
     }
 
-    async fn downloads(&self, files: mpsc::Receiver<TargetSnapshot>) -> Result<Option<Error>> {
+    async fn downloads(&self, files: mpsc::Receiver<PendingFile>) -> Result<Option<Error>> {
         let (send, mut sealed) = mpsc::channel(MAX_PAGE as usize);
         let publish = async move {
             let mut batch = Vec::new();
@@ -298,7 +318,7 @@ impl Pipeline<'_> {
 
     async fn prepare_files(
         &self,
-        mut files: mpsc::Receiver<TargetSnapshot>,
+        mut files: mpsc::Receiver<PendingFile>,
         sealed: mpsc::Sender<TargetSnapshot>,
     ) -> Result<Option<Error>> {
         let mut active = FuturesUnordered::new();
@@ -338,7 +358,7 @@ impl Pipeline<'_> {
 
     async fn download_file(
         &self,
-        mut target: TargetSnapshot,
+        (mut target, mut description): PendingFile,
         sealed: &mpsc::Sender<TargetSnapshot>,
     ) -> Result<Option<Error>> {
         use crate::error::FileFailure;
@@ -346,7 +366,7 @@ impl Pipeline<'_> {
         let _active_target = self.progress.begin_active_target(&key);
         let mut retried = false;
         loop {
-            match self.prepare_target(target).await {
+            match self.prepare_target(target, description.take()).await {
                 Ok(Some(prepared)) => {
                     sealed.send(prepared).await.map_err(|_| Error::Cancelled)?;
                     return Ok(None);
@@ -386,7 +406,11 @@ impl Pipeline<'_> {
         }
     }
 
-    async fn prepare_target(&self, mut target: TargetSnapshot) -> Result<Option<TargetSnapshot>> {
+    async fn prepare_target(
+        &self,
+        mut target: TargetSnapshot,
+        mut description: Option<Target>,
+    ) -> Result<Option<TargetSnapshot>> {
         let Self {
             inner,
             claim,
@@ -403,24 +427,34 @@ impl Pipeline<'_> {
         };
         let scoped = progress.for_target(&target.key);
         let progress = &scoped;
-        attempt.ensure_current()?;
-        if target.item_id.is_some() || self.excluded(&target).await? {
-            return Ok(None);
-        }
-        if target.source.directory {
-            if target.intent.is_none() {
-                sql(inner.jobs.pin_publication(claim, &target.key)).await?;
-                target = file_io::phase(Phase::Prepare, WaitReason::Database)
-                    .observe(inner.jobs.prepare(claim, &target.key, None))
-                    .await?;
+        let result = async {
+            attempt.ensure_current()?;
+            if target.item_id.is_some() || self.excluded(&target).await? {
+                return Ok(None);
             }
-        } else if target.intent.is_some() {
-            seal(inner, &target, disk_stop, None, None, progress).await?;
-        } else {
-            return prepare_file(self, attempt, progress, &target).await;
+            if target.source.directory {
+                if target.intent.is_none() {
+                    sql(inner.jobs.pin_publication(claim, &target.key)).await?;
+                    target = file_io::phase(Phase::Prepare, WaitReason::Database)
+                        .observe(inner.jobs.prepare(claim, &target.key, None))
+                        .await?;
+                }
+            } else if target.intent.is_some() {
+                seal(inner, &target, disk_stop, None, None, progress).await?;
+            } else {
+                return prepare_file(self, attempt, progress, &target, &mut description).await;
+            }
+            attempt.ensure_current()?;
+            Ok(Some(target))
         }
-        attempt.ensure_current()?;
-        Ok(Some(target))
+        .await;
+        // Exclusions and pre-Read failures still own the description. Read and
+        // Ready reuse each take it exactly once.
+        let cleanup = release_unused(inner, self.plugin, self.context, attempt, description).await;
+        match result {
+            Err(error) => Err(with_cleanup(error, cleanup.err())),
+            Ok(value) => cleanup.map(|()| value),
+        }
     }
 
     async fn excluded(&self, target: &TargetSnapshot) -> Result<bool> {
@@ -525,6 +559,38 @@ async fn resolve(
     result
 }
 
+async fn release_unused(
+    inner: &Inner,
+    plugin: &PluginHandle,
+    context: &[u8],
+    attempt: &Attempt,
+    description: Option<Target>,
+) -> Result<()> {
+    let Some(target) = description.filter(|target| target.release_lease_id != 0) else {
+        return Ok(());
+    };
+    plugin
+        .release_when_ready(
+            attempt,
+            ReleaseRequest {
+                target: Some(target).into(),
+                context: context.to_vec(),
+                ..Default::default()
+            },
+            inner.config.call_timeout,
+        )
+        .await
+        .map_err(|error| {
+            // A file retry could now find a pinned version and bypass Release.
+            // Preserve cancellation, but treat a refusal as failed cleanup.
+            use weft_plugin_host::Error as HostError;
+            match error {
+                HostError::Cancelled | HostError::StaleAttempt => Error::Provider(error),
+                _ => Error::Provider(HostError::Cleanup(Arc::new(error))),
+            }
+        })
+}
+
 fn source(target: &Target) -> SourceTarget {
     SourceTarget {
         id: target.id.clone(),
@@ -541,6 +607,7 @@ async fn prepare_file(
     attempt: &Attempt,
     progress: &ProgressState,
     previous: &TargetSnapshot,
+    description: &mut Option<Target>,
 ) -> Result<Option<TargetSnapshot>> {
     let inner = pipeline.inner;
     let claim = pipeline.claim;
@@ -560,15 +627,17 @@ async fn prepare_file(
                 )
             };
             let resolved = if previous.source.version.is_empty() {
-                let wire = describe().await?;
-                let mut pinned = source(&wire);
+                let wire = match description {
+                    Some(wire) => wire,
+                    None => description.insert(describe().await?),
+                };
+                let mut pinned = source(wire);
                 pinned.size = pinned.size.or(previous.source.size);
-                let target = sql(inner.jobs.resolved(claim, &previous.key, pinned)).await?;
-                Some((wire, target))
+                Some(sql(inner.jobs.resolved(claim, &previous.key, pinned)).await?)
             } else {
                 None
             };
-            let target = resolved.as_ref().map_or(previous, |(_, target)| target);
+            let target = resolved.as_ref().unwrap_or(previous);
             if previous.source.public_metadata != target.source.public_metadata
                 && pipeline.excluded(target).await?
             {
@@ -587,6 +656,14 @@ async fn prepare_file(
             if let Some(file) = sql(inner.jobs.ready_publication_file(claim, target)).await?
                 && let Some(_reader) = open_ready_reader(inner, &file).await?
             {
+                release_unused(
+                    inner,
+                    pipeline.plugin,
+                    pipeline.context,
+                    attempt,
+                    description.take(),
+                )
+                .await?;
                 let size = file.size;
                 let reused = sql(inner
                     .jobs
@@ -601,11 +678,11 @@ async fn prepare_file(
                 attempt.ensure_current()?;
                 return Ok(Some(reused));
             }
-            let resolved = match resolved {
-                Some((wire, _)) => wire,
-                None => describe().await?,
+            let resolved = match description {
+                Some(wire) => wire,
+                None => description.insert(describe().await?),
             };
-            let mut pinned = source(&resolved);
+            let mut pinned = source(resolved);
             pinned.size = pinned.size.or(previous.source.size);
             let name = previous
                 .stage_name
@@ -664,7 +741,7 @@ async fn prepare_file(
                 // One lease covers the entire remaining file, including a zero-length
                 // Read at EOF. Only verified recovery blocks can move the start.
                 let request = ReadRequest {
-                    target: Some(resolved).into(),
+                    target: description.take().into(),
                     offset: read_start,
                     length: size.map(|size| size - read_start),
                     context: pipeline.context.to_vec(),

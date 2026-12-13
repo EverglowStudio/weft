@@ -166,6 +166,13 @@ discovery allows ingest to skip the file's Describe and Read calls. A match
 reuses the bytes and runs normal publication, including any new
 parent edge and the original Item identity. Transfer counters track actual reads.
 
+A provider retaining resources across calls opts in by returning the Describe
+lease ID in `Target.release_lease_id`. For an opt-in file root, ingest passes the
+first description directly to Read. If ingest skips Read after Describe (for
+example, Ready reuse or exclusion), it awaits Release with that exact target
+and context. A failed Release fails the attempt before completion. Neither
+retries nor resumed jobs replay a previous description's lease.
+
 Page durable File receipts with `JobStore::pending_projections` while the job
 runs or after it reaches a terminal state. Apply each target's
 public metadata and historical publication receipt idempotently, then call
