@@ -774,6 +774,20 @@ impl Drop for RegisterGuard<'_> {
     }
 }
 impl PluginHandle {
+    /// Link a newly handshaken replacement to the same version's borrowers.
+    /// A client can outlive the old process while committing a database receipt.
+    pub fn inherit_borrows(&mut self, previous: &Self) -> Result<(), Error> {
+        if self.manifest().plugin_id != previous.manifest().plugin_id
+            || self.manifest().artifact != previous.manifest().artifact
+            || !self.is_exclusively_held()
+            || !previous.is_stopped()
+        {
+            return Err(Error::Identity);
+        }
+        self.holders = previous.holders.clone();
+        Ok(())
+    }
+
     /// True when this is the only handle and no calls or stream deliveries remain.
     /// Callers must prevent new borrows from this check through removal.
     pub fn is_exclusively_held(&self) -> bool {

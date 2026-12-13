@@ -444,11 +444,15 @@ async fn candidate_startup_failure_cancellation_and_crash_leave_the_original_ava
         matches!(host.remove_version("p", "new").await, Err(Error::Crashed(status)) if status.code() == Some(73))
     );
     check_read(read(&old, "survivor"), "old").await;
-    let replacement = host.register_version(candidate("new")).await.unwrap();
+    let mut replacement = host.register_version(candidate("new")).await.unwrap();
+    replacement.inherit_borrows(&new).unwrap();
+    assert!(!replacement.is_exclusively_held());
     assert_ne!(
         replacement.manifest().instance_id,
         new.manifest().instance_id
     );
+    drop(new);
+    assert!(replacement.is_exclusively_held());
     check_list(list(&replacement, "retry"), "new").await;
     host.close().await.unwrap();
     assert!(old.is_stopped() && replacement.is_stopped());
