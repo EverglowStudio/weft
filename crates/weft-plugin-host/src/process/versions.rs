@@ -10,6 +10,7 @@ use tokio::{
 use weft_plugin_sdk::{self as sdk, Call, ConnectError, DiscoverRequest, ReadRequest, Target};
 
 const WAIT: Duration = Duration::from_secs(5);
+const SCOPE: &str = "ba680d2a-4141-4aec-baac-000000000001";
 
 struct Fixture(Manifest);
 
@@ -36,13 +37,20 @@ impl sdk::Plugin for Fixture {
             "crash" => std::process::exit(73),
             _ => {}
         }
+        let retained = request.describe_only && request.target == "retained";
+        let release_lease_id = if retained {
+            call.invocation.lease_id
+        } else {
+            0
+        };
         Ok(Box::pin(connectrpc::stream_iter([Ok(
             sdk::DiscoveryFrame {
                 invocation: Some(call.invocation).into(),
                 sequence: 1,
                 entry: Some(Target {
                     id: request.target,
-                    directory: true,
+                    directory: !retained,
+                    release_lease_id,
                     version: self.0.artifact.clone(),
                     ..Default::default()
                 })
@@ -51,6 +59,16 @@ impl sdk::Plugin for Fixture {
                 ..Default::default()
             },
         )])))
+    }
+
+    async fn release(&self, call: Call, request: sdk::ReleaseRequest) -> Result<(), ConnectError> {
+        assert_eq!(call.account_ref(), Some(SCOPE));
+        assert_eq!(request.invocation.as_option(), Some(&call.invocation));
+        assert_eq!(request.target.id, "retained");
+        assert_ne!(request.target.release_lease_id, call.invocation.lease_id);
+        assert_eq!(request.context, [0xff]);
+        hold().await;
+        Ok(())
     }
 
     async fn read(&self, call: Call, _: ReadRequest) -> Result<sdk::PluginStream, ConnectError> {
@@ -172,6 +190,73 @@ async fn check_list(mut stream: DiscoveryStream, artifact: &str) {
         artifact
     );
     assert!(stream.message().await.unwrap().is_none());
+}
+
+#[tokio::test]
+async fn release_uses_a_fresh_file_lease_under_the_describing_attempt() {
+    let dir = tempfile::tempdir().unwrap();
+    let gate = dir.path().join("gate");
+    let listener = UnixListener::bind(&gate).unwrap();
+    let host = Host::new();
+    let plugin = host.register(registration("p", "v1", &gate)).await.unwrap();
+    let attempt = Attempt::new("file", 1).unwrap();
+    attempt.bind_account_ref(Some(SCOPE)).unwrap();
+    let progress = attempt.progress.subscribe();
+    let target = plugin
+        .describe_when_ready(
+            &attempt,
+            DiscoverRequest {
+                target: "retained".into(),
+                context: vec![0xff],
+                ..Default::default()
+            },
+            WAIT,
+        )
+        .await
+        .unwrap();
+    let describe = progress.latest().invocation.unwrap();
+    assert_eq!(target.release_lease_id, describe.lease_id);
+    let mut request = sdk::ReleaseRequest {
+        target: Some(target).into(),
+        context: vec![0xff],
+        ..Default::default()
+    };
+    request.target.as_option_mut().unwrap().release_lease_id = 0;
+    assert!(matches!(
+        plugin.release_when_ready(&attempt, request.clone(), WAIT).await,
+        Err(Error::Rpc(error)) if error.code == sdk::ErrorCode::InvalidArgument
+    ));
+    assert_eq!(progress.latest().invocation.as_ref(), Some(&describe));
+    request.target.as_option_mut().unwrap().release_lease_id = describe.lease_id;
+    let full = host
+        .scheduler
+        .queue
+        .acquire_many(MAX_QUEUED as u32)
+        .await
+        .unwrap();
+    let mut release = std::pin::pin!(plugin.release_when_ready(&attempt, request, WAIT));
+    tokio::select! {
+        biased;
+        result = &mut release => panic!("release skipped the full file queue: {result:?}"),
+        _ = std::future::ready(()) => {}
+    }
+    assert_eq!(progress.latest().invocation.as_ref(), Some(&describe));
+    drop(full);
+    let held_release = tokio::select! {
+        result = &mut release => panic!("unexpected early release: {result:?}"),
+        stream = held(&listener) => stream,
+    };
+    let active = progress.latest();
+    let invocation = active.invocation.unwrap();
+    assert_ne!(invocation.lease_id, describe.lease_id);
+    assert!(!invocation.discovery_listing);
+    assert!(!active.finished);
+    assert_eq!(host.file_slot_status().borrow().active, 1);
+    drop(held_release);
+    release.await.unwrap();
+    assert!(progress.latest().finished);
+    assert_eq!(host.file_slot_status().borrow().active, 0);
+    host.close().await.unwrap();
 }
 
 #[tokio::test]

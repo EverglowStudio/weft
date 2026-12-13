@@ -19,6 +19,9 @@ async fn action(&self, call: Call, request: ActionRequest)
     -> Result<ActionResponse, ConnectError>;
 async fn read(&self, call: Call, request: ReadRequest)
     -> Result<PluginStream, ConnectError>;
+// Optional for providers that retain resources after Describe.
+async fn release(&self, call: Call, request: ReleaseRequest)
+    -> Result<(), ConnectError>;
 // Optional when the provider owns no additional asynchronous resources.
 async fn finish_call(&self, call: Call) -> Result<(), ConnectError>;
 ```
@@ -76,6 +79,16 @@ share a checkpoint. This lets the consumer commit a verified prefix even when
 the provider enumerates files in reverse order.
 Place provider-filtered public projection fields in `Target.public_metadata`.
 Keep execution-only fields in `Target.metadata`.
+
+Only a `describe_only` file entry that retains resources for a later Read may
+set `Target.release_lease_id` to `call.invocation.lease_id`. Leave it zero on
+all other entries and listing children. When the caller decides to skip Read,
+it can send that unchanged file and context in a unary `ReleaseRequest`. This
+uses a new file lease under the same attempt and account. The provider checks
+the original Describe lease, caller scope and target before freeing the
+retained resource. The SDK echoes the new invocation on success. The default
+hook returns `Unimplemented`. There is no separate manifest capability.
+Normal Read and per-call `finish_call` behavior are unchanged.
 
 Use `target_permission_denied` when a provider has confirmed that the current
 account cannot read a particular target. An unclassified authorization failure
@@ -156,7 +169,7 @@ provider-specific action contracts may impose smaller payload and result limits
 
 `Manifest.capabilities` must explicitly contain `action`. Missing capability
 or the default trait method returns `Unimplemented`. The protocol package
-is `weft.plugin.v1` and its required handshake version is 3.
+is `weft.plugin.v1` and its required handshake version is 4.
 Consumers rebuild against the same pinned SDK/proto. Action names carry their
 provider contract version.
 
@@ -183,7 +196,7 @@ provider implementations do not need to call these control RPCs themselves.
    the exact protocol, registered plugin ID and artifact. The SDK's random
    `instance_id` changes for each new server instance. The identity comparison
    is a registration contract, not cryptographic executable attestation.
-2. `Open(Invocation)` before each discovery, action or read. The host supplies
+2. `Open(Invocation)` before each discovery, action, read or release. The host supplies
    its active request/attempt, the handshake's instance ID and `lease_id = 0`.
    The optional `Invocation.account_ref` carries the host-selected public
    account UUID. The SDK validates its lowercase hyphenated nonnil form and
@@ -192,7 +205,7 @@ provider implementations do not need to call these control RPCs themselves.
    The SDK returns a fresh nonzero process-local lease. Every business RPC
    must present this active lease and may execute it only once. There are at
    most `WEFT_PLUGIN_SLOTS` active leases in each of two separate process-wide
-   pools. One serves file descriptions, reads and actions. The other serves
+   pools. One serves file descriptions, reads, releases and actions. The other serves
    directory listings. The host sets this value on spawn. An independently
    started development server defaults to four slots per pool and accepts
    1 through 128. Opening a newer attempt revokes an

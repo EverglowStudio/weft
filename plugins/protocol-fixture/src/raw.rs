@@ -283,6 +283,13 @@ impl PluginService for Raw {
             "fixture has no action capability",
         ))
     }
+    async fn release(
+        &self,
+        _: RequestContext,
+        _: ServiceRequest<'_, ReleaseRequest>,
+    ) -> ServiceResult<Invocation> {
+        Err(ConnectError::unimplemented("fixture retains no resources"))
+    }
     async fn read(
         &self,
         _: RequestContext,

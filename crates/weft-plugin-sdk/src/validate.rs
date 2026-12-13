@@ -87,6 +87,30 @@ pub fn check_target(value: &Target) -> Result<(), ConnectError> {
     Ok(())
 }
 
+pub fn check_release_request(request: &ReleaseRequest) -> Result<(), ConnectError> {
+    check_control(request)?;
+    let invocation = request
+        .invocation
+        .as_option()
+        .ok_or_else(|| ConnectError::invalid_argument("release invocation required"))?;
+    check_invocation(invocation)?;
+    let target = request
+        .target
+        .as_option()
+        .ok_or_else(|| ConnectError::invalid_argument("release target required"))?;
+    check_target(target)?;
+    if invocation.discovery_listing
+        || target.directory
+        || target.release_lease_id == 0
+        || target.release_lease_id == invocation.lease_id
+    {
+        return Err(ConnectError::invalid_argument(
+            "release requires a file with a separate Describe lease",
+        ));
+    }
+    Ok(())
+}
+
 pub fn check_discovery_support(
     manifest: &Manifest,
     request: &DiscoverRequest,
@@ -156,6 +180,13 @@ impl DiscoveryValidator {
             .as_option()
             .ok_or_else(|| ConnectError::data_loss("discovery entry missing"))?;
         check_target(entry)?;
+        if entry.release_lease_id != 0
+            && (!self.describe_only
+                || entry.directory
+                || entry.release_lease_id != self.invocation.lease_id)
+        {
+            return Err(ConnectError::data_loss("invalid Describe release lease"));
+        }
         if (!self.incremental
             && (frame.confirmed_skips != 0
                 || !frame.candidate_checkpoint.is_empty()
@@ -185,6 +216,9 @@ impl DiscoveryValidator {
         }
         for target in &frame.targets {
             check_target(target)?;
+            if target.release_lease_id != 0 {
+                return Err(ConnectError::data_loss("release lease on listed target"));
+            }
         }
         check_target_checkpoints(frame)?;
         if self.entry.is_none() {
@@ -362,6 +396,66 @@ pub fn check_echo(actual: Option<&Invocation>, expected: &Invocation) -> Result<
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn release_marker_belongs_only_to_the_described_file() {
+        let invocation = Invocation {
+            request_id: "describe".into(),
+            attempt: 1,
+            lease_id: 7,
+            ..Default::default()
+        };
+        let file = |lease| Target {
+            id: "file".into(),
+            release_lease_id: lease,
+            ..Default::default()
+        };
+        let directory = |lease| Target {
+            directory: true,
+            ..file(lease)
+        };
+        let accept = |describe_only, entry, targets| {
+            DiscoveryValidator::new(&DiscoverRequest {
+                invocation: Some(invocation.clone()).into(),
+                page_size: 1,
+                describe_only,
+                ..Default::default()
+            })
+            .unwrap()
+            .accept(&DiscoveryFrame {
+                invocation: Some(invocation.clone()).into(),
+                entry: Some(entry).into(),
+                targets,
+                r#final: true,
+                sequence: 1,
+                ..Default::default()
+            })
+        };
+        accept(true, file(7), vec![]).unwrap();
+        accept(true, file(0), vec![]).unwrap();
+        for invalid in [
+            accept(true, file(6), vec![]),
+            accept(true, directory(7), vec![]),
+            accept(false, file(7), vec![]),
+            accept(false, directory(0), vec![file(7)]),
+        ] {
+            assert_eq!(invalid.unwrap_err().code, ErrorCode::DataLoss);
+        }
+        let release = |target| {
+            check_release_request(&ReleaseRequest {
+                invocation: Some(invocation.clone()).into(),
+                target: Some(target).into(),
+                ..Default::default()
+            })
+        };
+        release(file(6)).unwrap();
+        for invalid in [file(0), file(7), directory(6), Target::default()] {
+            assert_eq!(
+                release(invalid).unwrap_err().code,
+                ErrorCode::InvalidArgument
+            );
+        }
+    }
 
     #[test]
     fn checkpoints_belong_to_files_and_equal_positions_share_one_token() {

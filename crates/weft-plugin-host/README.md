@@ -16,8 +16,9 @@ and four per provider in each pool. At most 64 plugin processes can be
 registered at once.
 
 External calls return `Error::Capacity` immediately when their queue is full.
-Ingest uses `describe_when_ready`, `discover_stream_when_ready` and
-`read_when_ready` for work already bounded by its job and target limits.
+Ingest uses `describe_when_ready`, `discover_stream_when_ready`,
+`read_when_ready` and `release_when_ready` for work already bounded by its
+job and target limits.
 These calls wait for the same queue permit on the caller's future, within
 the call deadline. Cancellation or host shutdown interrupts the wait.
 
@@ -61,6 +62,13 @@ attempt or drop the stream. There is one local queued frame per active read
 and eight unacknowledged wire frames per read. Listings admit one unacknowledged
 discovery batch per stream. This is a logical buffer
 budget, not a bound on total child/HTTP/runtime RSS.
+
+When a described file will not be read and its `release_lease_id` is nonzero,
+call `release_when_ready` on the same handle and attempt. Pass the unchanged
+target and original context in `ReleaseRequest`. The marker identifies that
+Describe call. Release uses its own Open, progress observer, unary invocation
+echo and cleanup under the same rules as Action. No Release is sent for
+unmarked targets or directory listings. A zero-length Read remains a Read.
 
 `PluginHandle::action(&self, attempt: &Attempt, request: ActionRequest,
 timeout: Duration) -> Result<ActionResponse, Error>` invokes an explicitly
@@ -187,9 +195,9 @@ returns one `ProgressUpdate`; `changed().await` coalesces updates. Drop/slow
 consumption cannot cancel work or block slot release. Share the sink within a
 single attempt lineage; it is not a multi-job event bus.
 
-Every worker performs Open, Observe binding, then its business RPC. Actions
-and describe-only calls keep their absolute enqueue deadline. Read and listing
-streams use host timers without a fixed wire deadline. The worker polls
+Every worker performs Open, Observe binding, then its business RPC. Action,
+Release and describe-only calls keep their absolute enqueue deadline. Read
+and listing streams use host timers without a fixed wire deadline. The worker polls
 Observe directly without extra admission. Both Observe and Read progress validate
 full invocation identity and stage invariants, then allocate one aggregate
 sequence. A late, coalesced stage cannot overwrite a newer Read stage.

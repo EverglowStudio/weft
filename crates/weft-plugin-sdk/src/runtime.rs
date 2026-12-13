@@ -111,6 +111,18 @@ pub trait Plugin: Send + Sync + 'static {
         request: ReadRequest,
     ) -> impl Future<Output = Result<PluginStream, ConnectError>> + Send;
 
+    /// Release retained resources when a described file will not be read.
+    /// Match the original Describe lease and caller scope before releasing.
+    fn release(
+        &self,
+        _call: Call,
+        _request: ReleaseRequest,
+    ) -> impl Future<Output = Result<(), ConnectError>> + Send {
+        std::future::ready(Err(ConnectError::unimplemented(
+            "plugin release unavailable",
+        )))
+    }
+
     /// Called exactly once for each started lease, after its provider future
     /// and stream have been dropped, on success, error, cancellation or close.
     /// The SDK owns and awaits this future independently of RPC observers.
@@ -689,6 +701,22 @@ impl<P: Plugin> PluginService for Server<P> {
         check_action_response(&response)?;
         check_echo(response.invocation.as_option(), &expected)?;
         Ok(Response::new(response))
+    }
+    async fn release(
+        &self,
+        _: RequestContext,
+        request: ServiceRequest<'_, ReleaseRequest>,
+    ) -> ServiceResult<Invocation> {
+        let request = request.to_owned_message();
+        check_release_request(&request)?;
+        let guard = self.begin(request.invocation.as_option(), "discover")?;
+        let call = guard.call();
+        tokio::select! {
+            biased;
+            _ = call.cancelled.cancelled() => return Err(ConnectError::canceled("plugin call cancelled")),
+            result = self.plugin.release(call.clone(), request) => result.map_err(request_error)?
+        }
+        Ok(Response::new(call.invocation))
     }
     async fn read(
         &self,

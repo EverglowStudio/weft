@@ -13,6 +13,9 @@ service PluginService {
   // Explicit opaque action. No idempotency guarantee or automatic replay.
   rpc Action(ActionRequest) returns (ActionResponse);
   rpc Read(ReadRequest) returns (stream ReadFrame);
+  // Notify the provider when a described file will not be read.
+  // Uses a fresh Open lease and echoes that invocation on success.
+  rpc Release(ReleaseRequest) returns (Invocation);
   // Cumulative application credit: sequence is the last consumed frame.
   rpc Acknowledge(AcknowledgeRequest) returns (Empty);
   rpc Cancel(Invocation) returns (Empty);
@@ -72,6 +75,9 @@ message Target {
   bytes metadata = 6;
   // Provider-filtered public projection data, opaque to Weft.
   bytes public_metadata = 7;
+  // Only a describe_only file entry retaining resources across calls may
+  // opt in by copying its nonzero Describe lease_id. Zero otherwise.
+  uint64 release_lease_id = 8;
 }
 // Provider-defined public positions, independent of the per-listing cursor.
 message DiscoveryRange {
@@ -139,6 +145,12 @@ message ReadRequest {
   uint64 offset = 3;
   optional uint64 length = 4;
   bytes context = 5;
+}
+message ReleaseRequest {
+  Invocation invocation = 1;
+  // Unchanged opt-in file from Describe on this instance and account.
+  Target target = 2;
+  bytes context = 3;
 }
 enum ProgressPhase {
   PROGRESS_PHASE_UNSPECIFIED = 0;

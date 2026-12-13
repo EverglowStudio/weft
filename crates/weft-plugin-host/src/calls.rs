@@ -594,7 +594,69 @@ impl PluginHandle {
         {
             return Err(ConnectError::unimplemented("plugin action unavailable").into());
         }
-        let admission = Admission::new(timeout)?;
+        self.unary(
+            attempt,
+            Admission::new(timeout)?,
+            move |client, invocation, options| async move {
+                request.invocation = Some(invocation.clone()).into();
+                check_action_request(&request)?;
+                let response = client
+                    .action_with_options(request, options)
+                    .await?
+                    .into_owned();
+                check_action_response(&response).map_err(protocol)?;
+                check_echo(response.invocation.as_option(), &invocation).map_err(protocol)?;
+                Ok((response, invocation))
+            },
+        )
+        .await
+    }
+
+    /// Notify the describing plugin that this opt-in file will not be read.
+    /// Use the original attempt, target and context. Wait for file admission
+    /// and the new invocation's cleanup within the ordinary unary lifecycle.
+    pub async fn release_when_ready(
+        &self,
+        attempt: &Attempt,
+        mut request: ReleaseRequest,
+        timeout: Duration,
+    ) -> Result<(), Error> {
+        let _holder = self.holders.clone();
+        request.invocation = Some(attempt.invocation()).into();
+        check_release_request(&request)?;
+        let admission = self
+            .runtime
+            .wait_for_admission(attempt, false, timeout)
+            .await?;
+        self.unary(
+            attempt,
+            admission,
+            move |client, invocation, options| async move {
+                request.invocation = Some(invocation.clone()).into();
+                check_release_request(&request)?;
+                let response = client
+                    .release_with_options(request, options)
+                    .await?
+                    .into_owned();
+                check_control(&response).map_err(protocol)?;
+                check_echo(Some(&response), &invocation).map_err(protocol)?;
+                Ok(((), invocation))
+            },
+        )
+        .await
+    }
+
+    async fn unary<T, F, Fut>(
+        &self,
+        attempt: &Attempt,
+        admission: Admission,
+        operation: F,
+    ) -> Result<T, Error>
+    where
+        T: Send + 'static,
+        F: FnOnce(Arc<UnixClient>, Invocation, CallOptions) -> Fut + Send + 'static,
+        Fut: Future<Output = Result<(T, Invocation), Error>> + Send + 'static,
+    {
         let deadline = admission.deadline;
         let guard = CancellationToken::new().drop_guard();
         let result = self
@@ -604,24 +666,13 @@ impl PluginHandle {
                 admission,
                 guard.token().clone(),
                 CallDeadline::Fixed(deadline),
-                move |client, invocation, options| async move {
-                    request.invocation = Some(invocation.clone()).into();
-                    check_action_request(&request)?;
-                    let response = client
-                        .action_with_options(request, options)
-                        .await?
-                        .into_owned();
-                    check_action_response(&response).map_err(protocol)?;
-                    check_echo(response.invocation.as_option(), &invocation).map_err(protocol)?;
-                    Ok(response)
-                },
+                operation,
             )?
             .await
             .map_err(|_| Error::WorkerStopped)?;
         self.runtime
-            .finish_call(result.and_then(|response| {
-                self.runtime
-                    .validate_delivery(attempt, response.invocation.as_option())?;
+            .finish_call(result.and_then(|(response, invocation)| {
+                self.runtime.validate_delivery(attempt, Some(&invocation))?;
                 Ok(response)
             }))
             .await
