@@ -143,8 +143,10 @@ owners sharing the same handle through an outer pointer.
 executor's process for that artifact. `host.remove(id).await` requires a single
 registered process across all versions and executors. Each removal stops
 active calls, so a graceful upgrade requires checking for borrowers first.
-Removal reaps a failed instance and returns its failure. The old handle stays
-closed. `host.close().await` drains every executor and ordinary registration.
+Removal reaps a failed instance and returns its failure. Once removal starts,
+dropping its future leaves the old handle closed. A conflicting registration
+waits for reaping before reusing the slot. `host.close().await` drains every
+executor and ordinary registration.
 
 Buffered discovery frames and action responses recheck the current attempt and process
 instance at delivery, so resuming an old call after replacement rejects its

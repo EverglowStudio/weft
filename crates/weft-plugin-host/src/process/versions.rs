@@ -455,6 +455,47 @@ async fn candidate_startup_failure_cancellation_and_crash_leave_the_original_ava
 }
 
 #[tokio::test]
+async fn cancelled_removals_allow_replacement_after_or_during_reaping() {
+    async fn cancel_removal(removal: impl Future<Output = Result<ExitReport, Error>>) {
+        // Poll once, then drop the waiter before the supervisor can run.
+        tokio::select! {
+            biased;
+            _ = removal => panic!("removal completed before reaping"),
+            _ = std::future::ready(()) => {}
+        }
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let host = Host::new();
+    let version = || registration("p", "same", dir.path());
+    let ordinary = host.register_version(version()).await.unwrap();
+    let executor = host.register_executor("a", version()).await.unwrap();
+
+    cancel_removal(host.remove_version("p", "same")).await;
+    let exit = timeout(WAIT, ordinary.wait_exit()).await.unwrap().unwrap();
+    assert!(exit.status.is_some());
+    let replacement = host.register_version(version()).await.unwrap();
+    assert_ne!(
+        ordinary.manifest().instance_id,
+        replacement.manifest().instance_id
+    );
+    check_read(read(&executor, "survivor"), "same").await;
+
+    cancel_removal(host.remove_executor("a", "p", "same")).await;
+    // Retry immediately, while the old process still owns its slot.
+    let next = host.register_executor("a", version()).await.unwrap();
+    tokio::select! {
+        biased;
+        exit = executor.wait_exit() => assert!(exit.unwrap().status.is_some()),
+        _ = std::future::ready(()) => panic!("replacement returned before reaping"),
+    }
+    assert_ne!(executor.manifest().instance_id, next.manifest().instance_id);
+    check_read(read(&replacement, "fresh"), "same").await;
+    check_list(list(&next, "fresh"), "same").await;
+    host.close().await.unwrap();
+}
+
+#[tokio::test]
 async fn a_late_remover_cannot_forget_a_new_process_with_the_same_identity() {
     let dir = tempfile::tempdir().unwrap();
     let host = Host::new();

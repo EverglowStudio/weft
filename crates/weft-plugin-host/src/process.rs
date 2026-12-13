@@ -149,7 +149,7 @@ struct Registered {
     artifact: String,
     executor: Option<String>,
     runtime: Arc<Runtime>,
-    abandoned: bool,
+    retiring: bool,
 }
 impl Registered {
     fn matches_version(&self, artifact: &str, executor: Option<&str>) -> bool {
@@ -163,11 +163,11 @@ struct Registry {
     plugins: Vec<Registered>,
 }
 impl Registry {
-    // A cancelled startup remains joinable by close and counts against the
-    // process bound until the supervisor publishes its one terminal result.
-    fn discard_reaped_starts(&mut self) {
+    // Cancelled starts and removals remain joinable by close and count against
+    // the process bound until the supervisor publishes its one terminal result.
+    fn discard_reaped(&mut self) {
         self.plugins
-            .retain(|p| !p.abandoned || matches!(p.runtime.done.has_changed(), Ok(false)));
+            .retain(|p| !p.retiring || matches!(p.runtime.done.has_changed(), Ok(false)));
     }
 
     fn forget(&mut self, runtime: &Arc<Runtime>) {
@@ -218,7 +218,7 @@ impl Registry {
             artifact: registration.artifact.clone(),
             executor: executor.map(str::to_owned),
             runtime: runtime.clone(),
-            abandoned: false,
+            retiring: false,
         });
         Ok(runtime)
     }
@@ -608,17 +608,17 @@ impl Host {
         let (done_tx, done) = watch::channel(None);
         let (ready_tx, ready) = oneshot::channel();
         let runtime = loop {
-            let abandoned = {
+            let retiring = {
                 let mut registry = self.registry.lock().expect("plugin registry lock");
                 if registry.closing {
                     return Err(Error::Closed);
                 }
-                registry.discard_reaped_starts();
+                registry.discard_reaped();
                 let mut conflicts = registry.plugins.iter().filter(|p| {
                     p.plugin_id == registration.plugin_id
                         && (!allow_versions || p.matches_version(&registration.artifact, executor))
                 });
-                if conflicts.clone().any(|p| !p.abandoned) {
+                if conflicts.clone().any(|p| !p.retiring) {
                     return Err(Error::Invalid(
                         "plugin is already registered; remove it before replacement",
                     ));
@@ -630,8 +630,8 @@ impl Host {
                     Some(p) => p.runtime.clone(),
                 }
             };
-            // A retry may race a cancelled startup of this exact version.
-            let _ = self.retire(&abandoned).await;
+            // Join a cancelled startup or an in-flight removal before reusing its slot.
+            let _ = self.retire(&retiring).await;
         };
         let worker = runtime.clone();
         tokio::spawn(async move {
@@ -693,8 +693,8 @@ impl Host {
     ) -> Result<ExitReport, Error> {
         let runtime = {
             let mut registry = self.registry.lock().expect("plugin registry lock");
-            registry.discard_reaped_starts();
-            let mut matches = registry.plugins.iter().filter(|p| {
+            registry.discard_reaped();
+            let mut matches = registry.plugins.iter_mut().filter(|p| {
                 p.plugin_id == plugin_id && artifact.is_none_or(|a| p.matches_version(a, executor))
             });
             let plugin = matches
@@ -705,6 +705,8 @@ impl Host {
                     "multiple plugin processes; specify the version or executor",
                 ));
             }
+            // Removal is committed even if the caller drops the wait for reaping.
+            plugin.retiring = true;
             plugin.runtime.clone()
         };
         self.retire(&runtime).await
@@ -766,7 +768,7 @@ impl Drop for RegisterGuard<'_> {
                 .iter_mut()
                 .find(|p| Arc::ptr_eq(&p.runtime, runtime))
             {
-                p.abandoned = true;
+                p.retiring = true;
             }
         }
     }
