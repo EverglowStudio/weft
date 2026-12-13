@@ -500,6 +500,13 @@ async fn user_projection_and_entry_edits_are_conflicts_without_restore() {
     );
     assert_eq!(before, store.item_state(&r.space).await.unwrap());
     jobs.complete(&same).await.unwrap();
+    let mut renamed = next(&r);
+    renamed.name = "New provider file name".into();
+    let (renamed_claim, renamed_file) = prepare(&store, &renamed, "v2", b"second").await;
+    assert!(matches!(
+        publish_job_target(&store, &renamed_claim, &renamed_file.key).await,
+        Err(JobError::Conflict)
+    ));
     let (b, tb) = prepare(&store, &next(&r), "v2", b"second").await;
     mutate(
         &store,
@@ -755,6 +762,213 @@ async fn folder(store: &Store, jobs: &JobStore, claim: &JobClaim, key: &str) {
         .await
         .unwrap();
 }
+
+#[tokio::test]
+async fn directory_revision_keeps_both_entry_names_and_accepts_new_children_until_user_rename() {
+    let store = fixture_store::open("sqlite::memory:").await.unwrap();
+    let jobs = JobStore::new(&store);
+    let mut r = request(&store).await;
+    r.incremental = Some(IncrementalDiscovery::Initial);
+    let root = SourceTarget {
+        id: r.source.clone(),
+        name: r.name.clone(),
+        version: "root".into(),
+        directory: true,
+        size: None,
+        public_metadata: vec![],
+    };
+    let other = SourceTarget {
+        id: "other".into(),
+        name: "Other".into(),
+        ..root.clone()
+    };
+    let directory = SourceTarget {
+        id: "directory".into(),
+        name: "Original".into(),
+        version: "v1".into(),
+        ..root.clone()
+    };
+    let key = directory.key();
+    let list = async |claim: &JobClaim, parent: &SourceTarget, targets: &[SourceTarget]| {
+        jobs.record_page(
+            claim,
+            &parent.key(),
+            &[],
+            DiscoveryPage {
+                targets,
+                ..Default::default()
+            },
+        )
+        .await
+    };
+    let discover = async |request: &SubmitJob, target: &SourceTarget| {
+        jobs.submit(request.clone()).await.unwrap();
+        let claim = jobs
+            .claim(&request.key, &request.target_node, "worker", 60_000)
+            .await
+            .unwrap();
+        jobs.record_root(&claim, root.clone()).await.unwrap();
+        folder(&store, &jobs, &claim, &root.key()).await;
+        list(&claim, &root, &[target.clone(), other.clone()])
+            .await
+            .unwrap();
+        folder(&store, &jobs, &claim, &other.key()).await;
+        let alias = SourceTarget {
+            name: format!("Also {}", target.name),
+            ..target.clone()
+        };
+        list(&claim, &other, &[alias]).await.unwrap();
+        jobs.pin_publication(&claim, &key).await.unwrap();
+        jobs.prepare(&claim, &key, None).await.unwrap();
+        claim
+    };
+    let first = discover(&r, &directory).await;
+    let created = publish_job_target(&store, &first, &key).await.unwrap();
+    let id = &created.object.item_id;
+    let primary = jobs.target(&r.key, &key).await.unwrap().edge_id.unwrap();
+    let parent = jobs
+        .next_placement(&r.key)
+        .await
+        .unwrap()
+        .unwrap()
+        .parent_item_id;
+    let extra = publish_job_placement(&store, &first, &parent, &key)
+        .await
+        .unwrap()
+        .unwrap();
+    list(&first, &directory, &[]).await.unwrap();
+    jobs.complete(&first).await.unwrap();
+    let before = store.item_parents(&r.space, id, "", 10).await.unwrap();
+    assert_eq!(before.entries.len(), 2);
+    for (edge_id, name) in [(&primary, "Original"), (&extra.edge_id, "Also Original")] {
+        assert!(before.entries.iter().any(|entry| {
+            entry
+                .edge
+                .as_ref()
+                .is_some_and(|e| &e.id == edge_id && e.name == name)
+        }));
+    }
+
+    let mut second = next(&r);
+    second.incremental = Some(IncrementalDiscovery::Checkpoint(vec![1]));
+    let revised = SourceTarget {
+        version: "v2".into(),
+        name: "Revised".into(),
+        ..directory.clone()
+    };
+    let claim = discover(&second, &revised).await;
+    let updated = publish_job_target(&store, &claim, &key).await.unwrap();
+    assert_eq!(updated.effect, PublicationEffect::Updated);
+    assert_eq!(updated.object.revision, 2);
+    assert_eq!(updated.object.source_version, revised.version);
+    assert_eq!(&updated.object.item_id, id);
+    assert!(updated.item_receipt.is_none());
+    let target = jobs.target(&second.key, &key).await.unwrap();
+    assert_eq!(target.name, revised.name);
+    assert_eq!(target.edge_id.as_ref(), Some(&primary));
+    let reused = publish_job_placement(&store, &claim, &parent, &key)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(!reused.created);
+    assert_eq!(reused.edge_id, extra.edge_id);
+    assert_eq!(
+        store.item_parents(&r.space, id, "", 10).await.unwrap(),
+        before
+    );
+    assert_eq!(
+        store
+            .item_get(&r.space, id)
+            .await
+            .unwrap()
+            .unwrap()
+            .summary
+            .title,
+        directory.name
+    );
+
+    // Two declarations of one directory under the same parent in a single
+    // page must still agree. The failed page leaves the listing open.
+    let nested = SourceTarget {
+        id: "nested".into(),
+        ..directory.clone()
+    };
+    let conflicting = SourceTarget {
+        name: "Conflicting".into(),
+        ..nested.clone()
+    };
+    assert!(matches!(
+        list(&claim, &revised, &[nested, conflicting]).await,
+        Err(JobError::SourceChanged)
+    ));
+    let child = SourceTarget {
+        id: "child".into(),
+        name: "Child".into(),
+        directory: false,
+        size: Some(4),
+        ..directory.clone()
+    };
+    list(&claim, &revised, std::slice::from_ref(&child))
+        .await
+        .unwrap();
+    stage_file(&jobs, &claim, &child.key(), b"data").await;
+    let file = publish_job_target(&store, &claim, &child.key())
+        .await
+        .unwrap();
+    jobs.complete(&claim).await.unwrap();
+    let children = store
+        .item_children(&r.space, Some(id), "", 10)
+        .await
+        .unwrap();
+    assert_eq!(children.entries.len(), 1);
+    assert_eq!(children.entries[0].item.id, file.object.item_id);
+
+    // The provider keeps the revised label on its next unchanged listing.
+    let state = store.item_state(&r.space).await.unwrap();
+    let claim = discover(&next(&second), &revised).await;
+    let unchanged = publish_job_target(&store, &claim, &key).await.unwrap();
+    assert_eq!(unchanged.effect, PublicationEffect::Unchanged);
+    assert_eq!(unchanged.object, updated.object);
+    assert_eq!(
+        publish_job_placement(&store, &claim, &parent, &key)
+            .await
+            .unwrap(),
+        Some(reused)
+    );
+    list(&claim, &revised, &[]).await.unwrap();
+    jobs.complete(&claim).await.unwrap();
+    assert_eq!(store.item_state(&r.space).await.unwrap(), state);
+    fixture_store::check(store.connection()).await.unwrap();
+
+    // A matching provider label cannot legitimize a user's local edit.
+    let renamed = SourceTarget {
+        name: "User name".into(),
+        version: "v3".into(),
+        ..directory
+    };
+    let claim = discover(&next(&second), &renamed).await;
+    mutate(
+        &store,
+        &r.space,
+        ItemMutation::SetEdgeName {
+            edge_id: primary,
+            name: renamed.name.clone(),
+        },
+    )
+    .await;
+    assert!(matches!(
+        publish_job_target(&store, &claim, &key).await,
+        Err(JobError::Conflict)
+    ));
+    assert_eq!(
+        jobs.publication_object(&updated.object.reference)
+            .await
+            .unwrap(),
+        Some(updated.object)
+    );
+    store.close().await.unwrap();
+}
+
 #[tokio::test]
 async fn compact_more_than_one_page_and_resume_compacting_preserves_objects() {
     let dir = tempfile::tempdir().unwrap();

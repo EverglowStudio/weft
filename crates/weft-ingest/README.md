@@ -105,6 +105,13 @@ identity is independent: each scope/parent/object tuple has one Entry. User move
 unlinks, renames and edits to an existing Entry conflict. Missing, deleted or
 type-changed Items produce a conflict.
 
+Across jobs, a directory's provider display name can change independently of
+its version. Each existing placement keeps its original Entry ID and name
+after the full baseline check. The Item title also stays unchanged. A new
+parent uses the name supplied for that placement. Files still require a
+matching placement name. Conflicting names for the same placement within
+one job still fail discovery.
+
 Before reading a file, the ingest worker pins the current object
 revision and its published Item baseline (or Absent). No space version
 is held across IO. Preparing verified bytes binds source, pin, placement and full

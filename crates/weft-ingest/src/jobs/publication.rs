@@ -433,7 +433,7 @@ pub async fn publish_job_placement(
             &request.space,
             &object.reference,
             parent_item_id,
-            Some(&object.item_id),
+            Some(&object),
             &placement.name,
         )
         .await?;
@@ -711,7 +711,7 @@ async fn plan_target(
                 &request.space,
                 &reference,
                 parent,
-                current.as_ref().map(|(o, _)| o.item_id.as_str()),
+                current.as_ref().map(|(object, _)| object),
                 &value.name,
             )
             .await?
@@ -790,7 +790,7 @@ async fn placement_check(
     space: &ItemSpaceKey,
     r: &PublicationRef,
     parent: &str,
-    child: Option<&str>,
+    child: Option<&PublicationObject>,
     name: &str,
 ) -> JobResult<Option<ItemEdge>> {
     if !publication_item(tx, space, parent)
@@ -802,11 +802,15 @@ async fn placement_check(
     let Some(row) = ledger::placement_row(tx, r, parent).await? else {
         return Ok(None);
     };
+    let child = child.ok_or(JobError::Conflict)?;
     let baseline = records::edge_baseline(&row.baseline)?;
+    // Directory display names can drift across jobs, even at the same version.
+    // The live Entry must still match the full baseline, including its name.
+    let name = publication_name(name)?;
     if baseline.id != row.edge_id
         || baseline.parent != parent
-        || Some(baseline.child.as_str()) != child
-        || baseline.name != publication_name(name)?
+        || baseline.child != child.item_id
+        || (child.kind != ItemContentKind::Metadata && baseline.name != name)
         || publication_edge(tx, space, &row.edge_id).await?.as_ref() != Some(&baseline)
     {
         return Err(JobError::Conflict);
