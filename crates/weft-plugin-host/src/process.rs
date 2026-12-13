@@ -147,8 +147,14 @@ pub(crate) struct Scheduler {
 struct Registered {
     plugin_id: String,
     artifact: String,
+    executor: Option<String>,
     runtime: Arc<Runtime>,
     abandoned: bool,
+}
+impl Registered {
+    fn matches_version(&self, artifact: &str, executor: Option<&str>) -> bool {
+        self.artifact == artifact && self.executor.as_deref() == executor
+    }
 }
 struct Registry {
     closing: bool,
@@ -171,13 +177,14 @@ impl Registry {
     fn reserve(
         &mut self,
         registration: &Registration,
+        executor: Option<&str>,
         scheduler: &Arc<Scheduler>,
         done: watch::Receiver<Option<Result<ExitReport, Error>>>,
     ) -> Result<Arc<Runtime>, Error> {
         if self.plugins.len() >= MAX_REGISTERED {
             return Err(Error::Capacity);
         }
-        // All live versions share the file coordinator key and the listing semaphore.
+        // All versions and executors of a provider share both admission lanes.
         let (plugin_key, listings) = match self
             .plugins
             .iter()
@@ -209,6 +216,7 @@ impl Registry {
         self.plugins.push(Registered {
             plugin_id: registration.plugin_id.clone(),
             artifact: registration.artifact.clone(),
+            executor: executor.map(str::to_owned),
             runtime: runtime.clone(),
             abandoned: false,
         });
@@ -550,22 +558,37 @@ impl Host {
 
     /// Register the only process for this plugin ID, rejecting any existing version.
     pub async fn register(&self, registration: Registration) -> Result<PluginHandle, Error> {
-        self.register_inner(registration, false).await
+        self.register_inner(registration, false, None).await
     }
 
-    /// Register a distinct artifact alongside other versions of the same plugin.
+    /// Register an artifact in the non-executor namespace.
     /// The handle is bound to this process and is returned only after handshake.
     pub async fn register_version(
         &self,
         registration: Registration,
     ) -> Result<PluginHandle, Error> {
-        self.register_inner(registration, true).await
+        self.register_inner(registration, true, None).await
+    }
+
+    /// Register one process per (executor, plugin ID, artifact). The executor
+    /// identifies a local registration and never changes the handshake identity.
+    pub async fn register_executor(
+        &self,
+        executor: &str,
+        registration: Registration,
+    ) -> Result<PluginHandle, Error> {
+        if executor.is_empty() || executor.len() > 256 {
+            return Err(Error::Invalid("invalid executor identity"));
+        }
+        self.register_inner(registration, true, Some(executor))
+            .await
     }
 
     async fn register_inner(
         &self,
         registration: Registration,
         allow_versions: bool,
+        executor: Option<&str>,
     ) -> Result<PluginHandle, Error> {
         if registration.plugin_id.is_empty()
             || registration.plugin_id.len() > 256
@@ -593,7 +616,7 @@ impl Host {
                 registry.discard_reaped_starts();
                 let mut conflicts = registry.plugins.iter().filter(|p| {
                     p.plugin_id == registration.plugin_id
-                        && (!allow_versions || p.artifact == registration.artifact)
+                        && (!allow_versions || p.matches_version(&registration.artifact, executor))
                 });
                 if conflicts.clone().any(|p| !p.abandoned) {
                     return Err(Error::Invalid(
@@ -601,7 +624,9 @@ impl Host {
                     ));
                 }
                 match conflicts.next() {
-                    None => break registry.reserve(&registration, &self.scheduler, done)?,
+                    None => {
+                        break registry.reserve(&registration, executor, &self.scheduler, done)?;
+                    }
                     Some(p) => p.runtime.clone(),
                 }
             };
@@ -635,38 +660,49 @@ impl Host {
         }
     }
 
-    /// Remove the only registered version. Ambiguous IDs leave all versions running.
+    /// Remove the only registered process. Ambiguous IDs leave all processes running.
     pub async fn remove(&self, plugin_id: &str) -> Result<ExitReport, Error> {
-        self.remove_inner(plugin_id, None).await
+        self.remove_inner(plugin_id, None, None).await
     }
 
-    /// Stop and reap exactly the selected artifact without disturbing other versions.
+    /// Stop and reap the non-executor registration of the selected artifact.
     pub async fn remove_version(
         &self,
         plugin_id: &str,
         artifact: &str,
     ) -> Result<ExitReport, Error> {
-        self.remove_inner(plugin_id, Some(artifact)).await
+        self.remove_inner(plugin_id, Some(artifact), None).await
+    }
+
+    /// Stop and reap only this executor's process for the selected artifact.
+    pub async fn remove_executor(
+        &self,
+        executor: &str,
+        plugin_id: &str,
+        artifact: &str,
+    ) -> Result<ExitReport, Error> {
+        self.remove_inner(plugin_id, Some(artifact), Some(executor))
+            .await
     }
 
     async fn remove_inner(
         &self,
         plugin_id: &str,
         artifact: Option<&str>,
+        executor: Option<&str>,
     ) -> Result<ExitReport, Error> {
         let runtime = {
             let mut registry = self.registry.lock().expect("plugin registry lock");
             registry.discard_reaped_starts();
-            let mut matches = registry
-                .plugins
-                .iter()
-                .filter(|p| p.plugin_id == plugin_id && artifact.is_none_or(|a| p.artifact == a));
+            let mut matches = registry.plugins.iter().filter(|p| {
+                p.plugin_id == plugin_id && artifact.is_none_or(|a| p.matches_version(a, executor))
+            });
             let plugin = matches
                 .next()
                 .ok_or(Error::Invalid("plugin is not registered"))?;
             if matches.next().is_some() {
                 return Err(Error::Invalid(
-                    "multiple plugin versions; specify an artifact",
+                    "multiple plugin processes; specify the version or executor",
                 ));
             }
             plugin.runtime.clone()

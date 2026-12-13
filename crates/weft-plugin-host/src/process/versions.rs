@@ -255,6 +255,159 @@ async fn versions_share_both_lanes_while_original_calls_finish_on_their_own_proc
 }
 
 #[tokio::test]
+async fn executor_selection_preserves_handshake_identity_and_isolates_retirement() {
+    let dir = tempfile::tempdir().unwrap();
+    let host = Host::new();
+    let version = || registration("p", "v1", dir.path());
+    let first = host.register_executor("a", version()).await.unwrap();
+    assert!(matches!(
+        host.register(registration("p", "other", dir.path())).await,
+        Err(Error::Invalid(_))
+    ));
+    assert!(matches!(
+        host.remove_version("p", "v1").await,
+        Err(Error::Invalid(_))
+    ));
+    for invalid in ["", &"x".repeat(257), "a"] {
+        assert!(matches!(
+            host.register_executor(invalid, version()).await,
+            Err(Error::Invalid(_))
+        ));
+    }
+    let mut mismatch = version();
+    mismatch.artifact = "v2".into();
+    assert!(matches!(
+        host.register_executor("b", mismatch).await,
+        Err(Error::Identity)
+    ));
+
+    let second = host.register_executor("b", version()).await.unwrap();
+    let ordinary = host.register_version(version()).await.unwrap();
+    for plugin in [&first, &second, &ordinary] {
+        assert_eq!(plugin.manifest().plugin_id, "p");
+        assert_eq!(plugin.manifest().artifact, "v1");
+    }
+    assert_ne!(first.manifest().instance_id, second.manifest().instance_id);
+    assert!(matches!(host.remove("p").await, Err(Error::Invalid(_))));
+    assert!(matches!(
+        host.remove_executor("missing", "p", "v1").await,
+        Err(Error::Invalid(_))
+    ));
+    host.remove_version("p", "v1").await.unwrap();
+    assert!(ordinary.is_stopped());
+    let next = host
+        .register_executor("b", registration("p", "v2", dir.path()))
+        .await
+        .unwrap();
+    assert!(list(&second, "crash").message().await.is_err());
+    assert!(
+        matches!(host.remove_executor("b", "p", "v1").await, Err(Error::Crashed(status)) if status.code() == Some(73))
+    );
+    check_read(read(&first, "survivor"), "v1").await;
+    check_list(list(&next, "survivor"), "v2").await;
+    let replacement = host.register_executor("b", version()).await.unwrap();
+    assert_ne!(
+        replacement.manifest().instance_id,
+        second.manifest().instance_id
+    );
+    check_read(read(&replacement, "fresh"), "v1").await;
+    host.close().await.unwrap();
+    for plugin in [first, next, replacement] {
+        assert!(plugin.is_stopped());
+        assert!(plugin.wait_exit().await.unwrap().status.is_some());
+    }
+    assert!(matches!(
+        host.register_executor("c", version()).await,
+        Err(Error::Closed)
+    ));
+}
+
+#[tokio::test]
+async fn executor_removal_cancels_only_its_queued_calls_in_both_provider_lanes() {
+    let dir = tempfile::tempdir().unwrap();
+    let gate = dir.path().join("gate");
+    let listener = UnixListener::bind(&gate).unwrap();
+    let host = Host::with_capacity(ProviderCapacity::new(2, 1).unwrap());
+    let version = || registration("p", "same", &gate);
+    let (old, new) = tokio::join!(
+        host.register_executor("old", version()),
+        host.register_executor("new", version()),
+    );
+    let (old, new) = (old.unwrap(), new.unwrap());
+    let old_read = read(&old, "hold");
+    let file_gate = held(&listener).await;
+    let old_list = list(&old, "hold");
+    let listing_gate = held(&listener).await;
+
+    assert_eq!(new.runtime.listings.available_permits(), 0);
+    let mut queued_read = read(&new, "queued");
+    let mut queued_list = list(&new, "queued");
+    let mut status = host.file_slot_status();
+    timeout(WAIT, status.wait_for(|s| s.active == 1 && s.queued == 1))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(host.scheduler.listings.available_permits(), 1);
+    let exit = host.remove_executor("new", "p", "same").await.unwrap();
+    assert!(exit.status.is_some());
+    assert!(matches!(queued_read.message().await, Err(Error::Closed)));
+    assert!(matches!(queued_list.message().await, Err(Error::Closed)));
+    assert_eq!(
+        *status.borrow(),
+        FileSlotStatus {
+            active: 1,
+            queued: 0
+        }
+    );
+
+    drop((file_gate, listing_gate));
+    check_read(old_read, "same").await;
+    check_list(old_list, "same").await;
+    assert_eq!(*status.borrow(), FileSlotStatus::default());
+    assert_eq!(old.runtime.listings.available_permits(), 1);
+    host.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn executor_handshakes_and_ordinary_versions_share_the_process_limit() {
+    let dir = tempfile::tempdir().unwrap();
+    let host = Host::new();
+    let version = || registration("p", "same", dir.path());
+    let ordinary = host.register_version(version()).await.unwrap();
+
+    // Reserve every remaining slot before yielding to the supervisors. Pending
+    // development sockets exercise startup admission without spawning 63 children.
+    let ids: Vec<_> = (1..MAX_REGISTERED).map(|i| i.to_string()).collect();
+    let mut starts = Vec::new();
+    for id in &ids {
+        let mut entry = version();
+        entry.endpoint = Endpoint::DevelopmentSocket(dir.path().join("pending"));
+        let mut start = Box::pin(host.register_executor(id, entry));
+        tokio::select! {
+            biased;
+            _ = &mut start => panic!("startup completed before handshake"),
+            _ = std::future::ready(()) => {}
+        }
+        starts.push(start);
+    }
+    assert!(matches!(
+        host.register_executor("overflow", version()).await,
+        Err(Error::Capacity)
+    ));
+    assert!(matches!(
+        host.register_version(registration("other", "v1", dir.path()))
+            .await,
+        Err(Error::Capacity)
+    ));
+    // Interrupted handshakes report Closed, but close still reaps the owned process.
+    assert!(matches!(host.close().await, Err(Error::Closed)));
+    assert!(ordinary.wait_exit().await.unwrap().status.is_some());
+    for start in starts {
+        assert!(matches!(start.await, Err(Error::Closed)));
+    }
+}
+
+#[tokio::test]
 async fn candidate_startup_failure_cancellation_and_crash_leave_the_original_available() {
     let dir = tempfile::tempdir().unwrap();
     let gate = dir.path().join("gate");

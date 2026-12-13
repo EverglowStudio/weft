@@ -2,13 +2,14 @@
 
 The native Unix host uses the plugin SDK and process/transport support
 independently of platform storage and concrete providers. It supervises one
-registered process per plugin ID and artifact pair.
+process per plugin ID and artifact pair in each executor and one outside
+the executor pool.
 
 `Host::with_capacity(ProviderCapacity::new(global, per_provider)?)`
 sets the file-operation and directory-listing limits. Each
 pool independently admits up to `global` calls across the host, up to
-`per_provider` calls across all versions of one plugin ID and 128 waiters
-across the host. The host sets `WEFT_PLUGIN_SLOTS` on the owned executable,
+`per_provider` calls across all versions and executors of one plugin ID and
+128 waiters across the host. The host sets `WEFT_PLUGIN_SLOTS` on the owned executable,
 overriding registration environment entries. For development sockets,
 set that value when starting the server. `Host::new()` defaults to 12 global
 and four per provider in each pool. At most 64 plugin processes can be
@@ -117,11 +118,19 @@ Drop initiates asynchronous cleanup; explicit close is required to wait for
 it before the Tokio runtime exits. As with other local async code, panic,
 host SIGKILL and runtime destruction cannot guarantee a completed close.
 
-`host.register(registration).await` rejects an already registered plugin ID.
+`host.register(registration).await` rejects an already registered plugin ID,
+including registrations held by executors.
 For a rolling upgrade, use `host.register_version(registration).await` to
 start another artifact under that ID. Each successful handshake returns a
 handle pinned to that process. Failed or cancelled starts leave other artifacts
 running. Retrying a cancelled start of the same artifact waits for reaping.
+
+`host.register_executor(executor, registration).await` lets distinct executors
+serve the same artifact concurrently. The executor is an opaque local ID
+(1–256 bytes). Every handshake still checks the registered plugin ID and
+artifact. `register_version` and `remove_version` address only registrations
+outside the executor pool. Every process counts against the host limit,
+including pending handshakes and processes being reaped.
 
 The caller selects which handle to lend to new work and tracks durable pins.
 While preventing new borrows, check `handle.is_exclusively_held()` before
@@ -129,11 +138,13 @@ retiring a version. It accounts for handle clones, queued and running calls,
 unconsumed streams and pending worker cleanup. It cannot detect durable pins or
 owners sharing the same handle through an outer pointer.
 
-`host.remove_version(id, artifact).await` stops and reaps that process.
-`host.remove(id).await` rejects an ambiguous ID. Both operations stop active
-calls, so a graceful upgrade requires checking for borrowers first.
-Both remove a failed instance after reaping it and return its failure.
-The old handle stays closed.
+`host.remove_version(id, artifact).await` stops and reaps the ordinary process.
+`host.remove_executor(executor, id, artifact).await` targets only the named
+executor's process for that artifact. `host.remove(id).await` requires a single
+registered process across all versions and executors. Each removal stops
+active calls, so a graceful upgrade requires checking for borrowers first.
+Removal reaps a failed instance and returns its failure. The old handle stays
+closed. `host.close().await` drains every executor and ordinary registration.
 
 Buffered discovery frames and action responses recheck the current attempt and process
 instance at delivery, so resuming an old call after replacement rejects its
