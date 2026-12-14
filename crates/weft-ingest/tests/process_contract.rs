@@ -1231,6 +1231,21 @@ async fn fails_without_publication(
     } else {
         assert_eq!(failure.kind, expected);
     }
+    if mode == "stall" {
+        use weft_ingest::Error;
+        use weft_plugin_host::Error as Host;
+        let error = result.unwrap_err();
+        assert!(error.is_provider_failure(), "{error:?}");
+        // The worker timeout is reported by both message() and the same
+        // stream's drain. Neither strict observer loses a failure branch.
+        for error in [error, h.runtime.close().await.unwrap_err()] {
+            assert!(matches!(error, Error::Cleanup { cause, cleanup }
+                if matches!(cause.as_ref(), Error::Provider(Host::Timeout))
+                && matches!(cleanup.as_ref(), Error::Provider(Host::Timeout))
+                && std::sync::Arc::ptr_eq(&cause, &cleanup)));
+        }
+        h.runtime.close_for_shutdown().await.unwrap();
+    }
     assert!(!failure.detail.contains("secret-context"));
     assert!(
         h.store
@@ -1966,5 +1981,72 @@ async fn expected_inspection_version_rejects_new_resolve_before_read_or_publicat
     );
     let marker = std::fs::read_to_string(&h.marker).unwrap_or_default();
     assert!(!marker.lines().any(|line| line == "read"));
+    h.close(true).await;
+}
+
+#[tokio::test]
+async fn changed_recovery_bytes_block_shutdown_after_failure_is_committed() {
+    use weft_ingest::{Error, jobs::SourceTarget};
+    use weft_storage::items::ItemFile;
+
+    let h = Harness::open("normal", WAIT, SIZE).await;
+    let request = h.request("a").await;
+    let jobs = h.runtime.jobs();
+    jobs.submit(request.clone()).await.unwrap();
+    let claim = jobs
+        .claim(&request.key, &request.target_node, "first", 60_000)
+        .await
+        .unwrap();
+    let target = jobs
+        .record_root(
+            &claim,
+            SourceTarget {
+                id: "a".into(),
+                name: "a".into(),
+                version: "v1".into(),
+                size: Some(4),
+                directory: false,
+                public_metadata: Vec::new(),
+            },
+        )
+        .await
+        .unwrap();
+    let name = format!("{}.part", uuid::Uuid::now_v7());
+    let path = h.root.path().join("staging").join(&name);
+    jobs.pin_publication(&claim, &target.key).await.unwrap();
+    jobs.start_staging(&claim, &target.key, &name)
+        .await
+        .unwrap();
+    std::fs::write(&path, b"good").unwrap();
+    jobs.progress(&claim, &target.key, &name, 4).await.unwrap();
+    jobs.prepare(
+        &claim,
+        &target.key,
+        Some(ItemFile {
+            hash: blake3::hash(b"good").to_hex().to_string(),
+            size: 4,
+            media_type: "application/octet-stream".into(),
+        }),
+    )
+    .await
+    .unwrap();
+    jobs.pause(&claim).await.unwrap();
+    // Preserve the recorded length, but invalidate the immutable hash.
+    std::fs::write(&path, b"oops").unwrap();
+    let handle = h
+        .runtime
+        .start(&request.key, h.plugin.clone(), Vec::new())
+        .await
+        .unwrap();
+    assert!(matches!(handle.wait().await, Err(Error::SourceChanged)));
+    assert_eq!(
+        jobs.query(&request.key).await.unwrap().state(),
+        JobState::Failed
+    );
+    assert!(matches!(
+        h.runtime.close_for_shutdown().await,
+        Err(Error::SourceChanged)
+    ));
+    assert!(matches!(h.runtime.close().await, Err(Error::SourceChanged)));
     h.close(true).await;
 }

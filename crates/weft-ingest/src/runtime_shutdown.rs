@@ -323,3 +323,51 @@ async fn worker_join_failure_is_retained_before_any_later_fault() {
     ));
     assert!(runtime.close().await.unwrap_err().is_provider_failure());
 }
+
+#[tokio::test]
+async fn independent_timeouts_are_not_one_read_replay() {
+    let (_root, runtime) = setup(None).await;
+    let job = claim(&runtime, "independent-timeouts").await;
+    let error = Error::combine(
+        Error::Provider(Host::Timeout),
+        Error::Provider(Host::Timeout),
+    );
+    assert!(!error.is_provider_failure());
+    assert!(matches!(
+        error.file_failure(),
+        crate::error::FileFailure::Abort
+    ));
+    let handle = finish_attempt(&runtime, job, error);
+    for error in [
+        handle.wait().await.unwrap_err(),
+        runtime.close_for_shutdown().await.unwrap_err(),
+        runtime.close().await.unwrap_err(),
+    ] {
+        assert!(matches!(error, Error::Cleanup { cause, cleanup }
+            if matches!(cause.as_ref(), Error::Provider(Host::Timeout))
+            && matches!(cleanup.as_ref(), Error::Provider(Host::Timeout))
+            && !Arc::ptr_eq(&cause, &cleanup)));
+    }
+}
+
+#[tokio::test]
+async fn local_integrity_failure_after_changed_provider_still_blocks_shutdown() {
+    let (_root, runtime) = setup(None).await;
+    let changed = claim(&runtime, "provider-change").await;
+    let remote = finish_attempt(&runtime, changed, JobError::SourceChanged.into());
+    assert!(matches!(
+        remote.wait().await,
+        Err(Error::Job(JobError::SourceChanged))
+    ));
+    let damaged = claim(&runtime, "damaged-stage").await;
+    let local = finish_attempt(&runtime, damaged, Error::SourceChanged);
+    assert!(matches!(local.wait().await, Err(Error::SourceChanged)));
+    assert!(matches!(
+        runtime.close().await,
+        Err(Error::Job(JobError::SourceChanged))
+    ));
+    assert!(matches!(
+        runtime.close_for_shutdown().await,
+        Err(Error::SourceChanged)
+    ));
+}

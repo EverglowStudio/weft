@@ -889,6 +889,17 @@ pub struct FrameStream<F> {
     lease: tokio::sync::watch::Receiver<Option<Invocation>>,
     deadline: CallDeadline,
 }
+impl FrameStream<ReadFrame> {
+    /// Before draining a Read, expose the worker timeout already returned by
+    /// message(). A consumer deadline alone does not prove a worker timeout.
+    pub fn cached_read_timeout(&self) -> Option<&Error> {
+        match (&self.terminal, &self.job_result) {
+            (Some(Err(Error::Timeout)), Some(Err(timeout @ Error::Timeout))) => Some(timeout),
+            _ => None,
+        }
+    }
+}
+
 impl<F> Drop for FrameStream<F> {
     fn drop(&mut self) {
         self.cancelled.cancel();

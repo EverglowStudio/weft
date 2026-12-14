@@ -552,7 +552,12 @@ impl Pipeline<'_> {
                 targets,
             ))
             .await
-            .map_err(Error::from);
+            .map_err(|error| match error {
+                // Publication compares a local seal with its durable intent.
+                // A mismatch here is not evidence of a changed provider frame.
+                JobError::SourceChanged => Error::SourceChanged,
+                other => other.into(),
+            });
         // Ready and the receipt commit atomically. Close every timer before
         // scratch cleanup, even if a later rollback retry splits this batch.
         match result {
@@ -839,9 +844,9 @@ async fn prepare_file(
             );
             let checkpoint_target: Arc<str> = Arc::from(target.key.as_str());
             let checkpoint_stage: Arc<str> = Arc::from(name.as_str());
-            let (received, cleanup) = 'read: {
+            let (received, cleanup, cached_timeout) = 'read: {
                 if let Err(error) = attempt.ensure_current() {
-                    break 'read (Err(error.into()), Ok(()));
+                    break 'read (Err(error.into()), Ok(()), None);
                 }
                 let (provider_attempt, receiver) = progress.provider_attempt(attempt);
                 // One lease covers the entire remaining file, including a zero-length
@@ -863,7 +868,7 @@ async fn prepare_file(
                     .await
                 {
                     Ok(stream) => stream,
-                    Err(error) => break 'read (Err(error), Ok(())),
+                    Err(error) => break 'read (Err(error), Ok(()), None),
                 };
                 // Admission only returns a stream. Measure the wait to the first
                 // payload (or empty completion) independently of progress frames.
@@ -877,7 +882,7 @@ async fn prepare_file(
                             file_io::record(Counter::ReceivedBytes, frame.data.len() as u64);
                             attempt.ensure_current()?;
                             if complete || frame.offset != bytes {
-                                return Err(Error::SourceChanged);
+                                return Err(JobError::SourceChanged.into());
                             }
                             if (!frame.data.is_empty() || frame.complete)
                                 && let Some(wait) = prefetch.take()
@@ -889,7 +894,7 @@ async fn prepare_file(
                             if !frame.data.is_empty() {
                                 bytes = bytes
                                     .checked_add(frame.data.len() as u64)
-                                    .ok_or(Error::SourceChanged)?;
+                                    .ok_or(JobError::SourceChanged)?;
                                 if bytes > claim.snapshot().request.max_file_bytes {
                                     return Err(JobError::FileSizeLimit {
                                         observed: bytes,
@@ -898,7 +903,7 @@ async fn prepare_file(
                                     .into());
                                 }
                                 if size.is_some_and(|size| bytes > size) {
-                                    return Err(Error::SourceChanged);
+                                    return Err(JobError::SourceChanged.into());
                                 }
                                 let credit = tokio::select! {
                                     biased;
@@ -919,7 +924,7 @@ async fn prepare_file(
                             complete = frame.complete;
                         }
                         if !complete || size.is_some_and(|size| bytes != size) {
-                            return Err(Error::SourceChanged);
+                            return Err(JobError::SourceChanged.into());
                         }
                         Ok(())
                     })
@@ -930,6 +935,11 @@ async fn prepare_file(
                 if received.is_err() {
                     writer_stop.cancel();
                 }
+                // Capture the actual cached worker result before cancellation.
+                // The join itself must never supply its own replay evidence.
+                let cached_timeout = stream
+                    .cached_read_timeout()
+                    .map(|timeout| Arc::new(Error::Provider(timeout.clone())));
                 // Join the original call even after clean EOF or a local writer failure.
                 let cleanup = progress
                     .stage(ProgressPhase::Cleanup, "rpc_drain")
@@ -938,7 +948,7 @@ async fn prepare_file(
                             .observe(stream.cancel_and_wait()),
                     )
                     .await;
-                (received, cleanup)
+                (received, cleanup, cached_timeout)
             };
             if received.is_err() || cleanup.is_err() {
                 writer_stop.cancel();
@@ -956,7 +966,8 @@ async fn prepare_file(
                     Err(with_cleanup(disk, cleanup.err()))
                 }
                 (Err(error), cleanup, disk) => {
-                    Err(with_cleanup(with_cleanup(error, cleanup.err()), disk.err()))
+                    let read = with_read_cleanup(error, cleanup.err(), cached_timeout);
+                    Err(with_cleanup(read, disk.err()))
                 }
                 (Ok(()), Err(error), disk) => Err(with_cleanup(error, disk.err())),
                 (Ok(()), Ok(()), Err(error)) => Err(error),
@@ -1140,7 +1151,28 @@ fn untrusted_read(error: &Error) -> bool {
         }
     }
 
-    matches!(error, Error::SourceChanged) || matches!(error, Error::Provider(e) if data_loss(e))
+    matches!(
+        error,
+        Error::SourceChanged | Error::Job(JobError::SourceChanged)
+    ) || matches!(error, Error::Provider(e) if data_loss(e))
+}
+
+fn with_read_cleanup(
+    error: Error,
+    cleanup: Option<Error>,
+    cached_timeout: Option<Arc<Error>>,
+) -> Error {
+    use weft_plugin_host::Error as Host;
+    match (error, cleanup, cached_timeout) {
+        (Error::Provider(Host::Timeout), Some(Error::Provider(Host::Timeout)), Some(timeout)) => {
+            // Preserve both strict branches, including their original type.
+            Error::Cleanup {
+                cause: timeout.clone(),
+                cleanup: timeout,
+            }
+        }
+        (error, cleanup, _) => with_cleanup(error, cleanup),
+    }
 }
 
 fn with_cleanup(error: Error, cleanup: Option<Error>) -> Error {

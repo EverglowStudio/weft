@@ -116,6 +116,11 @@ impl Error {
             // A stream can replay its exact terminal RPC result when joined.
             // Distinct errors (even with identical wire codes) are never a replay.
             Self::Cleanup { cause, cleanup } => match (cause.as_ref(), cleanup.as_ref()) {
+                // A local timeout has no RPC allocation. Only a Read that
+                // already joined its worker can share one terminal error.
+                (Self::Provider(Host::Timeout), Self::Provider(Host::Timeout)) => {
+                    Arc::ptr_eq(cause, cleanup)
+                }
                 (Self::Provider(Host::Rpc(a)), Self::Provider(Host::Rpc(b)))
                 | (
                     Self::Provider(Host::RemoteTimeout(a)),
@@ -130,6 +135,7 @@ impl Error {
     /// Called only after a single file's RPC and disk writer have drained.
     /// A failure of the job, process or storage never becomes a target retry.
     pub(crate) fn file_failure(&self) -> FileFailure {
+        use weft_plugin_host::Error as Host;
         use weft_plugin_sdk::ErrorCode;
         match self {
             Self::Provider(error) => match provider_file_failure(error) {
@@ -139,11 +145,19 @@ impl Error {
                 Some((_, kind)) => FileFailure::Record(kind),
                 None => FileFailure::Abort,
             },
-            Self::SourceChanged | Self::Job(JobError::SourceChanged) => {
-                FileFailure::Record(FailureKind::SourceChanged)
-            }
+            // An unqualified SourceChanged can be a local CAS or writer
+            // mismatch. Never bury it behind a sibling's recorded refusal.
+            Self::Job(JobError::SourceChanged) => FileFailure::Record(FailureKind::SourceChanged),
             Self::Job(JobError::FileSizeLimit { .. }) => FileFailure::Record(FailureKind::Capacity),
             Self::Cleanup { cause, cleanup } => {
+                // Retrying the file cannot repair an independent failed drain.
+                if matches!(
+                    (cause.as_ref(), cleanup.as_ref()),
+                    (Self::Provider(Host::Timeout), Self::Provider(Host::Timeout))
+                ) && !Arc::ptr_eq(cause, cleanup)
+                {
+                    return FileFailure::Abort;
+                }
                 match (cause.file_failure(), cleanup.file_failure()) {
                     (FileFailure::Abort, _) | (_, FileFailure::Abort) => FileFailure::Abort,
                     (FileFailure::Retry(kind), FileFailure::Retry(_)) => FileFailure::Retry(kind),

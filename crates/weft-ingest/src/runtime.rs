@@ -59,8 +59,7 @@ impl RunFailure {
         let ordinary = error.is_provider_failure()
             || matches!(
                 error,
-                Error::SourceChanged
-                    | Error::Job(JobError::SourceChanged | JobError::FileSizeLimit { .. })
+                Error::Job(JobError::SourceChanged | JobError::FileSizeLimit { .. })
             );
         match persisted {
             Ok(snapshot)
