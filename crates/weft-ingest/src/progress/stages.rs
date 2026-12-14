@@ -107,7 +107,8 @@ impl Timer {
             source_download_bytes = source_bytes.filter(|_| state != ProgressStageState::Running),
             failed = error.is_some() && !interrupted,
             interrupted,
-            skipped = self.operation == "publish" && state == ProgressStageState::Unspecified && error.is_none(),
+            skipped = matches!(self.operation, "publish" | "placement" | "exclude")
+                && state == ProgressStageState::Unspecified && error.is_none(),
             unobserved = self.operation == "provider" && state == ProgressStageState::Unspecified && error.is_none(),
             failure_kind = failure_kind.as_ref().map(tracing::field::debug),
             publication_effect = effect,
@@ -124,6 +125,22 @@ pub(crate) struct Stage {
 }
 
 impl ProgressState {
+    // Ordinary negative checks emit nothing. Defer the pair until the write
+    // fence confirms the skip, retaining the elapsed time of the check.
+    pub(crate) fn confirmed_exclusion(&self, checked_at: Instant) {
+        let committed_at = Instant::now();
+        let timer = Timer::new(ProgressPhase::Publish, "exclude", checked_at);
+        timer.start(self);
+        timer.emit(
+            self,
+            ProgressStageState::Unspecified,
+            committed_at,
+            None,
+            None,
+            None,
+        );
+    }
+
     pub(crate) fn stage(&self, phase: ProgressPhase, operation: &'static str) -> Stage {
         let stage = self.deferred_stage(phase, operation);
         stage.timer.start(self);

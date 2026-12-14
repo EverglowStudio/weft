@@ -2,6 +2,8 @@
 
 #[path = "support/store.rs"]
 mod fixture_store;
+#[path = "support/stages.rs"]
+mod stages;
 
 use std::{
     collections::BTreeMap,
@@ -556,6 +558,127 @@ async fn release_after_resolution_exposes_excluded_member() {
     assert_eq!(h.state.lock().unwrap().released.len(), 1);
     assert!(h.state.lock().unwrap().pending.is_none());
     h.close().await;
+}
+
+#[test]
+fn incremental_exclusion_events_match_committed_targets_and_placements() {
+    use weft_ingest::jobs::{JobStore, TargetExclusion};
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let key = blake3::hash(b"file").to_hex().to_string();
+    for case in [
+        "skip-file",
+        "skip-placement",
+        "add-placement",
+        "fail-placement",
+    ] {
+        let (h, _, mut listing) = runtime.block_on(release_fixture());
+        listing.publication_scope = case.into();
+        let skip_file = case == "skip-file";
+        let failed = case == "fail-placement";
+        if !skip_file {
+            let mut state = h.state.lock().unwrap();
+            state
+                .nodes
+                .get_mut("root")
+                .unwrap()
+                .children
+                .push("other".into());
+            state.nodes.insert(
+                "other".into(),
+                MockNode {
+                    target: dir_target("other", "other", "r1", vec![]),
+                    children: vec!["file".into()],
+                    payload: vec![],
+                },
+            );
+        }
+        let policy = TargetExclusion {
+            identity: |_, source| Ok((source.public_metadata == b"member").then(|| source.key())),
+            excluded: |tx, request, key| {
+                Box::pin(async move {
+                    // The extra placement is checked only after the primary file commits.
+                    let file = JobStore::target_connection(tx, &request.key, key).await?;
+                    match request.publication_scope.as_str() {
+                        "skip-file" => Ok(true),
+                        "skip-placement" => Ok(file.publication.is_some()),
+                        "fail-placement" if file.publication.is_some() => Err(JobError::Conflict),
+                        _ => Ok(false),
+                    }
+                })
+            },
+            before_publish: None,
+        };
+        let events = stages::capture_stage_events(|| {
+            runtime.block_on(async {
+                h.runtime.submit(listing.clone()).await.unwrap();
+                let run = h
+                    .runtime
+                    .start_resumable(
+                        &listing.key,
+                        h.plugin.clone(),
+                        Arc::new(|_, _| Box::pin(async { Ok(Vec::new()) })),
+                        policy,
+                    )
+                    .await
+                    .unwrap();
+                let result = tokio::time::timeout(WAIT, run.wait()).await.unwrap();
+                assert_eq!(result.is_err(), failed, "{case}: {result:?}");
+            })
+        });
+        let operation = if skip_file { "exclude" } else { "placement" };
+        let pair: Vec<_> = events
+            .iter()
+            .filter(|e| e["operation"] == operation)
+            .collect();
+        assert_eq!(pair.len(), 2, "{case}");
+        assert_eq!(pair[0]["stage_id"], pair[1]["stage_id"]);
+        assert_eq!(pair[0]["stage_state"], "1");
+        assert_eq!(pair[0]["skipped"], "false");
+        let end = pair[1];
+        assert_eq!(end["job_id"], listing.key.command_id);
+        assert_eq!(end["attempt"], "1");
+        assert_eq!(end["target_key"], key);
+        assert_eq!(
+            end["stage_state"],
+            if case == "add-placement" { "2" } else { "0" }
+        );
+        assert_eq!(end["failed"], failed.to_string());
+        assert_eq!(end["skipped"], case.starts_with("skip-").to_string());
+        assert_eq!(
+            events.iter().filter(|e| e["skipped"] == "true").count(),
+            usize::from(case.starts_with("skip-"))
+        );
+        runtime.block_on(async {
+            let jobs = h.runtime.jobs();
+            let job = jobs.query(&listing.key).await.unwrap().into_full().unwrap();
+            assert_eq!(job.confirmed_skips, u64::from(skip_file));
+            assert_eq!(job.published_files, u64::from(!skip_file));
+            let file = jobs.target(&listing.key, &key).await.unwrap();
+            assert_eq!(file.excluded, skip_file);
+            if skip_file {
+                assert!(file.stage_name.is_none() && file.publication.is_none());
+                assert!(!events.iter().any(|e| e["operation"] == "transfer"));
+            } else {
+                let parents = h
+                    .store
+                    .item_parents(&listing.space, file.item_id.as_ref().unwrap(), "", 10)
+                    .await
+                    .unwrap();
+                assert_eq!(
+                    parents.entries.len(),
+                    if case == "add-placement" { 2 } else { 1 }
+                );
+                assert_eq!(
+                    jobs.next_placement(&listing.key).await.unwrap().is_some(),
+                    failed
+                );
+            }
+            h.close_with_failed(failed).await;
+        });
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

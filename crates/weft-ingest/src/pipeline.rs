@@ -109,19 +109,24 @@ pub(crate) async fn run(
     while may_have_placements && let Some(placement) = sql(inner.jobs.next_placement(key)).await? {
         attempt.ensure_current()?;
         let scoped = progress.for_target(&placement.target_key);
-        scoped
-            .visible_stage(ProgressPhase::Publish, "placement")
-            .observe(
-                file_io::phase(Phase::Publish, WaitReason::Database).observe(
-                    crate::jobs::publish_job_placement(
-                        &inner.store,
-                        claim,
-                        &placement.parent_item_id,
-                        &placement.target_key,
-                    ),
-                ),
-            )
-            .await?;
+        let stage = scoped.visible_stage(ProgressPhase::Publish, "placement");
+        let result = file_io::phase(Phase::Publish, WaitReason::Database)
+            .observe(crate::jobs::publish_job_placement(
+                &inner.store,
+                claim,
+                &placement.parent_item_id,
+                &placement.target_key,
+            ))
+            .await
+            .map_err(Error::from);
+        match result {
+            Ok(Some(_)) => stage.finish(ProgressStageState::Finished),
+            Ok(None) => stage.finish(ProgressStageState::Unspecified),
+            Err(error) => {
+                stage.fail(&error);
+                return Err(error);
+            }
+        }
     }
     target_failure.map_or(Ok(()), Err)
 }
@@ -486,6 +491,7 @@ impl Pipeline<'_> {
     }
 
     async fn excluded(&self, target: &TargetSnapshot) -> Result<bool> {
+        let checked_at = std::time::Instant::now();
         if !self
             .inner
             .jobs
@@ -494,14 +500,18 @@ impl Pipeline<'_> {
         {
             return Ok(false);
         }
+        let progress = self.progress.for_target(&target.key);
+        // A newly committed exclusion survives even if removing scratch fails.
+        if !target.excluded {
+            progress.confirmed_exclusion(checked_at);
+        }
         if let Some(name) = &target.stage_name {
-            self.progress
-                .for_target(&target.key)
-                .stage(ProgressPhase::Cleanup, "exclude")
+            progress
+                .stage(ProgressPhase::Cleanup, "cleanup")
                 .observe(self.inner.staging.remove(name))
                 .await?;
         }
-        self.progress.for_target(&target.key).target_done();
+        progress.target_done();
         Ok(true)
     }
 
