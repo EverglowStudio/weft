@@ -147,17 +147,22 @@ impl Reader {
         );
     }
 
-    pub fn released(&self, started: Instant, active: usize, result: &Result<()>) {
+    pub fn has_reads(&self) -> bool {
+        self.calls.load(Relaxed) != 0
+    }
+
+    pub fn released(&self, started: Instant, active: Option<usize>, result: &Result<()>) {
         let age = micros(started.saturating_duration_since(self.opened));
         let last = self.last_read_us.load(Relaxed);
         let first = self.first_byte_us.load(Relaxed);
         let reads = self.calls.load(Relaxed);
         let elapsed_us = micros(started.elapsed());
         sample!(
-            reads > 0 || active > 0 || result.is_err() || elapsed_us >= 100_000,
+            reads > 0 || active.is_some_and(|n| n > 0) || result.is_err() || elapsed_us >= 100_000,
             event = "mount.read.release",
             reader = self.id,
             reads,
+            writer_backed = self.writer_backed,
             active_at_close = active,
             lifetime_us = micros(self.opened.elapsed()),
             drain_us = elapsed_us,
@@ -165,6 +170,7 @@ impl Reader {
             first_reply_us = (first != u64::MAX).then_some(first),
             bytes = self.delivered.load(Relaxed),
             outcome = outcome(result.as_ref().err()),
+            code = ?result.as_ref().err().map(failure_code),
         );
     }
 }

@@ -913,6 +913,138 @@ async fn mounted_read_observations_correlate_verified_reply_and_release_without_
 }
 
 #[tokio::test]
+async fn writer_backed_readers_report_one_release_each_even_on_seal_conflict() {
+    use serde_json::Value;
+    use weft_host_logging::{ACTIVE_FILE, Counts, Logging};
+
+    for conflict in [false, true] {
+        let fixture = Fixture::new().await;
+        let writer = fixture.open(wire::OpenMode::Write).await;
+        let logs = tempfile::tempdir().unwrap();
+        let logging = Logging::open(logs.path(), "off,weft::mount_read=debug").unwrap();
+        let guard = tracing::dispatcher::set_default(&logging.dispatch());
+        let first = fixture.open(wire::OpenMode::Read).await;
+        let last = fixture.open(wire::OpenMode::Read).await;
+        for reader in [&first, &last] {
+            let read = fixture
+                .mount
+                .read(wire::ReadRequest {
+                    handle: reader.clone(),
+                    offset: 0,
+                    length: DATA.len() as u32,
+                })
+                .await
+                .unwrap();
+            assert_eq!(read.data, DATA);
+        }
+        let leases = fixture.mount.inner.active.stats().leases;
+        fixture.close_handle(&first).await;
+        fixture.close_handle(&first).await;
+        assert_eq!(fixture.mount.inner.active.stats().leases, leases - 1);
+        fixture.close_handle(&writer).await;
+        assert_eq!(fixture.journal(&writer).await.phase, Phase::Dirty);
+
+        if conflict {
+            // A real seal with a different operation ID makes the final
+            // handle's own seal conflict without injecting a mock error.
+            let shared = fixture
+                .mount
+                .inner
+                .writer_for(
+                    fixture.target.item.file_id,
+                    fixture.target.native_incarnation,
+                )
+                .unwrap();
+            shared
+                .close(
+                    id(),
+                    weft_core::CancellationToken::new(),
+                    Arc::new(fixture.host.files().acquire_use().await.unwrap()),
+                )
+                .unwrap()
+                .wait()
+                .await
+                .unwrap();
+        }
+        let result = MountService::close(fixture.mount.as_ref(), last.clone()).await;
+        if conflict {
+            assert!(matches!(
+                &result,
+                Err(wire::MountError::Failure {
+                    code: wire::FailureCode::Conflict,
+                    ..
+                })
+            ));
+        } else {
+            assert_eq!(result, Ok(()));
+        }
+        assert_eq!(fixture.mount.inner.active.stats().leases, leases - 3);
+        let sealed = fixture.journal(&writer).await;
+        assert_eq!(sealed.phase, Phase::Published);
+        assert_eq!(
+            MountService::close(fixture.mount.as_ref(), last.clone()).await,
+            result
+        );
+        assert_eq!(fixture.journal(&writer).await, sealed);
+        assert_eq!(fixture.mount.inner.active.stats().leases, leases - 3);
+        if conflict {
+            assert!(
+                fixture
+                    .mount
+                    .detach(fixture.target.session.clone())
+                    .await
+                    .is_err()
+            );
+            assert!(fixture.host.close().await.is_err());
+        } else {
+            fixture.finish().await;
+        }
+
+        drop(guard);
+        assert_eq!(logging.close().await.unwrap(), Counts::default());
+        let output = std::fs::read_to_string(logs.path().join(ACTIVE_FILE)).unwrap();
+        for handle in [first, last, writer] {
+            assert!(!output.contains(&handle.handle_id));
+        }
+        let fields: Vec<Value> = output
+            .lines()
+            .enumerate()
+            .map(|(index, line)| {
+                let mut row: Value = serde_json::from_str(line).unwrap();
+                super::check_diagnostic_frame(&mut row, index as u64 + 1);
+                row["fields"].take()
+            })
+            .collect();
+        let replies: Vec<_> = fields
+            .iter()
+            .filter(|row| row["event"] == "mount.read.reply")
+            .collect();
+        let releases: Vec<_> = fields
+            .iter()
+            .filter(|row| row["event"] == "mount.read.release")
+            .collect();
+        assert_eq!(replies.len(), 2);
+        assert_eq!(releases.len(), 2);
+        assert_ne!(replies[0]["reader"], replies[1]["reader"]);
+        for (reply, release) in replies.iter().zip(&releases) {
+            assert_eq!(reply["reader"], release["reader"]);
+            assert_eq!(release["writer_backed"], true);
+            assert_eq!(release["reads"], 1);
+            assert_eq!(release["bytes"], DATA.len());
+            assert_eq!(release["first_reply_us"], reply["age_us"]);
+        }
+        assert_eq!(releases[0]["outcome"], "ok");
+        assert_eq!(
+            releases[1]["outcome"],
+            if conflict { "failed" } else { "ok" }
+        );
+        if conflict {
+            assert_eq!(releases[1]["code"], "Some(Conflict)");
+        }
+    }
+}
+
+#[tokio::test]
 async fn missing_local_reader_records_only_its_error_class_and_errno() {
     use serde_json::{Value, json};
     use tracing::instrument::WithSubscriber;

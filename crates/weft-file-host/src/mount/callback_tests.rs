@@ -5,7 +5,6 @@ use crate::{Config, FileHost, mount::MountOptions};
 use std::time::Duration;
 use weft_storage::items::{ItemContentKind, ItemMutation, ItemSpaceKey};
 
-#[cfg(target_os = "macos")]
 fn check_diagnostic_frame(record: &mut serde_json::Value, sequence: u64) {
     let object = record.as_object_mut().unwrap();
     let run_id = object.remove("run_id").unwrap();

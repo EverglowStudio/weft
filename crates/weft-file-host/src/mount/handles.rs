@@ -798,23 +798,7 @@ impl Inner {
             Some(Resource::Write(_)) => unreachable!("read handle owns a read resource"),
             None => Err(Error::Closed),
         };
-        // Join accepted reader work before releasing the `weft-mount-catalog` lease.
-        // Synchronize clearing the handle lease and firing `file_released` under
-        // `self.items` so `trim_retired` cannot install a watch after notification.
-        let released_lease = {
-            let mut items = self.items.lock().expect("native items");
-            let lease = handle.lease.lock().expect("handle lease").take();
-            items.file_released(OccurrenceId(handle.request.target.item.occurrence_id));
-            lease
-        };
-        drop(released_lease);
-        handle.observation.released(started, active, &result);
-        *handle.closed.lock().expect("handle close") = Some(result.clone());
-        if let Err(error) = &result {
-            self.retain_if_fatal(error);
-        }
-        self.wake.notify_one();
-        result
+        self.release_handle(handle, started, Some(active), result)
     }
 
     async fn finish_write_handle(
@@ -826,6 +810,7 @@ impl Inner {
         if let Some(result) = handle.closed.lock().expect("handle close").clone() {
             return Error::combine(result, acquired);
         }
+        let started = Instant::now();
         let resource = handle.resource.lock().expect("handle resource").take();
         let result = match resource {
             Some(Resource::Write(writer)) => {
@@ -861,8 +846,20 @@ impl Inner {
             Some(Resource::Read(_)) => unreachable!("write handle owns a write resource"),
             None => Error::combine(acquired, Err(Error::Closed)),
         };
-        // Join accepted work before releasing the `weft-mount-catalog` lease. An acquisition
-        // error still completes the original cleanup and is stored as failure.
+        self.release_handle(handle, started, None, result)
+    }
+
+    // Both resource types reach this point once under close_lock, including
+    // failed acquisition or seal. Replay returns the stored result upstream.
+    fn release_handle(
+        &self,
+        handle: &Handle,
+        started: Instant,
+        active_cache_requests: Option<usize>,
+        result: Result<()>,
+    ) -> Result<()> {
+        // Synchronize clearing the lease and firing file_released under
+        // self.items so trim_retired cannot install a watch after notification.
         let released_lease = {
             let mut items = self.items.lock().expect("native items");
             let lease = handle.lease.lock().expect("handle lease").take();
@@ -870,6 +867,12 @@ impl Inner {
             lease
         };
         drop(released_lease);
+        // Native reads may also reuse an explicitly writable handle.
+        if handle.request.mode == wire::OpenMode::Read || handle.observation.has_reads() {
+            handle
+                .observation
+                .released(started, active_cache_requests, &result);
+        }
         *handle.closed.lock().expect("handle close") = Some(result.clone());
         if let Err(error) = &result {
             self.retain_if_fatal(error);
