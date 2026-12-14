@@ -4,6 +4,8 @@
 mod bounds;
 #[path = "cases/causes.rs"]
 mod causes;
+#[path = "cases/frames.rs"]
+mod frames;
 
 use serde_json::Value;
 use std::{fs, path::Path, time::Duration};
@@ -126,6 +128,9 @@ async fn one_writer_owns_the_directory_and_reopening_appends_after_close() {
     // Closing releases the output even if old dispatch/observer handles survive.
     let observer = logging.observer();
     let reopened = Logging::open(directory.path(), "info").expect("next owner");
+    assert_eq!(observer.run_id(), logging.run_id());
+    assert_eq!(observer.run_id().get_version_num(), 7);
+    assert!(observer.run_id() < reopened.run_id());
     tracing::dispatcher::with_default(&dispatch, || {
         tracing::error!(sequence = 99_u64, "late old producer")
     });
@@ -138,6 +143,12 @@ async fn one_writer_owns_the_directory_and_reopening_appends_after_close() {
     assert_eq!(records.len(), 2);
     assert_eq!(records[0]["fields"]["sequence"], 1);
     assert_eq!(records[1]["fields"]["sequence"], 2);
+    assert_eq!(records[0]["run_id"], observer.run_id().to_string());
+    assert_eq!(records[1]["run_id"], reopened.run_id().to_string());
+    for frame in &records {
+        assert_eq!(frame["sequence"], 1);
+        assert_eq!(frame["dropped"], 0);
+    }
     let mut files: Vec<_> = fs::read_dir(directory.path())
         .expect("list output")
         .map(|entry| entry.expect("directory entry").file_name())

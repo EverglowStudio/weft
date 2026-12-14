@@ -2,6 +2,7 @@ use crate::{
     ACTIVE_FILE, Counts, Failure, InitError, Logging, MAX_FILE_BYTES, QUEUE_CAPACITY, Status,
     control::parse_filter,
     file::{FileSink, OutputError, Sink},
+    record::Record,
 };
 use std::{
     fs::{self, File},
@@ -39,7 +40,7 @@ impl Drop for Release {
 }
 
 impl Sink for GatedFile {
-    fn append(&mut self, record: &[u8]) -> Result<(), OutputError> {
+    fn append(&mut self, record: Record) -> Result<(), OutputError> {
         if let Some(gate) = self.gate.take() {
             let _ = self.entered.take().expect("gate entered sender").send(());
             gate.recv().expect("release blocked I/O");
@@ -140,6 +141,9 @@ async fn a_full_queue_drains_after_cancelled_close_and_observation_futures() {
     assert_eq!(records.len(), QUEUE_CAPACITY + 1);
     for (sequence, record) in records.iter().enumerate() {
         assert_eq!(record["fields"]["sequence"].as_u64(), Some(sequence as u64));
+        assert_eq!(record["sequence"], (sequence + 1) as u64);
+        // Queue saturation occurred after these admissions, before disk I/O.
+        assert_eq!(record["dropped"], 0);
     }
     // Terminal state releases the descriptor and lock even while handles remain.
     drop(FileSink::open(directory.path()).expect("writer lock released"));

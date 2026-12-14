@@ -83,7 +83,14 @@ An append failure attempts to truncate back to the previous complete boundary. T
 
 ## Fields, causes, and runtime filters
 
-Each record contains `timestamp_ms`, `level`, `target`, and `fields`. Allowed IDs, paths/URLs, Range, route/node identifiers, operation/call/attempt identifiers, `errno`, database codes/SQLSTATE, and messages are serialized as supplied. There is no target allowlist or generic text/URL redaction. Native byte fields become JSON arrays. Strings retain their Unicode content and JSON escaping; callers with non-UTF-8 OS paths can supply bounded raw bytes explicitly.
+Each record contains `level`, `target`, `fields` and the following top-level metadata. Producer fields stay nested, including a task's own `fields.run_id` and `fields.sequence`.
+
+- `run_id` is an anonymous UUIDv7 generated once per open. Both `Logging::run_id()` and `Observer::run_id()` return it. UUID time ordering across processes depends on their wall clocks.
+- `timestamp_ms` is Unix time in milliseconds. `monotonic_us` measures elapsed microseconds since this writer started. Admission samples both clocks. `sequence` starts at 1, increases once per accepted frame and continues across rotation. Use it to order tied timestamps within one run.
+- `dropped`, `oversized` and `io_errors` are run-wide snapshots at admission. Check the owner for losses after the last admission or write failures. `overwritten_files` counts histories actually removed by this run, including the rotation triggered by this frame. A filtered sequence gap alone cannot identify a lost event or attribute a loss to a job.
+- `redacted_fields` counts omitted values in this frame. The shared observation targets `weft.ingest`, `weft.mount` and `weft.cache` accept only the [typed metrics and fixed event names](src/record/observation.rs), canonical UUIDv7 correlations and lowercase 64-hex digests. Ingest's job digest is distinct from a management job UUID.
+
+Other targets retain the private host field contract. Strings retain their Unicode content and JSON escaping. Native byte fields become JSON arrays. Keep sensitive values out of these events at the producer.
 
 Pass an error as `&(dyn std::error::Error + 'static)` to preserve its `source()` chain. `%error` and `?error` deliberately request a formatted string and cannot supply a structured source chain. Each typed cause records its full bounded display message and `errno` when the cause is `io::Error` or `Arc<io::Error>` (the existing plugin SDK/host representation). `ErrorId::new()` supplies a UUID for the host to reuse in the event and API/CLI response; creating an ID does not emit an event or mark anything successful. The logger does not deduplicate errors or infer retry/final-disposition boundaries.
 

@@ -1,7 +1,7 @@
 use crate::{
     MAX_FILTER_BYTES, QUEUE_CAPACITY,
     file::{FileSink, OutputError, Sink},
-    record::{EventLayer, Rejection},
+    record::{Encoded, EventLayer, Record, Rejection},
 };
 use std::{
     path::Path,
@@ -10,6 +10,7 @@ use std::{
         atomic::{AtomicU64, Ordering},
         mpsc::{self, Receiver, SyncSender},
     },
+    time::Instant,
 };
 use tokio::{sync::watch, task::JoinSet};
 use tracing::Dispatch;
@@ -76,9 +77,16 @@ fn increment(value: &AtomicU64) {
 }
 
 pub(crate) struct Shared {
-    sender: Mutex<Option<SyncSender<Vec<u8>>>>,
+    run_id: uuid::Uuid,
+    started: Instant,
+    sender: Mutex<Option<Admission>>,
     counters: Counters,
     status: watch::Sender<Status>,
+}
+
+struct Admission {
+    sender: SyncSender<Record>,
+    sequence: u64,
 }
 
 impl Shared {
@@ -97,16 +105,29 @@ impl Shared {
         });
     }
 
-    pub fn enqueue(&self, record: Vec<u8>) {
+    pub fn enqueue(&self, encoded: Encoded) {
         // Admission is an in-memory try_send; never wait for the writer or its disk.
-        let Ok(sender) = self.sender.try_lock() else {
+        let Ok(mut sender) = self.sender.try_lock() else {
             increment(&self.counters.dropped);
             return;
         };
-        if sender
-            .as_ref()
-            .is_none_or(|sender| sender.try_send(record).is_err())
-        {
+        let Some(admission) = sender.as_mut() else {
+            increment(&self.counters.dropped);
+            return;
+        };
+        // Serialize only the fixed frame metadata here. User formatters run
+        // before admission and can neither block nor reorder this sequence.
+        let Some(sequence) = admission.sequence.checked_add(1) else {
+            increment(&self.counters.dropped);
+            return;
+        };
+        let record = match encoded.stamp(self.run_id, self.started, sequence, self.counts()) {
+            Ok(record) => record,
+            Err(reason) => return self.rejected(reason),
+        };
+        if admission.sender.try_send(record).is_ok() {
+            admission.sequence = sequence;
+        } else {
             increment(&self.counters.dropped);
         }
     }
@@ -154,7 +175,12 @@ impl Logging {
         let (sender, receiver) = mpsc::sync_channel(QUEUE_CAPACITY);
         let (status, _) = watch::channel(Status::Running);
         let shared = Arc::new(Shared {
-            sender: Mutex::new(Some(sender)),
+            run_id: uuid::Uuid::now_v7(),
+            started: Instant::now(),
+            sender: Mutex::new(Some(Admission {
+                sender,
+                sequence: 0,
+            })),
             counters: Counters::default(),
             status,
         });
@@ -197,6 +223,11 @@ impl Logging {
 
     pub fn dispatch(&self) -> Dispatch {
         self.dispatch.clone()
+    }
+
+    /// Anonymous identifier for this writer lifetime, including all rotations.
+    pub fn run_id(&self) -> uuid::Uuid {
+        self.runner.shared.run_id
     }
 
     /// Installs just this output. It adds no console layer or log-to-tracing bridge.
@@ -289,6 +320,10 @@ pub struct Observer {
 }
 
 impl Observer {
+    pub fn run_id(&self) -> uuid::Uuid {
+        self.runner.shared.run_id
+    }
+
     pub fn counts(&self) -> Counts {
         self.runner.shared.counts()
     }
@@ -349,9 +384,9 @@ pub(crate) fn parse_filter(value: &str) -> Result<Targets, InitError> {
     Ok(targets)
 }
 
-fn run(shared: &Shared, receiver: Receiver<Vec<u8>>, sink: &mut impl Sink) -> Result<(), Failure> {
+fn run(shared: &Shared, receiver: Receiver<Record>, sink: &mut impl Sink) -> Result<(), Failure> {
     for record in &receiver {
-        if let Err(error) = sink.append(&record) {
+        if let Err(error) = sink.append(record) {
             increment(&shared.counters.io_errors);
             if error.rollback.is_some() {
                 increment(&shared.counters.io_errors);

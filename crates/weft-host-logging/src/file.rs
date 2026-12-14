@@ -1,3 +1,4 @@
+use crate::record::Record;
 use std::{
     fs::{self, File, OpenOptions, TryLockError},
     io::{self, Read, Seek, SeekFrom, Write},
@@ -35,7 +36,7 @@ impl OutputError {
 }
 
 pub(crate) trait Sink: Send + 'static {
-    fn append(&mut self, record: &[u8]) -> Result<(), OutputError>;
+    fn append(&mut self, record: Record) -> Result<(), OutputError>;
     fn finish(&mut self) -> Result<(), OutputError>;
 }
 
@@ -43,6 +44,7 @@ pub(crate) struct FileSink {
     directory: PathBuf,
     file: Option<File>,
     size: u64,
+    overwritten_files: u64,
     _lock: FileLock,
 }
 
@@ -90,6 +92,7 @@ impl FileSink {
             directory,
             file: Some(file),
             size,
+            overwritten_files: 0,
             _lock: lock,
         })
     }
@@ -98,7 +101,11 @@ impl FileSink {
         self.finish()?;
         drop(self.file.take());
         let oldest = log_path(&self.directory, HISTORY_FILES);
-        remove_if_present(&oldest)?;
+        match fs::remove_file(&oldest) {
+            Ok(()) => self.overwritten_files = self.overwritten_files.saturating_add(1),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => return Err(OutputError::new("remove oldest", &oldest, error)),
+        }
         for index in (0..HISTORY_FILES).rev() {
             let from = log_path(&self.directory, index);
             let to = log_path(&self.directory, index + 1);
@@ -123,17 +130,18 @@ impl FileSink {
 }
 
 impl Sink for FileSink {
-    fn append(&mut self, record: &[u8]) -> Result<(), OutputError> {
-        debug_assert!(record.len() <= crate::MAX_RECORD_BYTES && record.ends_with(b"\n"));
-        if self.size + record.len() as u64 > MAX_FILE_BYTES {
+    fn append(&mut self, frame: Record) -> Result<(), OutputError> {
+        if self.size + frame.len() as u64 > MAX_FILE_BYTES {
             self.rotate()?;
         }
+        let record = frame.render(self.overwritten_files);
+        debug_assert!(record.len() <= crate::MAX_RECORD_BYTES && record.ends_with(b"\n"));
         let path = log_path(&self.directory, 0);
         let file = self
             .file
             .as_mut()
             .expect("active file while sink is healthy");
-        if let Err(error) = file.write_all(record) {
+        if let Err(error) = file.write_all(&record) {
             let mut failure = OutputError::new("append", &path, error);
             failure.rollback = file.set_len(self.size).err().map(Arc::new);
             return Err(failure);
@@ -206,14 +214,6 @@ fn validate_existing(path: &Path) -> Result<(), OutputError> {
         }
     }
     Ok(())
-}
-
-fn remove_if_present(path: &Path) -> Result<(), OutputError> {
-    match fs::remove_file(path) {
-        Ok(()) => Ok(()),
-        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
-        Err(error) => Err(OutputError::new("remove oldest", path, error)),
-    }
 }
 
 fn sync_directory(path: &Path) -> Result<(), OutputError> {

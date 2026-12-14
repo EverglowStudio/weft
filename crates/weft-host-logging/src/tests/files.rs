@@ -1,16 +1,18 @@
 use crate::{
     ACTIVE_FILE, HISTORY_FILES, MAX_FILE_BYTES, MAX_RECORD_BYTES,
     file::{FileSink, Sink, log_path},
+    record::Record,
 };
 use std::{
     fs::{self, File},
     io::{BufRead, BufReader, Write},
 };
 
-fn full_record(sequence: usize) -> Vec<u8> {
+fn full_record(sequence: usize) -> Record {
     let mut record = format!("{{\"sequence\":{sequence},\"padding\":\"").into_bytes();
-    record.resize(MAX_RECORD_BYTES - 3, b'x');
-    record.extend_from_slice(b"\"}\n");
+    record.resize(MAX_RECORD_BYTES - Record::TRAILER_LEN - 1, b'x');
+    record.push(b'"');
+    let record = Record::new(record).expect("record with room for eviction count");
     assert_eq!(record.len(), MAX_RECORD_BYTES);
     record
 }
@@ -25,7 +27,7 @@ fn real_files_rotate_at_the_fixed_budget_and_retain_four_complete_histories() {
     // This bypasses producer admission to measure rotation independently of drops.
     let last = (HISTORY_FILES + 1) * per_file;
     for sequence in 0..=last {
-        sink.append(&full_record(sequence)).expect("append record");
+        sink.append(full_record(sequence)).expect("append record");
         if sequence == per_file - 1 {
             assert_eq!(
                 fs::metadata(directory.path().join(ACTIVE_FILE))
@@ -65,6 +67,7 @@ fn real_files_rotate_at_the_fixed_budget_and_retain_four_complete_histories() {
             assert_eq!(line.last(), Some(&b'\n'));
             let value: serde_json::Value = serde_json::from_slice(&line).expect("whole JSON line");
             assert_eq!(value["sequence"].as_u64(), Some(sequence as u64));
+            assert_eq!(value["overwritten_files"], 0);
         }
         line.clear();
         assert_eq!(reader.read_until(b'\n', &mut line).expect("history end"), 0);
@@ -72,23 +75,25 @@ fn real_files_rotate_at_the_fixed_budget_and_retain_four_complete_histories() {
     let active = super::records(&directory.path().join(ACTIVE_FILE));
     assert_eq!(active.len(), 1);
     assert_eq!(active[0]["sequence"].as_u64(), Some(last as u64));
+    assert_eq!(active[0]["overwritten_files"], 1);
 
     let mut reopened = FileSink::open(directory.path()).expect("reopen after lock release");
     reopened
-        .append(&full_record(last + 1))
+        .append(full_record(last + 1))
         .expect("append after reopen");
     reopened.finish().expect("sync reopened log");
     drop(reopened);
     let active = super::records(&directory.path().join(ACTIVE_FILE));
     assert_eq!(active.len(), 2);
     assert_eq!(active[1]["sequence"].as_u64(), Some((last + 1) as u64));
+    assert_eq!(active[1]["overwritten_files"], 0);
 }
 
 #[test]
 fn crossing_the_byte_boundary_moves_a_whole_record() {
     let directory = tempfile::tempdir().expect("log directory");
     let mut file = File::create(directory.path().join(ACTIVE_FILE)).expect("seed active");
-    let full = full_record(0);
+    let full = full_record(0).render(0);
     let per_file = MAX_FILE_BYTES as usize / MAX_RECORD_BYTES;
     for _ in 0..per_file - 1 {
         file.write_all(&full).expect("seed complete line");
@@ -97,7 +102,7 @@ fn crossing_the_byte_boundary_moves_a_whole_record() {
     file.sync_all().expect("sync seed");
     drop(file);
     let mut sink = FileSink::open(directory.path()).expect("open writer");
-    sink.append(&full_record(1)).expect("cross boundary");
+    sink.append(full_record(1)).expect("cross boundary");
     sink.finish().expect("sync rotation");
     drop(sink);
     assert_eq!(

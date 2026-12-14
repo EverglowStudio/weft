@@ -1,11 +1,11 @@
-use crate::control::Shared;
+use crate::control::{Counts, Shared};
 use serde::Serialize;
 use std::{
     error::Error,
     fmt,
     io::{self, Write},
     sync::Arc,
-    time::{SystemTime, UNIX_EPOCH},
+    time::{Instant, SystemTime, UNIX_EPOCH},
 };
 use tracing::{
     Event, Subscriber,
@@ -13,11 +13,13 @@ use tracing::{
 };
 use tracing_subscriber::{Layer, layer::Context};
 
+mod observation;
+
 pub const MAX_RECORD_BYTES: usize = 8 * 1024;
 use crate::{MAX_ERROR_DEPTH, MAX_FIELD_BYTES};
 pub const MAX_FIELDS: usize = 32;
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug)]
 pub(crate) enum Rejection {
     Oversized,
     Restricted,
@@ -55,7 +57,7 @@ const RESTRICTED: &[&str] = &[
     "response",
 ];
 
-fn encode(event: &Event<'_>) -> Result<Vec<u8>, Rejection> {
+fn encode(event: &Event<'_>) -> Result<Encoded, Rejection> {
     let meta = event.metadata();
     for (index, field) in meta.fields().iter().enumerate() {
         if RESTRICTED
@@ -76,22 +78,70 @@ fn encode(event: &Event<'_>) -> Result<Vec<u8>, Rejection> {
         first: true,
         rejected: None,
     };
-    let timestamp_ms = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_millis();
-    visitor.raw(b"{\"timestamp_ms\":");
-    visitor.value(&timestamp_ms);
-    visitor.raw(b",\"level\":");
+    visitor.raw(b"{\"level\":");
     visitor.value(meta.level().as_str());
     visitor.raw(b",\"target\":");
     visitor.value(meta.target());
     visitor.raw(b",\"fields\":{");
-    event.record(&mut visitor);
-    visitor.raw(b"}}\n");
+    let redacted = observation::record(event, &mut visitor);
+    visitor.raw(b"},\"redacted_fields\":");
+    visitor.value(&redacted);
     match visitor.rejected {
         Some(reason) => Err(reason),
-        None => Ok(visitor.output.bytes),
+        None => Ok(Encoded(visitor.output)),
+    }
+}
+
+pub(crate) struct Encoded(Bounded);
+
+impl Encoded {
+    pub(crate) fn stamp(
+        mut self,
+        run_id: uuid::Uuid,
+        started: Instant,
+        sequence: u64,
+        counts: Counts,
+    ) -> Result<Record, Rejection> {
+        let monotonic_us = u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX);
+        let timestamp_ms = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_millis();
+        write!(
+            self.0,
+            ",\"timestamp_ms\":{timestamp_ms},\"run_id\":\"{run_id}\",\"monotonic_us\":{monotonic_us},\"sequence\":{sequence},\"dropped\":{},\"oversized\":{},\"io_errors\":{}",
+            counts.dropped, counts.oversized, counts.io_errors,
+        )
+        .map_err(|_| Rejection::Oversized)?;
+        Record::new(self.0.bytes)
+    }
+}
+
+/// The writer alone knows whether this very append evicts an older segment.
+/// Reserve room for the largest counter before admission, including the newline.
+pub(crate) struct Record(Vec<u8>);
+
+impl Record {
+    // Use JSON whitespace before the number so rotation never changes the size.
+    pub(crate) const TRAILER_LEN: usize = b",\"overwritten_files\":18446744073709551615}\n".len();
+
+    pub(crate) fn new(bytes: Vec<u8>) -> Result<Self, Rejection> {
+        if bytes.len() + Self::TRAILER_LEN > MAX_RECORD_BYTES {
+            return Err(Rejection::Oversized);
+        }
+        Ok(Self(bytes))
+    }
+
+    pub(crate) fn len(&self) -> usize {
+        self.0.len() + Self::TRAILER_LEN
+    }
+
+    pub(crate) fn render(mut self, overwritten_files: u64) -> Vec<u8> {
+        let len = self.len();
+        writeln!(self.0, ",\"overwritten_files\":{overwritten_files:20}}}")
+            .expect("writing to an in-memory buffer");
+        debug_assert_eq!(self.0.len(), len);
+        self.0
     }
 }
 
