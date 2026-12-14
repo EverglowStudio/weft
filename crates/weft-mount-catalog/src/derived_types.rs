@@ -1,7 +1,7 @@
 //! Fixed in-process product seam. No provider registry or query interpreter.
 use crate::{CatalogError, CatalogResult, OccurrenceId};
 use serde::{Deserialize, Serialize};
-use std::{future::Future, pin::Pin};
+use std::{future::Future, pin::Pin, time::Duration};
 use weft_storage::items::{ItemFile, ItemReadVersion, ItemSortDirection, ItemSpaceKey};
 
 pub const MAX_DERIVED_PLAN_BYTES: usize = 4 * 1024 * 1024;
@@ -145,12 +145,82 @@ pub struct DerivedSnapshot<'a> {
     pub reader: Box<dyn DerivedNamespace + 'a>,
 }
 
+/// The catalog's actual preparation path, independent of publication.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DerivedBuildDecision {
+    Initial,
+    Full,
+    Partial,
+    RootAppend,
+    Unchanged,
+    Equivalent,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DerivedBuildOutcome {
+    Ready,
+    Retained,
+    Stale,
+    Conflict,
+    Closed,
+    Capacity,
+    Failed,
+}
+
+/// Aggregate work for one candidate. Durations overlap the total elapsed time.
+/// Link writes describe work attempted in the final transaction, including rollback.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct DerivedBuildMetrics {
+    pub dirty_directories: usize,
+    pub dirty_subtrees: usize,
+    pub product_pages: u64,
+    pub merged_root_pages: u64,
+    pub page_entries: u64,
+    pub encoded_page_bytes: u64,
+    pub page_time: Duration,
+    pub committed_batches: u64,
+    pub written_rows: u64,
+    pub shared_subtrees: usize,
+    pub shared_nodes: u64,
+    /// Includes pool acquisition, the immediate transaction and lifecycle lock.
+    pub begin_time: Duration,
+    pub batch_write_time: Duration,
+    pub link_time: Duration,
+    /// Previous directory slices visited when reconciling shared links.
+    pub prior_pages: u64,
+    pub prior_rows: u64,
+    /// Repeated file identities within the new physical rows alone.
+    pub own_duplicate_groups: usize,
+    /// Groups requiring a write to new rows, including aliases in shared slices.
+    pub duplicate_groups: usize,
+    pub link_rows: u64,
+    pub link_overrides: usize,
+}
+
+/// Anonymous view correlation, mount-local ordinals and fixed categories only.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DerivedBuildObservation {
+    /// Short digest of the stable boundary UUID, independent of its name and plan.
+    pub view_key: u64,
+    pub generation_ordinal: i64,
+    pub retained_ordinal: Option<i64>,
+    pub decision: DerivedBuildDecision,
+    pub outcome: DerivedBuildOutcome,
+    pub rule_switch: bool,
+    pub elapsed: Duration,
+    pub metrics: DerivedBuildMetrics,
+}
+
 /// One product implementation on the host's existing Owner/Store. Every read,
 /// threshold/count and hydration must use binding.input, including recursion.
 /// Calls occur outside catalog transactions and never inside an Owner closure.
 /// Live readers must still match the head at finalization. Pinned readers may
 /// publish after intervening changes that preserve existing membership and bytes.
 pub trait DerivedNamespace: Send + Sync {
+    /// Called on the host adapter after catalog transactions finish, even when
+    /// a pinned reader supplied the pages. Observers must not block.
+    fn observe_build(&self, _observation: DerivedBuildObservation) {}
+
     /// Existing native directories follow the boundary's committed snapshot.
     /// A file or an in-flight enumeration still owns its exact generation.
     fn live_directories(&self, _plan: &DerivedPlan) -> bool {

@@ -13,7 +13,7 @@ use sea_orm::{
 use std::{
     collections::{BTreeMap, BTreeSet},
     sync::{
-        Arc,
+        Arc, Mutex,
         atomic::{AtomicUsize, Ordering},
     },
 };
@@ -22,6 +22,7 @@ struct PagedMapNamespace {
     directories: BTreeMap<Vec<u8>, Vec<DerivedEntry>>,
     page_calls: Arc<AtomicUsize>,
     fail_on_call: Option<usize>,
+    observations: Mutex<Vec<DerivedBuildObservation>>,
 }
 
 impl PagedMapNamespace {
@@ -31,6 +32,7 @@ impl PagedMapNamespace {
             Self {
                 directories,
                 page_calls: page_calls.clone(),
+                observations: Mutex::default(),
                 fail_on_call: None,
             },
             page_calls,
@@ -46,6 +48,7 @@ impl PagedMapNamespace {
             Self {
                 directories,
                 page_calls: page_calls.clone(),
+                observations: Mutex::default(),
                 fail_on_call: Some(fail_on_call),
             },
             page_calls,
@@ -54,6 +57,10 @@ impl PagedMapNamespace {
 }
 
 impl DerivedNamespace for PagedMapNamespace {
+    fn observe_build(&self, observation: DerivedBuildObservation) {
+        self.observations.lock().unwrap().push(observation);
+    }
+
     fn prepare<'a>(
         &'a self,
         plan: &'a DerivedPlan,
@@ -1170,4 +1177,291 @@ fn reach_cache_evicts_oldest_entries_and_preserves_cap() {
     for fresh in 4..8 {
         assert_eq!(cache.get(&(2, fresh)), Some(true));
     }
+}
+
+#[tokio::test]
+async fn duplicate_groups_use_bounded_index_seeks_and_report_committed_work() {
+    const GROUPS: usize = 1001;
+    let mut f = Materialized::open().await;
+    let request = f.request(&id(), false);
+    let mut entries = Vec::new();
+    for i in 0..=GROUPS {
+        let member_id = id();
+        for j in 0..if i == GROUPS { 1 } else { 2 } {
+            let name = format!("member-{i}-{j}");
+            entries.push(DerivedEntry {
+                identity: name.as_bytes().to_vec(),
+                name,
+                target: DerivedTarget::MemberFile {
+                    member_id: member_id.clone(),
+                    canonical_item_id: f.items["old"].clone(),
+                    file: f.old.clone(),
+                },
+                mtime_ns: None,
+            });
+        }
+    }
+    let total = entries.len();
+    let (ns, _) =
+        PagedMapNamespace::new(BTreeMap::from([(request.plan.root.key.clone(), entries)]));
+    let ns = Arc::new(ns);
+    f.catalog = f.catalog.clone().with_derived_namespace(Some(ns.clone()));
+    let statements = Arc::new(Mutex::new(Vec::new()));
+    let captured = statements.clone();
+    f.catalog.set_metric_callback(move |info| {
+        let sql = &info.statement.sql;
+        if sql.starts_with("UPDATE") && sql.contains("link_count") {
+            let values = info.statement.values.as_ref().unwrap().0.clone();
+            captured.lock().unwrap().push((sql.clone(), values));
+        }
+    });
+    let (_, root) = f.prepare(&request).await;
+    let event = ns.observations.lock().unwrap().pop().unwrap();
+    assert_eq!(event.decision, DerivedBuildDecision::Initial);
+    assert_eq!(event.outcome, DerivedBuildOutcome::Ready);
+    assert_eq!(
+        event.metrics.product_pages,
+        total.div_ceil(MAX_PAGE as usize) as u64
+    );
+    assert_eq!(event.metrics.page_entries, total as u64);
+    assert_eq!(event.metrics.written_rows, u64::from(root.nodes));
+    assert_eq!(event.metrics.own_duplicate_groups, GROUPS);
+    assert_eq!(event.metrics.duplicate_groups, GROUPS);
+    assert_eq!(event.metrics.link_rows, (GROUPS * 2) as u64);
+    assert_eq!(event.metrics.link_overrides, 0);
+    assert_eq!(event.metrics.shared_nodes, 0);
+    let updates = std::mem::take(&mut *statements.lock().unwrap());
+    assert!(!updates.is_empty());
+    for (sql, values) in updates {
+        assert!(values.len() <= 999);
+        let plan = Statement::from_sql_and_values(
+            DbBackend::Sqlite,
+            format!("EXPLAIN QUERY PLAN {sql}"),
+            values,
+        );
+        let details: Vec<String> = f
+            .store
+            .connection()
+            .query_all_raw(plan)
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|row| row.try_get("", "detail").unwrap())
+            .collect();
+        assert!(
+            details
+                .iter()
+                .any(|line| line.contains("SEARCH weft_mount_vfs_entry")
+                    && line.contains("file_id=?")
+                    && line.contains("gen=?")),
+            "{details:?}"
+        );
+    }
+    let rows = vfs_entry::Entity::find()
+        .filter(vfs_entry::Column::MountId.eq(&f.config.mount_id))
+        .filter(vfs_entry::Column::GenerationSequence.eq(root.root.occurrence_id.0 as i64))
+        .order_by_asc(vfs_entry::Column::ChildInode)
+        .all(f.store.connection())
+        .await
+        .unwrap();
+    assert_eq!(rows.len(), total);
+    for pair in rows[..GROUPS * 2].chunks_exact(2) {
+        assert_eq!(pair[0].file_id, pair[1].file_id);
+        assert_eq!((pair[0].link_count, pair[1].link_count), (2, 2));
+    }
+    assert_eq!(rows.last().unwrap().link_count, 1);
+    f.close().await;
+}
+
+#[tokio::test]
+async fn shared_singleton_aliases_reconcile_across_generations_and_reject_changed_bytes() {
+    let mut f = Materialized::open().await;
+    let mount = f.config.mount_id.clone();
+    let request = f.request(&id(), false);
+    let build = |extra: Option<&ItemFile>, initial: bool| {
+        let mut root = vec![dir_entry("kept", b"kept", None)];
+        if initial {
+            // This entire old group disappears across a reconciliation page boundary.
+            for index in 0..1024 {
+                let name = format!("removed-{index}");
+                root.push(file_entry_with(
+                    &name,
+                    name.as_bytes(),
+                    &f.items["new"],
+                    &f.new,
+                    None,
+                ));
+            }
+        }
+        if let Some(file) = extra {
+            root.push(file_entry_with(
+                "added",
+                b"added",
+                &f.items["old"],
+                file,
+                None,
+            ));
+        }
+        let (ns, _) = PagedMapNamespace::new(BTreeMap::from([
+            (request.plan.root.key.clone(), root),
+            (
+                b"kept".to_vec(),
+                vec![file_entry_with(
+                    "original",
+                    b"original",
+                    &f.items["old"],
+                    &f.old,
+                    None,
+                )],
+            ),
+        ]));
+        Arc::new(ns)
+    };
+    let first = build(None, true);
+    f.catalog = f
+        .catalog
+        .clone()
+        .with_derived_namespace(Some(first.clone()));
+    let (mut previous, initial) = f.prepare(&request).await;
+    let initial_event = first.observations.lock().unwrap().pop().unwrap();
+    f.install(initial).await;
+    let dirty = BTreeSet::from([request.plan.root.key.clone()]);
+    for (extra, expected) in [(Some(&f.old), 2), (None, 1), (Some(&f.new), 0)] {
+        let ns = build(extra, false);
+        f.catalog = f.catalog.clone().with_derived_namespace(Some(ns.clone()));
+        let candidate = f.catalog.begin_derived(&mount, &request).await.unwrap();
+        let result = f
+            .catalog
+            .complete_derived_with_reuse(
+                &mount,
+                &candidate.binding,
+                &candidate.binding.plan,
+                Some((&previous.binding, &dirty)),
+            )
+            .await;
+        let event = ns.observations.lock().unwrap().pop().unwrap();
+        assert_eq!(event.decision, DerivedBuildDecision::Partial);
+        assert_eq!(event.view_key, initial_event.view_key);
+        assert_eq!(event.metrics.product_pages, 1);
+        if expected == 2 {
+            assert_eq!(event.metrics.prior_pages, 2);
+            assert_eq!(event.metrics.prior_rows, 1025);
+            assert_eq!(event.metrics.link_overrides, 1);
+        }
+        assert_eq!(event.metrics.shared_nodes, 1);
+        assert_eq!(event.metrics.shared_subtrees, 1);
+        assert_eq!(event.metrics.own_duplicate_groups, 0);
+        if expected == 0 {
+            assert!(matches!(result, Err(CatalogError::Conflict)));
+            assert_eq!(event.outcome, DerivedBuildOutcome::Conflict);
+            assert_eq!(
+                f.catalog
+                    .current_derived_generation(&mount, &request.boundary_id)
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .binding,
+                previous.binding
+            );
+            break;
+        }
+        assert_eq!(event.outcome, DerivedBuildOutcome::Ready);
+        assert_eq!(event.metrics.duplicate_groups, usize::from(expected == 2));
+        assert_eq!(event.metrics.link_rows, u64::from(expected == 2));
+        f.install(result.unwrap()).await;
+        let public = f
+            .catalog
+            .lookup(&mount, request.parent, &request.name)
+            .await
+            .unwrap();
+        let kept = f
+            .catalog
+            .lookup(&mount, public.occurrence_id, "kept")
+            .await
+            .unwrap();
+        let original = f
+            .catalog
+            .lookup(&mount, kept.occurrence_id, "original")
+            .await
+            .unwrap();
+        let attr = f
+            .catalog
+            .attributes_native(&mount, original.occurrence_id, original.native_incarnation)
+            .await
+            .unwrap();
+        assert_eq!(attr.attributes.link_count, expected);
+        previous = candidate;
+    }
+    f.close().await;
+}
+
+#[tokio::test]
+async fn unchanged_and_equivalent_observations_identify_the_retained_generation() {
+    let mut f = Materialized::open().await;
+    let request = f.request(&id(), false);
+    let (ns, _) = PagedMapNamespace::new(BTreeMap::from([(
+        request.plan.root.key.clone(),
+        vec![file_entry_with(
+            "same",
+            b"same",
+            &f.items["old"],
+            &f.old,
+            None,
+        )],
+    )]));
+    let ns = Arc::new(ns);
+    f.catalog = f.catalog.clone().with_derived_namespace(Some(ns.clone()));
+    let (previous, initial) = f.prepare(&request).await;
+    f.install(initial).await;
+    f.mutate(&[ItemMutation::SetTitle {
+        item: reference(&f.items["old"]),
+        title: "first revision".into(),
+    }])
+    .await;
+    let target = f.catalog.derived_input(&f.config.space).await.unwrap();
+    assert!(
+        f.catalog
+            .advance_derived_unchanged(
+                &f.config.mount_id,
+                &previous.binding,
+                &target,
+                &previous.binding.plan
+            )
+            .await
+            .unwrap()
+    );
+    let current = f
+        .catalog
+        .current_derived_generation(&f.config.mount_id, &request.boundary_id)
+        .await
+        .unwrap()
+        .unwrap();
+    f.mutate(&[ItemMutation::SetTitle {
+        item: reference(&f.items["old"]),
+        title: "second revision".into(),
+    }])
+    .await;
+    let (_, next) = f.prepare(&request).await;
+    assert!(
+        f.catalog
+            .discard_equivalent_derived(&current.binding, &next, &|| Ok(()))
+            .await
+            .unwrap()
+    );
+    let events = std::mem::take(&mut *ns.observations.lock().unwrap());
+    let [initial, unchanged, full, equivalent] = events.as_slice() else {
+        panic!("expected two preparations and two retention decisions");
+    };
+    assert_eq!(unchanged.decision, DerivedBuildDecision::Unchanged);
+    assert_eq!(unchanged.metrics.product_pages, 0);
+    assert_eq!(full.decision, DerivedBuildDecision::Full);
+    assert_ne!(full.generation_ordinal, initial.generation_ordinal);
+    assert_eq!(equivalent.decision, DerivedBuildDecision::Equivalent);
+    assert_eq!(equivalent.generation_ordinal, full.generation_ordinal);
+    for event in [unchanged, equivalent] {
+        assert_eq!(event.view_key, initial.view_key);
+        assert_eq!(event.outcome, DerivedBuildOutcome::Retained);
+        assert_eq!(event.retained_ordinal, Some(initial.generation_ordinal));
+    }
+    f.close().await;
 }

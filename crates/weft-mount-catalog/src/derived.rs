@@ -7,9 +7,10 @@ pub(crate) mod retirement;
 pub(crate) mod shared;
 
 use crate::{
-    CatalogError, CatalogResult, CatalogStore, DerivedBinding, DerivedGeneration,
-    DerivedInputVersion, DerivedMount, DerivedPhase, DerivedPlan, DerivedReuse, DerivedSnapshot,
-    DirectorySource, GenerationPublication, GenerationRootRef, OccurrenceId,
+    CatalogError, CatalogResult, CatalogStore, DerivedBinding, DerivedBuildDecision,
+    DerivedBuildMetrics as BuildMetrics, DerivedBuildObservation, DerivedBuildOutcome,
+    DerivedGeneration, DerivedInputVersion, DerivedMount, DerivedPhase, DerivedPlan, DerivedReuse,
+    DerivedSnapshot, DirectorySource, GenerationPublication, GenerationRootRef, OccurrenceId,
     entities::{
         derived, entry, generation, generation_publication, mount, vfs_entry, vfs_link_override,
         vfs_reclaim, vfs_slab, vfs_subtree,
@@ -21,7 +22,7 @@ use sea_orm::{
     QueryFilter, QueryOrder, QuerySelect, Set,
     sea_query::{Expr, ExprTrait, Query},
 };
-use std::collections::BTreeSet;
+use std::{collections::BTreeSet, time::Instant};
 use weft_storage::{
     Store,
     items::{ItemReadVersion, ItemSpaceKey},
@@ -35,6 +36,11 @@ pub(crate) const MAX_KEY_RECORD_BYTES: usize = 4 * crate::MAX_DERIVED_KEY_BYTES 
 
 #[cfg(test)]
 pub(crate) use realize::{MAX_BATCH_ENTRIES, encode_directory_identity_key};
+
+fn view_key(row: &derived::Model) -> u64 {
+    let hash = blake3::hash(row.boundary_id.as_bytes());
+    u64::from_le_bytes(hash.as_bytes()[..8].try_into().expect("eight digest bytes"))
+}
 
 fn encode_bounded(value: &impl serde::Serialize, max: usize) -> CatalogResult<String> {
     let encoded = serde_json::to_string(value).map_err(|_| CatalogError::Invalid)?;
@@ -497,6 +503,7 @@ impl CatalogStore {
         target: &DerivedInputVersion,
         plan: &DerivedPlan,
     ) -> CatalogResult<bool> {
+        let started = Instant::now();
         plan.validate()?;
         if plan.digest != current.plan.digest
             || plan.root != current.plan.root
@@ -511,17 +518,33 @@ impl CatalogStore {
         let result = async {
             let row = load(&tx, mount, &current.generation_id).await?;
             if row.phase != "current" || decode(&row)?.binding != *current {
-                return Ok(false);
+                return Ok(None);
             }
             let state = Store::item_state_in_transaction(&tx, &target.space).await?;
             if ItemReadVersion::from(&state) != target.version {
                 return Err(CatalogError::StaleDirectory);
             }
+            let retained = (view_key(&row), row.gen_ordinal);
             advance_unchanged(&tx, row, target, &target.version, plan).await?;
-            Ok(true)
+            Ok(Some(retained))
         }
         .await;
-        sql::finish(tx, result).await
+        let advanced = sql::finish(tx, result).await?;
+        if let Some((view_key, ordinal)) = advanced
+            && let Some(namespace) = &self.derived_namespace
+        {
+            namespace.observe_build(DerivedBuildObservation {
+                view_key,
+                generation_ordinal: ordinal,
+                retained_ordinal: Some(ordinal),
+                decision: DerivedBuildDecision::Unchanged,
+                outcome: DerivedBuildOutcome::Retained,
+                rule_switch: false,
+                elapsed: started.elapsed(),
+                metrics: BuildMetrics::default(),
+            });
+        }
+        Ok(advanced.is_some())
     }
 
     /// A conservative refresh may compile the same visible tree. Keep the
@@ -533,6 +556,7 @@ impl CatalogStore {
         candidate: &GenerationRootRef,
         check: &(dyn Fn() -> CatalogResult<()> + Sync),
     ) -> CatalogResult<bool> {
+        let started = Instant::now();
         let mount = &candidate.mount_id;
         let db = self.read_connection()?;
         let next = load(db, mount, &candidate.generation_id).await?;
@@ -605,7 +629,18 @@ impl CatalogStore {
             Ok(true)
         }
         .await;
-        sql::finish(tx, result).await
+        let discarded = sql::finish(tx, result).await?;
+        namespace.observe_build(DerivedBuildObservation {
+            view_key: view_key(&next),
+            generation_ordinal: next.gen_ordinal,
+            retained_ordinal: Some(current.gen_ordinal),
+            decision: DerivedBuildDecision::Equivalent,
+            outcome: DerivedBuildOutcome::Retained,
+            rule_switch: false,
+            elapsed: started.elapsed(),
+            metrics: BuildMetrics::default(),
+        });
+        Ok(discarded)
     }
 
     /// Compile a complete immutable tree before exposing its root to the publisher.
@@ -697,6 +732,7 @@ impl CatalogStore {
         check: &(dyn Fn() -> CatalogResult<()> + Sync),
         allow_digest_change: bool,
     ) -> CatalogResult<GenerationRootRef> {
+        let started = Instant::now();
         check()?;
         plan.validate()?;
         if plan.digest != binding.plan.digest
@@ -774,77 +810,118 @@ impl CatalogStore {
             return Err(CatalogError::Invalid);
         }
         let reader = snapshot.map_or(namespace.as_ref(), |snapshot| snapshot.reader.as_ref());
-        let compiled = realize::compile(
-            self,
-            &header,
-            &prepared,
-            prior.as_ref(),
-            version_source,
-            reader,
-            check,
-        )
-        .await?;
-        check()?;
-        let tx = self.begin().await?;
+        let decision = match &prior {
+            Some(source) if source.root_append.is_some() => DerivedBuildDecision::RootAppend,
+            Some(_) => DerivedBuildDecision::Partial,
+            None if version_source.is_some() => DerivedBuildDecision::Full,
+            None => DerivedBuildDecision::Initial,
+        };
+        let mut metrics = BuildMetrics::default();
+        if let Some(source) = &prior {
+            metrics.dirty_directories = source.dirty_directories.len();
+            metrics.dirty_subtrees = source.dirty_subtrees.len();
+        }
         let result = async {
-            check()?;
-            let row = load(&tx, mount, &binding.generation_id).await?;
-            if row.phase != "preparing" {
-                return Err(CatalogError::Conflict);
-            }
-            let state = Store::item_state_in_transaction(&tx, &binding.input.space).await?;
-            let live = ItemReadVersion::from(&state);
-            if live != binding.input.version
-                && (snapshot.is_none()
-                    || !Store::item_can_publish_pinned(
-                        &tx,
-                        &binding.input.space,
-                        &binding.input.version,
-                        &live,
-                    )
-                    .await?)
-            {
-                return Err(CatalogError::StaleDirectory);
-            }
-            let prev_reuse = if let Some(reuse) = reuse {
-                let src = checked_previous(&tx, &row, reuse.previous, allow_digest_change).await?;
-                Some((src.gen_seq, src.root_inode))
-            } else {
-                None
-            };
-            realize::persist_subtree_nodes(&tx, mount, &compiled.dir_subtree_nodes).await?;
-            realize::finalize_links(
-                &tx,
-                mount,
-                row.gen_seq,
-                prev_reuse,
-                &compiled.shared_targets,
+            let mut compiled = realize::compile(
+                self,
+                &header,
+                &prepared,
+                prior.as_ref(),
+                version_source,
+                reader,
+                check,
+                &mut metrics,
             )
             .await?;
-            let record = generation::Model {
-                mount_id: mount.into(),
-                generation_id: row.generation_id.clone(),
-                boundary_id: row.boundary_id.clone(),
-                root: row.root_inode,
-                parent: row.parent,
-                name: row.name.clone(),
-                nodes: i64::from(compiled.total),
-            };
-            generation::Entity::insert(record.clone().into_active_model())
-                .exec(&tx)
-                .await?;
-            let root = crate::generation::root_ref(&tx, record).await?;
-            let mut row = row.into_active_model();
-            row.plan = Set(encode_bounded(plan, MAX_PLAN_RECORD_BYTES)?);
-            row.root_access_key = Set(access);
-            row.dirty_epoch = Set(live.epoch);
-            row.dirty_head = Set(sql::number(live.change_head)?);
-            row.phase = Set("ready".into());
-            derived::Entity::update(row).exec(&tx).await?;
-            Ok(root)
+            check()?;
+            let begin = Instant::now();
+            let tx = self.begin().await;
+            metrics.begin_time += begin.elapsed();
+            let tx = tx?;
+            let result = async {
+                check()?;
+                let row = load(&tx, mount, &binding.generation_id).await?;
+                if row.phase != "preparing" {
+                    return Err(CatalogError::Conflict);
+                }
+                let state = Store::item_state_in_transaction(&tx, &binding.input.space).await?;
+                let live = ItemReadVersion::from(&state);
+                if live != binding.input.version
+                    && (snapshot.is_none()
+                        || !Store::item_can_publish_pinned(
+                            &tx,
+                            &binding.input.space,
+                            &binding.input.version,
+                            &live,
+                        )
+                        .await?)
+                {
+                    return Err(CatalogError::StaleDirectory);
+                }
+                let prev_reuse = if let Some(reuse) = reuse {
+                    let src =
+                        checked_previous(&tx, &row, reuse.previous, allow_digest_change).await?;
+                    Some((src.gen_seq, src.root_inode))
+                } else {
+                    None
+                };
+                realize::persist_subtree_nodes(&tx, mount, &compiled.dir_subtree_nodes).await?;
+                let links = Instant::now();
+                let finalized = realize::finalize_links(
+                    &tx,
+                    mount,
+                    row.gen_seq,
+                    prev_reuse,
+                    &mut compiled,
+                    &mut metrics,
+                )
+                .await;
+                metrics.link_time = links.elapsed();
+                finalized?;
+                let record = generation::Model {
+                    mount_id: mount.into(),
+                    generation_id: row.generation_id.clone(),
+                    boundary_id: row.boundary_id.clone(),
+                    root: row.root_inode,
+                    parent: row.parent,
+                    name: row.name.clone(),
+                    nodes: i64::from(compiled.total),
+                };
+                generation::Entity::insert(record.clone().into_active_model())
+                    .exec(&tx)
+                    .await?;
+                let root = crate::generation::root_ref(&tx, record).await?;
+                let mut row = row.into_active_model();
+                row.plan = Set(encode_bounded(plan, MAX_PLAN_RECORD_BYTES)?);
+                row.root_access_key = Set(access);
+                row.dirty_epoch = Set(live.epoch);
+                row.dirty_head = Set(sql::number(live.change_head)?);
+                row.phase = Set("ready".into());
+                derived::Entity::update(row).exec(&tx).await?;
+                Ok(root)
+            }
+            .await;
+            sql::finish(tx, result).await
         }
         .await;
-        sql::finish(tx, result).await
+        namespace.observe_build(DerivedBuildObservation {
+            view_key: view_key(&header),
+            generation_ordinal: header.gen_ordinal,
+            retained_ordinal: None,
+            decision,
+            outcome: match &result {
+                Ok(_) => DerivedBuildOutcome::Ready,
+                Err(CatalogError::Conflict) => DerivedBuildOutcome::Conflict,
+                Err(CatalogError::StaleDirectory) => DerivedBuildOutcome::Stale,
+                Err(CatalogError::Closed) => DerivedBuildOutcome::Closed,
+                Err(CatalogError::Capacity) => DerivedBuildOutcome::Capacity,
+                Err(_) => DerivedBuildOutcome::Failed,
+            },
+            rule_switch: allow_digest_change,
+            elapsed: started.elapsed(),
+            metrics,
+        });
+        result
     }
 
     pub async fn derived_generations(&self, mount: &str) -> CatalogResult<Vec<DerivedGeneration>> {
