@@ -3,6 +3,8 @@
 
 #[path = "support/events.rs"]
 mod events;
+#[path = "support/stages.rs"]
+mod stages;
 mod support;
 
 use events::until_event;
@@ -275,6 +277,146 @@ async fn progress_at(stream: &mut ProgressStream, received: u64, total: u64) -> 
     })
     .await
     .unwrap()
+}
+
+#[test]
+fn producer_stages_follow_durable_ready_and_late_read_failure() {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    for (mode, fails) in [
+        ("continuous-normal", false),
+        ("continuous-late-error", true),
+    ] {
+        let h = runtime.block_on(Harness::open(mode, WAIT, 3 * PREFIX_BYTES));
+        let request = runtime.block_on(submit(&h, "continuous-tail"));
+        let events = stages::capture_stage_events(|| {
+            runtime.block_on(async {
+                let run = h
+                    .runtime
+                    .start(
+                        &request.key,
+                        h.plugin.clone(),
+                        b"continuous-context".to_vec(),
+                    )
+                    .await
+                    .unwrap();
+                let outcome = tokio::time::timeout(WAIT, run.wait()).await.unwrap();
+                assert_eq!(outcome.is_err(), fails);
+            });
+        });
+        let key = blake3::hash(request.source.as_bytes()).to_hex().to_string();
+        let host: Vec<_> = events
+            .iter()
+            .filter(|event| event["operation"] != "provider")
+            .collect();
+        assert!(!host.is_empty());
+        for (index, event) in events.iter().enumerate() {
+            assert_eq!(event["event"], "ingest.stage");
+            assert_eq!(event["job_id"], request.key.command_id);
+            assert_eq!(event["run_id"], events[0]["run_id"]);
+            assert_eq!(event["sequence"], (index + 1).to_string());
+            if let Some(target) = event.get("target_key") {
+                assert_eq!(target, &key);
+                assert_eq!(event["attempt"], "1");
+            }
+            assert!(!event.values().any(|value| value.contains("continuous-")));
+        }
+        for event in &host {
+            let pair: Vec<_> = host
+                .iter()
+                .filter(|other| other["stage_id"] == event["stage_id"])
+                .collect();
+            assert_eq!(pair.len(), 2);
+            assert_eq!(pair[0]["stage_state"], "1");
+            assert_ne!(pair[1]["stage_state"], "1");
+            assert_eq!(pair[0]["operation"], pair[1]["operation"]);
+            assert_eq!(pair[0].get("target_key"), pair[1].get("target_key"));
+        }
+        let terminal = |operation: &str| {
+            host.iter()
+                .copied()
+                .find(|e| e["operation"] == operation && e["stage_state"] != "1")
+                .unwrap()
+        };
+        assert_eq!(terminal("claim")["attempt"], "1");
+        assert_eq!(terminal("queue")["stage_state"], "2");
+        assert_eq!(terminal("read_admission")["target_key"], key);
+        if fails {
+            runtime.block_on(assert_unpublished(&h, &request));
+            assert!(host.iter().any(|event| matches!(
+                event["operation"].as_str(),
+                "prefetch" | "transfer" | "rpc_drain"
+            ) && event["failed"] == "true"));
+            assert_eq!(terminal("verify")["stage_state"], "0");
+            assert!(
+                host.iter()
+                    .all(|event| event["operation"] != "publish" && !event.contains_key("ready"))
+            );
+        } else {
+            runtime.block_on(assert_complete_bytes(&h, &request, PREFIX_BYTES + TAIL));
+            for operation in [
+                "prefetch",
+                "transfer",
+                "stage_write",
+                "finalize_sync",
+                "verify",
+                "prepare",
+                "seal",
+                "publish",
+                "cleanup",
+            ] {
+                let done = terminal(operation);
+                assert_eq!(done["stage_state"], "2");
+                assert_eq!(done["target_key"], key);
+            }
+            assert_eq!(terminal("publish")["publication_effect"], "created");
+            assert_eq!(terminal("publish")["ready"], "true");
+            assert_eq!(
+                terminal("publish")["received_bytes"],
+                (PREFIX_BYTES + TAIL).to_string()
+            );
+
+            // A fresh job for the same pinned object reuses the Ready file
+            // without a second Read, and has a distinct publication receipt.
+            let mut repeat = request.clone();
+            repeat.key.command_id = uuid::Uuid::now_v7().to_string();
+            let reused = stages::capture_stage_events(|| {
+                runtime.block_on(async {
+                    h.runtime.submit(repeat.clone()).await.unwrap();
+                    let run = h
+                        .runtime
+                        .start(
+                            &repeat.key,
+                            h.plugin.clone(),
+                            b"continuous-context".to_vec(),
+                        )
+                        .await
+                        .unwrap();
+                    let job = tokio::time::timeout(WAIT, run.wait())
+                        .await
+                        .unwrap()
+                        .unwrap();
+                    assert_eq!(job.published_files, 1);
+                });
+            });
+            assert_eq!(reads(&h).len(), 1);
+            assert_ne!(reused[0]["run_id"], events[0]["run_id"]);
+            assert_eq!(reused[0]["sequence"], "1");
+            assert!(reused.iter().all(|event| event["operation"] != "transfer"));
+            for operation in ["ready_reuse", "publish"] {
+                let event = reused
+                    .iter()
+                    .find(|event| event["operation"] == operation && event["stage_state"] == "3")
+                    .unwrap();
+                assert_eq!(event["job_id"], repeat.key.command_id);
+                assert_eq!(event["target_key"], key);
+                assert_eq!(event["received_bytes"], "0");
+            }
+        }
+        runtime.block_on(h.close(fails));
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

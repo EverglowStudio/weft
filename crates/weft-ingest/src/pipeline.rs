@@ -47,7 +47,8 @@ pub(crate) async fn run(
         let root = match sql(inner.jobs.record_root(claim, source(&target))).await {
             Ok(root) => root,
             Err(error) => {
-                let cleanup = release_unused(inner, plugin, context, attempt, Some(target)).await;
+                let cleanup =
+                    release_unused(inner, plugin, context, attempt, Some(target), progress).await;
                 return Err(with_cleanup(error.into(), cleanup.err()));
             }
         };
@@ -108,16 +109,19 @@ pub(crate) async fn run(
     while may_have_placements && let Some(placement) = sql(inner.jobs.next_placement(key)).await? {
         attempt.ensure_current()?;
         let scoped = progress.for_target(&placement.target_key);
-        scoped.phase(ProgressPhase::Publish, ProgressStageState::Running);
-        file_io::phase(Phase::Publish, WaitReason::Database)
-            .observe(crate::jobs::publish_job_placement(
-                &inner.store,
-                claim,
-                &placement.parent_item_id,
-                &placement.target_key,
-            ))
+        scoped
+            .visible_stage(ProgressPhase::Publish, "placement")
+            .observe(
+                file_io::phase(Phase::Publish, WaitReason::Database).observe(
+                    crate::jobs::publish_job_placement(
+                        &inner.store,
+                        claim,
+                        &placement.parent_item_id,
+                        &placement.target_key,
+                    ),
+                ),
+            )
             .await?;
-        scoped.phase(ProgressPhase::Publish, ProgressStageState::Finished);
     }
     target_failure.map_or(Ok(()), Err)
 }
@@ -175,7 +179,7 @@ impl Pipeline<'_> {
                 self.commit_targets(std::slice::from_ref(&target)).await?;
             }
             drop(files.reserve().await.map_err(|_| Error::Cancelled)?);
-            progress.phase(ProgressPhase::Discover, ProgressStageState::Running);
+            let discovery = progress.visible_stage(ProgressPhase::Discover, "discover");
             let (attempt, receiver) = progress.provider_attempt(self.attempt);
             let request = DiscoverRequest {
                 target: directory.source.id.clone(),
@@ -195,53 +199,64 @@ impl Pipeline<'_> {
                 context: self.context.to_vec(),
                 ..Default::default()
             };
-            file_io::phase(Phase::Discover, WaitReason::Provider)
-                .observe(progress.observe(receiver, async {
-                    let mut stream = self
-                        .plugin
-                        .discover_stream_when_ready(
-                            &attempt,
-                            request,
-                            self.inner.config.call_timeout,
-                        )
-                        .await?;
-                    let mut cursor = directory.cursor.clone();
-                    let result: Result<()> = async {
-                        loop {
-                            let frame = stream
-                                .message()
-                                .await?
-                                .ok_or(Error::Invalid("directory stream ended early"))?;
-                            if frame.entry.id != directory.source.id
-                                || frame.entry.version != directory.source.version
-                                || !frame.entry.directory
-                            {
-                                return Err(JobError::SourceChanged.into());
-                            }
-                            if frame.r#final {
-                                // A trailing protocol error must not durably mark the directory exhausted.
-                                if stream.message().await?.is_some() {
-                                    return Err(Error::Invalid("data after final discovery batch"));
+            discovery
+                .observe(
+                    file_io::phase(Phase::Discover, WaitReason::Provider).observe(
+                        progress.observe(receiver, async {
+                            let mut stream = self
+                                .plugin
+                                .discover_stream_when_ready(
+                                    &attempt,
+                                    request,
+                                    self.inner.config.call_timeout,
+                                )
+                                .await?;
+                            let mut cursor = directory.cursor.clone();
+                            let result: Result<()> = async {
+                                loop {
+                                    let frame = stream
+                                        .message()
+                                        .await?
+                                        .ok_or(Error::Invalid("directory stream ended early"))?;
+                                    if frame.entry.id != directory.source.id
+                                        || frame.entry.version != directory.source.version
+                                        || !frame.entry.directory
+                                    {
+                                        return Err(JobError::SourceChanged.into());
+                                    }
+                                    if frame.r#final {
+                                        // A trailing protocol error must not durably mark the directory exhausted.
+                                        if stream.message().await?.is_some() {
+                                            return Err(Error::Invalid(
+                                                "data after final discovery batch",
+                                            ));
+                                        }
+                                    }
+                                    self.record_batch(
+                                        &files,
+                                        &progress,
+                                        &directory.key,
+                                        &cursor,
+                                        &frame,
+                                    )
+                                    .await?;
+                                    if frame.r#final {
+                                        return Ok(());
+                                    }
+                                    cursor = frame.cursor;
+                                    drop(files.reserve().await.map_err(|_| Error::Cancelled)?);
                                 }
                             }
-                            self.record_batch(&files, &progress, &directory.key, &cursor, &frame)
-                                .await?;
-                            if frame.r#final {
-                                return Ok(());
+                            .await;
+                            if let Err(error) = result {
+                                let cleanup = stream.cancel_and_wait().await.err().map(Error::from);
+                                return Err(with_cleanup(error, cleanup));
                             }
-                            cursor = frame.cursor;
-                            drop(files.reserve().await.map_err(|_| Error::Cancelled)?);
-                        }
-                    }
-                    .await;
-                    if let Err(error) = result {
-                        let cleanup = stream.cancel_and_wait().await.err().map(Error::from);
-                        return Err(with_cleanup(error, cleanup));
-                    }
-                    Ok(())
-                }))
+                            Ok(())
+                        }),
+                    ),
+                )
                 .await?;
-            progress.phase(ProgressPhase::Discover, ProgressStageState::Finished);
         }
         self.progress.discovered_all();
         Ok(())
@@ -376,12 +391,17 @@ impl Pipeline<'_> {
                     FileFailure::Abort => return Err(error),
                     FileFailure::Retry(_) if !retried => {
                         retried = true;
-                        tokio::select! {
-                            _ = self.writer_stop.cancelled() => return Err(Error::Cancelled),
-                            _ = tokio::time::sleep(std::time::Duration::from_millis(200)) => {}
-                        }
-                        self.attempt.ensure_current()?;
-                        self.progress.for_target(&key).reset_active_target();
+                        let progress = self.progress.for_target(&key);
+                        let backoff = progress.stage(ProgressPhase::Queued, "file_retry");
+                        let wake = tokio::select! {
+                            _ = self.writer_stop.cancelled() => Err(Error::Cancelled),
+                            _ = tokio::time::sleep(std::time::Duration::from_millis(200)) => {
+                                self.attempt.ensure_current().map_err(Error::from)
+                            }
+                        };
+                        backoff.result(&wake);
+                        wake?;
+                        progress.reset_active_target();
                         target = sql(self
                             .inner
                             .jobs
@@ -450,7 +470,15 @@ impl Pipeline<'_> {
         .await;
         // Exclusions and pre-Read failures still own the description. Read and
         // Ready reuse each take it exactly once.
-        let cleanup = release_unused(inner, self.plugin, self.context, attempt, description).await;
+        let cleanup = release_unused(
+            inner,
+            self.plugin,
+            self.context,
+            attempt,
+            description,
+            progress,
+        )
+        .await;
         match result {
             Err(error) => Err(with_cleanup(error, cleanup.err())),
             Ok(value) => cleanup.map(|()| value),
@@ -467,7 +495,11 @@ impl Pipeline<'_> {
             return Ok(false);
         }
         if let Some(name) = &target.stage_name {
-            self.inner.staging.remove(name).await?;
+            self.progress
+                .for_target(&target.key)
+                .stage(ProgressPhase::Cleanup, "exclude")
+                .observe(self.inner.staging.remove(name))
+                .await?;
         }
         self.progress.for_target(&target.key).target_done();
         Ok(true)
@@ -495,18 +527,39 @@ impl Pipeline<'_> {
 
     async fn commit_group(&self, targets: &[TargetSnapshot]) -> Result<()> {
         self.attempt.ensure_current()?;
-        for target in targets {
-            self.progress
-                .for_target(&target.key)
-                .phase(ProgressPhase::Publish, ProgressStageState::Running);
-        }
-        file_io::phase(Phase::Publish, WaitReason::Database)
+        let stages: Vec<_> = targets
+            .iter()
+            .map(|target| {
+                let progress = self.progress.for_target(&target.key);
+                progress.phase(ProgressPhase::Publish, ProgressStageState::Running);
+                progress.stage(ProgressPhase::Publish, "publish")
+            })
+            .collect();
+        let result = file_io::phase(Phase::Publish, WaitReason::Database)
             .observe(crate::jobs::publish_sealed_job_targets(
                 &self.inner.store,
                 self.claim,
                 targets,
             ))
-            .await?;
+            .await
+            .map_err(Error::from);
+        // Ready and the receipt commit atomically. Close every timer before
+        // scratch cleanup, even if a later rollback retry splits this batch.
+        match result {
+            Ok(receipts) => {
+                let mut receipts = receipts.iter().peekable();
+                for (target, stage) in targets.iter().zip(stages) {
+                    let receipt = receipts.next_if(|r| r.object.reference.target_key == target.key);
+                    stage.published(receipt);
+                }
+            }
+            Err(error) => {
+                for stage in stages {
+                    stage.fail(&error);
+                }
+                return Err(error);
+            }
+        }
         for target in targets {
             let progress = self.progress.for_target(&target.key);
             if !target.source.directory {
@@ -514,11 +567,13 @@ impl Pipeline<'_> {
             }
             progress.phase(ProgressPhase::Publish, ProgressStageState::Finished);
             if let Some(name) = &target.stage_name {
-                progress.phase(ProgressPhase::Cleanup, ProgressStageState::Running);
-                file_io::phase(Phase::Cleanup, WaitReason::BlockingIo)
-                    .observe(self.inner.staging.remove(name))
+                progress
+                    .visible_stage(ProgressPhase::Cleanup, "cleanup")
+                    .observe(
+                        file_io::phase(Phase::Cleanup, WaitReason::BlockingIo)
+                            .observe(self.inner.staging.remove(name)),
+                    )
                     .await?;
-                progress.phase(ProgressPhase::Cleanup, ProgressStageState::Finished);
             }
         }
         Ok(())
@@ -533,7 +588,7 @@ async fn resolve(
     id: &str,
     progress: &ProgressState,
 ) -> Result<Target> {
-    progress.phase(ProgressPhase::Resolve, ProgressStageState::Running);
+    let stage = progress.visible_stage(ProgressPhase::Resolve, "resolve");
     let (provider_attempt, receiver) = progress.provider_attempt(attempt);
     let result = progress
         .observe(
@@ -553,9 +608,7 @@ async fn resolve(
             }),
         )
         .await;
-    if result.is_ok() {
-        progress.phase(ProgressPhase::Resolve, ProgressStageState::Finished);
-    }
+    stage.result(&result);
     result
 }
 
@@ -565,11 +618,13 @@ async fn release_unused(
     context: &[u8],
     attempt: &Attempt,
     description: Option<Target>,
+    progress: &ProgressState,
 ) -> Result<()> {
     let Some(target) = description.filter(|target| target.release_lease_id != 0) else {
         return Ok(());
     };
-    plugin
+    let cleanup = progress.stage(ProgressPhase::Cleanup, "release");
+    let result = plugin
         .release_when_ready(
             attempt,
             ReleaseRequest {
@@ -588,7 +643,9 @@ async fn release_unused(
                 HostError::Cancelled | HostError::StaleAttempt => Error::Provider(error),
                 _ => Error::Provider(HostError::Cleanup(Arc::new(error))),
             }
-        })
+        });
+    cleanup.result(&result);
+    result
 }
 
 fn source(target: &Target) -> SourceTarget {
@@ -645,16 +702,24 @@ async fn prepare_file(
             }
             let remove_previous = async {
                 if let Some(name) = &previous.stage_name {
-                    progress.phase(ProgressPhase::Cleanup, ProgressStageState::Running);
-                    file_io::phase(Phase::Cleanup, WaitReason::BlockingIo)
-                        .observe(inner.staging.remove(name))
+                    progress
+                        .visible_stage(ProgressPhase::Cleanup, "cleanup")
+                        .observe(
+                            file_io::phase(Phase::Cleanup, WaitReason::BlockingIo)
+                                .observe(inner.staging.remove(name)),
+                        )
                         .await?;
-                    progress.phase(ProgressPhase::Cleanup, ProgressStageState::Finished);
                 }
                 Ok::<(), Error>(())
             };
-            if let Some(file) = sql(inner.jobs.ready_publication_file(claim, target)).await?
-                && let Some(_reader) = open_ready_reader(inner, &file).await?
+            if let Some(file) = progress
+                .stage(ProgressPhase::Verify, "ready_lookup")
+                .observe(sql(inner.jobs.ready_publication_file(claim, target)))
+                .await?
+                && let Some(_reader) = progress
+                    .stage(ProgressPhase::Verify, "ready_open")
+                    .observe(open_ready_reader(inner, &file))
+                    .await?
             {
                 release_unused(
                     inner,
@@ -662,13 +727,26 @@ async fn prepare_file(
                     pipeline.context,
                     attempt,
                     description.take(),
+                    progress,
                 )
                 .await?;
                 let size = file.size;
+                let reuse = progress.stage(ProgressPhase::Seal, "ready_reuse");
                 let reused = sql(inner
                     .jobs
                     .prepare_ready_publication(claim, &target.key, file))
-                .await?;
+                .await
+                .map_err(Error::from);
+                let reused = match reused {
+                    Ok(target) => {
+                        reuse.finish(ProgressStageState::Reused);
+                        target
+                    }
+                    Err(error) => {
+                        reuse.fail(&error);
+                        return Err(error);
+                    }
+                };
                 remove_previous.await?;
                 if previous.source.size.is_none() {
                     progress.resolved_size(size);
@@ -691,9 +769,13 @@ async fn prepare_file(
             let recovered = if previous.stage_name.is_some() {
                 previous.source.check_resolution(&pinned)?;
                 let limit = claim.snapshot().request.max_file_bytes;
-                inner
-                    .staging
-                    .recover(&name, &pinned, limit, writer_stop.clone())
+                progress
+                    .stage(ProgressPhase::Verify, "recover")
+                    .observe(
+                        inner
+                            .staging
+                            .recover(&name, &pinned, limit, writer_stop.clone()),
+                    )
                     .await?
             } else {
                 None
@@ -721,10 +803,24 @@ async fn prepare_file(
             {
                 progress.resolved_size(size);
             }
+            let stage_write = progress.stage(ProgressPhase::Transfer, "stage_write");
             let writer = inner
                 .staging
-                .writer(&name, &target.source, recovered, writer_stop.clone())
-                .await?;
+                .writer(
+                    &name,
+                    &target.source,
+                    recovered,
+                    writer_stop.clone(),
+                    progress.clone(),
+                )
+                .await;
+            let writer = match writer {
+                Ok(writer) => writer,
+                Err(error) => {
+                    stage_write.fail(&error);
+                    return Err(error);
+                }
+            };
             progress.transfer(
                 previous.high_water_bytes.min(read_start),
                 read_start,
@@ -747,14 +843,22 @@ async fn prepare_file(
                     context: pipeline.context.to_vec(),
                     ..Default::default()
                 };
-                let mut stream = match pipeline
-                    .plugin
-                    .read_when_ready(&provider_attempt, request, inner.config.call_timeout)
+                let mut stream = match progress
+                    .stage(ProgressPhase::Transfer, "read_admission")
+                    .observe(pipeline.plugin.read_when_ready(
+                        &provider_attempt,
+                        request,
+                        inner.config.call_timeout,
+                    ))
                     .await
                 {
                     Ok(stream) => stream,
-                    Err(error) => break 'read (Err(error.into()), Ok(())),
+                    Err(error) => break 'read (Err(error), Ok(())),
                 };
+                // Admission only returns a stream. Measure the wait to the first
+                // payload (or empty completion) independently of progress frames.
+                let mut prefetch = Some(progress.stage(ProgressPhase::Transfer, "prefetch"));
+                let mut transfer = None;
                 let received: Result<()> = progress
                     .observe(receiver, async {
                         let mut bytes = read_start;
@@ -764,6 +868,13 @@ async fn prepare_file(
                             attempt.ensure_current()?;
                             if complete || frame.offset != bytes {
                                 return Err(Error::SourceChanged);
+                            }
+                            if (!frame.data.is_empty() || frame.complete)
+                                && let Some(wait) = prefetch.take()
+                            {
+                                wait.finish(ProgressStageState::Finished);
+                                transfer =
+                                    Some(progress.stage(ProgressPhase::Transfer, "transfer"));
                             }
                             if !frame.data.is_empty() {
                                 bytes = bytes
@@ -803,21 +914,28 @@ async fn prepare_file(
                         Ok(())
                     })
                     .await;
+                if let Some(stage) = prefetch.or(transfer) {
+                    stage.result(&received);
+                }
                 if received.is_err() {
                     writer_stop.cancel();
                 }
                 // Join the original call even after clean EOF or a local writer failure.
-                let cleanup = file_io::phase(Phase::RpcDrain, WaitReason::OwnedDrain)
-                    .observe(stream.cancel_and_wait())
-                    .await
-                    .map_err(Error::from);
+                let cleanup = progress
+                    .stage(ProgressPhase::Cleanup, "rpc_drain")
+                    .observe(
+                        file_io::phase(Phase::RpcDrain, WaitReason::OwnedDrain)
+                            .observe(stream.cancel_and_wait()),
+                    )
+                    .await;
                 (received, cleanup)
             };
             if received.is_err() || cleanup.is_err() {
                 writer_stop.cancel();
             }
-            progress.phase(ProgressPhase::Verify, ProgressStageState::Running);
+            let verification = progress.visible_stage(ProgressPhase::Verify, "verify");
             let disk = writer.finish().await;
+            stage_write.result(&disk);
             // A complete frame can still be followed by DataLoss. After the
             // writer joins, no queued frame can recreate a discarded digest.
             let discard = received.as_ref().is_err_and(untrusted_read)
@@ -833,20 +951,24 @@ async fn prepare_file(
                 (Ok(()), Err(error), disk) => Err(with_cleanup(error, disk.err())),
                 (Ok(()), Ok(()), Err(error)) => Err(error),
             };
+            verification.result(&verified);
             let verified = match verified {
                 Ok(verified) => verified,
                 Err(mut error) => {
                     if discard {
-                        let cleanup = inner
-                            .staging
-                            .discard_untrusted_read(&name, read_start)
+                        let cleanup = progress
+                            .stage(ProgressPhase::Cleanup, "discard")
+                            .observe(inner.staging.discard_untrusted_read(&name, read_start))
                             .await;
                         error = with_cleanup(error, cleanup.err());
                     }
-                    return Err(with_cleanup(error, checkpoints.flush().await.err()));
+                    let flush = progress
+                        .stage(ProgressPhase::Cleanup, "flush")
+                        .observe(checkpoints.flush())
+                        .await;
+                    return Err(with_cleanup(error, flush.err()));
                 }
             };
-            progress.phase(ProgressPhase::Verify, ProgressStageState::Finished);
             attempt.ensure_current()?;
             let Verified { hash, size, owned } = verified;
             let file = ItemFile {
@@ -857,8 +979,12 @@ async fn prepare_file(
             // Verified EOF, final progress and the immutable intent settle before CAS sealing.
             // The readiness observation lasts until this same transaction returns its durable result.
             let readiness = file_io::phase(Phase::CasReady, WaitReason::Database);
-            let (prepared, ready) = file_io::phase(Phase::Prepare, WaitReason::Database)
-                .observe(readiness.observe(checkpoints.prepare(target.key, file)))
+            let (prepared, ready) = progress
+                .stage(ProgressPhase::Verify, "prepare")
+                .observe(
+                    file_io::phase(Phase::Prepare, WaitReason::Database)
+                        .observe(readiness.observe(checkpoints.prepare(target.key, file))),
+                )
                 .await?;
             if target.source.size.is_none() {
                 progress.resolved_size(size);
@@ -907,70 +1033,75 @@ async fn seal(
         .as_ref()
         .and_then(|intent| intent.file.as_ref())
         .ok_or(JobError::Schema)?;
-    progress.phase(ProgressPhase::Seal, ProgressStageState::Running);
-    let ready = match ready {
-        Some(ready) => ready,
-        None => {
-            file_io::phase(Phase::CasReady, WaitReason::Database)
-                .observe(inner.store.has_ready_file(&file.hash, file.size))
-                .await?
-        }
-    };
-    let reused = if ready {
-        open_ready_reader(inner, file).await?.is_some()
-    } else if owned.is_none() {
-        // A crash may leave published bytes before SQL recorded Ready. An unproven
-        // object still needs full verification when no live candidate is available.
-        match inner.files.ready_path(&file.hash).await {
-            Ok(path) => {
-                let size =
-                    tokio::task::spawn_blocking(move || std::fs::metadata(path).map(|m| m.len()))
-                        .await??;
-                if size != file.size {
+    let stage = progress.visible_stage(ProgressPhase::Seal, "seal");
+    let result: Result<bool> = async {
+        let ready = match ready {
+            Some(ready) => ready,
+            None => {
+                file_io::phase(Phase::CasReady, WaitReason::Database)
+                    .observe(inner.store.has_ready_file(&file.hash, file.size))
+                    .await?
+            }
+        };
+        let reused = if ready {
+            open_ready_reader(inner, file).await?.is_some()
+        } else if owned.is_none() {
+            // A crash may leave published bytes before SQL recorded Ready. An unproven
+            // object still needs full verification when no live candidate is available.
+            match inner.files.ready_path(&file.hash).await {
+                Ok(path) => {
+                    let size = tokio::task::spawn_blocking(move || {
+                        std::fs::metadata(path).map(|m| m.len())
+                    })
+                    .await??;
+                    if size != file.size {
+                        return Err(Error::SourceChanged);
+                    }
+                    true
+                }
+                Err(weft_core::managed_files::ManagedFileError::File(
+                    weft_core::files::FileError::Io(error),
+                )) if error.kind() == std::io::ErrorKind::NotFound => false,
+                Err(error) => return Err(error.into()),
+            }
+        } else {
+            false
+        };
+        if reused {
+            file_io::record(Counter::DedupHits, 1);
+        } else {
+            let manifest = if let Some(owned) = owned {
+                if owned.manifest().hash != file.hash || owned.manifest().size != file.size {
                     return Err(Error::SourceChanged);
                 }
-                true
-            }
-            Err(weft_core::managed_files::ManagedFileError::File(
-                weft_core::files::FileError::Io(error),
-            )) if error.kind() == std::io::ErrorKind::NotFound => false,
-            Err(error) => return Err(error.into()),
-        }
-    } else {
-        false
-    };
-    if reused {
-        file_io::record(Counter::DedupHits, 1);
-    } else {
-        let manifest = if let Some(owned) = owned {
-            if owned.manifest().hash != file.hash || owned.manifest().size != file.size {
+                inner
+                    .files
+                    .seal_owned_stream_cancellable(owned, stop.clone())
+                    .await?
+            } else {
+                let path = inner
+                    .staging
+                    .path(target.stage_name.as_deref().ok_or(JobError::Schema)?)?;
+                inner
+                    .files
+                    .import_file_cancellable(path, stop.clone())
+                    .await?
+            };
+            if manifest.hash != file.hash || manifest.size != file.size {
                 return Err(Error::SourceChanged);
             }
-            inner
-                .files
-                .seal_owned_stream_cancellable(owned, stop.clone())
-                .await?
-        } else {
-            let path = inner
-                .staging
-                .path(target.stage_name.as_deref().ok_or(JobError::Schema)?)?;
-            inner
-                .files
-                .import_file_cancellable(path, stop.clone())
-                .await?
-        };
-        if manifest.hash != file.hash || manifest.size != file.size {
-            return Err(Error::SourceChanged);
+        }
+        Ok(reused)
+    }
+    .await;
+    match result {
+        Ok(true) => stage.finish(ProgressStageState::Reused),
+        Ok(false) => stage.finish(ProgressStageState::Finished),
+        Err(error) => {
+            stage.fail(&error);
+            return Err(error);
         }
     }
-    progress.phase(
-        ProgressPhase::Seal,
-        if reused {
-            ProgressStageState::Reused
-        } else {
-            ProgressStageState::Finished
-        },
-    );
     Ok(())
 }
 

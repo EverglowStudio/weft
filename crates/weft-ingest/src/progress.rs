@@ -1,6 +1,9 @@
+mod stages;
 use crate::jobs::{JobTransfer, SourceTarget};
 use crate::{Error, JobKey, JobRecord, JobSnapshot, JobState, Result};
 use buffa::Enumeration;
+use stages::RunTrace;
+pub(crate) use stages::Stage;
 use std::{
     collections::{BTreeMap, HashMap, VecDeque},
     future::Future,
@@ -315,8 +318,7 @@ struct Tracker {
     discover_stage: Option<StageEntry>,
     publish_stage: Option<StageEntry>,
     cleanup_stage: Option<StageEntry>,
-    root_stage: Option<(ProgressPhase, ProgressStageState, Instant)>,
-    root_provider_stage: Option<ProviderStageIdentity>,
+    provider_timers: HashMap<Option<Arc<str>>, stages::ProviderTimer>,
 }
 
 impl Tracker {
@@ -412,42 +414,29 @@ impl Tracker {
         total: Option<u64>,
         provider_stage: Option<ProviderStageIdentity>,
         now: Instant,
-    ) -> (StageSummary, bool) {
+    ) {
         let target_owned = target_key.map(str::to_owned);
         let timer_key = StageTimerKey {
             phase,
             target_key: target_owned.clone(),
         };
-        let (prev_state, prev_provider_stage) = match self.stage_slot_mut(phase).as_ref() {
-            Some(existing)
-                if existing.summary.phase == phase
-                    && existing.summary.target_key == target_owned =>
-            {
-                (
-                    Some(existing.summary.stage_state),
-                    existing.provider_stage.clone(),
-                )
-            }
-            _ => (None, None),
-        };
-        let identity_changed = provider_stage.is_some() && prev_provider_stage != provider_stage;
-
-        let (duration_ms, emit) = if stage_state == ProgressStageState::Running {
+        let previous = self
+            .stage_slot_mut(phase)
+            .as_ref()
+            .filter(|entry| entry.summary.target_key == target_owned)
+            .and_then(|entry| entry.provider_stage.as_ref());
+        let identity_changed = provider_stage.is_some() && previous != provider_stage.as_ref();
+        let duration_ms = if stage_state == ProgressStageState::Running {
             if !identity_changed && let Some(&existing_start) = self.stage_starts.get(&timer_key) {
-                (elapsed_ms_at(existing_start, now), false)
+                elapsed_ms_at(existing_start, now)
             } else {
                 self.record_stage_start(timer_key, now);
-                (0, true)
+                0
             }
         } else {
-            let started = self.take_stage_start(&timer_key);
-            let duration_ms = if identity_changed {
-                0
-            } else {
-                started.map_or(0, |s| elapsed_ms_at(s, now))
-            };
-            let emit = identity_changed || started.is_some() || prev_state != Some(stage_state);
-            (duration_ms, emit)
+            self.take_stage_start(&timer_key)
+                .filter(|_| !identity_changed)
+                .map_or(0, |start| elapsed_ms_at(start, now))
         };
         let summary = StageSummary {
             phase,
@@ -458,10 +447,9 @@ impl Tracker {
             duration_ms,
         };
         *self.stage_slot_mut(phase) = Some(StageEntry {
-            summary: summary.clone(),
+            summary,
             provider_stage,
         });
-        (summary, emit)
     }
 
     fn sync_summary_stages(&self, snapshot: &mut ProgressSnapshot) {
@@ -471,33 +459,8 @@ impl Tracker {
     }
 }
 
-pub(crate) struct StageEvent {
-    job_id: String,
-    attempt: Option<u64>,
-    target_key: Option<String>,
-    phase: ProgressPhase,
-    stage_state: ProgressStageState,
-    duration_ms: u64,
-    received_bytes: u64,
-}
-
-impl StageEvent {
-    pub(crate) fn emit(self) {
-        tracing::info!(
-            target: "weft.ingest",
-            event = "ingest.stage",
-            job_id = %self.job_id,
-            attempt = self.attempt,
-            target_key = self.target_key.as_deref(),
-            phase = self.phase.to_i32(),
-            stage_state = self.stage_state.to_i32(),
-            duration_ms = self.duration_ms,
-            received_bytes = self.received_bytes,
-        );
-    }
-}
-
 struct Shared {
+    trace: RunTrace,
     latest: watch::Sender<ProgressSnapshot>,
     tracker: Mutex<Tracker>,
     max_active_targets: usize,
@@ -538,6 +501,7 @@ impl ProgressState {
         Self {
             target: None,
             shared: Arc::new(Shared {
+                trace: RunTrace::new(&initial.job),
                 latest: watch::channel(initial).0,
                 tracker: Mutex::new(Tracker::default()),
                 max_active_targets: max_active_targets.max(1),
@@ -556,6 +520,7 @@ impl ProgressState {
         snapshot.sequence = snapshot.sequence.saturating_add(1);
         Self {
             shared: Arc::new(Shared {
+                trace: RunTrace::new(&snapshot.job),
                 latest: watch::channel(snapshot).0,
                 tracker: Mutex::new(Tracker::default()),
                 max_active_targets: self.shared.max_active_targets,
@@ -734,7 +699,7 @@ impl ProgressState {
         tracker.target_receipt_order.clear();
         tracker.stage_starts.clear();
         tracker.stage_start_order.clear();
-        tracker.root_provider_stage = None;
+        tracker.provider_timers.clear();
         self.shared.latest.send_modify(|s| {
             if let Ok(record) = result {
                 s.durable_state = Some(record.state());
@@ -780,34 +745,14 @@ impl ProgressState {
     }
 
     pub fn phase(&self, phase: ProgressPhase, state: ProgressStageState) {
-        if let Some(event) = self.phase_deferred(phase, state) {
-            event.emit();
-        }
+        self.phase_at(phase, state, Instant::now());
     }
 
-    /// Apply a stage transition to the snapshot and return the deferred tracing
-    /// event so callers holding external mutexes (such as `Inner.admission`)
-    /// can emit diagnostics strictly after releasing those locks.
-    pub(crate) fn phase_deferred(
-        &self,
-        phase: ProgressPhase,
-        state: ProgressStageState,
-    ) -> Option<StageEvent> {
-        self.phase_deferred_at(phase, state, Instant::now())
-    }
-
-    fn phase_deferred_at(
-        &self,
-        phase: ProgressPhase,
-        state: ProgressStageState,
-        now: Instant,
-    ) -> Option<StageEvent> {
+    fn phase_at(&self, phase: ProgressPhase, state: ProgressStageState, now: Instant) {
         let mut tracker = self.shared.tracker.lock().expect("ingest progress tracker");
-        let mut event = None;
         self.shared.latest.send_modify(|s| {
-            let job_id = safe_job_id(&s.job);
             if is_summary_phase(phase) {
-                let (summary, emit) = tracker.record_summary_stage(
+                tracker.record_summary_stage(
                     phase,
                     state,
                     self.target.as_deref(),
@@ -817,11 +762,6 @@ impl ProgressState {
                     now,
                 );
                 let target_receipt = tracker.receipt(self.target.as_deref());
-                let event_received_bytes = if self.target.is_some() {
-                    target_receipt.0
-                } else {
-                    s.received_bytes
-                };
                 tracker.sync_summary_stages(s);
                 if tracker.active_targets.is_empty() {
                     if let Some(key) = self.target.as_deref() {
@@ -836,31 +776,16 @@ impl ProgressState {
                     let local = next_local_phase_progress(s, phase, state);
                     s.stage = Some(local);
                 }
-                if emit {
-                    event = Some(StageEvent {
-                        job_id,
-                        attempt: s.attempt,
-                        target_key: summary.target_key,
-                        phase,
-                        stage_state: state,
-                        duration_ms: summary.duration_ms,
-                        received_bytes: event_received_bytes,
-                    });
-                }
             } else if let Some(key) = self.target.as_deref() {
                 // Only `begin_active_target` registers slots in `active_targets`.
                 if let Some(entry) = tracker.active_targets.get_mut(key) {
-                    let duration_ms =
-                        if entry.phase == phase && state != ProgressStageState::Running {
-                            let d = elapsed_ms_at(entry.stage_started, now);
-                            entry.completed_duration_ms = Some(d);
-                            d
-                        } else {
-                            entry.stage_started = now;
-                            entry.completed_duration_ms =
-                                (state != ProgressStageState::Running).then_some(0);
-                            0
-                        };
+                    if entry.phase == phase && state != ProgressStageState::Running {
+                        entry.completed_duration_ms = Some(elapsed_ms_at(entry.stage_started, now));
+                    } else {
+                        entry.stage_started = now;
+                        entry.completed_duration_ms =
+                            (state != ProgressStageState::Running).then_some(0);
+                    }
                     let stage_instance = next_stage_instance(
                         s.sequence,
                         entry.stage.as_ref(),
@@ -886,28 +811,7 @@ impl ProgressState {
                     entry.stage = Some(progress);
                     entry.provider_stage = None;
                     focus_snapshot_on_entry(s, entry);
-                    event = Some(StageEvent {
-                        job_id,
-                        attempt: s.attempt,
-                        target_key: Some(key.to_owned()),
-                        phase,
-                        stage_state: state,
-                        duration_ms,
-                        received_bytes: entry.received_bytes,
-                    });
                 } else {
-                    let timer_key = StageTimerKey {
-                        phase,
-                        target_key: Some(key.to_owned()),
-                    };
-                    let duration_ms = if state == ProgressStageState::Running {
-                        tracker.record_stage_start(timer_key, now);
-                        0
-                    } else {
-                        tracker
-                            .take_stage_start(&timer_key)
-                            .map_or(0, |started| elapsed_ms_at(started, now))
-                    };
                     let target_receipt = tracker.receipt(Some(key));
                     if tracker.active_targets.is_empty() {
                         if s.target_key.as_deref() != Some(key) {
@@ -920,48 +824,14 @@ impl ProgressState {
                         let local = next_local_phase_progress(s, phase, state);
                         s.stage = Some(local);
                     }
-                    event = Some(StageEvent {
-                        job_id,
-                        attempt: s.attempt,
-                        target_key: Some(key.to_owned()),
-                        phase,
-                        stage_state: state,
-                        duration_ms,
-                        received_bytes: target_receipt.0,
-                    });
                 }
                 tracker.sync_active_targets(s);
             } else {
-                tracker.root_provider_stage = None;
-                let duration_ms = match tracker.root_stage {
-                    Some((prev_phase, _, started))
-                        if prev_phase == phase && state != ProgressStageState::Running =>
-                    {
-                        let d = elapsed_ms_at(started, now);
-                        tracker.root_stage = Some((phase, state, started));
-                        d
-                    }
-                    _ => {
-                        tracker.root_stage = Some((phase, state, now));
-                        0
-                    }
-                };
-                let local = next_local_phase_progress(s, phase, state);
-                s.stage = Some(local);
-                event = Some(StageEvent {
-                    job_id,
-                    attempt: s.attempt,
-                    target_key: None,
-                    phase,
-                    stage_state: state,
-                    duration_ms,
-                    received_bytes: s.received_bytes,
-                });
+                s.stage = Some(next_local_phase_progress(s, phase, state));
             }
             recompute_totals(s);
             s.sequence = s.sequence.saturating_add(1);
         });
-        event
     }
 
     pub fn transfer(&self, start: u64, completed: u64, total: Option<u64>, high_water: u64) {
@@ -1049,13 +919,11 @@ impl ProgressState {
     pub fn provider_attempt(&self, attempt: &Attempt) -> (Attempt, ProgressReceiver) {
         let (sink, receiver) = ProgressSink::channel();
         let mut tracker = self.shared.tracker.lock().expect("ingest progress tracker");
-        if let Some(key) = self.target.as_deref() {
-            if let Some(entry) = tracker.active_targets.get_mut(key) {
-                entry.provider = None;
-                entry.provider_stage = None;
-            }
-        } else {
-            tracker.root_provider_stage = None;
+        if let Some(key) = self.target.as_deref()
+            && let Some(entry) = tracker.active_targets.get_mut(key)
+        {
+            entry.provider = None;
+            entry.provider_stage = None;
         }
         self.shared.latest.send_modify(|s| {
             if s.target_key.as_deref() == self.target.as_deref() {
@@ -1078,9 +946,9 @@ impl ProgressState {
     }
 
     fn provider_at(&self, update: ProgressUpdate, now: Instant) {
-        let event = {
+        let mut events = [None, None];
+        {
             let mut tracker = self.shared.tracker.lock().expect("ingest progress tracker");
-            let mut event = None;
             self.shared.latest.send_if_modified(|s| {
                 let Some(invocation) = &update.invocation else {
                     return false;
@@ -1111,7 +979,7 @@ impl ProgressState {
                 } else {
                     tracker.active_leases.insert(lease_key, update.sequence);
                 }
-                let job_id = safe_job_id(&s.job);
+                events = tracker.provider_events(&self.target, &update, now);
 
                 // Summary phases (Discover / Publish / Cleanup) never enter active_targets.
                 if !matches!(update.availability, ProgressAvailability::Unavailable(_))
@@ -1129,7 +997,7 @@ impl ProgressState {
                         lease_id: invocation.lease_id,
                         stage_instance: value.stage_instance,
                     };
-                    let (summary, emit) = tracker.record_summary_stage(
+                    tracker.record_summary_stage(
                         phase,
                         stage_state,
                         self.target.as_deref(),
@@ -1139,11 +1007,6 @@ impl ProgressState {
                         now,
                     );
                     let target_receipt = tracker.receipt(self.target.as_deref());
-                    let event_received_bytes = if self.target.is_some() {
-                        target_receipt.0
-                    } else {
-                        s.received_bytes
-                    };
                     tracker.sync_summary_stages(s);
                     if tracker.active_targets.is_empty() {
                         if let Some(key) = self.target.as_deref() {
@@ -1158,30 +1021,17 @@ impl ProgressState {
                         s.stage = Some(value.clone());
                         s.provider = Some(update);
                     }
-                    if emit {
-                        event = Some(StageEvent {
-                            job_id,
-                            attempt: s.attempt,
-                            target_key: summary.target_key,
-                            phase,
-                            stage_state,
-                            duration_ms: summary.duration_ms,
-                            received_bytes: event_received_bytes,
-                        });
-                    }
                     s.sequence = s.sequence.saturating_add(1);
                     return true;
                 }
 
                 if let Some(key) = self.target.as_deref() {
                     if let Some(entry) = tracker.active_targets.get_mut(key) {
-                        let stage_event =
-                            apply_provider_to_entry(entry, &update, &job_id, s.attempt, now);
+                        apply_provider_to_entry(entry, &update, now);
                         if !update.finished || s.target_key.as_deref() == Some(key) {
                             focus_snapshot_on_entry(s, entry);
                         }
                         tracker.sync_active_targets(s);
-                        event = stage_event;
                         s.sequence = s.sequence.saturating_add(1);
                         return true;
                     }
@@ -1201,7 +1051,6 @@ impl ProgressState {
                     s.received_total = target_receipt.1;
                     if matches!(update.availability, ProgressAvailability::Unavailable(_)) {
                         s.stage = None;
-                        tracker.root_provider_stage = None;
                     } else if let Some(value) = &update.progress {
                         s.stage = Some(value.clone());
                     }
@@ -1213,72 +1062,16 @@ impl ProgressState {
                 // Root-level provider progress (before any target key exists).
                 if matches!(update.availability, ProgressAvailability::Unavailable(_)) {
                     s.stage = None;
-                    tracker.root_provider_stage = None;
                 } else if let Some(value) = &update.progress {
-                    let incoming_identity = ProviderStageIdentity {
-                        instance_id: invocation.instance_id.clone(),
-                        attempt: invocation.attempt,
-                        lease_id: invocation.lease_id,
-                        stage_instance: value.stage_instance,
-                    };
-                    let identity_changed =
-                        tracker.root_provider_stage.as_ref() != Some(&incoming_identity);
-                    if let Some(phase) = value.phase.as_known() {
-                        let state = value
-                            .stage_state
-                            .as_known()
-                            .unwrap_or(ProgressStageState::Running);
-                        let (changed, duration_ms) = match tracker.root_stage {
-                            Some((prev_phase, prev_state, started))
-                                if !identity_changed && prev_phase == phase =>
-                            {
-                                let changed = prev_state != state;
-                                let d = if changed && state == ProgressStageState::Running {
-                                    0
-                                } else {
-                                    elapsed_ms_at(started, now)
-                                };
-                                if changed {
-                                    tracker.root_stage = Some((
-                                        phase,
-                                        state,
-                                        if state == ProgressStageState::Running {
-                                            now
-                                        } else {
-                                            started
-                                        },
-                                    ));
-                                }
-                                (changed, d)
-                            }
-                            _ => {
-                                tracker.root_stage = Some((phase, state, now));
-                                (true, 0)
-                            }
-                        };
-                        tracker.root_provider_stage = Some(incoming_identity);
-                        if changed {
-                            event = Some(StageEvent {
-                                job_id,
-                                attempt: s.attempt,
-                                target_key: None,
-                                phase,
-                                stage_state: state,
-                                duration_ms,
-                                received_bytes: s.received_bytes,
-                            });
-                        }
-                    }
                     s.stage = Some(value.clone());
                 }
                 s.provider = Some(update);
                 s.sequence = s.sequence.saturating_add(1);
                 true
             });
-            event
-        };
-        if let Some(event) = event {
-            event.emit();
+        }
+        for (timer, state, bytes) in events.into_iter().flatten() {
+            timer.emit(self, state, now, None, None, bytes);
         }
     }
 
@@ -1287,8 +1080,8 @@ impl ProgressState {
     pub async fn observe<T>(
         &self,
         mut receiver: ProgressReceiver,
-        work: impl Future<Output = T>,
-    ) -> T {
+        work: impl Future<Output = Result<T>>,
+    ) -> Result<T> {
         struct LeaseCleanup<'a> {
             state: &'a ProgressState,
             leases: Vec<LeaseKey>,
@@ -1324,6 +1117,14 @@ impl ProgressState {
                 biased;
                 value = &mut work => {
                     record(receiver.latest());
+                    let pending = self.shared.tracker.lock().expect("ingest progress tracker")
+                        .provider_timers.remove(&self.target);
+                    if let Some(active) = pending.filter(|p| p.running) {
+                        active.timer.emit(
+                            self, ProgressStageState::Unspecified, Instant::now(),
+                            value.as_ref().err(), None, active.bytes,
+                        );
+                    }
                     return value;
                 }
                 Some(value) = receiver.changed() => record(value),
@@ -1380,14 +1181,7 @@ fn focus_snapshot_on_entry(snapshot: &mut ProgressSnapshot, entry: &ActiveTarget
     snapshot.received_total = entry.received_total;
 }
 
-fn apply_provider_to_entry(
-    entry: &mut ActiveTargetEntry,
-    update: &ProgressUpdate,
-    job_id: &str,
-    attempt: Option<u64>,
-    now: Instant,
-) -> Option<StageEvent> {
-    let mut event = None;
+fn apply_provider_to_entry(entry: &mut ActiveTargetEntry, update: &ProgressUpdate, now: Instant) {
     if matches!(update.availability, ProgressAvailability::Unavailable(_)) {
         // Withdraw stale provider stage counters while keeping writer receipts intact.
         entry.stage = None;
@@ -1420,23 +1214,17 @@ fn apply_provider_to_entry(
             incoming_identity.is_some() && entry.provider_stage != incoming_identity;
         let stage_changed =
             entry.phase != phase || entry.stage_state != stage_state || identity_changed;
-        let duration_ms = if !identity_changed && entry.phase == phase {
+        if !identity_changed && entry.phase == phase {
             if stage_changed && stage_state == ProgressStageState::Running {
                 entry.stage_started = now;
                 entry.completed_duration_ms = None;
-                0
-            } else {
-                let d = elapsed_ms_at(entry.stage_started, now);
-                if stage_state != ProgressStageState::Running {
-                    entry.completed_duration_ms = Some(d);
-                }
-                d
+            } else if stage_state != ProgressStageState::Running {
+                entry.completed_duration_ms = Some(elapsed_ms_at(entry.stage_started, now));
             }
         } else {
             entry.stage_started = now;
             entry.completed_duration_ms = (stage_state != ProgressStageState::Running).then_some(0);
-            0
-        };
+        }
         entry.phase = phase;
         entry.unit = unit;
         entry.total_kind = total_kind;
@@ -1445,20 +1233,8 @@ fn apply_provider_to_entry(
         entry.total = value.total;
         entry.stage = Some(value.clone());
         entry.provider_stage = incoming_identity;
-        if stage_changed {
-            event = Some(StageEvent {
-                job_id: job_id.to_owned(),
-                attempt,
-                target_key: Some(entry.target_key.clone()),
-                phase,
-                stage_state,
-                duration_ms,
-                received_bytes: entry.received_bytes,
-            });
-        }
     }
     entry.provider = Some(update.clone());
-    event
 }
 
 fn next_stage_instance(
@@ -1529,8 +1305,13 @@ fn recompute_totals(snapshot: &mut ProgressSnapshot) {
 }
 
 #[cfg(test)]
+#[path = "../tests/support/stages.rs"]
+mod stage_events;
+
+#[cfg(test)]
 mod tests {
     use super::*;
+    use stage_events::capture_stage_events;
     use weft_plugin_sdk::Invocation;
 
     fn make_update(
@@ -1780,65 +1561,47 @@ mod tests {
         );
     }
 
-    fn capture_stage_events(run: impl FnOnce()) -> Vec<BTreeMap<String, String>> {
-        use std::sync::Mutex as StdMutex;
-        use tracing::Metadata;
-        use tracing::field::{Field, Visit};
-        use tracing::subscriber::Interest;
-        use tracing::{Event, Subscriber};
-
-        #[derive(Default)]
-        struct Recorded {
-            fields: BTreeMap<String, String>,
+    #[test]
+    fn retries_keep_attempt_and_admissions_restart_event_sequences_without_exposing_errors() {
+        let job = JobKey {
+            namespace: "internal".into(),
+            command_id: uuid::Uuid::now_v7().to_string(),
+        };
+        let events = capture_stage_events(|| {
+            for attempt in [1, 2] {
+                let progress = ProgressState::new(job.clone(), "node".into(), true);
+                progress.update_snapshot(|snapshot| snapshot.attempt = Some(attempt));
+                let scoped = progress.for_target("untrusted");
+                scoped
+                    .stage(ProgressPhase::Transfer, "transfer")
+                    .fail(&Error::Invalid("private-marker"));
+                scoped.reset_active_target();
+                scoped
+                    .stage(ProgressPhase::Transfer, "transfer")
+                    .fail(&Error::Cancelled);
+            }
+        });
+        assert_eq!(events.len(), 8);
+        assert_ne!(events[0]["run_id"], events[4]["run_id"]);
+        for (run, chunk) in events.chunks_exact(4).enumerate() {
+            for (i, fields) in chunk.iter().enumerate() {
+                assert_eq!(fields["sequence"], (i + 1).to_string());
+                assert_eq!(fields["attempt"], (run + 1).to_string());
+                assert_eq!(fields["job_id"], job.command_id);
+                assert!(!fields.contains_key("target_key"));
+                assert!(
+                    !fields
+                        .values()
+                        .any(|v| v.contains("private-marker") || v.contains("untrusted"))
+                );
+            }
+            assert_eq!(chunk[0]["stage_id"], chunk[1]["stage_id"]);
+            assert_ne!(chunk[0]["stage_id"], chunk[2]["stage_id"]);
+            assert_eq!(chunk[1]["failed"], "true");
+            assert_eq!(chunk[1]["stage_state"], "0");
+            assert_eq!(chunk[3]["interrupted"], "true");
+            assert_eq!(chunk[3]["failed"], "false");
         }
-        impl Visit for Recorded {
-            fn record_debug(&mut self, field: &Field, value: &dyn std::fmt::Debug) {
-                self.fields
-                    .insert(field.name().to_owned(), format!("{value:?}"));
-            }
-            fn record_str(&mut self, field: &Field, value: &str) {
-                self.fields
-                    .insert(field.name().to_owned(), value.to_owned());
-            }
-            fn record_u64(&mut self, field: &Field, value: u64) {
-                self.fields
-                    .insert(field.name().to_owned(), value.to_string());
-            }
-            fn record_i64(&mut self, field: &Field, value: i64) {
-                self.fields
-                    .insert(field.name().to_owned(), value.to_string());
-            }
-        }
-        struct Capture(Arc<StdMutex<Vec<BTreeMap<String, String>>>>);
-        impl Subscriber for Capture {
-            fn enabled(&self, meta: &Metadata<'_>) -> bool {
-                meta.target() == "weft.ingest"
-            }
-            fn register_callsite(&self, meta: &'static Metadata<'static>) -> Interest {
-                if meta.target() == "weft.ingest" {
-                    Interest::always()
-                } else {
-                    Interest::never()
-                }
-            }
-            fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id {
-                tracing::span::Id::from_u64(1)
-            }
-            fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
-            fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
-            fn event(&self, event: &Event<'_>) {
-                let mut rec = Recorded::default();
-                event.record(&mut rec);
-                self.0.lock().unwrap().push(rec.fields);
-            }
-            fn enter(&self, _: &tracing::span::Id) {}
-            fn exit(&self, _: &tracing::span::Id) {}
-        }
-
-        let captured = Arc::new(StdMutex::new(Vec::new()));
-        let subscriber = Capture(captured.clone());
-        tracing::subscriber::with_default(subscriber, run);
-        captured.lock().unwrap().clone()
     }
 
     #[test]
@@ -1850,13 +1613,15 @@ mod tests {
         let expected_job_id = job.request_id().unwrap();
         let events = capture_stage_events(|| {
             let progress = ProgressState::with_capacity(job, "node".into(), true, 4);
-            let _guard = progress.begin_active_target("0123456789abcdef");
-            let scoped = progress.for_target("0123456789abcdef");
-            scoped.phase(ProgressPhase::Seal, ProgressStageState::Reused);
+            let scoped = progress.for_target(&"a".repeat(64));
+            scoped
+                .stage(ProgressPhase::Seal, "ready_reuse")
+                .finish(ProgressStageState::Reused);
         });
 
-        assert_eq!(events.len(), 1);
-        let fields = &events[0];
+        assert_eq!(events.len(), 2);
+        assert_eq!(events[0]["stage_id"], events[1]["stage_id"]);
+        let fields = &events[1];
         assert_eq!(
             fields.get("job_id").map(String::as_str),
             Some(expected_job_id.as_str())
@@ -1868,7 +1633,7 @@ mod tests {
         );
         assert_eq!(
             fields.get("target_key").map(String::as_str),
-            Some("0123456789abcdef")
+            Some("a".repeat(64).as_str())
         );
         assert_eq!(
             fields.get("stage_state").map(String::as_str),
@@ -2003,42 +1768,46 @@ mod tests {
         let progress = ProgressState::with_capacity(job, "node".into(), true, 4);
         progress.update_snapshot(|s| s.attempt = Some(1));
 
-        let guard_a = progress.begin_active_target("target-a");
-        let guard_b = progress.begin_active_target("target-b");
-        progress
-            .for_target("target-a")
-            .transfer(0, 111, Some(111), 0);
-        progress
-            .for_target("target-b")
-            .transfer(0, 9999, Some(9999), 0);
+        let a = "a".repeat(64);
+        let b = "b".repeat(64);
+        let c = "c".repeat(64);
+        let guard_a = progress.begin_active_target(&a);
+        let guard_b = progress.begin_active_target(&b);
+        progress.for_target(&a).transfer(0, 111, Some(111), 0);
+        progress.for_target(&b).transfer(0, 9999, Some(9999), 0);
         drop(guard_a);
         drop(guard_b);
-        assert_eq!(progress.latest().target_key.as_deref(), Some("target-b"));
+        assert_eq!(progress.latest().target_key.as_deref(), Some(b.as_str()));
         assert_eq!(progress.latest().received_bytes, 9999);
 
         let events = capture_stage_events(|| {
-            progress
-                .for_target("target-a")
-                .phase(ProgressPhase::Publish, ProgressStageState::Running);
+            let first = progress
+                .for_target(&a)
+                .visible_stage(ProgressPhase::Publish, "publish");
             let snap_a = progress.latest();
-            assert_eq!(snap_a.target_key.as_deref(), Some("target-a"));
+            assert_eq!(snap_a.target_key.as_deref(), Some(a.as_str()));
             assert_eq!(snap_a.received_bytes, 111);
             assert_eq!(snap_a.received_total, Some(111));
 
             // A target with no writer transfer must report 0 bytes, never target-a or target-b's bytes.
-            progress
-                .for_target("target-c")
-                .phase(ProgressPhase::Publish, ProgressStageState::Running);
+            let second = progress
+                .for_target(&c)
+                .visible_stage(ProgressPhase::Publish, "publish");
             let snap_c = progress.latest();
-            assert_eq!(snap_c.target_key.as_deref(), Some("target-c"));
+            assert_eq!(snap_c.target_key.as_deref(), Some(c.as_str()));
             assert_eq!(snap_c.received_bytes, 0);
             assert_eq!(snap_c.received_total, None);
+            first.finish(ProgressStageState::Finished);
+            second.finish(ProgressStageState::Finished);
         });
 
-        assert_eq!(events.len(), 2);
+        assert_eq!(events.len(), 4);
+        assert_eq!(events[0]["stage_id"], events[2]["stage_id"]);
+        assert_eq!(events[1]["stage_id"], events[3]["stage_id"]);
+        assert_ne!(events[0]["stage_id"], events[1]["stage_id"]);
         assert_eq!(
             events[0].get("target_key").map(String::as_str),
-            Some("target-a")
+            Some(a.as_str())
         );
         assert_eq!(
             events[0].get("received_bytes").map(String::as_str),
@@ -2046,7 +1815,7 @@ mod tests {
         );
         assert_eq!(
             events[1].get("target_key").map(String::as_str),
-            Some("target-c")
+            Some(c.as_str())
         );
         assert_eq!(
             events[1].get("received_bytes").map(String::as_str),
@@ -2073,28 +1842,27 @@ mod tests {
         let a = progress.for_target("target-a");
         let b = progress.for_target("target-b");
 
-        let ev_a_start = a
-            .phase_deferred_at(ProgressPhase::Publish, ProgressStageState::Running, t0)
-            .expect("target-a publish start event");
-        assert_eq!(ev_a_start.duration_ms, 0);
-
-        let ev_b_start = b
-            .phase_deferred_at(ProgressPhase::Publish, ProgressStageState::Running, t1)
-            .expect("target-b publish start event");
-        assert_eq!(ev_b_start.duration_ms, 0);
-
-        let ev_a_done = a
-            .phase_deferred_at(ProgressPhase::Publish, ProgressStageState::Finished, t2)
-            .expect("target-a publish finish event");
-        assert_eq!(ev_a_done.duration_ms, 70);
-        assert_eq!(progress.latest().publish_stage.unwrap().duration_ms, 70);
-
-        let ev_b_done = b
-            .phase_deferred_at(ProgressPhase::Publish, ProgressStageState::Finished, t3)
-            .expect("target-b publish finish event");
-        assert_eq!(ev_b_done.duration_ms, 85);
-        assert_eq!(progress.latest().publish_stage.unwrap().duration_ms, 85);
-
+        let events = capture_stage_events(|| {
+            let mut timers = Vec::new();
+            for (target, now) in [(&a, t0), (&b, t1)] {
+                target.phase_at(ProgressPhase::Publish, ProgressStageState::Running, now);
+                let timer = stages::Timer::new(ProgressPhase::Publish, "publish", now);
+                timer.start(target);
+                timers.push(timer);
+            }
+            for ((target, now, duration), timer) in
+                [(&a, t2, 70), (&b, t3, 85)].into_iter().zip(timers)
+            {
+                target.phase_at(ProgressPhase::Publish, ProgressStageState::Finished, now);
+                timer.emit(target, ProgressStageState::Finished, now, None, None, None);
+                assert_eq!(
+                    progress.latest().publish_stage.unwrap().duration_ms,
+                    duration
+                );
+            }
+        });
+        assert_eq!(events[2]["duration_ms"], "70");
+        assert_eq!(events[3]["duration_ms"], "85");
         assert!(
             progress
                 .shared
@@ -2189,22 +1957,17 @@ mod tests {
             );
         });
 
-        assert_eq!(events.len(), 3);
-        assert_eq!(
-            events[0].get("stage_state").map(String::as_str),
-            Some(ProgressStageState::Running.to_i32().to_string().as_str())
-        );
-        assert_eq!(events[0].get("duration_ms").map(String::as_str), Some("0"));
-        assert_eq!(
-            events[1].get("stage_state").map(String::as_str),
-            Some(ProgressStageState::Running.to_i32().to_string().as_str())
-        );
-        assert_eq!(events[1].get("duration_ms").map(String::as_str), Some("0"));
-        assert_eq!(
-            events[2].get("stage_state").map(String::as_str),
-            Some(ProgressStageState::Finished.to_i32().to_string().as_str())
-        );
-        assert_eq!(events[2].get("duration_ms").map(String::as_str), Some("25"));
+        assert_eq!(events.len(), 4);
+        assert_eq!(events[0]["stage_id"], events[1]["stage_id"]);
+        assert_eq!(events[2]["stage_id"], events[3]["stage_id"]);
+        assert_ne!(events[0]["stage_id"], events[2]["stage_id"]);
+        assert_eq!(events[0]["stage_state"], "1");
+        assert_eq!(events[1]["stage_state"], "0");
+        assert_eq!(events[1]["duration_ms"], "60");
+        assert_eq!(events[2]["stage_state"], "1");
+        assert_eq!(events[2]["duration_ms"], "0");
+        assert_eq!(events[3]["stage_state"], "2");
+        assert_eq!(events[3]["duration_ms"], "25");
         assert_eq!(progress.latest().active_targets[0].duration_ms, 25);
     }
 }

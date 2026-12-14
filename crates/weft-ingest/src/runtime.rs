@@ -3,8 +3,10 @@ use crate::jobs::{
     JobSnapshot, JobState, JobStore, SubmitJob, TargetExclusion, validate_lease,
 };
 use crate::{
-    Error, ProgressSnapshot, ProgressStream, Result, disk::Staging, pipeline,
-    progress::ProgressState,
+    Error, ProgressSnapshot, ProgressStream, Result,
+    disk::Staging,
+    pipeline,
+    progress::{ProgressState, Stage},
 };
 use futures::{
     FutureExt,
@@ -24,7 +26,9 @@ use weft_core::{
     managed_files::ManagedFiles,
 };
 use weft_plugin_host::{Attempt, PluginHandle};
-use weft_plugin_sdk::{CancellationToken, MAX_QUEUED, Manifest, ProviderCapacity};
+use weft_plugin_sdk::{
+    CancellationToken, MAX_QUEUED, Manifest, ProgressPhase, ProgressStageState, ProviderCapacity,
+};
 use weft_storage::Store;
 
 tokio::task_local! { static IN_COMPLETION_OBSERVER: (); }
@@ -97,6 +101,7 @@ struct QueuedRun {
     slots: RunSlots,
     ready: Option<(RunPermits, ClaimInspection)>,
     observation: file_io::PhaseGuard,
+    stage: Stage,
     check: Option<DownloadAdmission>,
 }
 
@@ -572,11 +577,10 @@ impl IngestRuntime {
             self.inner.config.provider_capacity.per_provider(),
         );
         progress.queued(&snapshot, &transfer);
-        let queued_event = progress.phase_deferred(
-            weft_plugin_sdk::ProgressPhase::Queued,
-            weft_plugin_sdk::ProgressStageState::Running,
-        );
+        progress.phase(ProgressPhase::Queued, ProgressStageState::Running);
         let task_progress = progress.clone();
+        let queued_stage = progress.deferred_stage(ProgressPhase::Queued, "queue");
+        let queued_event = queued_stage.timer();
         let observation = Task::begin(TaskKind::Ingest, previous_task_id);
         let observation_task_id = observation.task_id();
         let observation_run_id = observation.run_id();
@@ -592,10 +596,11 @@ impl IngestRuntime {
                     // The original task owns the admission guard even before its first poll,
                     // through slot/claim, provider/disk/SQL joins and completion below.
                     let result = if snapshot.state == JobState::Completed {
-                        task_progress.phase(
-                            weft_plugin_sdk::ProgressPhase::Publish,
-                            weft_plugin_sdk::ProgressStageState::Reused,
-                        );
+                        queued_stage.finish(ProgressStageState::Finished);
+                        task_progress
+                            .stage(ProgressPhase::Publish, "replay")
+                            .finish(ProgressStageState::Reused);
+                        task_progress.phase(ProgressPhase::Publish, ProgressStageState::Reused);
                         queue.finish(Outcome::Succeeded);
                         drop((queued, ready));
                         Ok(snapshot)
@@ -612,6 +617,7 @@ impl IngestRuntime {
                                     slots,
                                     ready,
                                     observation: queue,
+                                    stage: queued_stage,
                                     check,
                                 },
                                 &task_progress,
@@ -650,9 +656,7 @@ impl IngestRuntime {
         // synchronous tracing subscriber calling progress()/active_attempts()
         // never deadlocks, then release the spawned task after emission.
         drop(admission);
-        if let Some(event) = queued_event {
-            event.emit();
-        }
+        queued_event.start(&progress);
         let _ = start_tx.send(());
         Ok(RunHandle {
             done,
@@ -1181,17 +1185,13 @@ impl Inner {
             for target in &page {
                 if let Some(name) = &target.stage_name {
                     let scoped = progress.for_target(&target.key);
-                    scoped.phase(
-                        weft_plugin_sdk::ProgressPhase::Cleanup,
-                        weft_plugin_sdk::ProgressStageState::Running,
-                    );
-                    file_io::phase(Phase::Cleanup, WaitReason::BlockingIo)
-                        .observe(self.staging.remove(name))
+                    scoped
+                        .visible_stage(ProgressPhase::Cleanup, "withdraw")
+                        .observe(
+                            file_io::phase(Phase::Cleanup, WaitReason::BlockingIo)
+                                .observe(self.staging.remove(name)),
+                        )
                         .await?;
-                    scoped.phase(
-                        weft_plugin_sdk::ProgressPhase::Cleanup,
-                        weft_plugin_sdk::ProgressStageState::Finished,
-                    );
                 }
             }
             after = page.last().expect("nonempty target page").key.clone();
@@ -1209,8 +1209,8 @@ impl Inner {
     ) -> Result<JobSnapshot> {
         // A slow provider may queue for its own limit without occupying host capacity.
         let (_permits, inspection) = queued
-            .observation
-            .observe(async {
+            .stage
+            .observe(queued.observation.observe(async {
                 tokio::select! { biased;
                     _ = self.stop.cancelled() => Err(Error::Cancelled),
                     _ = stop.cancelled() => Err(Error::Cancelled),
@@ -1221,16 +1221,22 @@ impl Inner {
                         Ok((queued.slots.acquire().await?, None))
                     } => permits,
                 }
-            })
+            }))
             .await?;
         drop(queued.waiting);
         if let Some(check) = queued.check {
-            let result = tokio::task::spawn_blocking(move || check()).await?;
-            if self.stop.is_cancelled() || stop.is_cancelled() {
-                return Err(Error::Cancelled);
-            }
-            result.map_err(|error| Error::DownloadAdmission(Arc::new(error)))?;
+            progress
+                .stage(ProgressPhase::Queued, "admission")
+                .observe(async {
+                    let result = tokio::task::spawn_blocking(move || check()).await?;
+                    if self.stop.is_cancelled() || stop.is_cancelled() {
+                        return Err(Error::Cancelled);
+                    }
+                    result.map_err(|error| Error::DownloadAdmission(Arc::new(error)))
+                })
+                .await?;
         }
+        let claim_stage = progress.stage(ProgressPhase::Queued, "claim");
         let claim = file_io::phase(Phase::Claim, WaitReason::Database)
             .observe(async {
                 let claim = match inspection {
@@ -1248,12 +1254,21 @@ impl Inner {
                 file_io::current().claimed(claim.snapshot().attempt);
                 Ok::<_, JobError>(claim)
             })
-            .await?;
+            .await
+            .map_err(Error::from);
+        let claim = match claim {
+            Ok(claim) => claim,
+            Err(error) => {
+                claim_stage.fail(&error);
+                return Err(error);
+            }
+        };
         let claim = match &context {
             ContextInput::Resumable(_, exclusion) => claim.with_target_exclusion(*exclusion),
             _ => claim,
         };
         progress.claimed(claim.snapshot(), claim.transfer());
+        claim_stage.finish(ProgressStageState::Finished);
         let observation = Observation::begin(Operation::JobAttempt);
         let result = file_io::phase(Phase::Execute, WaitReason::None)
             .observe(self.run_claim(&claim, &plugin, context, &stop, progress))
@@ -1289,10 +1304,15 @@ impl Inner {
             let context = match context {
                 ContextInput::Fixed(bytes) => bytes,
                 ContextInput::Prepared(prepare) | ContextInput::Resumable(prepare, _) => {
-                    file_io::phase(Phase::ContextPreparation, WaitReason::Provider)
-                        .observe(prepare(attempt.clone(), context_stop.clone()))
-                        .await
-                        .map_err(|error| Error::ContextPreparation(Arc::new(error)))?
+                    progress
+                        .stage(ProgressPhase::Resolve, "context")
+                        .observe(async {
+                            file_io::phase(Phase::ContextPreparation, WaitReason::Provider)
+                                .observe(prepare(attempt.clone(), context_stop.clone()))
+                                .await
+                                .map_err(|error| Error::ContextPreparation(Arc::new(error)))
+                        })
+                        .await?
                 }
             };
             if context.len() > weft_plugin_sdk::MAX_CONTROL_BYTES {

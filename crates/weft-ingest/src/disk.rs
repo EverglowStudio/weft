@@ -251,6 +251,7 @@ impl Staging {
         source: &crate::jobs::SourceTarget,
         recovered: Option<Recovered>,
         stop: CancellationToken,
+        progress: crate::progress::ProgressState,
     ) -> Result<Writer> {
         let path = self.path(name)?;
         let size = source.size;
@@ -274,6 +275,7 @@ impl Staging {
         let (send, mut receive) = mpsc::channel::<Vec<u8>>(1);
         let finish_stop = stop.clone();
         let observation = file_io::phase(Phase::StageWrite, WaitReason::BlockingIo);
+        let dispatch = tracing::dispatcher::get_default(Clone::clone);
         let done = tokio::task::spawn_blocking(move || {
             observation.observe_sync(|| {
                 let (mut file, mut log) = match (recovered, size) {
@@ -336,23 +338,29 @@ impl Staging {
                     return Err(Error::SourceChanged);
                 }
                 file_io::current().waiting(WaitReason::BlockingIo);
-                let (hash, owned) = match file {
-                    Output::Known(file) => {
-                        let owned = file
-                            .finish(&disk_stop)
-                            .map_err(|error| staging_error(error.into()))?;
-                        (owned.manifest().hash.clone(), Some(owned))
-                    }
-                    Output::Streaming(file) => {
-                        file.file.sync_all()?;
-                        File::open(&staging.root)?.sync_all()?;
-                        (file.whole.finalize().to_hex().to_string(), None)
-                    }
-                };
-                Ok(Verified {
-                    hash,
-                    size: written,
-                    owned,
+                // The owned writer finalizes hashes and syncs its manifest and
+                // recovery file together. Keep that real boundary intact.
+                let _dispatch = tracing::dispatcher::set_default(&dispatch);
+                let sync = progress.stage(crate::ProgressPhase::Verify, "finalize_sync");
+                sync.observe_sync(|| {
+                    let (hash, owned) = match file {
+                        Output::Known(file) => {
+                            let owned = file
+                                .finish(&disk_stop)
+                                .map_err(|error| staging_error(error.into()))?;
+                            (owned.manifest().hash.clone(), Some(owned))
+                        }
+                        Output::Streaming(file) => {
+                            file.file.sync_all()?;
+                            File::open(&staging.root)?.sync_all()?;
+                            (file.whole.finalize().to_hex().to_string(), None)
+                        }
+                    };
+                    Ok(Verified {
+                        hash,
+                        size: written,
+                        owned,
+                    })
                 })
             })
         });
@@ -457,6 +465,14 @@ mod tests {
                 },
                 None,
                 CancellationToken::new(),
+                crate::progress::ProgressState::new(
+                    crate::JobKey {
+                        namespace: "test".into(),
+                        command_id: "writer".into(),
+                    },
+                    "node".into(),
+                    true,
+                ),
             )
             .await
             .unwrap();
