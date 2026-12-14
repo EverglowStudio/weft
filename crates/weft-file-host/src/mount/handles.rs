@@ -371,6 +371,7 @@ impl Inner {
             }
         };
         let opened = wire::OpenedHandle {
+            immutable_reader: matches!(resource, Resource::Read(_)),
             handle_id: request.handle_id.clone(),
             snapshot,
         };

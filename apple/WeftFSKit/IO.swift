@@ -12,13 +12,14 @@ extension WeftVolume {
             defer { lease.finish() }
             guard offset >= 0, length >= 0, length <= buffer.length else { throw fsError(EINVAL) }
             let nativeID = try id(item)
+            let pagingEpoch = try bridge.kernelPagingEpoch(nativeId: nativeID)
             var filled = 0
             repeat {
                 if Task.isCancelled { throw fsError(ECANCELED) }
                 let requested = min(length - filled, 256 * 1024)
                 let (position, overflow) = UInt64(offset).addingReportingOverflow(UInt64(filled))
                 guard !overflow, position <= UInt64(Int64.max) else { throw fsError(EOVERFLOW) }
-                let result = try await bridge.readKernelItem(nativeId: nativeID, offset: position, length: UInt32(requested))
+                let result = try await bridge.readKernelItem(nativeId: nativeID, epoch: pagingEpoch, offset: position, length: UInt32(requested))
                 let bytes = result.data
                 let size = result.snapshot.attributes.size
                 let available = size > position ? size - position : 0

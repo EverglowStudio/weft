@@ -463,6 +463,18 @@ impl Inner {
         F: FnOnce(weft_core::CancellationToken) -> BoxFuture<'static, Result<T>> + Send + 'static,
     {
         let guard = self.admit(lane, false)?;
+        Ok(self.tracked_cancellable(guard, work))
+    }
+
+    fn tracked_cancellable<T, F>(
+        self: &Arc<Self>,
+        guard: Work,
+        work: F,
+    ) -> BoxFuture<'static, Result<T>>
+    where
+        T: Send + 'static,
+        F: FnOnce(weft_core::CancellationToken) -> BoxFuture<'static, Result<T>> + Send + 'static,
+    {
         let owner = self.clone();
         let cancel = weft_core::CancellationToken::new().drop_guard();
         let worker_cancel = cancel.token().clone();
@@ -477,12 +489,12 @@ impl Inner {
                 }
             }
         });
-        Ok(async move {
+        async move {
             let result = task.wait().await.map_err(|_| task_error())?;
             cancel.disarm();
             result
         }
-        .boxed())
+        .boxed()
     }
 }
 

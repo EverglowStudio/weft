@@ -13,6 +13,7 @@ pub(super) struct FixtureIo {
     closes: Vec<String>,
     creates: VecDeque<Snapshot>,
     wrong_incarnation: Option<u64>,
+    shared_writer: bool,
     fail_read_open: Option<MountError>,
     fail_write_open: Option<MountError>,
     open_gate: Option<(oneshot::Sender<()>, oneshot::Receiver<()>)>,
@@ -113,6 +114,7 @@ impl Fixture {
             snapshot.native_incarnation = wrong;
         }
         Ok(OpenedHandle {
+            immutable_reader: request.mode == OpenMode::Read && !io.shared_writer,
             handle_id: request.handle_id,
             snapshot,
         })
@@ -1599,7 +1601,11 @@ async fn kernel_pages_after_close_use_independent_exact_version_readers() {
         .unwrap();
     bridge.open_item(native, OpenMode::Read).await.unwrap();
     assert_eq!(
-        bridge.read_kernel_item(native, 0, 8).await.unwrap().data,
+        bridge
+            .read_kernel_item(native, bridge.kernel_paging_epoch(native).unwrap(), 0, 8)
+            .await
+            .unwrap()
+            .data,
         b"verified"
     );
     bridge.close_item(native).await.unwrap();
@@ -1607,7 +1613,12 @@ async fn kernel_pages_after_close_use_independent_exact_version_readers() {
     for (offset, bytes) in [(9, b"page".as_slice()), (0, b"verified page"), (13, b"")] {
         assert_eq!(
             bridge
-                .read_kernel_item(native, offset, 64)
+                .read_kernel_item(
+                    native,
+                    bridge.kernel_paging_epoch(native).unwrap(),
+                    offset,
+                    64
+                )
                 .await
                 .unwrap()
                 .data,
@@ -1626,7 +1637,9 @@ async fn kernel_pages_after_close_use_independent_exact_version_readers() {
         "no longer allowed",
     ));
     assert!(matches!(
-        bridge.read_kernel_item(native, 0, 5).await,
+        bridge
+            .read_kernel_item(native, bridge.kernel_paging_epoch(native).unwrap(), 0, 5)
+            .await,
         Err(MountError::Failure {
             code: FailureCode::PermissionDenied,
             ..
@@ -1646,7 +1659,9 @@ async fn kernel_pages_after_close_use_independent_exact_version_readers() {
             .hash = "b".repeat(64);
     }
     assert!(matches!(
-        bridge.read_kernel_item(native, 0, 5).await,
+        bridge
+            .read_kernel_item(native, bridge.kernel_paging_epoch(native).unwrap(), 0, 5)
+            .await,
         Err(MountError::Failure {
             code: FailureCode::Stale,
             ..
@@ -1655,11 +1670,21 @@ async fn kernel_pages_after_close_use_independent_exact_version_readers() {
     assert!(fixture.io.lock().unwrap().handles.is_empty());
     bridge.open_item(native, OpenMode::Write).await.unwrap();
     bridge.close_item(native).await.unwrap();
-    assert!(bridge.read_kernel_item(native, 0, 5).await.is_err());
+    assert!(
+        bridge
+            .read_kernel_item(native, bridge.kernel_paging_epoch(native).unwrap(), 0, 5)
+            .await
+            .is_err()
+    );
     bridge.open_item(native, OpenMode::Read).await.unwrap();
     bridge.close_item(native).await.unwrap();
     bridge.retire_item(native).unwrap();
-    assert!(bridge.read_kernel_item(native, 0, 5).await.is_err());
+    assert!(
+        bridge
+            .read_kernel_item(native, bridge.kernel_paging_epoch(native).unwrap(), 0, 5)
+            .await
+            .is_err()
+    );
     bridge.reclaim_item(native).await.unwrap();
     bridge.detach().await.unwrap();
     server.close().await;
@@ -1675,11 +1700,40 @@ async fn cancelled_kernel_page_releases_its_temporary_handle_before_reclaim() {
         .unwrap();
     bridge.open_item(native, OpenMode::Read).await.unwrap();
     bridge.close_item(native).await.unwrap();
+
+    let helper = bridge
+        .retain_item(fixture.pin(fixture.content(71, 52, 21, b"available".to_vec())))
+        .unwrap();
+    bridge.open_item(helper, OpenMode::Read).await.unwrap();
+    let gate = Arc::new(Notify::new());
+    let (tx, mut requests) = tokio::sync::mpsc::unbounded_channel();
+    {
+        let mut io = fixture.io.lock().unwrap();
+        io.read_entered = Some(tx);
+        io.read_gate = Some(gate.clone());
+        io.read_hold_offset = Some(0);
+    }
+    let mut held = Vec::new();
+    for _ in 1..MAX_READ_OPERATIONS {
+        let bridge = bridge.clone();
+        held.push(tokio::spawn(
+            async move { bridge.read_item(helper, 0, 1).await },
+        ));
+    }
+    for _ in 1..MAX_READ_OPERATIONS {
+        assert_eq!(
+            tokio::time::timeout(Duration::from_secs(5), requests.recv())
+                .await
+                .unwrap(),
+            Some(0)
+        );
+    }
     let (entered_tx, mut entered) = tokio::sync::mpsc::unbounded_channel();
     let (closed_tx, mut closed) = tokio::sync::mpsc::unbounded_channel();
     let (release, rx) = tokio::sync::watch::channel(false);
     {
         let mut io = fixture.io.lock().unwrap();
+        io.read_hold_offset = Some(9);
         io.read_gate = Some(Arc::new(Notify::new()));
         io.read_entered = Some(entered_tx);
         io.close_entered = Some(closed_tx);
@@ -1687,7 +1741,11 @@ async fn cancelled_kernel_page_releases_its_temporary_handle_before_reclaim() {
     }
     let consumer = tokio::spawn({
         let bridge = bridge.clone();
-        async move { bridge.read_kernel_item(native, 9, 4).await }
+        async move {
+            bridge
+                .read_kernel_item(native, bridge.kernel_paging_epoch(native).unwrap(), 9, 4)
+                .await
+        }
     });
     let limit = Duration::from_secs(5);
     assert_eq!(
@@ -1701,12 +1759,59 @@ async fn cancelled_kernel_page_releases_its_temporary_handle_before_reclaim() {
         .unwrap()
         .unwrap();
     assert!(fixture.io.lock().unwrap().handles.contains_key(&closing));
+    assert_eq!(bridge.read_item(helper, 1, 1).await.unwrap().data, b"v");
+    gate.notify_waiters();
+    for h in held {
+        h.await.unwrap().unwrap();
+    }
     release.send(true).unwrap();
+    bridge.close_item(helper).await.unwrap();
     tokio::time::timeout(limit, bridge.reclaim_item(native))
         .await
         .unwrap()
         .unwrap();
     assert!(fixture.io.lock().unwrap().handles.is_empty());
+    bridge.detach().await.unwrap();
+    server.close().await;
+}
+
+#[tokio::test]
+async fn kernel_page_scope_cannot_cross_reopen_or_borrow_dirty_bytes() {
+    let fixture = Fixture::new(delivery());
+    let server = Server::start(fixture.clone()).await;
+    let bridge = MountBridge::new(server.client(), fixture.info.clone());
+    let native = bridge
+        .retain_item(fixture.pin(mapped_file(&fixture)))
+        .unwrap();
+    fixture.io.lock().unwrap().shared_writer = true;
+    bridge.open_item(native, OpenMode::Read).await.unwrap();
+    bridge.close_item(native).await.unwrap();
+    assert_eq!(bridge.kernel_paging_epoch(native).unwrap(), 0);
+    assert!(bridge.read_kernel_item(native, 0, 0, 1).await.is_err());
+    fixture.io.lock().unwrap().shared_writer = false;
+    bridge.open_item(native, OpenMode::Read).await.unwrap();
+    bridge.close_item(native).await.unwrap();
+    let epoch = bridge.kernel_paging_epoch(native).unwrap();
+    assert_ne!(epoch, 0);
+    assert_eq!(
+        bridge
+            .read_kernel_item(native, epoch, 0, 8)
+            .await
+            .unwrap()
+            .data,
+        b"verified"
+    );
+    fixture.io.lock().unwrap().shared_writer = true;
+    assert!(bridge.read_kernel_item(native, epoch, 8, 5).await.is_err());
+    assert!(fixture.io.lock().unwrap().handles.is_empty());
+    fixture.io.lock().unwrap().shared_writer = false;
+    bridge.open_item(native, OpenMode::Write).await.unwrap();
+    assert!(bridge.read_kernel_item(native, epoch, 8, 5).await.is_err());
+    bridge.close_item(native).await.unwrap();
+    bridge.open_item(native, OpenMode::Read).await.unwrap();
+    bridge.close_item(native).await.unwrap();
+    assert!(bridge.read_kernel_item(native, epoch, 8, 5).await.is_err());
+    bridge.reclaim_item(native).await.unwrap();
     bridge.detach().await.unwrap();
     server.close().await;
 }

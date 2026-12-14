@@ -292,7 +292,7 @@ impl Inner {
         if let Some(slot) = slot.as_mut() {
             slot.opened = true;
         }
-        if read_only {
+        if read_only && opened.immutable_reader {
             io.paging_file = opened.snapshot.entry.file.clone();
         }
         Ok(opened)
@@ -804,24 +804,38 @@ impl MountBridge {
         })
         .await
     }
+    /// Capture once per native callback. A later block of a page read cannot
+    /// fall back to an ordinary reader following a concurrent reopen.
+    pub fn kernel_paging_epoch(&self, native_id: u64) -> Result<u64> {
+        Ok(self
+            .inner
+            .item(native_id)?
+            .paging_epoch
+            .load(Ordering::Acquire))
+    }
+
     /// FSKit can request a mapped page after its final descriptor close. Such
     /// reads have no matching future close and must never revive the old handle.
     pub async fn read_kernel_item(
         &self,
         native_id: u64,
+        epoch: u64,
         offset: u64,
         length: u32,
     ) -> Result<ReadResult> {
-        let item = self.inner.item(native_id)?;
-        let epoch = item.paging_epoch.load(Ordering::Acquire);
         if epoch == 0 {
             return self.read_item(native_id, offset, length).await;
         }
         bound(length as usize <= MAX_BLOCK_BYTES)?;
         let inner = self.inner.clone();
+        let item = inner.item(native_id)?;
+        // Cancellation frees the observer's read permit immediately. Detach
+        // still waits for the worker to reconcile its temporary UUID.
+        let _permit = inner.admit(Lane::Read, false)?;
         let transfer = Observation::begin(Operation::FileTransfer);
         let result = self
-            .owned_cancellable(Lane::Read, move |cancel| {
+            .inner
+            .tracked_cancellable(inner.admit_cleanup_work(), move |cancel| {
                 async move {
                     let mut io = tokio::select! {
                         biased;
@@ -859,6 +873,7 @@ impl MountBridge {
                             .await?;
                         item.check(&opened.snapshot)?;
                         if opened.handle_id != handle_id
+                            || !opened.immutable_reader
                             || opened.snapshot.entry.file.as_ref() != Some(&expected)
                         {
                             return Err(stale());

@@ -442,6 +442,8 @@ pub struct HandleRequest {
 #[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
 pub struct OpenedHandle {
     pub handle_id: String,
+    /// True only for an actual fixed reader. Read mode can also share a writer.
+    pub immutable_reader: bool,
     pub snapshot: Snapshot,
 }
 

@@ -69,6 +69,15 @@ impl Fixture {
             })
             .await
             .unwrap();
+        let handle = self
+            .mount
+            .inner
+            .handle(&wire::HandleRequest {
+                session: self.target.session.clone(),
+                handle_id: opened.handle_id.clone(),
+            })
+            .unwrap();
+        assert_eq!(opened.immutable_reader, handle.test_reader().is_some());
         wire::HandleRequest {
             session: self.target.session.clone(),
             handle_id: opened.handle_id,

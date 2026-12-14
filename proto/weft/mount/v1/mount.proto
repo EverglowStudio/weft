@@ -127,7 +127,7 @@ message SetXattrRequest { ItemRequest target = 1; string name = 2; bytes value =
 enum OpenMode { OPEN_MODE_UNSPECIFIED = 0; OPEN_MODE_READ = 1; OPEN_MODE_WRITE = 2; }
 message OpenRequest { ItemRequest target = 1; string handle_id = 2; OpenMode mode = 3; }
 message HandleRequest { MountSession session = 1; string handle_id = 2; }
-message OpenedHandle { string handle_id = 1; Snapshot snapshot = 2; }
+message OpenedHandle { string handle_id = 1; Snapshot snapshot = 2; bool immutable_reader = 3; }
 message ReadRequest { HandleRequest handle = 1; uint64 offset = 2; uint32 length = 3; }
 message ReadResult { bytes data = 1; Snapshot snapshot = 2; }
 message WriteRequest { HandleRequest handle = 1; uint64 offset = 2; bytes data = 3; string operation_id = 4; }

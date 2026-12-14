@@ -280,6 +280,7 @@ record!(OpenRequest {
 record!(HandleRequest { session, handle_id });
 record!(OpenedHandle {
     handle_id,
+    immutable_reader,
     snapshot
 });
 record!(ReadRequest {
