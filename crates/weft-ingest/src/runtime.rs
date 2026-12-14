@@ -33,7 +33,84 @@ use weft_storage::Store;
 
 tokio::task_local! { static IN_COMPLETION_OBSERVER: (); }
 
-type Completion = Owned<Result<JobRecord>>;
+type RunResult<T> = std::result::Result<T, RunFailure>;
+type Completion = Owned<RunResult<JobRecord>>;
+
+// Keep the claim's settlement proof on the shared result. A later join, reap
+// or withdrawal must never infer settlement from the current state of a job.
+#[derive(Clone, Debug)]
+enum RunFailure {
+    Shutdown(Error),
+    Settled(Error),
+}
+
+impl RunFailure {
+    fn error(&self) -> &Error {
+        match self {
+            Self::Shutdown(error) | Self::Settled(error) => error,
+        }
+    }
+
+    fn interrupted(&self) -> bool {
+        self.error().interrupted()
+    }
+
+    fn after_persistence(error: Error, persisted: JobResult<JobSnapshot>) -> Self {
+        let ordinary = error.is_provider_failure()
+            || matches!(
+                error,
+                Error::SourceChanged
+                    | Error::Job(JobError::SourceChanged | JobError::FileSizeLimit { .. })
+            );
+        match persisted {
+            Ok(snapshot)
+                if ordinary
+                    && snapshot.state == JobState::Failed
+                    && snapshot.failure.as_ref() == Some(&error.failure()) =>
+            {
+                Self::Settled(error)
+            }
+            Ok(_) | Err(JobError::LeaseLost) => Self::Shutdown(error),
+            Err(cleanup) => Self::Shutdown(Error::combine(error, cleanup.into())),
+        }
+    }
+}
+
+impl From<Error> for RunFailure {
+    fn from(error: Error) -> Self {
+        Self::Shutdown(error)
+    }
+}
+
+impl From<JobError> for RunFailure {
+    fn from(error: JobError) -> Self {
+        Error::from(error).into()
+    }
+}
+
+impl From<RunFailure> for Error {
+    fn from(failure: RunFailure) -> Self {
+        match failure {
+            RunFailure::Shutdown(error) | RunFailure::Settled(error) => error,
+        }
+    }
+}
+
+#[derive(Default)]
+struct Failures {
+    first: Option<Error>,
+    shutdown: Option<Error>,
+}
+
+impl Failures {
+    fn retain(&mut self, failure: RunFailure) {
+        if let RunFailure::Shutdown(error) = &failure {
+            self.shutdown.get_or_insert_with(|| error.clone());
+        }
+        self.first.get_or_insert_with(|| failure.into());
+    }
+}
+
 type SubmissionRecords = Arc<[JobResult<JobRecord>]>;
 
 struct SubmissionBatch {
@@ -191,7 +268,7 @@ pub(crate) struct Inner {
     downloads: WorkPool,
     processing: WorkPool,
     admission: Mutex<Admission>,
-    failure: Mutex<Option<Error>>,
+    failures: Mutex<Failures>,
 }
 
 #[derive(Default)]
@@ -340,7 +417,7 @@ impl IngestRuntime {
                 config,
                 processing: WorkPool::new(PROCESSING_SLOTS, PROCESSING_QUEUE, None),
                 admission: Mutex::new(Admission::default()),
-                failure: Mutex::new(None),
+                failures: Mutex::default(),
             }),
         })
     }
@@ -422,15 +499,16 @@ impl IngestRuntime {
             let index = batch.requests.len();
             batch.requests.push(request);
             let records = batch.records.clone();
-            let done = Owned::observe(async move { Ok(records.await?[index].clone()?) }, || {
-                Err(Error::Closed)
-            });
+            let done: Completion =
+                Owned::observe(async move { Ok(records.await?[index].clone()?) }, || {
+                    Err(Error::Closed.into())
+                });
             admission.submissions.push(done.clone());
             done
         };
         // Admission and registration share the close gate. Dropping this
         // observer leaves the owned SQL task and its result tracked by close.
-        done.await
+        done.await.map_err(Error::from)
     }
 
     /// Explicit start/resume. Supply the chosen registration and fresh context
@@ -631,15 +709,15 @@ impl IngestRuntime {
                     let result = inner
                         .completed(result.map(Box::new).map(JobRecord::Full))
                         .await;
-                    task_progress.finish(&result);
+                    task_progress.finish(public_result(&result));
                     drop(file_use);
                     result
                 })
                 .await;
-            observation.finish(outcome(&result), true);
+            observation.finish(outcome(public_result(&result)), true);
             result
         });
-        let done = tracked_completion(task, progress.clone());
+        let done = tracked_completion(task, progress.clone(), &self.inner);
         active.insert(
             key.clone(),
             Active {
@@ -684,7 +762,7 @@ impl IngestRuntime {
             && let Err(error) = done.await
             && !error.interrupted()
         {
-            return Err(error);
+            return Err(error.into());
         }
         Ok(record)
     }
@@ -748,14 +826,14 @@ impl IngestRuntime {
                                 .withdraw(task_key, worker, &task_progress)
                                 .await;
                             let result = inner.completed(result).await;
-                            task_progress.finish(&result);
+                            task_progress.finish(public_result(&result));
                             result
                         })
                         .await;
-                    observation.finish(outcome(&result), true);
+                    observation.finish(outcome(public_result(&result)), true);
                     result
                 });
-                let done = tracked_completion(task, progress.clone());
+                let done = tracked_completion(task, progress.clone(), &self.inner);
                 active.insert(
                     key.clone(),
                     Active {
@@ -773,7 +851,7 @@ impl IngestRuntime {
         };
         // The owned control task, including SQL and scratch cleanup, remains
         // tracked if this observer is dropped. Close awaits the same join.
-        done.await
+        done.await.map_err(Error::from)
     }
 
     /// Explicit owned compaction joins the entire prior completion, including its
@@ -850,9 +928,11 @@ impl IngestRuntime {
                     }
                     .await;
                     let result = match (joined, result) {
-                        (Ok(()), result) => result,
+                        (Ok(()), result) => result.map_err(RunFailure::from),
                         (Err(primary), Ok(_)) => Err(primary),
-                        (Err(primary), Err(cleanup)) => Err(Error::combine(primary, cleanup)),
+                        (Err(primary), Err(cleanup)) => {
+                            Err(Error::combine(primary.into(), cleanup).into())
+                        }
                     };
                     // Pending projection leaves the completed job intact. Only an
                     // attempted compaction or an actual worker failure notifies the observer.
@@ -860,10 +940,10 @@ impl IngestRuntime {
                         Ok(JobRecord::Full(_)) => result,
                         result => inner.completed(result).await,
                     };
-                    task_progress.finish(&result);
+                    task_progress.finish(public_result(&result));
                     result
                 });
-                let done = tracked_completion(task, progress.clone());
+                let done = tracked_completion(task, progress.clone(), &self.inner);
                 active.insert(
                     key.clone(),
                     Active {
@@ -954,7 +1034,7 @@ impl IngestRuntime {
                     {
                         inner.retain_failure(error);
                     }
-                    let result: Result<JobRecord> = async {
+                    let result: RunResult<JobRecord> = async {
                         if inner
                             .jobs
                             .is_settled_unsuccessful_for_node(&task_key, &inner.node)
@@ -972,10 +1052,10 @@ impl IngestRuntime {
                     {
                         inner.retain_failure(error.clone());
                     }
-                    task_progress.finish(&result);
+                    task_progress.finish(public_result(&result));
                     result
                 });
-                let done = tracked_completion(task, progress.clone());
+                let done = tracked_completion(task, progress.clone(), &self.inner);
                 active.insert(
                     key.clone(),
                     Active {
@@ -1009,6 +1089,16 @@ impl IngestRuntime {
     /// resume; a durable withdrawal remains Cancelled. SQL publication already
     /// holding the job lock finishes before pause/withdrawal can return.
     pub async fn close(&self) -> Result<()> {
+        self.drain(|failures| &failures.first).await
+    }
+
+    /// Perform the same complete drain as close, reporting the first fault
+    /// other than an ordinary job failure confirmed by its own SQL commit.
+    pub async fn close_for_shutdown(&self) -> Result<()> {
+        self.drain(|failures| &failures.shutdown).await
+    }
+
+    async fn drain(&self, select: fn(&Failures) -> &Option<Error>) -> Result<()> {
         self.begin_close();
         let observation = Task::begin(TaskKind::Close, None);
         let observed = observation.context();
@@ -1036,16 +1126,12 @@ impl IngestRuntime {
                         self.inner.staging.close();
                         // Owned tasks retain their final business/notification error before
                         // completing. Do not replace the first one with HashMap join order.
-                        if let Some(error) =
-                            self.inner.failure.lock().expect("ingest failure").clone()
-                        {
-                            return Err(error);
-                        }
-                        Ok(())
+                        let failures = self.inner.failures.lock().expect("ingest failures");
+                        select(&failures).clone().map_or(Ok(()), Err)
                     }),
             )
             .await;
-        observation.finish(outcome(&result), true);
+        observation.finish(outcome(result.as_ref()), true);
         result
     }
 }
@@ -1078,7 +1164,7 @@ impl Inner {
         Ok(result?.into())
     }
 
-    async fn completed(&self, result: Result<JobRecord>) -> Result<JobRecord> {
+    async fn completed(&self, result: RunResult<JobRecord>) -> RunResult<JobRecord> {
         // No admission, SQL, or failure lock is held across this external callback.
         let notification = match &self.completion {
             Some(completion) => file_io::phase(Phase::CompletionDrain, WaitReason::OwnedDrain)
@@ -1089,8 +1175,11 @@ impl Inner {
         };
         let result = match (result, notification) {
             (Ok(snapshot), Ok(())) => Ok(snapshot),
-            (Err(error), Ok(())) | (Ok(_), Err(error)) => Err(error),
-            (Err(error), Err(notification)) => Err(Error::combine(error, notification)),
+            (Err(error), Ok(())) => Err(error),
+            (Ok(_), Err(error)) => Err(error.into()),
+            (Err(error), Err(notification)) => {
+                Err(Error::combine(error.into(), notification).into())
+            }
         };
         if let Err(error) = &result
             && !error.interrupted()
@@ -1100,11 +1189,11 @@ impl Inner {
         result
     }
 
-    fn retain_failure(&self, error: Error) {
-        let mut failure = self.failure.lock().expect("ingest failure");
-        if failure.is_none() {
-            *failure = Some(error);
-        }
+    fn retain_failure(&self, failure: RunFailure) {
+        self.failures
+            .lock()
+            .expect("ingest failures")
+            .retain(failure);
     }
 
     fn reap_completed(&self, active: &mut HashMap<JobKey, Active>, retain: Option<&JobKey>) {
@@ -1118,10 +1207,7 @@ impl Inner {
                     if let Err(error) = result
                         && !error.interrupted()
                     {
-                        let mut failure = self.failure.lock().expect("ingest failure");
-                        if failure.is_none() {
-                            *failure = Some(error);
-                        }
+                        self.retain_failure(error);
                     }
                     false
                 }
@@ -1134,7 +1220,7 @@ impl Inner {
         key: JobKey,
         worker: Option<Completion>,
         progress: &ProgressState,
-    ) -> Result<JobRecord> {
+    ) -> RunResult<JobRecord> {
         let cancelled = file_io::phase(Phase::Sql, WaitReason::Database)
             .observe(self.jobs.cancel(&key))
             .await
@@ -1161,14 +1247,15 @@ impl Inner {
             (Ok(snapshot), Ok(())) => Ok(snapshot),
             (Ok(snapshot), Err(error)) if error.interrupted() => Ok(snapshot),
             (Ok(_), Err(error)) => Err(error),
-            (Err(error), Ok(())) => Err(error),
-            (Err(error), Err(join)) if join.interrupted() => Err(error),
-            (Err(error), Err(join)) => Err(Error::combine(error, join)),
+            (Err(error), Ok(())) => Err(error.into()),
+            (Err(error), Err(join)) if join.interrupted() => Err(error.into()),
+            (Err(error), Err(join)) => Err(Error::combine(error, join.into()).into()),
         };
         match (result, cleanup) {
             (Ok(snapshot), Ok(())) => Ok(snapshot),
-            (Err(error), Ok(())) | (Ok(_), Err(error)) => Err(error),
-            (Err(error), Err(cleanup)) => Err(Error::combine(error, cleanup)),
+            (Err(error), Ok(())) => Err(error),
+            (Ok(_), Err(error)) => Err(error.into()),
+            (Err(error), Err(cleanup)) => Err(Error::combine(error.into(), cleanup).into()),
         }
     }
 
@@ -1206,7 +1293,7 @@ impl Inner {
         stop: CancellationToken,
         queued: QueuedRun,
         progress: &ProgressState,
-    ) -> Result<JobSnapshot> {
+    ) -> RunResult<JobSnapshot> {
         // A slow provider may queue for its own limit without occupying host capacity.
         let (_permits, inspection) = queued
             .stage
@@ -1260,7 +1347,7 @@ impl Inner {
             Ok(claim) => claim,
             Err(error) => {
                 claim_stage.fail(&error);
-                return Err(error);
+                return Err(error.into());
             }
         };
         let claim = match &context {
@@ -1273,11 +1360,7 @@ impl Inner {
         let result = file_io::phase(Phase::Execute, WaitReason::None)
             .observe(self.run_claim(&claim, &plugin, context, &stop, progress))
             .await;
-        observation.finish(match &result {
-            Ok(_) => Outcome::Succeeded,
-            Err(error) if error.interrupted() => Outcome::Interrupted,
-            Err(_) => Outcome::Failed,
-        });
+        observation.finish(outcome(public_result(&result)));
         result
     }
 
@@ -1288,12 +1371,13 @@ impl Inner {
         context: ContextInput,
         stop: &CancellationToken,
         progress: &ProgressState,
-    ) -> Result<JobSnapshot> {
+    ) -> RunResult<JobSnapshot> {
         let resumable = matches!(context, ContextInput::Resumable(..));
         let attempt = Attempt::new(
             claim.snapshot().request.key.request_id()?,
             claim.snapshot().attempt,
-        )?;
+        )
+        .map_err(Error::from)?;
         let disk_stop = weft_core::CancellationToken::new();
         let context_stop = CancellationToken::new();
         // Stopping sibling writers after a file failure must preserve the route
@@ -1401,14 +1485,14 @@ impl Inner {
             && let Err(error) = file_io::phase(Phase::HeartbeatDrain, WaitReason::OwnedDrain)
                 .observe(beat_done)
                 .await
-            && interrupted.is_none()
+            && (interrupted.is_none() || !error.interrupted())
         {
             interrupted = Some(error);
         }
         if interrupted.is_none() && matches!(result, Err(Error::ProviderLost)) {
             let paused = self.jobs.pause(claim).await?;
             progress.durable(paused.state);
-            return Err(Error::ProviderLost);
+            return Err(Error::ProviderLost.into());
         }
         let error = match (result, interrupted) {
             (Ok(()), None) => match file_io::phase(Phase::Sql, WaitReason::Database)
@@ -1418,10 +1502,22 @@ impl Inner {
                 Ok(snapshot) => return Ok(snapshot),
                 Err(error) => error.into(),
             },
+            (Err(error), Some(heartbeat)) if !error.interrupted() && !heartbeat.interrupted() => {
+                Error::combine(error, heartbeat)
+            }
             (Err(error), _) if !error.interrupted() => error,
             (_, Some(error)) => error,
             (Err(error), None) => error,
         };
+        Err(self.persist_failure(claim, progress, error).await)
+    }
+
+    async fn persist_failure(
+        &self,
+        claim: &JobClaim,
+        progress: &ProgressState,
+        error: Error,
+    ) -> RunFailure {
         let persisted = if error.interrupted() {
             file_io::phase(Phase::Sql, WaitReason::Database)
                 .observe(self.jobs.pause(claim))
@@ -1431,18 +1527,18 @@ impl Inner {
                 .observe(self.jobs.fail(claim, error.failure()))
                 .await
         };
-        match persisted {
-            Ok(snapshot) => {
-                progress.durable(snapshot.state);
-                Err(error)
-            }
-            Err(JobError::LeaseLost) => Err(error),
-            Err(cleanup) => Err(Error::combine(error, cleanup.into())),
+        if let Ok(snapshot) = &persisted {
+            progress.durable(snapshot.state);
         }
+        RunFailure::after_persistence(error, persisted)
     }
 }
 
-fn outcome<T>(result: &Result<T>) -> Outcome {
+fn public_result<T>(result: &RunResult<T>) -> std::result::Result<&T, &Error> {
+    result.as_ref().map_err(RunFailure::error)
+}
+
+fn outcome<T>(result: std::result::Result<&T, &Error>) -> Outcome {
     match result {
         Ok(_) => Outcome::Succeeded,
         Err(error) if error.interrupted() => Outcome::Interrupted,
@@ -1451,23 +1547,35 @@ fn outcome<T>(result: &Result<T>) -> Outcome {
 }
 
 fn tracked_completion(
-    task: tokio::task::JoinHandle<Result<JobRecord>>,
+    task: tokio::task::JoinHandle<RunResult<JobRecord>>,
     progress: ProgressState,
+    inner: &Arc<Inner>,
 ) -> Completion {
+    let owner = Arc::downgrade(inner);
     Owned::observe(
         async move {
             match task.await {
                 Ok(result) => result,
                 Err(error) => {
-                    let result = Err(Error::from(error));
-                    progress.finish(&result);
+                    // A panicking worker bypassed completed(). Record it before
+                    // waking its observers, independently of later reap order.
+                    let failure = RunFailure::Shutdown(Error::from(error));
+                    if let Some(inner) = owner.upgrade() {
+                        inner.retain_failure(failure.clone());
+                    }
+                    let result: RunResult<JobRecord> = Err(failure);
+                    progress.finish(public_result(&result));
                     result
                 }
             }
         },
-        || Err(Error::Closed),
+        || Err(Error::Closed.into()),
     )
 }
+
+#[cfg(test)]
+#[path = "runtime_shutdown.rs"]
+mod shutdown;
 
 #[cfg(test)]
 mod tests {

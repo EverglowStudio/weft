@@ -105,6 +105,28 @@ impl From<tokio::task::JoinError> for Error {
 }
 
 impl Error {
+    /// A provider call failure alone. The caller must separately confirm that
+    /// the job was durably settled. Host, observation and cleanup faults stay fatal.
+    pub fn is_provider_failure(&self) -> bool {
+        use weft_plugin_host::Error as Host;
+        match self {
+            Self::Provider(error @ (Host::Rpc(_) | Host::RemoteTimeout(_) | Host::Timeout)) => {
+                !error.requires_quarantine() && !error.is_disconnected()
+            }
+            // A stream can replay its exact terminal RPC result when joined.
+            // Distinct errors (even with identical wire codes) are never a replay.
+            Self::Cleanup { cause, cleanup } => match (cause.as_ref(), cleanup.as_ref()) {
+                (Self::Provider(Host::Rpc(a)), Self::Provider(Host::Rpc(b)))
+                | (
+                    Self::Provider(Host::RemoteTimeout(a)),
+                    Self::Provider(Host::RemoteTimeout(b)),
+                ) => Arc::ptr_eq(a, b) && cause.is_provider_failure(),
+                _ => false,
+            },
+            _ => false,
+        }
+    }
+
     /// Called only after a single file's RPC and disk writer have drained.
     /// A failure of the job, process or storage never becomes a target retry.
     pub(crate) fn file_failure(&self) -> FileFailure {

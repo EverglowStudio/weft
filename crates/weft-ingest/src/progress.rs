@@ -691,7 +691,7 @@ impl ProgressState {
         });
     }
 
-    pub fn finish(&self, result: &Result<JobRecord>) {
+    pub fn finish(&self, result: std::result::Result<&JobRecord, &Error>) {
         let mut tracker = self.shared.tracker.lock().expect("ingest progress tracker");
         tracker.active_targets.clear();
         tracker.active_leases.clear();
