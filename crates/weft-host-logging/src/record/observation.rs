@@ -7,9 +7,12 @@ use tracing::{
     field::{Field, Visit},
 };
 
+const INGEST: &str = "weft.ingest";
+const MOUNT_READ: &str = "weft::mount_read";
+
 pub(super) fn record(event: &Event<'_>, output: &mut Visitor) -> u64 {
     let target = event.metadata().target();
-    if !matches!(target, "weft.ingest" | "weft.mount" | "weft.cache") {
+    if !matches!(target, INGEST | MOUNT_READ | "weft.mount" | "weft.cache") {
         event.record(output);
         return 0;
     }
@@ -28,7 +31,62 @@ struct Observation<'a> {
     redacted: u64,
 }
 
-fn metric(key: &str) -> bool {
+fn metric(target: &str, key: &str) -> bool {
+    if target == INGEST {
+        return matches!(
+            key,
+            "attempt"
+                | "phase"
+                | "stage_state"
+                | "sequence"
+                | "duration_ms"
+                | "received_bytes"
+                | "source_download_bytes"
+                | "error_code"
+                | "cleanup_error_code"
+                | "errno"
+                | "http_status"
+        );
+    }
+    if target == MOUNT_READ {
+        return matches!(
+            key,
+            "reader"
+                | "read"
+                | "reads"
+                | "active"
+                | "active_at_close"
+                | "request_id"
+                | "block_id"
+                | "observers"
+                | "offset"
+                | "requested"
+                | "bytes"
+                | "received_bytes"
+                | "status"
+                | "expiry_status"
+                | "ticket_rpcs"
+                | "elapsed_us"
+                | "queue_us"
+                | "disk_us"
+                | "identity_us"
+                | "manifest_us"
+                | "page_us"
+                | "ticket_us"
+                | "renewal_us"
+                | "headers_us"
+                | "first_byte_us"
+                | "body_us"
+                | "verify_us"
+                | "write_us"
+                | "age_us"
+                | "dispatch_us"
+                | "lifetime_us"
+                | "drain_us"
+                | "last_read_to_close_us"
+                | "first_reply_us"
+        );
+    }
     matches!(
         key,
         "attempt"
@@ -102,19 +160,160 @@ fn metric(key: &str) -> bool {
     )
 }
 
-fn identifier(key: &str, value: &str) -> bool {
+fn digest(value: &str) -> bool {
+    value.len() == 64
+        && value
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || matches!(byte, b'a'..=b'f'))
+}
+
+fn identifier(target: &str, key: &str, value: &str) -> bool {
     match key {
-        "job_id" | "target_key" => {
-            value.len() == 64
-                && value
-                    .bytes()
-                    .all(|byte| byte.is_ascii_digit() || matches!(byte, b'a'..=b'f'))
+        // RunTrace retains canonical command UUIDs and hashes other job keys.
+        "job_id" if target == INGEST => {
+            digest(value)
+                || uuid::Uuid::try_parse(value)
+                    .is_ok_and(|id| !id.is_nil() && id.to_string() == value)
         }
-        "error_id" | "stage_id" => uuid::Uuid::try_parse(value).is_ok_and(|id| {
+        "job_id" | "target_key" => digest(value),
+        "run_id" if target != INGEST => false,
+        "run_id" | "error_id" | "stage_id" => uuid::Uuid::try_parse(value).is_ok_and(|id| {
             id.get_variant() == uuid::Variant::RFC4122
                 && id.get_version_num() == 7
                 && id.to_string() == value
         }),
+        _ => false,
+    }
+}
+
+fn ingest_label(key: &str, value: &str) -> bool {
+    match key {
+        "event" => value == "ingest.stage",
+        "operation" => matches!(
+            value,
+            "queue"
+                | "admission"
+                | "claim"
+                | "context"
+                | "replay"
+                | "withdraw"
+                | "placement"
+                | "discover"
+                | "file_retry"
+                | "exclude"
+                | "publish"
+                | "cleanup"
+                | "resolve"
+                | "release"
+                | "ready_lookup"
+                | "ready_open"
+                | "ready_reuse"
+                | "recover"
+                | "stage_write"
+                | "read_admission"
+                | "prefetch"
+                | "transfer"
+                | "rpc_drain"
+                | "verify"
+                | "discard"
+                | "flush"
+                | "prepare"
+                | "seal"
+                | "finalize_sync"
+                | "provider"
+        ),
+        "failure_kind" => matches!(
+            value,
+            "Authentication"
+                | "Route"
+                | "Provider"
+                | "Protocol"
+                | "SourceChanged"
+                | "Disk"
+                | "Database"
+                | "Item"
+                | "Capacity"
+                | "Worker"
+        ),
+        "publication_effect" => matches!(value, "created" | "updated" | "replaced" | "unchanged"),
+        _ => false,
+    }
+}
+
+fn mount_label(key: &str, value: &str) -> bool {
+    match key {
+        "event" => matches!(
+            value,
+            "mount.read.open"
+                | "mount.read.rejected"
+                | "mount.read.block"
+                | "mount.read.reply"
+                | "mount.read.release"
+                | "mount.read.cancel"
+                | "mount.read.drain"
+        ),
+        "source" => matches!(value, "local" | "cache" | "remote"),
+        "phase" => matches!(
+            value,
+            "local_read"
+                | "cache_lookup"
+                | "cache_write"
+                | "identity"
+                | "manifest"
+                | "page_ticket"
+                | "page"
+                | "ticket"
+                | "range_headers"
+                | "ticket_renewal"
+                | "range_body"
+                | "verify"
+        ),
+        "outcome" => matches!(
+            value,
+            "ok" | "cancelled"
+                | "integrity"
+                | "timeout"
+                | "identity"
+                | "missing"
+                | "unavailable"
+                | "closed"
+                | "busy"
+                | "stale"
+                | "failed"
+        ),
+        // Rejections carry FailureCode. Open/reply carry Option<FailureCode>.
+        "code" => {
+            let code = value
+                .strip_prefix("Some(")
+                .and_then(|s| s.strip_suffix(')'))
+                .unwrap_or(value);
+            value == "None"
+                || matches!(
+                    code,
+                    "InvalidArgument"
+                        | "NotFound"
+                        | "AlreadyExists"
+                        | "NotDirectory"
+                        | "IsDirectory"
+                        | "NotEmpty"
+                        | "PermissionDenied"
+                        | "NoAttribute"
+                        | "TooLarge"
+                        | "NoSpace"
+                        | "Capacity"
+                        | "Conflict"
+                        | "Stale"
+                        | "Closed"
+                        | "Unavailable"
+                        | "DeadlineExceeded"
+                        | "ReplyLost"
+                        | "Io"
+                        | "Internal"
+                        | "Unsupported"
+                        | "NameTooLong"
+                        | "InvalidDirectoryCookie"
+                )
+        }
         _ => false,
     }
 }
@@ -131,7 +330,7 @@ impl Visit for Observation<'_> {
     }
 
     fn record_i64(&mut self, field: &Field, value: i64) {
-        if metric(field.name()) {
+        if metric(self.target, field.name()) {
             self.output.record_i64(field, value);
         } else {
             self.redacted += 1;
@@ -139,7 +338,7 @@ impl Visit for Observation<'_> {
     }
 
     fn record_u64(&mut self, field: &Field, value: u64) {
-        if metric(field.name()) {
+        if metric(self.target, field.name()) {
             self.output.record_u64(field, value);
         } else {
             self.redacted += 1;
@@ -147,17 +346,33 @@ impl Visit for Observation<'_> {
     }
 
     fn record_bool(&mut self, field: &Field, value: bool) {
-        if matches!(
-            field.name(),
-            "diagnostic_truncated"
-                | "retryable"
-                | "cache_hit"
-                | "shared"
-                | "cancelled"
-                | "drained"
-                | "reused"
-                | "success"
-        ) {
+        let allowed = match self.target {
+            MOUNT_READ => matches!(
+                field.name(),
+                "manifest_rpc" | "page_rpc" | "writer_backed" | "first"
+            ),
+            INGEST => matches!(
+                field.name(),
+                "failed"
+                    | "interrupted"
+                    | "skipped"
+                    | "unobserved"
+                    | "ready"
+                    | "diagnostic_truncated"
+            ),
+            _ => matches!(
+                field.name(),
+                "diagnostic_truncated"
+                    | "retryable"
+                    | "cache_hit"
+                    | "shared"
+                    | "cancelled"
+                    | "drained"
+                    | "reused"
+                    | "success"
+            ),
+        };
+        if allowed {
             self.output.record_bool(field, value);
         } else {
             self.redacted += 1;
@@ -165,24 +380,22 @@ impl Visit for Observation<'_> {
     }
 
     fn record_str(&mut self, field: &Field, value: &str) {
-        let event = field.name() == "event"
-            && matches!(
-                (self.target, value),
-                ("weft.ingest", "ingest.stage")
-                    | (
-                        "weft.mount",
-                        "mount.open"
-                            | "mount.read"
-                            | "mount.close"
-                            | "mount.drain"
-                            | "mount.unmount"
-                    )
-                    | (
-                        "weft.cache",
-                        "cache.read" | "cache.block" | "cache.fetch" | "cache.verify"
-                    )
-            );
-        if event || identifier(field.name(), value) {
+        let key = field.name();
+        let allowed = match self.target {
+            // No job, target, native handle, or file identity crosses this boundary.
+            MOUNT_READ => mount_label(key, value),
+            INGEST => ingest_label(key, value) || identifier(INGEST, key, value),
+            "weft.mount" if key == "event" => matches!(
+                value,
+                "mount.open" | "mount.read" | "mount.close" | "mount.drain" | "mount.unmount"
+            ),
+            "weft.cache" if key == "event" => matches!(
+                value,
+                "cache.read" | "cache.block" | "cache.fetch" | "cache.verify"
+            ),
+            _ => identifier(self.target, key, value),
+        };
+        if allowed {
             self.output.record_str(field, value);
         } else {
             self.redacted += 1;
@@ -198,12 +411,17 @@ impl Visit for Observation<'_> {
     }
 
     fn record_debug(&mut self, field: &Field, value: &dyn fmt::Debug) {
-        // The ingest producer uses % for its hashed job identity. Avoid
-        // formatting messages, errors and any other arbitrary Debug values.
-        if matches!(
-            field.name(),
-            "job_id" | "target_key" | "error_id" | "stage_id"
-        ) {
+        // Validate the bounded display of IDs and enum variants against
+        // the same closed sets as borrowed text. Never format other fields.
+        let allowed = match self.target {
+            MOUNT_READ => field.name() == "code",
+            INGEST if matches!(field.name(), "run_id" | "failure_kind") => true,
+            _ => matches!(
+                field.name(),
+                "job_id" | "target_key" | "error_id" | "stage_id"
+            ),
+        };
+        if allowed {
             if let Some(text) = self.output.formatted(format_args!("{value:?}")) {
                 self.record_str(field, &text);
             }
