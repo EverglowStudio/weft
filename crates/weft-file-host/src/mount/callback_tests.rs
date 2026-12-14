@@ -6,6 +6,29 @@ use std::time::Duration;
 use weft_storage::items::{ItemContentKind, ItemMutation, ItemSpaceKey};
 
 #[cfg(target_os = "macos")]
+fn check_diagnostic_frame(record: &mut serde_json::Value, sequence: u64) {
+    let object = record.as_object_mut().unwrap();
+    let run_id = object.remove("run_id").unwrap();
+    assert_eq!(
+        uuid::Uuid::parse_str(run_id.as_str().unwrap())
+            .unwrap()
+            .get_version_num(),
+        7
+    );
+    assert_eq!(object.remove("sequence").unwrap(), sequence);
+    assert!(object.remove("monotonic_us").unwrap().is_u64());
+    for key in [
+        "dropped",
+        "oversized",
+        "io_errors",
+        "overwritten_files",
+        "redacted_fields",
+    ] {
+        assert_eq!(object.remove(key).unwrap(), 0, "{key}");
+    }
+}
+
+#[cfg(target_os = "macos")]
 #[path = "materialized_tests.rs"]
 mod materialized_tests;
 
@@ -268,7 +291,8 @@ async fn db_failure_publisher_pool_timeout_is_owner_once() {
         let lines: Vec<_> = bytes.split_inclusive(|byte| *byte == b'\n').collect();
         assert_eq!(lines.len(), 1, "only the Owner Catalog execution emits");
         assert!(lines[0].len() <= MAX_RECORD_BYTES);
-        let record: Value = serde_json::from_slice(lines[0]).unwrap();
+        let mut record: Value = serde_json::from_slice(lines[0]).unwrap();
+        check_diagnostic_frame(&mut record, 1);
         let timestamp_ms = record["timestamp_ms"].as_u64().unwrap();
         let elapsed_us = record["fields"]["elapsed_us"].as_u64().unwrap();
         // Exact schema excludes sqlite_code and private cause, SQL, path/name,

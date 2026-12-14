@@ -848,9 +848,10 @@ fn assert_db_failure_pool_timeout_records(
     let lines: Vec<_> = output.split_inclusive('\n').collect();
     assert_eq!(lines.len(), sources.len(), "one row per failed operation");
     let mut remaining = sources.to_vec();
-    for line in lines {
+    for (index, line) in lines.into_iter().enumerate() {
         assert!(line.len() <= weft_host_logging::MAX_RECORD_BYTES);
-        let record: serde_json::Value = serde_json::from_str(line).unwrap();
+        let mut record: serde_json::Value = serde_json::from_str(line).unwrap();
+        super::check_diagnostic_frame(&mut record, index as u64 + 1);
         assert_eq!(record.as_object().unwrap().len(), 4);
         assert!(record["timestamp_ms"].as_u64().is_some());
         assert_eq!(record["level"], "WARN");
