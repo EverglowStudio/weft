@@ -1583,7 +1583,7 @@ mod tests {
         });
         assert_eq!(events.len(), 8);
         assert_ne!(events[0]["run_id"], events[4]["run_id"]);
-        for (run, chunk) in events.chunks_exact(4).enumerate() {
+        for (run, chunk) in events.as_chunks::<4>().0.iter().enumerate() {
             for (i, fields) in chunk.iter().enumerate() {
                 assert_eq!(fields["sequence"], (i + 1).to_string());
                 assert_eq!(fields["attempt"], (run + 1).to_string());

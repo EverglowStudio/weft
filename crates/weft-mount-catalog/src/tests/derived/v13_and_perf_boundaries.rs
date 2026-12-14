@@ -1265,7 +1265,7 @@ async fn duplicate_groups_use_bounded_index_seeks_and_report_committed_work() {
         .await
         .unwrap();
     assert_eq!(rows.len(), total);
-    for pair in rows[..GROUPS * 2].chunks_exact(2) {
+    for pair in rows[..GROUPS * 2].as_chunks::<2>().0 {
         assert_eq!(pair[0].file_id, pair[1].file_id);
         assert_eq!((pair[0].link_count, pair[1].link_count), (2, 2));
     }
