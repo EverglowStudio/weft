@@ -1,4 +1,6 @@
 //! Materialized generations use the existing native publication queue.
+pub(super) mod observation;
+
 use super::{Inner, MountHost};
 use crate::{Error, Result};
 use futures::FutureExt;
@@ -1051,11 +1053,16 @@ impl Inner {
             if self.stopping_refresh(lane) {
                 return Ok(DerivedRefreshStep::Idle);
             }
+            let mut publication = observation::Publication::submitted(&switch, lane, live);
             if live {
-                self.install_live(switch).await?;
+                let result = self.install_live(switch, &mut publication).await;
+                publication.finish(result.as_ref().map(|_| None));
+                result?;
             } else {
                 // No snapshots gate, catalog tx or Owner closure spans this wait.
-                self.publish_derived_switch(switch).await?;
+                let result = self.publish_derived_switch(switch).await;
+                publication.finish(result.as_ref().map(Some));
+                result?;
             }
             self.derived_blocked
                 .lock()
@@ -1093,6 +1100,7 @@ mod tests {
     };
     use weft_storage::items::{ItemContentKind, ItemFile, ItemMutation, ItemRef, ItemSpaceKey};
 
+    mod observation;
     mod recovery;
 
     fn id() -> String {

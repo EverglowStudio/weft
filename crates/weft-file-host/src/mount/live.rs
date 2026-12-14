@@ -1,5 +1,5 @@
 //! Managed native operations for member changes in a live derived directory.
-use super::{Inner, snapshot::SnapshotBarrier};
+use super::{Inner, derived::observation::Publication, snapshot::SnapshotBarrier};
 use crate::{Error, Result};
 use std::{
     collections::BTreeMap,
@@ -131,17 +131,25 @@ impl Publications {
 }
 
 impl Inner {
-    pub(super) async fn install_live(&self, switch: catalog::GenerationSwitch) -> Result<()> {
+    pub(super) async fn install_live(
+        &self,
+        switch: catalog::GenerationSwitch,
+        publication: &mut Publication,
+    ) -> Result<()> {
         let mount = &self.options.catalog.mount_id;
         let (deferred, changes) = {
             let _use = self.acquire_writeback_use().await?;
             let _order = self.snapshots.write().await;
             let held = self.held_directory_occurrences();
+            publication.held_directories = Some(held.len());
             let changes = self.catalog.live_changes(&switch, &held).await?;
+            publication.native_changes = Some(changes.len());
             let deferred = self.catalog.defer_live_changes(mount, &changes)?;
+            publication.stage = "catalog_commit";
             self.catalog.publish_live_derived(&switch).await?;
             (deferred, changes)
         };
+        publication.catalog_committed();
         for change in changes {
             let registration = self.live_publications.register(change.clone())?;
             let outcome = self
@@ -152,8 +160,12 @@ impl Inner {
             if matches!(outcome, LiveChangeOutcome::AlreadyAbsent) {
                 let _order = self.snapshots.write().await;
                 self.catalog.reveal_live_change(mount, &change)?;
+                publication.already_absent += 1;
+            } else {
+                publication.applied += 1;
             }
         }
+        publication.native_finished();
         drop(deferred);
         {
             let _order = self.snapshots.write().await;
@@ -161,6 +173,7 @@ impl Inner {
                 .retire_live_unlinks(mount, &switch.next.boundary_id)
                 .await?;
         }
+        publication.stage = "notify";
         let roots = self.catalog.live_derived_roots(mount);
         let notified = self.directory_changes.send_if_modified(|changes| {
             let Some(revision) = changes.revision.checked_add(1) else {

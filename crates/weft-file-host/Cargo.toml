@@ -17,6 +17,7 @@ weft-host-logging = { path = "../weft-host-logging" }
 weft-mount-catalog = { path = "../weft-mount-catalog" }
 weft-file-cache = { path = "../weft-file-cache" }
 weft-writeback = { path = "../weft-writeback" }
+blake3 = "1"
 bytes.workspace = true
 nix = { version = "0.31", features = ["fs"] }
 tokio = { workspace = true, features = ["rt-multi-thread", "fs", "net", "time"] }
@@ -39,5 +40,4 @@ nix = { version = "0.31", features = ["event"] }
 [target.'cfg(unix)'.dev-dependencies]
 connectrpc = { workspace = true, features = ["server", "client"] }
 tempfile = "3"
-blake3 = "1"
 weft-local-import = { path = "../../plugins/local-import" }
