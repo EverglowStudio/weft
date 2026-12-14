@@ -32,6 +32,7 @@ use std::{
 };
 use tokio::sync::{Notify, Semaphore, watch};
 use tokio_util::{sync::CancellationToken, task::TaskTracker};
+use tracing::{instrument::WithSubscriber, subscriber::NoSubscriber};
 use weft_core::{files::FileStore, service::Owner};
 use weft_file_cache::{CacheError, CacheLimits, FileCache, ReadPeer};
 use weft_mount_bridge::{ExtensionProcess, FileSystemType, MountSession};
@@ -423,8 +424,19 @@ impl MountHost {
             let cleanup = inner.begin_close().await;
             return Error::combine(Err(error), cleanup);
         }
-        let scheduler = inner.clone();
-        inner.background.spawn(async move { scheduler.run().await });
+        // The opening task does not inherit a library caller's scoped dispatch.
+        // Preserve an existing application subscriber for both refresh lanes.
+        let logging = services.logging.as_ref().expect("opened logging");
+        let dispatch = tracing::dispatcher::get_default(|current| {
+            if current.is::<NoSubscriber>() {
+                logging.dispatch()
+            } else {
+                current.clone()
+            }
+        });
+        inner
+            .background
+            .spawn(inner.clone().run().with_subscriber(dispatch));
         Ok(Arc::new(Self { inner }))
     }
 

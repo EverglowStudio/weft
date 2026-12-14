@@ -5,9 +5,14 @@ use weft_host_logging::{ACTIVE_FILE, Logging};
 
 struct View {
     live: bool,
+    foreground: bool,
 }
 
 impl DerivedNamespace for View {
+    fn foreground_refresh(&self, _: &DerivedPlan) -> bool {
+        self.foreground
+    }
+
     fn live_directories(&self, _: &DerivedPlan) -> bool {
         self.live
     }
@@ -56,13 +61,18 @@ fn expected_key(value: &str) -> u64 {
 
 async fn candidate(
     live: bool,
+    lane: RefreshLane,
 ) -> (
     tempfile::TempDir,
     Arc<FileHost>,
     Arc<MountHost>,
     GenerationRootRef,
 ) {
-    let (temp, host, mount) = open_derived_mount(Arc::new(View { live })).await;
+    let (temp, host, mount) = open_derived_mount(Arc::new(View {
+        live,
+        foreground: lane == RefreshLane::Foreground,
+    }))
+    .await;
     let mut request = DerivedMount {
         boundary_id: id(),
         name: "private-view".into(),
@@ -109,6 +119,10 @@ async fn observed_refresh(
     assert_eq!(counts.oversized, 0);
     assert_eq!(counts.dropped, 0);
     let output = std::fs::read_to_string(temp.path().join(ACTIVE_FILE)).unwrap();
+    (result, publication_events(&output, next))
+}
+
+fn publication_events(output: &str, next: &GenerationRootRef) -> Vec<Value> {
     for private in [
         &next.mount_id,
         &next.boundary_id,
@@ -130,19 +144,54 @@ async fn observed_refresh(
             fields.clone()
         })
         .collect();
+    assert!(!records.is_empty(), "missing derived publication events");
     assert_eq!(records[0]["stage"], "submitted");
     assert!(records[0]["operation_key"].is_u64());
     for event in &records[1..] {
         assert_eq!(event["operation_key"], records[0]["operation_key"]);
         assert!(event["elapsed_ms"].is_u64());
     }
-    (result, records)
+    records
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn scheduler_logs_both_refresh_lanes_to_the_host_without_a_global_subscriber() {
+    for (lane, label) in [
+        (RefreshLane::Background, "background"),
+        (RefreshLane::Foreground, "foreground"),
+    ] {
+        let (temp, host, mount, next) = candidate(true, lane).await;
+        host.logging()
+            .set_filter("weft::mount_derived=info")
+            .unwrap();
+        let mut changes = mount.inner.directory_changes.subscribe();
+        // The existing test publisher enables mounted scheduling. The live
+        // switch itself goes through the real catalog and notification path.
+        *mount.inner.test_derived_switch.lock().unwrap() = Some(Arc::new(|catalog, switch| {
+            settle_switch(catalog, switch).boxed()
+        }));
+        mount.inner.wake.notify_one();
+        tokio::time::timeout(Duration::from_secs(10), changes.changed())
+            .await
+            .expect("automatic refresh did not publish")
+            .unwrap();
+        // Close joins the scheduler before draining this host's log writer.
+        host.close().await.unwrap();
+        assert!(tracing::Dispatch::default().is::<tracing::subscriber::NoSubscriber>());
+        let output =
+            std::fs::read_to_string(temp.path().join("library/logs").join(ACTIVE_FILE)).unwrap();
+        let records = publication_events(&output, &next);
+        assert_eq!(records.len(), 3);
+        assert!(records.iter().all(|event| event["lane"] == label));
+        assert_eq!(records[1]["stage"], "catalog_committed");
+        assert_eq!(records[2]["stage"], "completed");
+    }
 }
 
 #[tokio::test]
 async fn live_refresh_distinguishes_no_native_work_from_failure_after_catalog_commit() {
     for held in [false, true] {
-        let (_temp, host, mount, next) = candidate(true).await;
+        let (_temp, host, mount, next) = candidate(true, RefreshLane::Background).await;
         let inner = &mount.inner;
         if held {
             // A real held directory requires native changes. The detached publisher
@@ -211,7 +260,7 @@ async fn live_refresh_distinguishes_no_native_work_from_failure_after_catalog_co
 
 #[tokio::test]
 async fn switch_refresh_uses_only_receipt_timestamps_and_redacts_failure_details() {
-    let (_temp, host, mount, next) = candidate(false).await;
+    let (_temp, host, mount, next) = candidate(false, RefreshLane::Manual).await;
     let inner = &mount.inner;
     let scheduler = inner.derived_refresh.write().await;
     *inner.test_derived_switch.lock().unwrap() = Some(Arc::new(|_, _| {
