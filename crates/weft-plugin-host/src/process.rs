@@ -156,6 +156,11 @@ impl Registered {
         self.artifact == artifact && self.executor.as_deref() == executor
     }
 }
+// The supervisor is the sole publisher of this reservation's exit result.
+struct Supervisor {
+    runtime: Arc<Runtime>,
+    done: watch::Sender<Option<Result<ExitReport, Error>>>,
+}
 struct Registry {
     closing: bool,
     next_plugin_key: u64,
@@ -179,8 +184,7 @@ impl Registry {
         registration: &Registration,
         executor: Option<&str>,
         scheduler: &Arc<Scheduler>,
-        done: watch::Receiver<Option<Result<ExitReport, Error>>>,
-    ) -> Result<Arc<Runtime>, Error> {
+    ) -> Result<Supervisor, Error> {
         if self.plugins.len() >= MAX_REGISTERED {
             return Err(Error::Capacity);
         }
@@ -200,6 +204,7 @@ impl Registry {
                 )
             }
         };
+        let (done_tx, done) = watch::channel(None);
         let runtime = Arc::new(Runtime {
             gate: Mutex::new(false),
             stop: CancellationToken::new(),
@@ -220,7 +225,10 @@ impl Registry {
             runtime: runtime.clone(),
             retiring: false,
         });
-        Ok(runtime)
+        Ok(Supervisor {
+            runtime,
+            done: done_tx,
+        })
     }
 }
 pub struct Host {
@@ -605,9 +613,7 @@ impl Host {
         {
             return Err(Error::Invalid("invalid registration identity or timeout"));
         }
-        let (done_tx, done) = watch::channel(None);
-        let (ready_tx, ready) = oneshot::channel();
-        let runtime = loop {
+        let supervisor = loop {
             let retiring = {
                 let mut registry = self.registry.lock().expect("plugin registry lock");
                 if registry.closing {
@@ -625,7 +631,7 @@ impl Host {
                 }
                 match conflicts.next() {
                     None => {
-                        break registry.reserve(&registration, executor, &self.scheduler, done)?;
+                        break registry.reserve(&registration, executor, &self.scheduler)?;
                     }
                     Some(p) => p.runtime.clone(),
                 }
@@ -633,10 +639,9 @@ impl Host {
             // Join a cancelled startup or an in-flight removal before reusing its slot.
             let _ = self.retire(&retiring).await;
         };
-        let worker = runtime.clone();
-        tokio::spawn(async move {
-            supervise(worker, registration, ready_tx, done_tx).await;
-        });
+        let runtime = supervisor.runtime.clone();
+        let (ready_tx, ready) = oneshot::channel();
+        tokio::spawn(supervise(supervisor, registration, ready_tx));
         // Cancelling registration still terminates and reaps its spawned child.
         let mut guard = RegisterGuard {
             host: self,
@@ -853,10 +858,9 @@ async fn handshake(
 }
 
 async fn supervise(
-    runtime: Arc<Runtime>,
+    Supervisor { runtime, done }: Supervisor,
     mut registration: Registration,
     ready: oneshot::Sender<Result<(), Error>>,
-    done: watch::Sender<Option<Result<ExitReport, Error>>>,
 ) {
     let mut child = None;
     let mut directory = None;
