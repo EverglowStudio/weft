@@ -8,6 +8,7 @@ use std::{
     sync::Arc,
     time::Instant,
 };
+use tracing::instrument::WithSubscriber;
 use weft_mount_bridge::{self as wire, MountFuture, MountService};
 use weft_mount_catalog as catalog;
 use weft_storage::{DatabaseCategory, DatabaseError};
@@ -1057,20 +1058,31 @@ impl MountService for MountHost {
     }
 
     fn open(&self, request: wire::OpenRequest) -> MountFuture<'_, wire::OpenedHandle> {
+        let dispatch = tracing::dispatcher::get_default(Clone::clone);
         call(
             self.inner.clone(),
             Some(request.target.session.clone()),
             "open",
-            |inner| async move { inner.open_handle(request).await }.boxed(),
+            move |inner| {
+                async move { inner.open_handle(request).await }
+                    .with_subscriber(dispatch)
+                    .boxed()
+            },
         )
     }
     fn read(&self, request: wire::ReadRequest) -> MountFuture<'_, wire::ReadResult> {
+        let dispatch = tracing::dispatcher::get_default(Clone::clone);
+        let submitted = Instant::now();
         call_cancellable(
             self.inner.clone(),
             Some(request.handle.session.clone()),
             OperationLane::Read,
             "read",
-            |inner, cancel| async move { inner.read_handle(request, cancel).await }.boxed(),
+            move |inner, cancel| {
+                async move { inner.read_handle(request, cancel, submitted).await }
+                    .with_subscriber(dispatch)
+                    .boxed()
+            },
         )
     }
     fn write(&self, request: wire::WriteRequest) -> MountFuture<'_, wire::WriteResult> {
@@ -1098,11 +1110,16 @@ impl MountService for MountHost {
         )
     }
     fn close(&self, request: wire::HandleRequest) -> MountFuture<'_, ()> {
+        let dispatch = tracing::dispatcher::get_default(Clone::clone);
         call_cleanup(
             self.inner.clone(),
             request.session.clone(),
             "close",
-            |inner| async move { inner.close_handle(request).await }.boxed(),
+            move |inner| {
+                async move { inner.close_handle(request).await }
+                    .with_subscriber(dispatch)
+                    .boxed()
+            },
         )
     }
 

@@ -1,8 +1,9 @@
 use crate::{
-    CacheError, CacheResult, CancellationToken, MAX_BACKGROUND_IN_FLIGHT, MAX_IN_FLIGHT,
-    MAX_PREFETCH_IN_FLIGHT, Manifest, Priority,
+    BlockObservation, CacheError, CacheResult, CancellationToken, MAX_BACKGROUND_IN_FLIGHT,
+    MAX_IN_FLIGHT, MAX_PREFETCH_IN_FLIGHT, Manifest, Priority, ReadObservation,
     disk::Key,
     lifetime::{Memory, Operation, ReserveOutcome, Shared, lock},
+    observation::micros,
     reader::{Chunk, ReadBuffer, Source},
 };
 use futures::{FutureExt, StreamExt, future::BoxFuture, stream::FuturesUnordered};
@@ -10,12 +11,14 @@ use std::{
     collections::BTreeMap,
     panic::AssertUnwindSafe,
     sync::{Arc, atomic::Ordering},
+    time::Instant,
 };
 use tokio::sync::{mpsc, oneshot};
 use weft_core::files::CHUNK_SIZE;
 
 pub(crate) struct Request {
     pub id: u64,
+    pub admitted: Instant,
     pub source: Arc<Source>,
     pub manifest: Manifest,
     pub index: u64,
@@ -26,7 +29,7 @@ pub(crate) struct Request {
     pub external: CancellationToken,
     pub prefetch: Option<CancellationToken>,
     pub finished: CancellationToken,
-    pub reply: oneshot::Sender<CacheResult<ReadBuffer>>,
+    pub reply: oneshot::Sender<(CacheResult<ReadBuffer>, ReadObservation)>,
     pub operation: Operation,
 }
 
@@ -68,7 +71,7 @@ struct Job {
     running: bool,
     stop: CancellationToken,
 }
-type Completion = (Key, CacheResult<Arc<Chunk>>);
+type Completion = (Key, CacheResult<Arc<Chunk>>, Instant, BlockObservation);
 
 pub(crate) async fn run(shared: Arc<Shared>, mut rx: mpsc::Receiver<Request>) -> CacheResult<()> {
     let mut jobs = BTreeMap::<Key, Job>::new();
@@ -131,7 +134,7 @@ pub(crate) async fn run(shared: Arc<Shared>, mut rx: mpsc::Receiver<Request>) ->
             jobs.remove(&key);
         }
         if !cancelled_requests.is_empty() {
-            complete_requests(cancelled_requests, Err(CacheError::Cancelled));
+            complete_requests(cancelled_requests, Err(CacheError::Cancelled), None);
         }
         let mut allow_low = true;
         while running.len() < MAX_IN_FLIGHT {
@@ -150,7 +153,7 @@ pub(crate) async fn run(shared: Arc<Shared>, mut rx: mpsc::Receiver<Request>) ->
                 }
                 ReserveOutcome::Busy => {
                     if let Some(job) = jobs.remove(&key) {
-                        complete(job, Err(CacheError::Busy));
+                        complete_requests(job.requests, Err(CacheError::Busy), None);
                     }
                     continue;
                 }
@@ -167,14 +170,18 @@ pub(crate) async fn run(shared: Arc<Shared>, mut rx: mpsc::Receiver<Request>) ->
             let state = shared.clone();
             active[priority.index()] += 1;
             shared.in_flight.fetch_add(1, Ordering::AcqRel);
+            let started = Instant::now();
             running.push(
                 async move {
-                    let result =
-                        AssertUnwindSafe(work(state, source, manifest, index, stop, memory))
-                            .catch_unwind()
-                            .await
-                            .unwrap_or(Err(CacheError::Worker));
-                    (key, result)
+                    let mut block = BlockObservation::default();
+                    let result = AssertUnwindSafe(work(
+                        state, source, manifest, index, stop, memory, &mut block,
+                    ))
+                    .catch_unwind()
+                    .await
+                    .unwrap_or(Err(CacheError::Worker));
+                    block.elapsed_us = micros(started.elapsed());
+                    (key, result, started, block)
                 }
                 .boxed(),
             );
@@ -201,12 +208,12 @@ pub(crate) async fn run(shared: Arc<Shared>, mut rx: mpsc::Receiver<Request>) ->
         tokio::select! {
             // Complete owned I/O before handling another admission burst.
             biased;
-            Some((key, result)) = running.next(), if !running.is_empty() => {
+            Some((key, result, started, block)) = running.next(), if !running.is_empty() => {
                 let mut job = jobs.remove(&key).ok_or(CacheError::Worker)?;
                 active[job.priority.index()] -= 1;
                 shared.in_flight.fetch_sub(1, Ordering::AcqRel);
                 let successors = std::mem::take(&mut job.successors);
-                complete(job, result);
+                complete_requests(job.requests, result, Some((started, block)));
                 if let Some(priority) = successors.iter().map(|request| request.priority).min() {
                     jobs.insert(key, Job { requests: successors, successors: Vec::new(), priority,
                         running: false, stop: CancellationToken::new() });
@@ -286,18 +293,22 @@ fn choose(
     None
 }
 
-fn complete(job: Job, result: CacheResult<Arc<Chunk>>) {
-    complete_requests(job.requests, result);
-}
-
-fn complete_requests(requests: Vec<Request>, result: CacheResult<Arc<Chunk>>) {
+fn complete_requests(
+    requests: Vec<Request>,
+    result: CacheResult<Arc<Chunk>>,
+    work: Option<(Instant, BlockObservation)>,
+) {
+    let block_id = work.and_then(|_| requests.first().map(|request| request.id));
+    let observers = if work.is_some() { requests.len() } else { 0 };
+    let (started, block) = work.unwrap_or_else(|| (Instant::now(), BlockObservation::default()));
     // Release all redundant source references before the last operation can release its pin.
     let requests: Vec<_> = requests
         .into_iter()
         .map(|request| {
             let Request {
                 source,
-                id: _,
+                id,
+                admitted,
                 manifest: _,
                 index: _,
                 priority: _,
@@ -317,10 +328,19 @@ fn complete_requests(requests: Vec<Request>, result: CacheResult<Arc<Chunk>>) {
                     .as_ref()
                     .is_some_and(CancellationToken::is_cancelled);
             drop(source);
-            (from, len, cancelled, finished, reply, operation)
+            (
+                from, len, cancelled, finished, reply, operation, id, admitted,
+            )
         })
         .collect();
-    for (from, len, cancelled, finished, reply, operation) in requests {
+    for (from, len, cancelled, finished, reply, operation, id, admitted) in requests {
+        let observation = ReadObservation {
+            request_id: id,
+            block_id,
+            observers,
+            block,
+            queue_us: micros(started.saturating_duration_since(admitted)),
+        };
         finished.cancel();
         let value = match &result {
             Err(error) => {
@@ -338,16 +358,19 @@ fn complete_requests(requests: Vec<Request>, result: CacheResult<Arc<Chunk>>) {
                 Err(error)
             }
             Ok(chunk) => {
-                let _ = reply.send(Ok(ReadBuffer {
-                    chunk: chunk.clone(),
-                    from,
-                    len,
-                    _operation: operation,
-                }));
+                let _ = reply.send((
+                    Ok(ReadBuffer {
+                        chunk: chunk.clone(),
+                        from,
+                        len,
+                        _operation: operation,
+                    }),
+                    observation,
+                ));
                 continue;
             }
         };
-        let _ = reply.send(value);
+        let _ = reply.send((value, observation));
         drop(operation);
     }
 }
@@ -359,15 +382,19 @@ async fn work(
     index: u64,
     stop: CancellationToken,
     memory: Memory,
+    block: &mut BlockObservation,
 ) -> CacheResult<Arc<Chunk>> {
     let memory = Arc::new(memory);
     check(&stop)?;
+    let disk_started = Instant::now();
     let bytes = match source.as_ref() {
         Source::Local(_) => {
+            block.source = Some("local");
+            block.phase = Some("local_read");
             let source = source.clone();
             let stop = stop.clone();
             let allocation = memory.clone();
-            tokio::task::spawn_blocking(move || {
+            let local = tokio::task::spawn_blocking(move || {
                 let _allocation = allocation;
                 check(&stop)?;
                 let Source::Local(reader) = source.as_ref() else {
@@ -385,9 +412,12 @@ async fn work(
                 Ok(bytes.to_vec())
             })
             .await
-            .map_err(|_| CacheError::Worker)??
+            .map_err(|_| CacheError::Worker)?;
+            block.disk_us = Some(micros(disk_started.elapsed()));
+            local?
         }
         Source::Remote(remote) => {
+            block.phase = Some("cache_lookup");
             let state = shared.clone();
             let expected = manifest.clone();
             let cancelled = stop.clone();
@@ -402,15 +432,20 @@ async fn work(
                 Ok::<_, CacheError>(result)
             })
             .await
-            .map_err(|_| CacheError::Worker)??;
-            if let Some(bytes) = hit {
+            .map_err(|_| CacheError::Worker)?;
+            block.disk_us = Some(micros(disk_started.elapsed()));
+            if let Some(bytes) = hit? {
+                block.source = Some("cache");
                 bytes
             } else {
-                let (bytes, digest) = remote.read(index, &stop).await?;
+                block.source = Some("remote");
+                let (bytes, digest) = remote.read(index, &stop, block).await?;
+                block.phase = Some("cache_write");
+                let write_started = Instant::now();
                 let cancelled = stop.clone();
                 let state = shared.clone();
                 let allocation = memory.clone();
-                tokio::task::spawn_blocking(move || {
+                let written = tokio::task::spawn_blocking(move || {
                     let _allocation = allocation;
                     check(&cancelled)?;
                     state.disk.insert(
@@ -427,7 +462,9 @@ async fn work(
                     Ok::<_, CacheError>(bytes)
                 })
                 .await
-                .map_err(|_| CacheError::Worker)??
+                .map_err(|_| CacheError::Worker)?;
+                block.write_us = Some(micros(write_started.elapsed()));
+                written?
             }
         }
     };

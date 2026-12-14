@@ -1,7 +1,12 @@
+mod observation;
+
 use super::{Inner, MAX_HANDLES, refresh, snapshot};
 use crate::{Error, Result};
 use bytes::Bytes;
-use std::sync::{Arc, Mutex};
+use std::{
+    sync::{Arc, Mutex},
+    time::Instant,
+};
 use weft_core::{
     CancellationToken,
     files::{FileError, FileUse, Manifest},
@@ -45,6 +50,7 @@ pub(super) struct Handle {
     pub(super) request: wire::OpenRequest,
     opened: wire::OpenedHandle,
     is_writer: bool,
+    observation: observation::Reader,
     close_lock: tokio::sync::Mutex<()>,
     resource: Mutex<Option<Resource>>,
     lease: Mutex<Option<OpenFile>>,
@@ -198,6 +204,26 @@ impl Inner {
     }
 
     pub(super) async fn open_handle(
+        &self,
+        request: wire::OpenRequest,
+    ) -> Result<wire::OpenedHandle> {
+        let started = Instant::now();
+        let read = request.mode == wire::OpenMode::Read;
+        let result = self.open_registered_handle(request).await;
+        if read && tracing::enabled!(target: "weft::mount_read", tracing::Level::INFO) {
+            let reader = result.as_ref().ok().and_then(|opened| {
+                self.handles
+                    .lock()
+                    .expect("mount handles")
+                    .get(&opened.handle_id)
+                    .map(|handle| handle.observation.id)
+            });
+            observation::opened(reader, started, result.as_ref().err());
+        }
+        result
+    }
+
+    async fn open_registered_handle(
         &self,
         request: wire::OpenRequest,
     ) -> Result<wire::OpenedHandle> {
@@ -362,6 +388,7 @@ impl Inner {
                 request: request.clone(),
                 opened: opened.clone(),
                 is_writer,
+                observation: observation::Reader::new(is_writer),
                 close_lock: tokio::sync::Mutex::new(()),
                 resource: Mutex::new(Some(resource)),
                 lease: Mutex::new(Some(lease)),
@@ -430,14 +457,32 @@ impl Inner {
         &self,
         request: wire::ReadRequest,
         cancel: CancellationToken,
+        submitted: Instant,
     ) -> Result<wire::ReadResult> {
-        if request.length as usize > wire::MAX_BLOCK_BYTES {
-            return Err(Error::Invalid("read bound"));
+        let started = Instant::now();
+        let handle = if request.length as usize > wire::MAX_BLOCK_BYTES {
+            Err(Error::Invalid("read bound"))
+        } else if cancel.is_cancelled() {
+            Err(Error::Cache(weft_file_cache::CacheError::Cancelled))
+        } else {
+            self.handle(&request.handle)
         }
-        if cancel.is_cancelled() {
-            return Err(Error::Cache(weft_file_cache::CacheError::Cancelled));
-        }
-        let handle = self.handle(&request.handle)?;
+        .inspect_err(|error| observation::rejected(submitted, error))?;
+        let read = handle.observation.begin();
+        let result = self.read_opened(&request, &handle, read, cancel).await;
+        handle
+            .observation
+            .delivered(read, &request, submitted, started, &result);
+        result
+    }
+
+    async fn read_opened(
+        &self,
+        request: &wire::ReadRequest,
+        handle: &Handle,
+        read: u64,
+        cancel: CancellationToken,
+    ) -> Result<wire::ReadResult> {
         if !handle.is_writer {
             // Pure read-only handles return their immutable opening snapshot
             // without taking the volume snapshot lock.
@@ -455,14 +500,21 @@ impl Inner {
                 }
                 let task = reader
                     .read_at(at, end, Priority::Foreground, cancel.clone())
-                    .map_err(|error| self.map_reader_error(&handle, error))?;
-                let buffer = tokio::select! {
+                    .map_err(|error| self.map_reader_error(handle, error))?;
+                let (result, report) = tokio::select! {
                     biased;
                     _ = cancel.cancelled() => {
+                        tracing::info!(target: "weft::mount_read", event = "mount.read.cancel",
+                            reader = handle.observation.id, read, active = reader.active_requests());
                         return Err(Error::Cache(weft_file_cache::CacheError::Cancelled));
                     }
-                    result = task.wait() => result.map_err(|error| self.map_reader_error(&handle, error))?,
+                    result = task.wait_observed() => result,
                 };
+                let result = result.map_err(|error| self.map_reader_error(handle, error));
+                handle
+                    .observation
+                    .block(read, at, report, result.as_ref().err());
+                let buffer = result?;
                 if buffer.is_empty() {
                     return Err(Error::Invalid("reader made no progress"));
                 }
@@ -731,9 +783,18 @@ impl Inner {
         if let Some(result) = handle.closed.lock().expect("handle close").clone() {
             return result;
         }
+        let started = Instant::now();
         let resource = handle.resource.lock().expect("handle resource").take();
+        let mut active = 0;
         let result = match resource {
-            Some(Resource::Read(reader)) => reader.close().await.map_err(Error::from),
+            Some(Resource::Read(reader)) => {
+                active = reader.active_requests();
+                if active != 0 {
+                    tracing::info!(target: "weft::mount_read", event = "mount.read.drain",
+                        reader = handle.observation.id, active);
+                }
+                reader.close().await.map_err(Error::from)
+            }
             Some(Resource::Write(_)) => unreachable!("read handle owns a read resource"),
             None => Err(Error::Closed),
         };
@@ -747,6 +808,7 @@ impl Inner {
             lease
         };
         drop(released_lease);
+        handle.observation.released(started, active, &result);
         *handle.closed.lock().expect("handle close") = Some(result.clone());
         if let Err(error) = &result {
             self.retain_if_fatal(error);

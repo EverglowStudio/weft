@@ -5,6 +5,7 @@
 
 mod disk;
 mod lifetime;
+mod observation;
 mod peer;
 mod reader;
 mod remote;
@@ -12,6 +13,7 @@ mod scheduler;
 mod types;
 
 pub use lifetime::CachePin;
+pub use observation::{BlockObservation, ReadObservation};
 pub use peer::ReadPeer;
 pub use reader::{CacheReader, FileCache, ReadBuffer, ReadTask};
 pub use types::{

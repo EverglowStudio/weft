@@ -1,6 +1,7 @@
 use crate::{
     CacheCoverage, CacheError, CacheLimits, CachePin, CacheResult, CacheSnapshot,
-    CancellationToken, ExactEviction, MAX_READERS, MAX_REQUESTS, Manifest, Priority, ReadPeer,
+    CancellationToken, ExactEviction, MAX_READERS, MAX_REQUESTS, Manifest, Priority,
+    ReadObservation, ReadPeer,
     disk::{DiskCache, eviction::MAX_BATCH},
     lifetime::{Gate, Memory, Operation, ReaderCore, ReaderLife, Shared, lock},
     remote::Remote,
@@ -244,6 +245,11 @@ impl CacheReader {
         &self.life.manifest
     }
 
+    /// Includes queued work and delivered buffers that still own a reservation.
+    pub fn active_requests(&self) -> usize {
+        lock(&self.life.core).active
+    }
+
     /// First complete verified block's slice within [start,end), like `weft-core` CAS FileReader. A positive
     /// range never returns zero bytes. Empty ranges (including EOF) return an empty buffer.
     /// Admission is immediate/Busy. A dropped observer requests cancellation; owned I/O drains.
@@ -308,11 +314,18 @@ impl CacheReader {
                 _operation: operation,
             };
             drop(source);
-            let _ = reply.send(Ok(buffer));
+            let _ = reply.send((
+                Ok(buffer),
+                ReadObservation {
+                    request_id: id,
+                    ..Default::default()
+                },
+            ));
             return Ok(task);
         }
         let request = Request {
             id,
+            admitted: std::time::Instant::now(),
             source,
             manifest: self.manifest().clone(),
             index: start / CHUNK_SIZE as u64,
@@ -355,7 +368,7 @@ impl Drop for CacheReader {
 }
 
 pub struct ReadTask {
-    receive: Option<oneshot::Receiver<CacheResult<ReadBuffer>>>,
+    receive: Option<oneshot::Receiver<(CacheResult<ReadBuffer>, ReadObservation)>>,
     cancel: CancellationToken,
 }
 
@@ -366,16 +379,22 @@ impl ReadTask {
     pub fn cancellation_token(&self) -> CancellationToken {
         self.cancel.clone()
     }
-    pub async fn wait(mut self) -> CacheResult<ReadBuffer> {
-        let result = self
-            .receive
-            .take()
-            .ok_or(CacheError::Closed)?
-            .await
-            .map_err(|_| CacheError::Worker)?;
+    pub async fn wait(self) -> CacheResult<ReadBuffer> {
+        self.wait_observed().await.0
+    }
+
+    /// Preserve measurements on error. No bytes, paths, hashes or tickets are
+    /// retained by the observation, and only the buffer carries the read pin.
+    pub async fn wait_observed(mut self) -> (CacheResult<ReadBuffer>, ReadObservation) {
+        let Some(receive) = self.receive.take() else {
+            return (Err(CacheError::Closed), ReadObservation::default());
+        };
+        let Ok((result, observation)) = receive.await else {
+            return (Err(CacheError::Worker), ReadObservation::default());
+        };
         match result {
-            Ok(_) if self.cancel.is_cancelled() => Err(CacheError::Cancelled),
-            result => result,
+            Ok(_) if self.cancel.is_cancelled() => (Err(CacheError::Cancelled), observation),
+            result => (result, observation),
         }
     }
 }

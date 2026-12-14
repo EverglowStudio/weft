@@ -1,4 +1,8 @@
 use super::*;
+use weft_core::diagnostics::{
+    Observation, Operation, Outcome,
+    file_io::{Phase, Task, TaskKind, WaitReason},
+};
 
 const MAX_RELEASED_RETAINS: usize = 128;
 const MAX_IDLE_ATTRIBUTES: usize = 4096;
@@ -350,11 +354,7 @@ impl Inner {
                     }
                 };
                 if reconcile {
-                    match work_inner
-                        .client
-                        .close(work_inner.handle(work_handle_id.clone()))
-                        .await
-                    {
+                    match work_inner.close_reader(work_handle_id.clone()).await {
                         Ok(()) => {
                             let mut io = work_item.io.lock().await;
                             if io
@@ -416,11 +416,37 @@ impl Inner {
             return io;
         }
     }
+
+    // Explicit close, reclaim and invalidated lazy opens all own this RPC
+    // through completion. Failure retains the slot for the next cleanup attempt.
+    async fn close_reader(&self, id: String) -> Result<()> {
+        let task = Task::begin(TaskKind::Close, None);
+        let result = task
+            .context()
+            .phase(Phase::RpcDrain, WaitReason::OwnedDrain)
+            .observe(self.client.close(self.handle(id)))
+            .await;
+        task.finish(
+            if result.is_ok() {
+                Outcome::Succeeded
+            } else {
+                Outcome::Failed
+            },
+            result.is_ok(),
+        );
+        result
+    }
+
     async fn close_handles(&self, io: &mut ItemIo) -> Result<()> {
         let mut failure = None;
-        for slot in [&mut io.read, &mut io.write] {
+        for (slot, read) in [(&mut io.read, true), (&mut io.write, false)] {
             if let Some(handle) = slot.as_ref() {
-                match self.client.close(self.handle(handle.id.clone())).await {
+                let result = if read {
+                    self.close_reader(handle.id.clone()).await
+                } else {
+                    self.client.close(self.handle(handle.id.clone())).await
+                };
+                match result {
                     Ok(()) => *slot = None,
                     Err(error) => {
                         failure.get_or_insert(error);
@@ -770,7 +796,10 @@ impl MountBridge {
         let inner = self.inner.clone();
         let item = inner.item(native_id)?;
         let entry_close_epoch = item.close_epoch.load(Ordering::Acquire);
-        self.owned_cancellable(Lane::Read, move |cancel| {
+        // Stop at the checked UniFFI reply boundary. A dropped observer is
+        // interrupted even if the independent worker is still draining.
+        let transfer = Observation::begin(Operation::FileTransfer);
+        let read = self.owned_cancellable(Lane::Read, move |cancel| {
             async move {
                 let (handle_id, write_guard) = {
                     let mut io = tokio::select! {
@@ -829,8 +858,14 @@ impl MountBridge {
                 Ok(result)
             }
             .boxed()
-        })
-        .await
+        });
+        let result = read.await;
+        transfer.finish(if result.is_ok() {
+            Outcome::Succeeded
+        } else {
+            Outcome::Failed
+        });
+        result
     }
     pub async fn write_item(
         &self,

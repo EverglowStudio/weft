@@ -133,6 +133,7 @@ pub struct Probe {
     pub manifests: AtomicUsize,
     pub manifest_pages: AtomicUsize,
     pub tickets: AtomicUsize,
+    pub page_ticket_barrier: Mutex<Option<Arc<tokio::sync::Barrier>>>,
     pub chunk_rpcs: AtomicUsize,
     pub bytes: AtomicU64,
     pub active: AtomicUsize,
@@ -240,6 +241,12 @@ impl Server {
                                         if request.uri().path().ends_with("/ManifestPage") { probe.manifest_pages.fetch_add(1, Ordering::AcqRel); }
                                         if request.uri().path().ends_with("/OpenRead") { probe.tickets.fetch_add(1, Ordering::AcqRel); }
                                         if request.uri().path().ends_with("/DownloadChunk") { probe.chunk_rpcs.fetch_add(1, Ordering::AcqRel); }
+                                        if path.ends_with("/ManifestPage") || path.ends_with("/OpenRead") {
+                                            let barrier = probe.page_ticket_barrier.lock().unwrap().clone();
+                                            if let Some(barrier) = barrier {
+                                                barrier.wait().await;
+                                            }
+                                        }
                                         let rpc_fault = probe
                                             .rpc_faults
                                             .lock()

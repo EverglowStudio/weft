@@ -67,6 +67,71 @@ async fn close(cache: &FileCache, reader: &CacheReader) {
 }
 
 #[tokio::test]
+async fn cold_page_and_ticket_overlap_before_verified_delivery_and_warm_reuse() {
+    let fixture = Fixture::new(CHUNK_SIZE + 29);
+    let server = Server::start(fixture.store.clone()).await;
+    let cache = cache(&fixture);
+    let reader = remote(&cache, &fixture, &server);
+    let barrier = std::sync::Arc::new(tokio::sync::Barrier::new(3));
+    *server.probe.page_ticket_barrier.lock().unwrap() = Some(barrier.clone());
+    let start = CHUNK_SIZE as u64 + 3;
+    let request = || {
+        reader
+            .read_at(
+                start,
+                start + 7,
+                Priority::Foreground,
+                CancellationToken::new(),
+            )
+            .unwrap()
+    };
+    let cold = request();
+    let shared = request();
+    // Neither control RPC can complete until the other has reached the server.
+    tokio::time::timeout(DEADLINE, barrier.wait())
+        .await
+        .expect("independent control requests must overlap");
+    *server.probe.page_ticket_barrier.lock().unwrap() = None;
+    let (cold, observed) = tokio::time::timeout(DEADLINE, cold.wait_observed())
+        .await
+        .unwrap();
+    let cold = cold.unwrap();
+    assert_eq!(cold.as_slice(), pattern(CHUNK_SIZE + 3, CHUNK_SIZE + 10));
+    let (shared, other) = tokio::time::timeout(DEADLINE, shared.wait_observed())
+        .await
+        .unwrap();
+    assert_eq!(shared.unwrap().as_slice(), cold.as_slice());
+    assert_eq!(observed.block_id, Some(observed.request_id));
+    assert_eq!(other.block_id, observed.block_id);
+    assert_ne!(other.request_id, observed.request_id);
+    assert_eq!(other.observers, 2);
+    assert_eq!(observed.block.source, Some("remote"));
+    assert_eq!(observed.block.status, Some(206));
+    assert_eq!(observed.block.received_bytes, 29);
+    assert!(observed.block.manifest_rpc && observed.block.page_rpc);
+    assert_eq!(observed.block.ticket_rpcs, 1);
+    assert!(observed.block.first_byte_us.is_some());
+    assert!(observed.block.page_us.is_some() && observed.block.ticket_us.is_some());
+    assert!(observed.block.verify_us.is_some() && observed.block.write_us.is_some());
+    drop(cold);
+    let (warm, observed) = tokio::time::timeout(DEADLINE, request().wait_observed())
+        .await
+        .unwrap();
+    assert_eq!(
+        warm.unwrap().as_slice(),
+        pattern(CHUNK_SIZE + 3, CHUNK_SIZE + 10)
+    );
+    assert_eq!(observed.block.source, Some("cache"));
+    assert!(observed.block.disk_us.is_some());
+    assert_eq!(observed.block.first_byte_us, None);
+    assert_eq!(observed.block.received_bytes, 0);
+    assert_eq!(reader.active_requests(), 0);
+    assert_eq!(server.probe.count(), 1);
+    close(&cache, &reader).await;
+    server.close().await;
+}
+
+#[tokio::test]
 async fn nonsequential_ranges_verify_full_chunks_and_track_sparse_coverage() {
     let fixture = Fixture::new(4 * CHUNK_SIZE + 19);
     let server = Server::start(fixture.store.clone()).await;
@@ -278,10 +343,11 @@ async fn same_chunk_deduplicates_without_one_observer_cancelling_another() {
         "second observer still owns the actual body"
     );
     gate.release.cancel();
-    assert!(matches!(
-        tokio::time::timeout(DEADLINE, task_a.wait()).await.unwrap(),
-        Err(CacheError::Cancelled)
-    ));
+    let (cancelled, report) = tokio::time::timeout(DEADLINE, task_a.wait_observed())
+        .await
+        .unwrap();
+    assert!(matches!(cancelled, Err(CacheError::Cancelled)));
+    assert_eq!(report.block_id, Some(report.request_id));
     let buffer = tokio::time::timeout(DEADLINE, task_b.wait())
         .await
         .unwrap()
@@ -623,13 +689,24 @@ async fn rejected_body(fault: Fault) {
     server.probe.fault(1, fault);
     let cache = cache(&fixture);
     let reader = remote(&cache, &fixture, &server);
-    let result = read(
-        &reader,
-        CHUNK_SIZE + 1,
-        CHUNK_SIZE + 8,
-        Priority::Foreground,
-    )
-    .await;
+    let task = reader
+        .read_at(
+            CHUNK_SIZE as u64 + 1,
+            CHUNK_SIZE as u64 + 8,
+            Priority::Foreground,
+            CancellationToken::new(),
+        )
+        .unwrap();
+    let (result, observation) = tokio::time::timeout(DEADLINE, task.wait_observed())
+        .await
+        .unwrap();
+    assert_eq!(observation.block.source, Some("remote"));
+    assert_eq!(observation.block.write_us, None);
+    if matches!(fault, Fault::Corrupt) {
+        assert_eq!(observation.block.phase, Some("verify"));
+        assert!(observation.block.verify_us.is_some());
+        assert_eq!(observation.block.received_bytes, CHUNK_SIZE as u64);
+    }
     let error = match result {
         Err(error) => error,
         Ok(_) => panic!("faulty chunk was returned"),
@@ -1401,14 +1478,19 @@ async fn remote_caches_manifest_and_manifest_page_across_concurrent_and_random_c
             )
         })
         .collect();
+    let mut controls = [0usize; 3];
     for (start, task) in concurrent {
-        let buffer = tokio::time::timeout(DEADLINE, task.wait())
+        let (buffer, report) = tokio::time::timeout(DEADLINE, task.wait_observed())
             .await
-            .unwrap()
             .unwrap();
+        let buffer = buffer.unwrap();
         assert_eq!(buffer.as_slice(), pattern(start, start + 17));
+        controls[0] += usize::from(report.block.manifest_rpc);
+        controls[1] += usize::from(report.block.page_rpc);
+        controls[2] += usize::from(report.block.ticket_rpcs);
         drop(buffer);
     }
+    assert_eq!(controls, [1, 1, 1]);
 
     // Follow with sequential and random misses on the remaining chunks of the same page.
     for chunk in [1_usize, 2, 4, 8, 5, 6, 10] {

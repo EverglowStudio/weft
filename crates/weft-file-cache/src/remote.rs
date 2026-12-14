@@ -1,4 +1,8 @@
-use crate::{CacheError, CacheResult, CancellationToken, Manifest, ReadPeer, lifetime::lock};
+use crate::{
+    BlockObservation, CacheError, CacheResult, CancellationToken, Manifest, ReadPeer,
+    lifetime::lock,
+    observation::{micros, timed},
+};
 use bytes::Bytes;
 use connectrpc::client::{ClientBody, ClientConfig, ClientTransport};
 use futures::future::BoxFuture;
@@ -10,7 +14,7 @@ use std::{
     pin::Pin,
     sync::{Arc, Mutex as StdMutex, Weak},
     task::{Context, Poll},
-    time::Duration,
+    time::{Duration, Instant},
 };
 use tokio::sync::{Mutex, OnceCell};
 use weft_core::{
@@ -323,6 +327,7 @@ impl Remote {
         &self,
         index: u64,
         stop: &CancellationToken,
+        block: &mut BlockObservation,
     ) -> CacheResult<(Vec<u8>, [u8; 32])> {
         let lifetime = self.peer.client().lifetime();
         // Every request includes manifest-page and body work in one fixed deadline. Expiry alone
@@ -330,7 +335,7 @@ impl Remote {
         tokio::select! {
             biased;
             _ = lifetime.cancelled() => Err(CacheError::Closed),
-            result = tokio::time::timeout(Duration::from_secs(30), self.fetch(index)) => {
+            result = tokio::time::timeout(Duration::from_secs(30), self.fetch(index, block)) => {
                 result.map_err(|_| CacheError::Source(Arc::new(FileError::Remote(
                     ConnectError::deadline_exceeded("cache read deadline")))))?
             },
@@ -338,7 +343,7 @@ impl Remote {
         }
     }
 
-    async fn ticket(&self, expired: Option<&str>) -> CacheResult<ReadTicket> {
+    async fn ticket(&self, expired: Option<&str>, sent: &mut u8) -> CacheResult<ReadTicket> {
         let mut saved = self.ticket.lock().await;
         if let Some(ticket) = saved.as_ref()
             && expired != Some(ticket.path.as_str())
@@ -346,6 +351,7 @@ impl Remote {
             return Ok(ticket.clone());
         }
         let (rpc, observation) = self.observed_rpc();
+        *sent += 1;
         let ticket = rpc
             .open_read(&self.manifest.hash, self.ttl)
             .await
@@ -362,10 +368,11 @@ impl Remote {
         Ok(ticket)
     }
 
-    async fn verify_manifest(&self) -> CacheResult<()> {
+    async fn verify_manifest(&self, sent: &mut bool) -> CacheResult<()> {
         self.manifest_verified
             .get_or_try_init(|| async {
                 let (rpc, observation) = self.observed_rpc();
+                *sent = true;
                 let summary = rpc
                     .manifest(&self.manifest.hash)
                     .await
@@ -379,7 +386,7 @@ impl Remote {
             .copied()
     }
 
-    async fn chunk_digest(&self, index: u64) -> CacheResult<[u8; 32]> {
+    async fn chunk_digest(&self, index: u64, sent: &mut bool) -> CacheResult<[u8; 32]> {
         let start_page = index / MAX_MANIFEST_PAGE_CHUNKS as u64 * MAX_MANIFEST_PAGE_CHUNKS as u64;
         let cached = {
             let mut cache = lock(&self.pages);
@@ -394,6 +401,7 @@ impl Remote {
             Err(cell) => cell
                 .get_or_try_init(|| async {
                     let (rpc, observation) = self.observed_rpc();
+                    *sent = true;
                     let page = rpc
                         .manifest_page(&self.manifest.hash, start_page)
                         .await
@@ -416,17 +424,51 @@ impl Remote {
             .ok_or(CacheError::Integrity("manifest page chunk missing"))
     }
 
-    async fn fetch(&self, index: u64) -> CacheResult<(Vec<u8>, [u8; 32])> {
+    async fn fetch(
+        &self,
+        index: u64,
+        block: &mut BlockObservation,
+    ) -> CacheResult<(Vec<u8>, [u8; 32])> {
         let len = self.manifest.chunk_len(index)?;
-        self.peer.verify().await?;
-        self.verify_manifest().await?;
-        let digest = self.chunk_digest(index).await?;
+        block.phase = Some("identity");
+        timed(&mut block.identity_us, self.peer.verify()).await?;
+        block.phase = Some("manifest");
+        timed(
+            &mut block.manifest_us,
+            self.verify_manifest(&mut block.manifest_rpc),
+        )
+        .await?;
+        // Both requests depend on the authenticated, pinned summary. Overlap
+        // their independent round trips, never issuing GET until both validate.
+        block.phase = Some("page_ticket");
+        let (digest, mut ticket) = futures::try_join!(
+            async {
+                timed(
+                    &mut block.page_us,
+                    self.chunk_digest(index, &mut block.page_rpc),
+                )
+                .await
+                .map_err(|error| ("page", error))
+            },
+            async {
+                timed(
+                    &mut block.ticket_us,
+                    self.ticket(None, &mut block.ticket_rpcs),
+                )
+                .await
+                .map_err(|error| ("ticket", error))
+            },
+        )
+        .map_err(|(phase, error)| {
+            block.phase = Some(phase);
+            error
+        })?;
         let start = index
             .checked_mul(CHUNK_SIZE as u64)
             .ok_or(CacheError::Invalid("chunk offset"))?;
         let end = start + len as u64 - 1;
-        let mut ticket = self.ticket(None).await?;
         for attempt in 0..2 {
+            block.phase = Some("range_headers");
             let base = self.config.base_uri();
             let uri = Uri::builder()
                 .scheme(
@@ -467,9 +509,13 @@ impl Remote {
                 header::ACCEPT_ENCODING,
                 http::HeaderValue::from_static("identity"),
             );
-            let response = self.transport.send(request).await.map_err(|error| {
-                map_range_transport_error(error, "remote range request timed out")
-            })?;
+            let sent = Instant::now();
+            let response = timed(&mut block.headers_us, self.transport.send(request))
+                .await
+                .map_err(|error| {
+                    map_range_transport_error(error, "remote range request timed out")
+                })?;
+            block.status = Some(response.status().as_u16());
             if matches!(
                 response.status(),
                 StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN
@@ -477,7 +523,13 @@ impl Remote {
             {
                 // Release the failed response body before renewing under the same control plane.
                 drop(response);
-                ticket = self.ticket(Some(&ticket.path)).await?;
+                block.expiry_status = block.status.take();
+                block.phase = Some("ticket_renewal");
+                ticket = timed(
+                    &mut block.renewal_us,
+                    self.ticket(Some(&ticket.path), &mut block.ticket_rpcs),
+                )
+                .await?;
                 continue;
             }
             if response.status() != StatusCode::PARTIAL_CONTENT {
@@ -496,6 +548,8 @@ impl Remote {
                     return Err(CacheError::Integrity("HTTP Range identity or bounds"));
                 }
             }
+            block.phase = Some("range_body");
+            let body_started = Instant::now();
             let mut body = response.into_body();
             let mut bytes = Vec::with_capacity(len);
             while let Some(frame) = body.frame().await {
@@ -503,16 +557,25 @@ impl Remote {
                     map_range_transport_error(error, "remote range body timed out")
                 })?;
                 if let Ok(data) = frame.into_data() {
+                    if !data.is_empty() && block.first_byte_us.is_none() {
+                        block.first_byte_us = Some(micros(sent.elapsed()));
+                    }
+                    block.received_bytes = block.received_bytes.saturating_add(data.len() as u64);
                     if data.len() > len - bytes.len() {
                         return Err(CacheError::Integrity("oversized HTTP chunk"));
                     }
                     bytes.extend_from_slice(&data);
                 }
             }
+            block.body_us = Some(micros(body_started.elapsed()));
             if bytes.len() != len {
                 return Err(CacheError::Integrity("short HTTP chunk"));
             }
-            if blake3::hash(&bytes).as_bytes() != &digest {
+            block.phase = Some("verify");
+            let verify_started = Instant::now();
+            let valid = blake3::hash(&bytes).as_bytes() == &digest;
+            block.verify_us = Some(micros(verify_started.elapsed()));
+            if !valid {
                 return Err(CacheError::Integrity("WEFTFL02 chunk hash"));
             }
             return Ok((bytes, digest));

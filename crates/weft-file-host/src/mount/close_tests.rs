@@ -845,6 +845,74 @@ async fn queue_and_cas_refusals_emit_distinct_anonymous_sources() {
 }
 
 #[tokio::test]
+async fn mounted_read_observations_correlate_verified_reply_and_release_without_identity() {
+    use serde_json::Value;
+    use weft_host_logging::{ACTIVE_FILE, Counts, Logging};
+
+    let fixture = Fixture::new().await;
+    let logs = tempfile::tempdir().unwrap();
+    let logging = Logging::open(logs.path(), "off,weft::mount_read=debug").unwrap();
+    let dispatch = logging.dispatch();
+    let guard = tracing::dispatcher::set_default(&dispatch);
+    let handle = fixture.open(wire::OpenMode::Read).await;
+    let reply = fixture
+        .mount
+        .read(wire::ReadRequest {
+            handle: handle.clone(),
+            offset: 1,
+            length: 8,
+        })
+        .await
+        .unwrap();
+    assert_eq!(reply.data, &DATA[1..9]);
+    let eof = fixture
+        .mount
+        .read(wire::ReadRequest {
+            handle: handle.clone(),
+            offset: DATA.len() as u64,
+            length: 8,
+        })
+        .await
+        .unwrap();
+    assert!(eof.data.is_empty());
+    fixture.close_handle(&handle).await;
+    drop(guard);
+    assert_eq!(logging.close().await.unwrap(), Counts::default());
+    let output = std::fs::read_to_string(logs.path().join(ACTIVE_FILE)).unwrap();
+    for private in [
+        handle.handle_id.as_str(),
+        fixture._temporary.path().to_str().unwrap(),
+        "close-times.txt",
+        std::str::from_utf8(&DATA[1..9]).unwrap(),
+    ] {
+        assert!(!output.contains(private));
+    }
+    let records: Vec<Value> = output
+        .lines()
+        .map(|line| serde_json::from_str::<Value>(line).unwrap()["fields"].clone())
+        .collect();
+    let event = |name: &str| records.iter().find(|row| row["event"] == name).unwrap();
+    let opened = event("mount.read.open");
+    assert!(opened["reader"].is_u64());
+    assert!(records.iter().all(|row| row["reader"] == opened["reader"]));
+    let block = event("mount.read.block");
+    assert_eq!(block["source"], "local");
+    assert_eq!(block["received_bytes"], 0);
+    assert_eq!(block["observers"], 1);
+    assert!(block["queue_us"].is_u64());
+    let delivered = event("mount.read.reply");
+    assert_eq!(delivered["first"], true);
+    assert_eq!(delivered["bytes"], 8);
+    let released = event("mount.read.release");
+    assert_eq!(released["reads"], 2);
+    assert_eq!(released["bytes"], 8);
+    assert_eq!(released["active_at_close"], 0);
+    assert_eq!(released["first_reply_us"], delivered["age_us"]);
+    assert_eq!(released["outcome"], "ok");
+    fixture.finish().await;
+}
+
+#[tokio::test]
 async fn missing_local_reader_records_only_its_error_class_and_errno() {
     use serde_json::{Value, json};
     use tracing::instrument::WithSubscriber;
