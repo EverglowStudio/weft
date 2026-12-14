@@ -260,6 +260,9 @@ impl Inner {
         if io.reclaimed || io.reclaiming {
             return Err(stale());
         }
+        item.paging_epoch.store(0, Ordering::Release);
+        io.paging_file = None;
+        let read_only = mode == OpenMode::Read && io.write.is_none();
         let slot = if mode == OpenMode::Write {
             &mut io.write
         } else {
@@ -288,6 +291,9 @@ impl Inner {
         item.check(&opened.snapshot)?;
         if let Some(slot) = slot.as_mut() {
             slot.opened = true;
+        }
+        if read_only {
+            io.paging_file = opened.snapshot.entry.file.clone();
         }
         Ok(opened)
     }
@@ -439,6 +445,12 @@ impl Inner {
 
     async fn close_handles(&self, io: &mut ItemIo) -> Result<()> {
         let mut failure = None;
+        if let Some(id) = &io.pending_page_close {
+            match self.close_reader(id.clone()).await {
+                Ok(()) => io.pending_page_close = None,
+                Err(error) => failure = Some(error),
+            }
+        }
         for (slot, read) in [(&mut io.read, true), (&mut io.write, false)] {
             if let Some(handle) = slot.as_ref() {
                 let result = if read {
@@ -578,6 +590,7 @@ impl MountBridge {
                 retain_id: token,
                 kind: snapshot.entry.kind,
                 close_epoch: AtomicU64::new(0),
+                paging_epoch: AtomicU64::new(0),
                 io: AsyncMutex::new(ItemIo::default()),
             }),
         );
@@ -791,6 +804,105 @@ impl MountBridge {
         })
         .await
     }
+    /// FSKit can request a mapped page after its final descriptor close. Such
+    /// reads have no matching future close and must never revive the old handle.
+    pub async fn read_kernel_item(
+        &self,
+        native_id: u64,
+        offset: u64,
+        length: u32,
+    ) -> Result<ReadResult> {
+        let item = self.inner.item(native_id)?;
+        let epoch = item.paging_epoch.load(Ordering::Acquire);
+        if epoch == 0 {
+            return self.read_item(native_id, offset, length).await;
+        }
+        bound(length as usize <= MAX_BLOCK_BYTES)?;
+        let inner = self.inner.clone();
+        let transfer = Observation::begin(Operation::FileTransfer);
+        let result = self
+            .owned_cancellable(Lane::Read, move |cancel| {
+                async move {
+                    let mut io = tokio::select! {
+                        biased;
+                        _ = cancel.cancelled() => return Err(cancelled()),
+                        guard = item.io.lock() => guard,
+                    };
+                    if io.reclaimed
+                        || io.reclaiming
+                        || lock(&inner.state).current_items.get(&item.key()) != Some(&native_id)
+                    {
+                        return Err(stale());
+                    }
+                    if !io.closed
+                        || io.read.is_some()
+                        || io.write.is_some()
+                        || io.pending_page_close.is_some()
+                        || item.paging_epoch.load(Ordering::Acquire) != epoch
+                        || item.close_epoch.load(Ordering::Acquire) != epoch
+                    {
+                        return Err(handle_closed());
+                    }
+                    let expected = io.paging_file.clone().ok_or_else(handle_closed)?;
+                    let handle_id = uuid();
+                    io.pending_page_close = Some(handle_id.clone());
+                    // Await Open even on observer cancellation. An uncertain Open
+                    // and its Close must always use the same fresh UUID.
+                    let read = async {
+                        let opened = inner
+                            .client
+                            .open(OpenRequest {
+                                target: item.target(inner.session()),
+                                handle_id: handle_id.clone(),
+                                mode: OpenMode::Read,
+                            })
+                            .await?;
+                        item.check(&opened.snapshot)?;
+                        if opened.handle_id != handle_id
+                            || opened.snapshot.entry.file.as_ref() != Some(&expected)
+                        {
+                            return Err(stale());
+                        }
+                        let result = tokio::select! {
+                            biased;
+                            _ = cancel.cancelled() => return Err(cancelled()),
+                            result = inner.client.read(ReadRequest {
+                                handle: inner.handle(handle_id.clone()), offset, length
+                            }) => result?,
+                        };
+                        bound(result.data.len() <= length as usize)?;
+                        item.check(&result.snapshot)?;
+                        if result.snapshot.entry.file.as_ref() != Some(&expected) {
+                            return Err(stale());
+                        }
+                        Ok(result)
+                    }
+                    .await;
+                    let close = inner.close_reader(handle_id).await;
+                    if let Err(error) = &close {
+                        inner.record_failure(FailureStage::BridgeCleanup, error);
+                    } else {
+                        io.pending_page_close = None;
+                    }
+                    let result = read?;
+                    close?;
+                    if item.close_epoch.load(Ordering::Acquire) != epoch
+                        || lock(&inner.state).current_items.get(&item.key()) != Some(&native_id)
+                    {
+                        return Err(stale());
+                    }
+                    Ok(result)
+                }
+                .boxed()
+            })
+            .await;
+        transfer.finish(if result.is_ok() {
+            Outcome::Succeeded
+        } else {
+            Outcome::Failed
+        });
+        result
+    }
     pub async fn read_item(&self, native_id: u64, offset: u64, length: u32) -> Result<ReadResult> {
         bound(length as usize <= MAX_BLOCK_BYTES)?;
         let inner = self.inner.clone();
@@ -950,7 +1062,7 @@ impl MountBridge {
         }
         let inner = self.inner.clone();
         let item = inner.item(native_id)?;
-        item.close_epoch.fetch_add(1, Ordering::AcqRel);
+        let epoch = item.close_epoch.fetch_add(1, Ordering::AcqRel) + 1;
         self.inner
             .owned_cleanup(CleanupLane::Close, async move {
                 let mut io = loop {
@@ -963,7 +1075,14 @@ impl MountBridge {
                     }
                     break io;
                 };
-                inner.close_handles(&mut io).await
+                let allow_pages = io.paging_file.is_some()
+                    && io.write.is_none()
+                    && io.read.as_ref().and_then(HandleSlot::open_id).is_some();
+                inner.close_handles(&mut io).await?;
+                if allow_pages {
+                    item.paging_epoch.store(epoch, Ordering::Release);
+                }
+                Ok(())
             })
             .await
     }

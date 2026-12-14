@@ -273,6 +273,14 @@ be filled by repeated bounded calls in the native adapter. `flushItem` drains
 already durable writes; it does not close/seal a writeback session. The SDK's one
 `closeItem(nativeId:)` closes all actual host handles for that native item.
 
+`readKernelItem` also handles a native page request following a successful
+read-only close. The original `readItem` remains closed. Each late request
+revalidates the retained native identity, opens a fresh read-only host handle,
+checks the exact original file descriptor (content hash, size and media type)
+and closes that UUID even on cancellation or failure. Reopen, a writer,
+retirement or a different file version invalidates this permission. Reclaim
+drains any incomplete close. No kernel data cache or delayed close is needed.
+
 `enumerateItem(nativeId:leaseId:cookie:verifier:includeDots:)` keeps opaque catalog
 cursors in Rust. It caches at most 64 pages of 128 entries across all enumerations.
 For immutable generations, up to 256 additional evicted pages keep just their

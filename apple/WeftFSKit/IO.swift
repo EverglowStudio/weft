@@ -18,7 +18,7 @@ extension WeftVolume {
                 let requested = min(length - filled, 256 * 1024)
                 let (position, overflow) = UInt64(offset).addingReportingOverflow(UInt64(filled))
                 guard !overflow, position <= UInt64(Int64.max) else { throw fsError(EOVERFLOW) }
-                let result = try await bridge.readItem(nativeId: nativeID, offset: position, length: UInt32(requested))
+                let result = try await bridge.readKernelItem(nativeId: nativeID, offset: position, length: UInt32(requested))
                 let bytes = result.data
                 let size = result.snapshot.attributes.size
                 let available = size > position ? size - position : 0
@@ -105,7 +105,7 @@ extension WeftVolume {
     }
 
     func close(_ item: FSItem, context: FSContext) async {
-        // DataCacheHandler calls close once when all kernel references are gone.
+        // Mapped page reads can still follow this descriptor close.
         // The SDK supplies no mode or FD; Rust closes this native item's owned
         // read/write handles on the non-failing cleanup lane and retains any failure.
         let lease = callbacks.admitClose()

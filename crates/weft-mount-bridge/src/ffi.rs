@@ -105,6 +105,8 @@ struct NativeItem {
     retain_id: String,
     kind: EntryKind,
     close_epoch: AtomicU64,
+    // Only a completed, read-only close permits later native page faults.
+    paging_epoch: AtomicU64,
     io: AsyncMutex<ItemIo>,
 }
 
@@ -156,6 +158,8 @@ impl HandleSlot {
 struct ItemIo {
     read: Option<HandleSlot>,
     write: Option<HandleSlot>,
+    paging_file: Option<ItemFile>,
+    pending_page_close: Option<String>,
     pending_read_open: Option<Owned<Result<String>>>,
     closed: bool,
     reclaiming: bool,

@@ -183,8 +183,10 @@ ranges fail before writing; zero progress or an oversized Rust count fails with
 applied chunks left intact, rather than reporting a successful short write.
 There is no FSKit continuation guarantee for the unconsumed tail of a successful
 write reply. Rust owns the file cache/writeback handles, persistence, fsync/flush, sealing,
-and first close error. `DataCacheHandler` grants `noCache` and receives a single
-final close after all kernel references are gone. That close has no error
+and first close error. `DataCacheHandler` grants `noCache`. A memory-mapped file
+can still receive page requests after descriptor close. The native read entry
+point serves those with bounded one-shot readers for the retained file version.
+It never keeps the descriptor's reader alive. Close has no error
 return; successful write replies therefore rely on Rust's durable write
 contract. A volume sync callback is implemented but is not proof that a
 particular application or file-level `fsync` actually invokes it.

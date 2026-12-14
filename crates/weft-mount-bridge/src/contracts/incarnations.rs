@@ -1570,3 +1570,143 @@ async fn failed_reopen_after_close_preserves_closed_state_and_blocks_lazy_read()
     bridge.detach().await.unwrap();
     server.close().await;
 }
+
+fn mapped_file(fixture: &Fixture) -> Snapshot {
+    let mut file = fixture.content(70, 51, 20, b"verified page".to_vec());
+    file.entry.file = Some(ItemFile {
+        hash: "a".repeat(64),
+        size: file.attributes.size,
+        media_type: "application/octet-stream".into(),
+    });
+    fixture
+        .io
+        .lock()
+        .unwrap()
+        .contents
+        .get_mut(&(50, 70))
+        .unwrap()
+        .snapshot = file.clone();
+    file
+}
+
+#[tokio::test]
+async fn kernel_pages_after_close_use_independent_exact_version_readers() {
+    let fixture = Fixture::new(delivery());
+    let server = Server::start(fixture.clone()).await;
+    let bridge = MountBridge::new(server.client(), fixture.info.clone());
+    let native = bridge
+        .retain_item(fixture.pin(mapped_file(&fixture)))
+        .unwrap();
+    bridge.open_item(native, OpenMode::Read).await.unwrap();
+    assert_eq!(
+        bridge.read_kernel_item(native, 0, 8).await.unwrap().data,
+        b"verified"
+    );
+    bridge.close_item(native).await.unwrap();
+    let old = fixture.io.lock().unwrap().closes[0].clone();
+    for (offset, bytes) in [(9, b"page".as_slice()), (0, b"verified page"), (13, b"")] {
+        assert_eq!(
+            bridge
+                .read_kernel_item(native, offset, 64)
+                .await
+                .unwrap()
+                .data,
+            bytes
+        );
+        assert!(bridge.read_item(native, 0, 8).await.is_err());
+        let io = fixture.io.lock().unwrap();
+        assert!(io.handles.is_empty());
+        let opened = io.opens.last().unwrap();
+        assert_eq!(opened.mode, OpenMode::Read);
+        assert_ne!(opened.handle_id, old);
+        assert_eq!(io.closes.last(), Some(&opened.handle_id));
+    }
+    fixture.io.lock().unwrap().fail_read_open = Some(MountError::new(
+        FailureCode::PermissionDenied,
+        "no longer allowed",
+    ));
+    assert!(matches!(
+        bridge.read_kernel_item(native, 0, 5).await,
+        Err(MountError::Failure {
+            code: FailureCode::PermissionDenied,
+            ..
+        })
+    ));
+    {
+        let mut io = fixture.io.lock().unwrap();
+        io.fail_read_open = None;
+        io.contents
+            .get_mut(&(50, 70))
+            .unwrap()
+            .snapshot
+            .entry
+            .file
+            .as_mut()
+            .unwrap()
+            .hash = "b".repeat(64);
+    }
+    assert!(matches!(
+        bridge.read_kernel_item(native, 0, 5).await,
+        Err(MountError::Failure {
+            code: FailureCode::Stale,
+            ..
+        })
+    ));
+    assert!(fixture.io.lock().unwrap().handles.is_empty());
+    bridge.open_item(native, OpenMode::Write).await.unwrap();
+    bridge.close_item(native).await.unwrap();
+    assert!(bridge.read_kernel_item(native, 0, 5).await.is_err());
+    bridge.open_item(native, OpenMode::Read).await.unwrap();
+    bridge.close_item(native).await.unwrap();
+    bridge.retire_item(native).unwrap();
+    assert!(bridge.read_kernel_item(native, 0, 5).await.is_err());
+    bridge.reclaim_item(native).await.unwrap();
+    bridge.detach().await.unwrap();
+    server.close().await;
+}
+
+#[tokio::test]
+async fn cancelled_kernel_page_releases_its_temporary_handle_before_reclaim() {
+    let fixture = Fixture::new(delivery());
+    let server = Server::start(fixture.clone()).await;
+    let bridge = MountBridge::new(server.client(), fixture.info.clone());
+    let native = bridge
+        .retain_item(fixture.pin(mapped_file(&fixture)))
+        .unwrap();
+    bridge.open_item(native, OpenMode::Read).await.unwrap();
+    bridge.close_item(native).await.unwrap();
+    let (entered_tx, mut entered) = tokio::sync::mpsc::unbounded_channel();
+    let (closed_tx, mut closed) = tokio::sync::mpsc::unbounded_channel();
+    let (release, rx) = tokio::sync::watch::channel(false);
+    {
+        let mut io = fixture.io.lock().unwrap();
+        io.read_gate = Some(Arc::new(Notify::new()));
+        io.read_entered = Some(entered_tx);
+        io.close_entered = Some(closed_tx);
+        io.close_release = Some(rx);
+    }
+    let consumer = tokio::spawn({
+        let bridge = bridge.clone();
+        async move { bridge.read_kernel_item(native, 9, 4).await }
+    });
+    let limit = Duration::from_secs(5);
+    assert_eq!(
+        tokio::time::timeout(limit, entered.recv()).await.unwrap(),
+        Some(9)
+    );
+    consumer.abort();
+    assert!(consumer.await.unwrap_err().is_cancelled());
+    let closing = tokio::time::timeout(limit, closed.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(fixture.io.lock().unwrap().handles.contains_key(&closing));
+    release.send(true).unwrap();
+    tokio::time::timeout(limit, bridge.reclaim_item(native))
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(fixture.io.lock().unwrap().handles.is_empty());
+    bridge.detach().await.unwrap();
+    server.close().await;
+}
