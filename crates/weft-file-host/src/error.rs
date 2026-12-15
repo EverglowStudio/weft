@@ -95,6 +95,18 @@ impl From<weft_core::files::FileError> for Error {
     }
 }
 impl Error {
+    /// Only the publisher's direct catalog conflict can indicate a competing
+    /// generation switch. A lost reply or cleanup failure must still propagate.
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    pub fn is_publication_catalog_conflict(&self) -> bool {
+        matches!(
+            self,
+            Self::Publisher(weft_mount_publisher::Error::Catalog(
+                weft_mount_catalog::CatalogError::Conflict
+            ))
+        )
+    }
+
     pub(crate) fn task_lost<T>() -> Result<T> {
         Err(Self::Invalid("host task ended without completion"))
     }
@@ -108,5 +120,26 @@ impl Error {
                 cleanup: Arc::new(cleanup),
             }),
         }
+    }
+}
+
+#[cfg(all(test, any(target_os = "macos", target_os = "linux")))]
+#[test]
+fn publication_conflict_keeps_failure_origin_and_cleanup_distinct() {
+    use weft_mount_catalog::CatalogError;
+    use weft_mount_publisher::Error as PublicationError;
+    let conflict = Error::Publisher(PublicationError::Catalog(CatalogError::Conflict));
+    assert!(conflict.is_publication_catalog_conflict());
+    for error in [
+        Error::Conflict,
+        Error::Catalog(CatalogError::Conflict),
+        Error::Publisher(PublicationError::ReplyLost),
+        Error::Publisher(PublicationError::Catalog(CatalogError::NotFound)),
+        Error::Cleanup {
+            cause: Arc::new(conflict),
+            cleanup: Arc::new(Error::Closed),
+        },
+    ] {
+        assert!(!error.is_publication_catalog_conflict());
     }
 }
