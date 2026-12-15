@@ -10,10 +10,16 @@ publish.workspace = true
 weft-core = { path = "../weft-core" }
 rust-runtime.workspace = true
 rust-state.workspace = true
+web-time = "1"
+uuid = { version = "1", features = ["v7", "js"] }
 futures.workspace = true
 tokio.workspace = true
 thiserror.workspace = true
 async-stream = "0.3"
 
 [dev-dependencies]
+rust-state = { workspace = true, features = ["serde"] }
+serde = { workspace = true, features = ["rc"] }
+serde_json = "1"
+tempfile = "3"
 tokio = { workspace = true, features = ["rt-multi-thread", "time"] }

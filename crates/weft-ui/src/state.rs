@@ -9,6 +9,7 @@ pub enum UiPhase {
     Closed,
 }
 
+#[cfg_attr(test, derive(serde::Serialize, serde::Deserialize))]
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
 #[error("{code}: {message}")]
 pub struct UiError {

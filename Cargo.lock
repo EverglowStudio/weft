@@ -3034,10 +3034,11 @@ dependencies = [
 [[package]]
 name = "rust-state"
 version = "0.1.0"
-source = "git+https://github.com/EverglowStudio/rust-state.git?rev=99ddc5dbb4f9de72f9bf49bfc850fea03eda39e0#99ddc5dbb4f9de72f9bf49bfc850fea03eda39e0"
+source = "git+https://github.com/EverglowStudio/rust-state.git?rev=b5d3a502a2a7ba4c846ae5cbca48479134ef5192#b5d3a502a2a7ba4c846ae5cbca48479134ef5192"
 dependencies = [
  "futures-util",
  "rust-runtime",
+ "serde",
  "tokio",
  "web-time",
 ]
@@ -5035,8 +5036,13 @@ dependencies = [
  "futures",
  "rust-runtime",
  "rust-state",
+ "serde",
+ "serde_json",
+ "tempfile",
  "thiserror 2.0.20",
  "tokio",
+ "uuid",
+ "web-time",
  "weft-core",
 ]
 

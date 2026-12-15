@@ -1,13 +1,18 @@
 //! Editing sessions for existing document Items, with independent metadata and body commands.
 mod commands;
 mod observe;
+mod saves;
+mod workspace;
+pub use saves::{DocumentField, DocumentSaveMetric};
+pub use workspace::ItemDocumentWorkspace;
 
 use crate::{UiError, UiPhase};
-use commands::{Edit, Input, SaveCompletion};
+use commands::{Input, SaveCompletion};
 use futures::{StreamExt, stream::FuturesUnordered};
 use observe::{Channel, Observation, Update, Watches};
 use rust_runtime::{BoxFuture, BoxStream, CancellationToken};
-use rust_state::{Feature, Store};
+use rust_state::{Batch, Feature, Store, TaskId};
+use saves::{Command, Edit, Fact, Intent, Write, busy, interrupted};
 use std::sync::Arc;
 use tokio::sync::{mpsc, oneshot, watch};
 pub use weft_core::items::{
@@ -20,9 +25,11 @@ use weft_core::{
         ApplyItems, EditItemBody, GetItem, ItemContentKind, ItemMutation, ItemRef, SelectItemBody,
     },
 };
+use workspace::{Editor, Sink};
 
 const COMMAND_CAPACITY: usize = 8;
 
+#[cfg_attr(test, derive(serde::Serialize, serde::Deserialize))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ItemDocumentUiOutcome {
     Idle,
@@ -32,8 +39,11 @@ pub enum ItemDocumentUiOutcome {
     OutcomeUnknown,
 }
 
-#[derive(Clone, Debug)]
+#[cfg_attr(test, derive(serde::Serialize, serde::Deserialize))]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ItemDocumentSaveState {
+    pub can_edit: bool,
+    pub can_retry: bool,
     /// Commands in flight in this channel, independent of persisted causal pending batches.
     pub pending: u32,
     pub last_command_id: String,
@@ -46,6 +56,8 @@ pub struct ItemDocumentSaveState {
 impl Default for ItemDocumentSaveState {
     fn default() -> Self {
         Self {
+            can_edit: false,
+            can_retry: false,
             pending: 0,
             last_command_id: String::new(),
             last_expected_version: None,
@@ -76,6 +88,7 @@ pub struct ItemDocumentSession {
     state: watch::Receiver<ItemDocumentUiState>,
     stop: CancellationToken,
     done: weft_core::task::Owned<Result<(), UiError>>,
+    metrics: Sink,
 }
 
 impl ItemDocumentSession {
@@ -97,6 +110,7 @@ impl ItemDocumentSession {
         key: ItemBodyKey,
         select_body: bool,
     ) -> Result<Arc<Self>, UiError> {
+        let guard = client.child_guard()?;
         let metadata = client.item_snapshot(item_key(&key)).await?;
         validate_document(&metadata, &key)?;
         if select_body {
@@ -108,14 +122,20 @@ impl ItemDocumentSession {
                 .await?;
         }
         let watches = Store::new(Watches::default());
+        let (editor, views) = Editor::join(&client, key.clone(), &metadata);
+        let metrics = editor.metrics.clone();
+        let [title_save, body_save] = views
+            .borrow()
+            .each_ref()
+            .map(|v| v.for_child(editor.id, false, false));
         let state = ItemDocumentUiState {
             sequence: 1,
             key,
             phase: watches.state().view(),
             metadata: Some(metadata),
             body: None,
-            title_save: ItemDocumentSaveState::default(),
-            body_save: ItemDocumentSaveState::default(),
+            title_save,
+            body_save,
             error: None,
         };
         let (publish, state_rx) = watch::channel(state.clone());
@@ -131,10 +151,13 @@ impl ItemDocumentSession {
             stop: stop.clone(),
             jobs: FuturesUnordered::new(),
             watches,
-            last_title: None,
-            last_body: None,
+            editor,
+            views,
         };
-        let task = weft_core::spawn(actor.run());
+        let task = weft_core::spawn(async move {
+            let _guard = guard;
+            actor.run().await
+        });
         let done = weft_core::task::Owned::observe(
             async move { task.wait().await.map_err(task_error)? },
             || Err(UiError::new("Internal", "Item 文档 UI 任务意外退出")),
@@ -145,6 +168,7 @@ impl ItemDocumentSession {
             state: state_rx,
             stop,
             done,
+            metrics,
         }))
     }
 
@@ -167,19 +191,11 @@ impl ItemDocumentSession {
         command_id: String,
         title: String,
     ) -> Result<ItemMutationResult, UiError> {
-        let version = {
-            let state = self.state.borrow();
-            if state.title_save.last_command_id == command_id {
-                state.title_save.last_expected_version.clone()
-            } else {
-                state
-                    .metadata
-                    .as_ref()
-                    .map(|v| v.state.applied_version.clone())
-            }
-        };
-        self.submit(&self.title_inbox, Edit::new(command_id, version, title))
-            .await
+        self.submit(
+            &self.title_inbox,
+            Command::Save(Edit::new(command_id, None, title)),
+        )
+        .await
     }
 
     /// Use a title draft's starting organization version without rebasing it on watch updates.
@@ -191,7 +207,7 @@ impl ItemDocumentSession {
     ) -> Result<ItemMutationResult, UiError> {
         self.submit(
             &self.title_inbox,
-            Edit::new(command_id, Some(expected_version), title),
+            Command::Save(Edit::new(command_id, Some(expected_version), title)),
         )
         .await
     }
@@ -202,16 +218,11 @@ impl ItemDocumentSession {
         command_id: String,
         text: String,
     ) -> Result<ItemBodyMutationResult, UiError> {
-        let version = {
-            let state = self.state.borrow();
-            if state.body_save.last_command_id == command_id {
-                state.body_save.last_expected_version.clone()
-            } else {
-                state.body.as_ref().map(|v| v.state.applied_version.clone())
-            }
-        };
-        self.submit(&self.body_inbox, Edit::new(command_id, version, text))
-            .await
+        self.submit(
+            &self.body_inbox,
+            Command::Save(Edit::new(command_id, None, text)),
+        )
+        .await
     }
 
     /// Use a body's draft version; even an empty vector is an explicit precondition.
@@ -223,12 +234,58 @@ impl ItemDocumentSession {
     ) -> Result<ItemBodyMutationResult, UiError> {
         self.submit(
             &self.body_inbox,
-            Edit::new(command_id, Some(expected_version), text),
+            Command::Save(Edit::new(command_id, Some(expected_version), text)),
         )
         .await
     }
 
-    async fn submit<R>(&self, inbox: &mpsc::Sender<Input<R>>, edit: Edit) -> Result<R, UiError> {
+    /// Submit a UI draft. The driver supplies a fresh command ID and the store reuses
+    /// the previous ID for a duplicate click on exactly the same draft.
+    pub async fn save_draft(
+        &self,
+        field: DocumentField,
+        expected_version: ItemVersion,
+        value: String,
+    ) -> Result<(), UiError> {
+        let command = Command::Draft(Edit::new(
+            uuid::Uuid::now_v7().to_string(),
+            Some(expected_version),
+            value,
+        ));
+        match field {
+            DocumentField::Title => self.submit(&self.title_inbox, command).await.map(drop),
+            DocumentField::Body => self.submit(&self.body_inbox, command).await.map(drop),
+        }
+    }
+
+    /// Explicitly replay the unresolved title command as originally submitted.
+    pub async fn retry_title(&self) -> Result<ItemMutationResult, UiError> {
+        self.submit(&self.title_inbox, Command::Retry).await
+    }
+
+    /// Explicitly replay the unresolved body command without consulting the current draft.
+    pub async fn retry_body(&self) -> Result<ItemBodyMutationResult, UiError> {
+        self.submit(&self.body_inbox, Command::Retry).await
+    }
+
+    /// The default is off. Revocation clears unexported events and loss counters.
+    pub fn set_metrics_enabled(&self, enabled: bool) {
+        self.metrics
+            .lock()
+            .unwrap()
+            .set_enabled(enabled && !self.stop.is_cancelled());
+    }
+
+    /// Single-consumer, destructive read of the bounded, identifier-free buffer.
+    pub fn drain_metrics(&self) -> Batch<DocumentSaveMetric> {
+        self.metrics.lock().unwrap().drain()
+    }
+
+    async fn submit<R>(
+        &self,
+        inbox: &mpsc::Sender<Input<R>>,
+        command: Command,
+    ) -> Result<R, UiError> {
         if self.stop.is_cancelled() {
             return Err(UiError::closed());
         }
@@ -237,12 +294,12 @@ impl ItemDocumentSession {
         // A full queue rejects immediately, without unbounded waiting senders holding draft text.
         inbox
             .try_send(Input {
-                edit,
+                command,
                 cancel: cancel.token().clone(),
                 reply,
             })
             .map_err(|error| match error {
-                mpsc::error::TrySendError::Full(_) => commands::busy(),
+                mpsc::error::TrySendError::Full(_) => busy(),
                 mpsc::error::TrySendError::Closed(_) => UiError::closed(),
             })?;
         receive.await.unwrap_or_else(|_| Err(UiError::closed()))
@@ -273,8 +330,8 @@ struct Actor {
     stop: CancellationToken,
     jobs: FuturesUnordered<BoxFuture<'static, Completion>>,
     watches: Store<Watches>,
-    last_title: Option<Edit>,
-    last_body: Option<Edit>,
+    editor: Arc<Editor>,
+    views: watch::Receiver<saves::Views>,
 }
 impl Actor {
     async fn run(mut self) -> Result<(), UiError> {
@@ -295,6 +352,7 @@ impl Actor {
                 _ = self.stop.cancelled() => break,
                 _ = client_lifetime.cancelled() => break,
                 Some(done) = self.jobs.next(), if !self.jobs.is_empty() => self.complete(done),
+                _ = self.views.changed() => self.emit(),
                 Some(update) = updates.recv() => self.update(update),
                 input = self.titles.recv() => match input { Some(input) => self.start_title(input), None => break },
                 input = self.bodies.recv() => match input { Some(input) => self.start_body(input), None => break },
@@ -318,12 +376,21 @@ impl Actor {
         while let Some(done) = self.jobs.next().await {
             self.complete(done);
         }
+        self.editor.metrics.lock().unwrap().set_enabled(false);
         self.state.phase = UiPhase::Closed;
         self.emit();
         cleanup
     }
 
     fn emit(&mut self) {
+        let ready = self.state.phase == UiPhase::Ready;
+        let can_title = self.restriction(false).is_none();
+        let can_body = self.restriction(true).is_none();
+        let views = self.views.borrow_and_update();
+        self.state.title_save =
+            views[DocumentField::Title as usize].for_child(self.editor.id, ready, can_title);
+        self.state.body_save =
+            views[DocumentField::Body as usize].for_child(self.editor.id, ready, can_body);
         self.state.sequence += 1;
         self.state.error = self
             .state
@@ -351,6 +418,10 @@ impl Actor {
     fn update(&mut self, update: Update) {
         let signal = match update {
             Update::Metadata(value) => {
+                if !self.editor.matches(&value) {
+                    self.stop.cancel();
+                    return;
+                }
                 let stale = self.state.metadata.as_ref().is_some_and(|old| {
                     old.state.peer_id == value.state.peer_id && value.state.head < old.state.head
                 });
@@ -390,25 +461,48 @@ impl Actor {
         None
     }
 
-    fn start_title(&mut self, input: Input<ItemMutationResult>) {
-        let restriction = self.restriction(false);
-        let retry = match commands::prepare(
-            &input,
-            &mut self.state.title_save,
-            &mut self.last_title,
-            restriction,
-        ) {
-            Ok(retry) => retry,
-            Err(error) => {
-                self.emit();
-                let _ = input.reply.send(Err(error));
-                return;
-            }
+    fn start<R>(
+        &mut self,
+        field: DocumentField,
+        input: Input<R>,
+    ) -> Option<(Input<R>, TaskId, Write)> {
+        let version = match field {
+            DocumentField::Title => self
+                .state
+                .metadata
+                .as_ref()
+                .map(|v| v.state.applied_version.clone()),
+            DocumentField::Body => self
+                .state
+                .body
+                .as_ref()
+                .map(|v| v.state.applied_version.clone()),
         };
+        let result = self.editor.start(Intent::Submit {
+            child: self.editor.id,
+            field,
+            command: input.command.clone(),
+            version,
+            restriction: self.restriction(field == DocumentField::Body),
+            cancelled: input.cancel.is_cancelled(),
+        });
         self.emit();
+        match result {
+            Ok((id, work)) => Some((input, id, work)),
+            Err(error) => {
+                let _ = input.reply.send(Err(error));
+                None
+            }
+        }
+    }
+
+    fn start_title(&mut self, input: Input<ItemMutationResult>) {
+        let Some((input, id, work)) = self.start(DocumentField::Title, input) else {
+            return;
+        };
         let client = self.client.clone();
         let key = self.state.key.clone();
-        let edit = input.edit.clone();
+        let edit = work.edit.clone();
         let write = Box::pin(async move {
             client
                 .item_apply(ApplyItems {
@@ -417,68 +511,80 @@ impl Actor {
                     expected_version: edit.expected_version,
                     mutations: vec![ItemMutation::SetTitle {
                         item: ItemRef::Id(key.item_id),
-                        title: edit.value,
+                        title: edit.value.to_string(),
                     }],
                 })
                 .await
         });
-        let completion = commands::dispatch(input, self.stop.clone(), retry, write);
+        let completion = commands::dispatch(
+            input,
+            self.stop.clone(),
+            self.editor.clone(),
+            id,
+            work,
+            write,
+            |v| &v.receipt,
+        );
         self.jobs
             .push(Box::pin(async move { Completion::Title(completion.await) }));
     }
 
     fn start_body(&mut self, input: Input<ItemBodyMutationResult>) {
-        let restriction = self.restriction(true);
-        let retry = match commands::prepare(
-            &input,
-            &mut self.state.body_save,
-            &mut self.last_body,
-            restriction,
-        ) {
-            Ok(retry) => retry,
-            Err(error) => {
-                self.emit();
-                let _ = input.reply.send(Err(error));
-                return;
-            }
+        let Some((input, id, work)) = self.start(DocumentField::Body, input) else {
+            return;
         };
-        self.emit();
         let client = self.client.clone();
         let key = self.state.key.clone();
-        let edit = input.edit.clone();
+        let edit = work.edit.clone();
         let write = Box::pin(async move {
             client
                 .item_body_edit(EditItemBody {
                     key,
                     command_id: edit.command_id,
                     expected_version: edit.expected_version,
-                    text: edit.value,
+                    text: edit.value.to_string(),
                 })
                 .await
         });
-        let completion = commands::dispatch(input, self.stop.clone(), retry, write);
+        let completion = commands::dispatch(
+            input,
+            self.stop.clone(),
+            self.editor.clone(),
+            id,
+            work,
+            write,
+            |v| &v.receipt,
+        );
         self.jobs
             .push(Box::pin(async move { Completion::Body(completion.await) }));
     }
 
     fn complete(&mut self, completion: Completion) {
         match completion {
-            Completion::Title(done) => {
-                // An organization ACK contains no Item snapshot. Only the observer's JOIN can
-                // replace metadata; never combine its old title with the ACK's newer version.
-                commands::finish(&mut self.state.title_save, &done, |v| &v.receipt);
-                self.emit();
-                let _ = done.reply.send(done.result);
-            }
-            Completion::Body(done) => {
-                if let Ok(value) = &done.result {
-                    self.merge_body(value.snapshot.clone(), false);
-                }
-                commands::finish(&mut self.state.body_save, &done, |v| &v.receipt);
-                self.emit();
-                let _ = done.reply.send(done.result);
-            }
+            // Only the observer's JOIN can pair a title with a new organization version.
+            Completion::Title(done) => self.settle(done, |_, _| {}),
+            Completion::Body(done) => self.settle(done, |actor, value| {
+                actor.merge_body(value.snapshot.clone(), false);
+            }),
         }
+    }
+
+    fn settle<R>(&mut self, done: SaveCompletion<R>, apply: impl FnOnce(&mut Self, &R)) {
+        let step = self.editor.dispatch(done.event);
+        let result = match step.facts.as_slice() {
+            [Fact::Finished(event)] if event.outcome == ItemDocumentUiOutcome::Acknowledged => {
+                if let Ok(value) = &done.result {
+                    apply(self, value);
+                }
+                done.result
+            }
+            [Fact::Finished(event)] if event.outcome != ItemDocumentUiOutcome::OutcomeUnknown => {
+                done.result
+            }
+            _ => Err(interrupted()),
+        };
+        self.emit();
+        let _ = done.reply.send(result);
     }
 }
 

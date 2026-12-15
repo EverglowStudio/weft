@@ -1116,8 +1116,9 @@ async fn silent_port_watches_clean_up_and_recover_without_replaying_either_save(
     let resume = bridge.resume.clone();
     let restore = tokio::spawn(async move {
         tokio::time::timeout(Duration::from_secs(10), async {
-            while server.active_watches() != 0 {
-                tokio::time::sleep(Duration::from_millis(5)).await;
+            // The port's own idle deadline is shorter than the watch heartbeat deadline.
+            while !server.wait_idle().await {
+                assert!(!server.stats.closed.load(Ordering::Relaxed));
             }
         })
         .await
@@ -1397,5 +1398,296 @@ async fn remote_http_and_port_proxy_open_without_selecting_and_reject_explicit_s
         .unwrap()
         .unwrap();
     assert_eq!(owner.stats.watches.load(Ordering::Relaxed), 0);
+    owner.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn lost_port_receipt_survives_child_and_database_reopen_only_on_original_target() {
+    use weft_ui::documents::ItemDocumentWorkspace;
+    let dir = tempfile::tempdir().unwrap();
+    let db = format!("sqlite:{}", dir.path().join("documents.db").display());
+    let owner = Owner::open(&db).await.unwrap();
+    let key = create(&owner, "notes", "draft").await;
+    let bridge = Bridge::new(owner.clone(), 170);
+    let client = Client::port(bridge.caller.clone());
+    let parent = ItemDocumentWorkspace::default();
+    parent.attach(&client, "original").unwrap();
+    let first = ItemDocumentSession::open_selected(client.clone(), key.clone())
+        .await
+        .unwrap();
+    let before = ready(&first).await.body.unwrap();
+    bridge.paused.store(true, Ordering::SeqCst);
+    let writer = first.clone();
+    let save = tokio::spawn(async move {
+        writer
+            .save_body("body-original".into(), "stored".into())
+            .await
+    });
+    until(&first, |s| s.body_save.pending == 1).await;
+    wait_committed(&owner, &key, "stored").await;
+    let committed = owner.item_body_get(key.clone()).await.unwrap();
+    bridge.caller.peer_lost();
+    bridge.server.peer_lost();
+    assert_eq!(save.await.unwrap().unwrap_err().code, "OutcomeUnknown");
+    first.close().await.unwrap();
+    assert_eq!(
+        current(&first).await.body_save.outcome,
+        ItemDocumentUiOutcome::OutcomeUnknown
+    );
+    client.close().await;
+    bridge.close().await;
+    owner.close().await.unwrap();
+
+    let owner = Owner::open(&db).await.unwrap();
+    let other = Client::direct(owner.clone());
+    parent.attach(&other, "other-target").unwrap();
+    let unrelated = ItemDocumentSession::open(other.clone(), key.clone())
+        .await
+        .unwrap();
+    assert!(!ready(&unrelated).await.body_save.can_retry);
+    assert_eq!(
+        unrelated.retry_body().await.unwrap_err().code,
+        "FailedPrecondition"
+    );
+    unrelated.close().await.unwrap();
+    other.close().await;
+    let replica = Owner::open("sqlite::memory:").await.unwrap();
+    copy_metadata(&owner, &replica, &key).await;
+    let other = Client::direct(replica.clone());
+    parent.attach(&other, "original").unwrap();
+    let unrelated = ItemDocumentSession::open(other.clone(), key.clone())
+        .await
+        .unwrap();
+    assert!(!ready(&unrelated).await.body_save.can_retry);
+    assert_eq!(
+        unrelated.retry_body().await.unwrap_err().code,
+        "FailedPrecondition"
+    );
+    unrelated.close().await.unwrap();
+    other.close().await;
+    replica.close().await.unwrap();
+
+    let bridge = Bridge::new(owner.clone(), 171);
+    let client = Client::port(bridge.caller.clone());
+    parent.attach(&client, "original").unwrap();
+    let second = ItemDocumentSession::open(client.clone(), key.clone())
+        .await
+        .unwrap();
+    let saved = ready(&second).await;
+    assert_eq!(saved.body, Some(committed.clone()));
+    assert!(saved.body_save.can_retry && !saved.body_save.can_edit);
+    assert!(saved.title_save.can_edit && !saved.title_save.can_retry);
+    assert_eq!(
+        saved.body_save.last_expected_version,
+        Some(before.state.applied_version)
+    );
+    assert_eq!(
+        second.retry_title().await.unwrap_err().code,
+        "FailedPrecondition"
+    );
+    assert_eq!(
+        second
+            .save_draft(
+                weft_ui::documents::DocumentField::Body,
+                saved.body_save.last_expected_version.clone().unwrap(),
+                "stored".into()
+            )
+            .await
+            .unwrap_err()
+            .code,
+        "OutcomeUnknown"
+    );
+    assert_eq!(
+        second
+            .save_body("body-original".into(), "changed draft".into())
+            .await
+            .unwrap_err()
+            .code,
+        "OutcomeUnknown"
+    );
+    assert_eq!(
+        second
+            .save_body("other".into(), "stored".into())
+            .await
+            .unwrap_err()
+            .code,
+        "OutcomeUnknown"
+    );
+    let sibling = ItemDocumentSession::open(client.clone(), key.clone())
+        .await
+        .unwrap();
+    assert!(ready(&sibling).await.body_save.can_retry);
+    let title = second
+        .save_title("title".into(), "allowed".into())
+        .await
+        .unwrap();
+    assert!(title.receipt.durable && title.receipt.applied);
+    assert_eq!(owner.item_body_get(key.clone()).await.unwrap(), committed);
+    let ack = second.retry_body().await.unwrap();
+    assert!(ack.receipt.duplicate && ack.receipt.durable && ack.receipt.applied);
+    assert_ne!(ack.receipt.batch_id, "body-original");
+    assert_eq!(ack.snapshot, committed);
+    let confirmed = current(&second).await;
+    assert!(confirmed.body_save.can_edit && !confirmed.body_save.can_retry);
+    assert_eq!(confirmed.body_save.last_ack, Some(ack.receipt));
+    assert_eq!(confirmed.title_save.last_ack, Some(title.receipt));
+    let other = until(&sibling, |s| s.body_save.can_edit).await;
+    assert_eq!(other.body_save.outcome, ItemDocumentUiOutcome::Idle);
+    assert!(other.title_save.last_ack.is_none() && other.body_save.last_ack.is_none());
+    second.close().await.unwrap();
+    assert_eq!(current(&sibling).await.phase, UiPhase::Ready);
+    assert!(client.close().await);
+    assert_eq!(current(&sibling).await.phase, UiPhase::Closed);
+    assert_eq!(bridge.caller.active_watches(), 0);
+    assert_eq!(owner.item_body_get(key).await.unwrap(), committed);
+    bridge.close().await;
+    owner.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn live_metrics_are_opt_in_bounded_and_independent_of_subscribers() {
+    use weft_ui::documents::DocumentField;
+    let owner = Owner::open("sqlite::memory:").await.unwrap();
+    let key = create(&owner, "notes", "metrics").await;
+    let client = Client::direct(owner.clone());
+    let session = ItemDocumentSession::open(client.clone(), key)
+        .await
+        .unwrap();
+    ready(&session).await;
+    session
+        .save_body("disabled".into(), "seed".into())
+        .await
+        .unwrap();
+    assert!(session.drain_metrics().events.is_empty());
+    session.set_metrics_enabled(true);
+    for subscribers in [0, 2] {
+        let mut readers = (0..subscribers)
+            .map(|_| session.states())
+            .collect::<Vec<_>>();
+        for reader in &mut readers {
+            reader.next().await.unwrap();
+        }
+        for i in 0..67 {
+            let command = format!("synthetic-{subscribers}-{i}");
+            let saved = session
+                .save_body(command.clone(), command.clone())
+                .await
+                .unwrap();
+            for reader in &mut readers {
+                let state = reader.next().await.unwrap();
+                assert_eq!(state.body_save.last_command_id, command);
+                assert_eq!(state.body_save.last_ack.as_ref(), Some(&saved.receipt));
+            }
+        }
+        assert_eq!(
+            session
+                .save_body(String::new(), "invalid".into())
+                .await
+                .unwrap_err()
+                .code,
+            "InvalidArgument"
+        );
+        let batch = session.drain_metrics();
+        assert_eq!((batch.events.len(), batch.dropped), (64, 3));
+        assert!(
+            batch
+                .events
+                .iter()
+                .all(|event| event.field == DocumentField::Body
+                    && event.outcome == ItemDocumentUiOutcome::Acknowledged)
+        );
+        assert!(session.drain_metrics().events.is_empty());
+    }
+    session
+        .save_body("revoking".into(), "before".into())
+        .await
+        .unwrap();
+    session.set_metrics_enabled(false);
+    session
+        .save_body("revoked".into(), "after".into())
+        .await
+        .unwrap();
+    session.set_metrics_enabled(true);
+    let empty = session.drain_metrics();
+    assert_eq!((empty.events.len(), empty.dropped), (0, 0));
+    session
+        .save_body("closing".into(), "closed".into())
+        .await
+        .unwrap();
+    session.close().await.unwrap();
+    assert!(session.drain_metrics().events.is_empty());
+    client.close().await;
+    owner.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn ui_drafts_reuse_their_rust_command_only_for_the_same_field_version_and_content() {
+    use weft_ui::documents::DocumentField::*;
+    let owner = Owner::open("sqlite::memory:").await.unwrap();
+    let key = create(&owner, "notes", "ui").await;
+    let client = Client::direct(owner.clone());
+    let session = ItemDocumentSession::open(client.clone(), key.clone())
+        .await
+        .unwrap();
+    let initial = ready(&session).await;
+    let title = initial.metadata.unwrap().state.applied_version;
+    let body = initial.body.unwrap().state.applied_version;
+    let save = async || {
+        let (a, b) = tokio::join!(
+            session.save_draft(Title, title.clone(), "title".into()),
+            session.save_draft(Body, body.clone(), "body".into())
+        );
+        a.unwrap();
+        b.unwrap();
+        current(&session).await
+    };
+    let first = save().await;
+    let again = save().await;
+    assert_ne!(
+        first.title_save.last_command_id,
+        first.body_save.last_command_id
+    );
+    for (a, b) in [
+        (first.title_save, again.title_save),
+        (first.body_save.clone(), again.body_save),
+    ] {
+        assert_eq!(
+            uuid::Uuid::parse_str(&a.last_command_id)
+                .unwrap()
+                .get_version_num(),
+            7
+        );
+        assert_eq!(a.last_command_id, b.last_command_id);
+        assert!(!a.last_ack.unwrap().duplicate && b.last_ack.unwrap().duplicate);
+    }
+    let err = session
+        .save_draft(Body, body, "changed".into())
+        .await
+        .unwrap_err();
+    assert_eq!(err.code, "Conflict");
+    let failed = current(&session).await;
+    assert_ne!(
+        failed.body_save.last_command_id,
+        first.body_save.last_command_id
+    );
+    session
+        .save_draft(
+            Body,
+            first.body.unwrap().state.applied_version,
+            "changed".into(),
+        )
+        .await
+        .unwrap();
+    let final_state = current(&session).await;
+    assert_ne!(
+        final_state.body_save.last_command_id,
+        failed.body_save.last_command_id
+    );
+    assert_eq!(
+        owner.item_body_get(key).await.unwrap().text.as_deref(),
+        Some("changed")
+    );
+    session.close().await.unwrap();
+    client.close().await;
     owner.close().await.unwrap();
 }

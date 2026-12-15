@@ -37,6 +37,8 @@ pub struct Client {
     pub(crate) stop: CancellationToken,
     pub stats: Arc<Stats>,
     streams: Arc<Mutex<Vec<Weak<dyn WatchCleanup>>>>,
+    sessions: Arc<Mutex<http::Extensions>>,
+    children: tokio::sync::watch::Sender<()>,
     endpoint: Option<Arc<crate::port::Endpoint>>,
 }
 impl Client {
@@ -60,6 +62,29 @@ impl Client {
         self.stop.clone()
     }
 
+    /// Share typed state between sessions borrowing this client, never across routes.
+    /// The initializer must not call back into this client.
+    pub fn session_state<T>(&self, init: impl FnOnce() -> T) -> T
+    where
+        T: Clone + Send + Sync + 'static,
+    {
+        self.sessions
+            .lock()
+            .unwrap()
+            .get_or_insert_with(init)
+            .clone()
+    }
+
+    /// Keep this guard inside the session worker until it has observed client cancellation
+    /// and drained its writes and subscriptions. Readers must not hold it.
+    pub fn child_guard(&self) -> Result<impl Send + 'static + use<>, ConnectError> {
+        let guard = self.children.subscribe();
+        if self.stop.is_cancelled() {
+            return Err(ConnectError::failed_precondition("client is closed"));
+        }
+        Ok(guard)
+    }
+
     pub fn direct(owner: Arc<Owner>) -> Self {
         Self::new(Backend::Direct(owner))
     }
@@ -69,6 +94,8 @@ impl Client {
             stop: CancellationToken::new(),
             stats: Arc::new(Stats::default()),
             streams: Default::default(),
+            sessions: Default::default(),
+            children: tokio::sync::watch::channel(()).0,
             endpoint: None,
         }
     }
@@ -315,6 +342,7 @@ impl Client {
             for stream in streams.into_iter().filter_map(|v| v.upgrade()) {
                 stream.close();
             }
+            self.children.closed().await;
             let local_closed = crate::timeout(Duration::from_secs(2), async {
                 while self.stats.calls.load(Ordering::Relaxed) != 0 {
                     crate::sleep(Duration::from_millis(1)).await;
