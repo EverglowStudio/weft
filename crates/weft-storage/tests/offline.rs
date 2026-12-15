@@ -678,14 +678,18 @@ async fn offline_admission_checks_each_large_summary_without_writes() {
     store.close().await.unwrap();
     unchanged_check(dir.path()).await.unwrap();
 
-    // A truncated frame below the single-page byte limit, an unframed large
-    // row, and an oversized operation must all fail after the valid first row.
-    for invalid in [
+    // Progressively truncate the last real envelope, including its magic.
+    let truncate = |length: i32| {
         Expr::from(Func::cust("substr").args([
             Expr::col("change_summary"),
             Expr::val(1_i32),
-            Expr::val(128_i32),
-        ])),
+            Expr::val(length),
+        ]))
+    };
+    for invalid in [
+        truncate(128),
+        truncate(3),
+        truncate(2),
         Expr::val(vec![b' '; MAX_CHANGE_SUMMARY_BYTES + 1]),
         Expr::val(vec![b' '; MAX_ITEM_PAGE_BYTES + 1]),
     ] {

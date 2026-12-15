@@ -485,9 +485,17 @@ impl MountHost {
                             Ok(Some(root_ref))
                         }
                         Err(error) => {
+                            // A rule switch can retry immediately, before maintenance
+                            // would return the failed candidate's generation slot.
+                            let retryable = matches!(
+                                error,
+                                CatalogError::StaleDirectory | CatalogError::Conflict
+                            );
                             let cleanup = async {
                                 inner.catalog.release_derived(mount, &gen_id).await?;
-                                inner.prune_candidate(&gen_id, || false).await
+                                inner
+                                    .prune_candidate(&gen_id, || retryable && !stop.is_cancelled())
+                                    .await
                             }
                             .await;
                             inner.wake.notify_one();
@@ -1486,7 +1494,7 @@ mod tests {
                     mount_id: id(),
                     space,
                     root_item_id: root.created_items["root"].clone(),
-                    max_realized_entries: 1000,
+                    max_realized_entries: 4096,
                 },
                 cache: Default::default(),
                 writeback: weft_writeback::Limits {

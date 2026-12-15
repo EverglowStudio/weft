@@ -1,12 +1,15 @@
 use super::*;
 use tokio::sync::{Notify, watch};
 
+const SWITCH_ROWS: u32 = 2_048;
+
 #[derive(Default)]
 struct Views {
     pause: AtomicBool,
     entered: Notify,
     resume: Notify,
     fail_page: AtomicBool,
+    duplicate: AtomicBool,
 }
 
 impl DerivedNamespace for Views {
@@ -30,14 +33,47 @@ impl DerivedNamespace for Views {
 
     fn page<'a>(
         &'a self,
-        _: &'a DerivedBinding,
-        _: &'a DerivedDirectory,
-        _: &'a str,
-        _: u32,
+        binding: &'a DerivedBinding,
+        directory: &'a DerivedDirectory,
+        after: &'a str,
+        limit: u32,
     ) -> DerivedFuture<'a, DerivedPage> {
         Box::pin(async move {
             if self.fail_page.load(Ordering::SeqCst) {
                 return Err(CatalogError::Capacity);
+            }
+            if binding.plan.bytes == b"large" && *directory == binding.plan.root {
+                let start = after.parse::<u32>().unwrap_or_default();
+                let end = (start + limit).min(SWITCH_ROWS);
+                let child = |i: u32| {
+                    let name = format!("child-{i}");
+                    let key = name.as_bytes().to_vec();
+                    DerivedEntry {
+                        identity: key.clone(),
+                        name,
+                        target: DerivedTarget::Directory(DerivedDirectory { key }),
+                        mtime_ns: None,
+                    }
+                };
+                if start < SWITCH_ROWS {
+                    return Ok(DerivedPage {
+                        entries: (start..end).map(child).collect(),
+                        through: end.to_string(),
+                        has_more: true,
+                    });
+                }
+                // The previous batch is committed before this final page.
+                if self.pause.swap(false, Ordering::SeqCst) {
+                    self.entered.notify_one();
+                    self.resume.notified().await;
+                }
+                if self.duplicate.swap(false, Ordering::SeqCst) {
+                    return Ok(DerivedPage {
+                        entries: vec![child(0)],
+                        through: after.into(),
+                        has_more: false,
+                    });
+                }
             }
             Ok(DerivedPage {
                 entries: vec![],
@@ -128,6 +164,67 @@ async fn rows(inner: &Inner) -> Vec<DerivedGeneration> {
         .derived_generations(&inner.options.catalog.mount_id)
         .await
         .unwrap()
+}
+
+#[tokio::test]
+async fn rule_switch_retries_reuse_the_last_slot_without_maintenance() {
+    let views = Arc::new(Views::default());
+    let (_temp, host, mount) = open_derived_mount(views.clone()).await;
+    let inner = &mount.inner;
+    let scheduler = inner.derived_refresh.write().await;
+    install(inner, "back", MAX_DERIVED_GENERATIONS - 1).await;
+    let before = rows(inner).await;
+    assert_eq!(before.len() as u64, MAX_DERIVED_GENERATIONS - 1);
+    let current = before
+        .iter()
+        .find(|r| r.phase == DerivedPhase::Current)
+        .unwrap();
+    let desired = DerivedMount {
+        boundary_id: current.boundary_id.clone(),
+        parent: current.parent,
+        name: current.name.clone(),
+        plan: DerivedPlan {
+            bytes: b"large".to_vec(),
+            digest: "b".repeat(64),
+            ..current.binding.plan.clone()
+        },
+    };
+    let attempt =
+        || mount.prepare_derived_rule_switch(desired.clone(), None, CancellationToken::new());
+    views.pause.store(true, Ordering::SeqCst);
+    let mut first = Box::pin(attempt());
+    tokio::select! {
+        result = &mut first => panic!("switch stopped before its last page: {result:?}"),
+        _ = views.entered.notified() => {}
+    }
+    assert_eq!(rows(inner).await.len() as u64, MAX_DERIVED_GENERATIONS);
+    let head = dirty(&host, inner).await;
+    views.resume.notify_one();
+    assert!(matches!(
+        first.await,
+        Err(Error::Catalog(CatalogError::StaleDirectory))
+    ));
+
+    // A duplicate name in the next candidate's final page conflicts with its
+    // first committed batch. Both failures must return the slot to the caller.
+    views.duplicate.store(true, Ordering::SeqCst);
+    let conflict = attempt().await.unwrap_err();
+    assert!(
+        matches!(conflict, Error::Catalog(CatalogError::Conflict)),
+        "{conflict:?}"
+    );
+    let ready = attempt().await.unwrap().unwrap();
+    assert_eq!(ready.nodes, SWITCH_ROWS);
+    let after = rows(inner).await;
+    assert_eq!(after.len() as u64, MAX_DERIVED_GENERATIONS);
+    let candidate = after
+        .iter()
+        .find(|r| r.phase == DerivedPhase::Ready)
+        .unwrap();
+    assert_eq!(candidate.binding.generation_id, ready.generation_id);
+    assert_eq!(candidate.binding.input.version.change_head, head);
+    drop(scheduler);
+    host.close().await.unwrap();
 }
 
 #[tokio::test]

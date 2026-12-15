@@ -138,16 +138,13 @@ pub(crate) async fn check_paged_summaries(
 ) -> Result<(), crate::StoreError> {
     use operation::Column::{AppId, BatchId, ChangeSummary, WorkspaceId};
     let length: Expr = Func::cust("length").arg(Expr::col(ChangeSummary)).into();
+    // A JSON page cannot start with 'W'. Match even a truncated envelope.
     let prefix: Expr = Func::cust("substr")
-        .args([
-            Expr::col(ChangeSummary),
-            Expr::val(1_i32),
-            Expr::val(MAGIC.len() as i32),
-        ])
+        .args([Expr::col(ChangeSummary), Expr::val(1_i32), Expr::val(1_i32)])
         .into();
     let paged = length
         .gt(MAX_CHANGE_SUMMARY_BYTES as i32)
-        .or(prefix.eq(MAGIC.to_vec()));
+        .or(prefix.eq(MAGIC[..1].to_vec()));
     let mut after: Option<Expr> = None;
     loop {
         let mut row = operation::Entity::find()
