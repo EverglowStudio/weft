@@ -4656,6 +4656,7 @@ dependencies = [
  "proptest",
  "rcgen",
  "rust-runtime",
+ "rustix",
  "rustls",
  "sea-orm",
  "send_wrapper",

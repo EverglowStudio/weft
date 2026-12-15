@@ -28,7 +28,7 @@ public re-export is supplied as a separate integration wiring patch.
 `FileStore::create_owned_file(path, size)` creates a new inode and returns an
 opaque `OwnedFileWriter`. The data inode is created under CAS's private staging;
 `path` is its same-device recovery hard link, or a concurrently written recovery
-mirror across devices. The caller must exclusively own its staging directory
+mirror across devices and in Android apps. The caller must exclusively own its staging directory
 and every alias until publication and scratch cleanup; it must not reopen the
 file for writing. No existing source is adopted. Independently mutable sources
 continue to use `import_file_cancellable`, including both original verification
@@ -45,12 +45,16 @@ constructible from a `Manifest`, and it is not CAS publication or SQL Ready.
 After committing its own intent, the caller moves the candidate into
 `ManagedFiles::seal_owned_stream_cancellable`. This retains writeback's writer lock,
 identity checks, existing-object
-verification and manifest-first/no-clobber publication, directly linking the
+verification and manifest-first/no-clobber publication, directly publishing the
 stopped CAS inode. It does not reread a new object. Existing/raced-in objects still
 receive complete validation. When the configured recovery directory is on another
 device, the bounded writer also writes and syncs that recovery mirror. Both writes
-are counted; there is no second hash or read pass. Only the actual CrossesDevices
-error selects this topology; other link/IO errors are preserved.
+are counted; there is no second hash or read pass. Android always uses a
+recovery mirror. Its app sandbox prohibits hard links, so it atomically moves
+private staging names with `RENAME_NOREPLACE`. This preserves the original import
+and recovery files. A transfer keeps a separate, compact progress table until
+the object is durable. Other platforms select the mirror only on CrossesDevices
+and propagate other link and I/O errors.
 
 Raw scratch retains its original name on success, cancellation and failure, so
 the caller's reservation catalog and explicit recovery stay authoritative.

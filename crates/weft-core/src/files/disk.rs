@@ -16,6 +16,29 @@ use std::{
     sync::{Arc, Mutex},
 };
 
+// Android app storage forbids hard links. Move only private staging names,
+// never an import source or the caller's recovery file. A racing destination
+// must still reach the full existing-file verification below.
+#[cfg(any(
+    target_os = "android",
+    all(test, any(target_vendor = "apple", target_os = "linux"))
+))]
+fn rename_exclusive(source: &Path, destination: &Path) -> io::Result<()> {
+    use rustix::fs::{CWD, RenameFlags, renameat_with};
+    Ok(renameat_with(
+        CWD,
+        source,
+        CWD,
+        destination,
+        RenameFlags::NOREPLACE,
+    )?)
+}
+
+#[cfg(target_os = "android")]
+use rename_exclusive as publish_staged;
+#[cfg(not(target_os = "android"))]
+use std::fs::hard_link as publish_staged;
+
 #[derive(Clone)]
 pub struct FileStore {
     pub(super) root: Arc<PathBuf>,
@@ -285,7 +308,7 @@ impl FileStore {
             let destination = self.object_path(&summary.hash)?;
             let directory = self.publication_directory(&destination)?;
             check_cancelled(stop)?;
-            match fs::hard_link(source, &destination) {
+            match publish_staged(source, &destination) {
                 Ok(()) => {}
                 Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
                     // A raced-in target is not evidence of success: revalidate its bytes and root.
@@ -338,7 +361,7 @@ impl FileStore {
             let destination = self.manifest_path(&summary.hash)?;
             let directory = self.publication_directory(&destination)?;
             check_cancelled(stop)?;
-            match fs::hard_link(staged, &destination) {
+            match publish_staged(staged, &destination) {
                 Ok(()) => {}
                 Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
                     let mut existing = self.load_manifest(&summary.hash)?;
@@ -471,6 +494,22 @@ pub(super) fn verify_file(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(any(target_os = "android", target_vendor = "apple", target_os = "linux"))]
+    #[test]
+    fn exclusive_publication_keeps_the_winner_and_the_losing_candidate() {
+        let directory = tempfile::tempdir().unwrap();
+        let source = directory.path().join("staged");
+        let destination = directory.path().join("published");
+        fs::write(&source, b"first").unwrap();
+        rename_exclusive(&source, &destination).unwrap();
+        assert!(!source.exists());
+        fs::write(&source, b"second").unwrap();
+        let error = rename_exclusive(&source, &destination).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::AlreadyExists);
+        assert_eq!(fs::read(&source).unwrap(), b"second");
+        assert_eq!(fs::read(&destination).unwrap(), b"first");
+    }
 
     #[test]
     fn object_publication_never_replaces_an_existing_target_even_after_preflight() {

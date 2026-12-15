@@ -206,13 +206,31 @@ async fn download(
     verify_file(&mut partial, &mut manifest, stop)?;
     check_cancelled(stop)?;
     let progress_manifest = store.progress_manifest_path(hash)?;
-    store.publish_manifest(&progress_manifest, &manifest.summary, stop)?;
+    // A resumed transfer must retain its table if object publication fails.
+    // Only the compact hash table needs a separate staging name on Android.
+    #[cfg(target_os = "android")]
+    let table = {
+        let mut staged = store.staging("manifest")?;
+        io::copy(&mut File::open(&progress_manifest)?, &mut staged.file)?;
+        staged
+    };
+    #[cfg(target_os = "android")]
+    let candidate = &table.path;
+    #[cfg(not(target_os = "android"))]
+    let candidate = &progress_manifest;
+    store.publish_manifest(candidate, &manifest.summary, stop)?;
     let destination = store.publish_object(&partial_path, &manifest.summary, stop)?;
     // Only our resumable state is removed, after the final object name is durable. A failure
     // before this point retains the verified prefix for a fresh scan on the next attempt.
     drop(partial);
     drop(manifest);
-    fs::remove_file(&partial_path)?;
+    match fs::remove_file(&partial_path) {
+        Ok(()) => {}
+        // A successful exclusive rename has already consumed the partial.
+        #[cfg(target_os = "android")]
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error.into()),
+    }
     fs::remove_file(&progress_manifest)?;
     sync_parent(&partial_path)?;
     states.send_modify(|state| state.phase = TransferPhase::Ready);

@@ -177,8 +177,8 @@ impl OwnedFileWriter {
 
 impl FileStore {
     /// Create a private CAS inode with a new recovery name in the caller's
-    /// exclusively owned staging directory. Same-device recovery is a hard link;
-    /// across devices, a streamed mirror preserves the original raw byte budget
+    /// exclusively owned staging directory. Recovery uses a hard link when available on the same device.
+    /// Across devices and in Android apps a streamed mirror preserves the original raw byte budget
     /// and crash recovery. Existing paths are never adopted or replaced.
     /// All methods on the returned writer belong on the caller's joined blocking worker.
     pub fn create_owned_file(
@@ -200,16 +200,17 @@ impl FileStore {
         }
         ensure_directory(&self.root.join("staging"))?;
         let blob = create_private(self.owned_path(&path, "data"))?;
-        let mirror = match fs::hard_link(&blob.path, &path) {
-            Ok(()) => None,
-            Err(error) if error.kind() == io::ErrorKind::CrossesDevices => Some(
-                OpenOptions::new()
-                    .write(true)
-                    .create_new(true)
-                    .open(&path)?,
-            ),
+        #[cfg(target_os = "android")]
+        let needs_mirror = true;
+        #[cfg(not(target_os = "android"))]
+        let needs_mirror = match fs::hard_link(&blob.path, &path) {
+            Ok(()) => false,
+            Err(error) if error.kind() == io::ErrorKind::CrossesDevices => true,
             Err(error) => return Err(error.into()),
         };
+        let mirror = needs_mirror
+            .then(|| OpenOptions::new().write(true).create_new(true).open(&path))
+            .transpose()?;
         let mut table = create_private(self.owned_path(&path, "manifest"))?;
         let hashes = ManifestWriter::new(&mut table.file, size)?;
         Ok(OwnedFileWriter {
