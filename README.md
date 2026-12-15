@@ -53,6 +53,8 @@ cargo check --workspace --target wasm32-unknown-unknown --locked
 
 The toolchain file pins Rust 1.98.0 and includes the WASM target. Cargo defaults to two build jobs with incremental compilation disabled. Set `CARGO_TARGET_DIR` externally to reuse a build cache; no machine-specific target path is configured here. PostgreSQL integration tests additionally require an isolated database; compiling the PostgreSQL feature is not a live database test. WASM compilation is not browser or OPFS runtime validation.
 
+To link the JavaScript event-loop tests, run `cargo build --locked -p weft-core --test task_observation --target wasm32-unknown-unknown`. On macOS, point `AR_wasm32_unknown_unknown` and `RANLIB_wasm32_unknown_unknown` at LLVM's `llvm-ar` and `llvm-ranlib` so the SQLite archive includes WebAssembly objects.
+
 Weft owns three gitlink-pinned submodules, excluded from its platform Cargo workspace:
 
 | Submodule | Responsibility |
