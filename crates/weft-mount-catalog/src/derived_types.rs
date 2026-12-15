@@ -145,6 +145,13 @@ pub struct DerivedSnapshot<'a> {
     pub reader: Box<dyn DerivedNamespace + 'a>,
 }
 
+/// Owned by one incremental compilation, including its bounded stale retries.
+/// Each call must acquire a fresh snapshot. Only completed product values may
+/// survive a pin, and their validity must be proved again at the new input.
+pub trait DerivedRefreshPins: Send + Sync {
+    fn pin(&mut self) -> DerivedFuture<'_, Option<DerivedSnapshot<'_>>>;
+}
+
 /// The catalog's actual preparation path, independent of publication.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DerivedBuildDecision {
@@ -231,6 +238,16 @@ pub trait DerivedNamespace: Send + Sync {
     /// publisher still serializes all directory switches.
     fn foreground_refresh(&self, _plan: &DerivedPlan) -> bool {
         false
+    }
+
+    /// Opt into a local sequence of pins for one refresh of this fixed plan.
+    /// A snapshot borrows the sequence exclusively until the attempt ends.
+    fn refresh_pins<'a>(
+        &'a self,
+        _plan: &'a DerivedPlan,
+        _space: &'a ItemSpaceKey,
+    ) -> Option<Box<dyn DerivedRefreshPins + 'a>> {
+        None
     }
 
     fn pin<'a>(

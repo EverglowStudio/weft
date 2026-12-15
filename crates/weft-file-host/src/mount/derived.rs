@@ -677,6 +677,8 @@ impl Inner {
             .ok_or(CatalogError::Unsupported)?;
         let _use = self.acquire_writeback_use().await?;
         let mount = &self.options.catalog.mount_id;
+        let mut pins = current
+            .and_then(|_| namespace.refresh_pins(&request.plan, &self.options.catalog.space));
         for attempt in 1..=4 {
             if check().is_err() {
                 return Err(Error::Closed);
@@ -692,7 +694,9 @@ impl Inner {
                 // so incoming sync rounds do not repeatedly abort multi-minute
                 // rebuilds with `ItemError::StaleVersion`.
                 let mut _pull_pause = None;
-                let mut snapshot = if current.is_some() {
+                let mut snapshot = if let Some(pins) = &mut pins {
+                    pins.pin().await?
+                } else if current.is_some() {
                     namespace
                         .pin(&request.plan, &self.options.catalog.space)
                         .await?
@@ -2014,6 +2018,45 @@ mod tests {
         resume: tokio::sync::Notify,
     }
 
+    // The extra Arc models data retained by a single refresh, even when
+    // the product cannot provide a pinned snapshot on this attempt.
+    struct ScopedPreparation(Arc<PausedPreparation>);
+
+    impl weft_mount_catalog::DerivedRefreshPins for ScopedPreparation {
+        fn pin(&mut self) -> DerivedFuture<'_, Option<weft_mount_catalog::DerivedSnapshot<'_>>> {
+            Box::pin(async { Ok(None) })
+        }
+    }
+
+    impl DerivedNamespace for ScopedPreparation {
+        fn refresh_pins<'a>(
+            &'a self,
+            _plan: &'a DerivedPlan,
+            _space: &'a ItemSpaceKey,
+        ) -> Option<Box<dyn weft_mount_catalog::DerivedRefreshPins + 'a>> {
+            assert!(self.0.refresh.load(Ordering::SeqCst));
+            Some(Box::new(Self(self.0.clone())))
+        }
+
+        fn prepare<'a>(
+            &'a self,
+            plan: &'a DerivedPlan,
+            input: &'a DerivedInputVersion,
+        ) -> DerivedFuture<'a, DerivedPlan> {
+            self.0.prepare(plan, input)
+        }
+
+        fn page<'a>(
+            &'a self,
+            binding: &'a DerivedBinding,
+            directory: &'a DerivedDirectory,
+            after: &'a str,
+            limit: u32,
+        ) -> DerivedFuture<'a, DerivedPage> {
+            self.0.page(binding, directory, after, limit)
+        }
+    }
+
     impl DerivedNamespace for PausedPreparation {
         fn prepare<'a>(
             &'a self,
@@ -2079,7 +2122,8 @@ mod tests {
             second_page: tokio::sync::Notify::new(),
             resume: tokio::sync::Notify::new(),
         });
-        let (_temporary, host, mount) = open_derived_mount(view.clone()).await;
+        let (_temporary, host, mount) =
+            open_derived_mount(Arc::new(ScopedPreparation(view.clone()))).await;
         let config = &mount.inner.options.catalog;
         let catalog = &mount.inner.catalog;
         let mount_id = &config.mount_id;
@@ -2143,11 +2187,13 @@ mod tests {
             .find(|row| row.phase == DerivedPhase::Preparing)
             .expect("the first batch must belong to an unpublished preparation");
         assert_eq!(candidate.boundary_id, boundary.boundary_id);
+        assert_eq!(Arc::strong_count(&view), 3);
         let mut parking = Box::pin(mount.prepare_unmount());
         assert!(futures::poll!(&mut parking).is_pending());
         view.resume.notify_one();
         tokio::time::timeout(WAIT, parking).await.unwrap().unwrap();
 
+        assert_eq!(Arc::strong_count(&view), 2);
         assert_eq!(view.root_pages.load(Ordering::SeqCst), 2);
         let rows = catalog.derived_generations(mount_id).await.unwrap();
         assert!(rows.iter().any(|row| {
