@@ -13,6 +13,8 @@ use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
 
 mod pages;
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod read_tests;
 pub(super) use pages::CommitSummary;
 pub(crate) use pages::check_paged_summaries;
 
@@ -20,6 +22,8 @@ pub const MAX_CHANGE_SUMMARY_IDS: usize = 256;
 pub const MAX_CHANGE_SUMMARY_NAMES: usize = 256;
 pub const MAX_CHANGE_SUMMARY_BYTES: usize = 16 * 1024;
 const MAX_CHANGE_SUMMARY_BATCHES: u64 = 256;
+// One extra row detects overflow when 32 commits exactly fill the page.
+const SQLITE_SUMMARY_PREFIX: u64 = 32 + 1;
 
 /// Edges added since the retained input. A changed or removed existing edge always
 /// invalidates an addition-only proof, including moves that leave the old parent.
@@ -785,15 +789,35 @@ async fn read_summary_page(
     include_multi: bool,
     properties_relevant: impl Fn(&ItemChangeSummary) -> bool,
 ) -> ItemResult<Option<ItemChangeSummaryPage>> {
-    let rows = summary_rows(tx, key, from.change_head, count, MAX_CHANGE_SUMMARY_BYTES).await?;
+    // Capacity or a multi-page commit can end a large window early.
+    // A dense window needs at most one refill. Halving any returned
+    // span keeps the retry in a single batch.
+    let first = if count > MAX_CHANGE_SUMMARY_BATCHES / 2
+        && cfg!(not(target_arch = "wasm32"))
+        && tx.get_database_backend() == sea_orm::DbBackend::Sqlite
+    {
+        SQLITE_SUMMARY_PREFIX
+    } else {
+        count
+    };
+    let read = |offset, len| {
+        let after = from.change_head + offset;
+        #[cfg(all(test, not(target_arch = "wasm32")))]
+        read_tests::record(after, len);
+        summary_rows(tx, key, after, len, MAX_CHANGE_SUMMARY_BYTES)
+    };
+    let mut rows = read(0, first).await?.into_iter();
     let mut raw = ItemChangeSummary::default();
     let mut summary = ItemChangeSummary::default();
     let mut advanced: u64 = 0;
-    for (offset, row) in rows.into_iter().enumerate() {
-        let (sequence, Some(bytes)) = row else {
+    while advanced < count {
+        if advanced == first {
+            rows = read(advanced, count - advanced).await?.into_iter();
+        }
+        let Some((sequence, Some(bytes))) = rows.next() else {
             break;
         };
-        if sequence as u64 != from.change_head + offset as u64 + 1 {
+        if sequence as u64 != from.change_head + advanced + 1 {
             break;
         }
         if pages::multiple(&bytes) {
