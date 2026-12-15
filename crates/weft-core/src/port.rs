@@ -65,13 +65,31 @@ struct ServerSlot {
     credit: Arc<Semaphore>,
     streaming: bool,
 }
+// Both peers can initiate close. Each direction must drain independently.
+#[derive(PartialEq, Eq)]
+enum CloseStatus {
+    Open,
+    Pending,
+    Acknowledged,
+}
 struct State {
     next: u32,
     clients: HashMap<u32, ClientSlot>,
     servers: HashMap<u32, ServerSlot>,
-    closing: bool,
-    peer_ack: bool,
+    local_close: CloseStatus,
+    peer_close: CloseStatus,
     lost: bool,
+}
+impl State {
+    fn closing(&self) -> bool {
+        self.lost || self.local_close != CloseStatus::Open || self.peer_close != CloseStatus::Open
+    }
+
+    fn cancel_servers(&self) {
+        for slot in self.servers.values() {
+            slot.stop.cancel();
+        }
+    }
 }
 pub struct Endpoint {
     pub generation: u32,
@@ -125,8 +143,8 @@ impl Endpoint {
                     next: 1,
                     clients: HashMap::new(),
                     servers: HashMap::new(),
-                    closing: false,
-                    peer_ack: false,
+                    local_close: CloseStatus::Open,
+                    peer_close: CloseStatus::Open,
                     lost: false,
                 }),
                 outgoing: Mutex::new(Some(outgoing)),
@@ -218,8 +236,7 @@ impl Endpoint {
                 let credit = Arc::new(Semaphore::new(CREDITS));
                 {
                     let mut state = self.state.lock().unwrap();
-                    if state.closing
-                        || state.lost
+                    if state.closing()
                         || state.servers.len() >= MAX_CALLS
                         || state.servers.contains_key(&id)
                         || id == 0
@@ -380,24 +397,37 @@ impl Endpoint {
             Wire::Close => {
                 {
                     let mut state = self.state.lock().unwrap();
-                    state.closing = true;
-                    for slot in state.servers.values() {
-                        slot.stop.cancel();
+                    if state.lost || state.peer_close != CloseStatus::Open {
+                        return Ok(());
                     }
+                    state.peer_close = CloseStatus::Pending;
+                    state.cancel_servers();
                 }
                 let endpoint = self.clone();
                 drop(crate::spawn(async move {
                     while !endpoint.state.lock().unwrap().servers.is_empty() {
                         crate::sleep(Duration::from_millis(1)).await;
                     }
-                    let _ = endpoint.send(0, Wire::Closed);
+                    let mut state = endpoint.state.lock().unwrap();
+                    if state.lost {
+                        return;
+                    }
+                    if endpoint.send(0, Wire::Closed).is_err() {
+                        drop(state);
+                        endpoint.peer_lost();
+                        return;
+                    }
                     endpoint.stats.closed.store(true, Ordering::Relaxed);
                     endpoint.outgoing.lock().unwrap().take();
+                    state.peer_close = CloseStatus::Acknowledged;
                 }));
             }
             Wire::Closed => {
-                self.state.lock().unwrap().peer_ack = true;
-                self.stats.closed.store(true, Ordering::Relaxed);
+                let mut state = self.state.lock().unwrap();
+                if !state.lost && state.local_close == CloseStatus::Pending {
+                    state.local_close = CloseStatus::Acknowledged;
+                    self.stats.closed.store(true, Ordering::Relaxed);
+                }
             }
         }
         Ok(())
@@ -419,10 +449,7 @@ impl Endpoint {
         let clients = {
             let mut state = self.state.lock().unwrap();
             state.lost = true;
-            state.closing = true;
-            for server in state.servers.values() {
-                server.stop.cancel();
-            }
+            state.cancel_servers();
             std::mem::take(&mut state.clients)
         };
         for (_, mut slot) in clients {
@@ -452,7 +479,7 @@ impl Endpoint {
         let (done_tx, done) = watch::channel(false);
         let id = {
             let mut state = self.state.lock().unwrap();
-            if state.closing || state.lost {
+            if state.closing() {
                 return Err(disconnected());
             }
             if state.clients.len() >= MAX_CALLS {
@@ -518,33 +545,27 @@ impl Endpoint {
         crate::timeout(CLOSE_TIMEOUT, wait).await.unwrap_or(false)
     }
     pub async fn close(self: &Arc<Self>) -> bool {
-        {
-            let mut state = self.state.lock().unwrap();
-            if state.peer_ack {
-                return true;
-            }
-            if state.lost {
-                return false;
-            }
-            state.closing = true;
-            for slot in state.servers.values() {
-                slot.stop.cancel();
-            }
-        }
-        if self.send(0, Wire::Close).is_err() {
-            self.peer_lost();
-            return false;
-        }
-        let endpoint = self.clone();
-        let acknowledged = crate::timeout(CLOSE_TIMEOUT, async move {
+        let acknowledged = crate::timeout(CLOSE_TIMEOUT, async {
             loop {
                 {
-                    let state = endpoint.state.lock().unwrap();
-                    if state.peer_ack {
+                    let mut state = self.state.lock().unwrap();
+                    // A retry may observe the ACK before its first poll. Keep the
+                    // sender alive until any simultaneous peer Close is answered.
+                    if state.local_close == CloseStatus::Acknowledged
+                        && state.peer_close != CloseStatus::Pending
+                    {
+                        self.outgoing.lock().unwrap().take();
                         return true;
                     }
                     if state.lost {
                         return false;
+                    }
+                    if state.local_close == CloseStatus::Open {
+                        state.local_close = CloseStatus::Pending;
+                        state.cancel_servers();
+                        if self.send(0, Wire::Close).is_err() {
+                            return false;
+                        }
                     }
                 }
                 crate::sleep(Duration::from_millis(1)).await;
@@ -555,7 +576,6 @@ impl Endpoint {
         if !acknowledged {
             self.peer_lost();
         }
-        self.outgoing.lock().unwrap().take();
         acknowledged
     }
     pub fn active_watches(&self) -> u32 {

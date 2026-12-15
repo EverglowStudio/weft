@@ -144,3 +144,65 @@ pub async fn local_result_survives_shared_cleanup_failure() {
     };
     assert!(error.is::<oneshot::error::RecvError>());
 }
+
+#[cfg_attr(not(target_arch = "wasm32"), tokio::test)]
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen::prelude::wasm_bindgen)]
+pub async fn cancelled_close_retry_drains_outgoing_after_peer_ack() {
+    let (caller, mut requests) = Endpoint::new(None, 85).unwrap();
+    let (peer, mut replies) = Endpoint::new(None, 85).unwrap();
+    let mut closing = Box::pin(caller.close());
+    assert!(poll!(&mut closing).is_pending());
+    drop(closing);
+
+    peer.receive(requests.recv().await.unwrap()).unwrap();
+    caller.receive(replies.recv().await.unwrap()).unwrap();
+    assert!(caller.close().await);
+    assert_eq!(
+        requests.try_recv(),
+        Err(tokio::sync::mpsc::error::TryRecvError::Disconnected)
+    );
+}
+
+#[cfg_attr(not(target_arch = "wasm32"), tokio::test)]
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen::prelude::wasm_bindgen)]
+pub async fn simultaneous_close_preserves_reply_until_proxy_cleanup() {
+    let (upstream, mut forwarded) = Endpoint::new(None, 86).unwrap();
+    let (service, mut confirmations) = Endpoint::new(None, 86).unwrap();
+    let (proxy, mut replies) = Endpoint::proxy(Client::port(upstream.clone()), 87).unwrap();
+    let (caller, mut requests) = Endpoint::new(None, 87).unwrap();
+    let client = Client::port(caller.clone());
+    let mut query = Box::pin(client.item_state(ItemSpaceKey {
+        app_id: "port-tests".into(),
+        workspace_id: "two-way-close".into(),
+    }));
+    assert!(poll!(&mut query).is_pending());
+    proxy.receive(requests.recv().await.unwrap()).unwrap();
+    forwarded.recv().await.unwrap();
+
+    let mut closing = Box::pin(proxy.close());
+    let mut other = Box::pin(caller.close());
+    assert!(poll!(&mut closing).is_pending());
+    assert!(poll!(&mut other).is_pending());
+    drop(closing);
+    caller.receive(replies.recv().await.unwrap()).unwrap();
+    proxy.receive(requests.recv().await.unwrap()).unwrap();
+    // Deliver the caller's Closed while the proxy still owes it an acknowledgement.
+    proxy.receive(requests.recv().await.unwrap()).unwrap();
+    let cancel = forwarded.recv().await.unwrap();
+    let mut retry = Box::pin(proxy.close());
+    assert!(poll!(&mut retry).is_pending());
+    assert_eq!(proxy.active_calls(), 1);
+
+    service.receive(cancel).unwrap();
+    upstream
+        .receive(confirmations.recv().await.unwrap())
+        .unwrap();
+    assert!(retry.await);
+    assert!(replies.is_closed());
+    while let Ok(frame) = replies.try_recv() {
+        caller.receive(frame).unwrap();
+    }
+    assert!(other.await);
+    assert_eq!(proxy.active_calls(), 0);
+    assert!(requests.is_closed());
+}
