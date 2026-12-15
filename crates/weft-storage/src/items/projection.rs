@@ -24,7 +24,7 @@ const BATCH_IN_LIMIT: usize = 4096;
 
 /// Transaction-scoped projection state shared across all shard candidates in one apply.
 pub(super) struct ProjectionContext {
-    pub(super) summary: ItemChangeSummary,
+    pub(super) summary: change_summary::CommitSummary,
     space_id: Option<i64>,
     item_keys: HashMap<uuid::Uuid, i64>,
     local_item_alive: HashMap<uuid::Uuid, Option<bool>>,
@@ -42,7 +42,7 @@ pub(super) struct ProjectionContext {
 impl ProjectionContext {
     pub(super) fn new() -> Self {
         Self {
-            summary: ItemChangeSummary::default(),
+            summary: change_summary::CommitSummary::default(),
             space_id: None,
             item_keys: HashMap::new(),
             local_item_alive: HashMap::new(),
@@ -794,7 +794,8 @@ async fn project_items_batch(
                 next,
             )
             .await?;
-            ctx.summary.record_item(old.as_ref(), &value, def_changed)?;
+            ctx.summary
+                .record(|summary| summary.record_item(old.as_ref(), &value, def_changed))?;
             if def_changed {
                 ctx.invalidate_registry();
             }
@@ -1008,13 +1009,15 @@ async fn project_entries_batch(
                 candidate.records += 1;
                 row.edge_records += 1;
             }
-            ctx.summary.record_edge(
-                old.as_ref(),
-                &relation,
-                &placement.parent_id,
-                &child_uuid.to_string(),
-                &property_values,
-            )?;
+            ctx.summary.record(|summary| {
+                summary.record_edge(
+                    old.as_ref(),
+                    &relation,
+                    &placement.parent_id,
+                    &child_uuid.to_string(),
+                    &property_values,
+                )
+            })?;
             let parent_key = *ctx
                 .item_keys
                 .get(&parent_uuid)

@@ -10,7 +10,7 @@ use weft_storage::{
     relay::{AcknowledgeRelay, RelayEnvelope, RelayTarget},
     sea_orm::{
         ConnectOptions, ConnectionTrait, Database, DatabaseConnection, TransactionTrait,
-        sea_query::{Alias, Expr, ExprTrait, Query, Table},
+        sea_query::{Alias, Expr, ExprTrait, Func, Query, Table},
     },
 };
 
@@ -650,5 +650,61 @@ async fn ready_tombstones_are_enumerated_and_orphan_ready_rows_cannot_disappear_
         }
         connection.close().await.unwrap();
         assert_eq!(snapshot(dir.path()), before);
+    }
+}
+
+#[tokio::test]
+async fn offline_admission_checks_each_large_summary_without_writes() {
+    let dir = tempfile::tempdir().unwrap();
+    let url = format!("sqlite:{}", dir.path().join("store.db").display());
+    let store = Store::open(&url).await.unwrap();
+    let creates = (0..=MAX_CHANGE_SUMMARY_IDS)
+        .map(|i| ItemMutation::Create {
+            temp_id: format!("id-{i}"),
+            kind: ItemContentKind::Metadata,
+            types: vec![],
+            title: format!("Item {i}"),
+            properties: Default::default(),
+            file: None,
+        })
+        .collect::<Vec<_>>();
+    for workspace in ["first", "last"] {
+        let key = space("offline", workspace);
+        store
+            .item_mutate(&key, "many", None, &creates)
+            .await
+            .unwrap();
+    }
+    store.close().await.unwrap();
+    unchanged_check(dir.path()).await.unwrap();
+
+    // A truncated frame below the single-page byte limit, an unframed large
+    // row, and an oversized operation must all fail after the valid first row.
+    for invalid in [
+        Expr::from(Func::cust("substr").args([
+            Expr::col("change_summary"),
+            Expr::val(1_i32),
+            Expr::val(128_i32),
+        ])),
+        Expr::val(vec![b' '; MAX_CHANGE_SUMMARY_BYTES + 1]),
+        Expr::val(vec![b' '; MAX_ITEM_PAGE_BYTES + 1]),
+    ] {
+        let store = Store::open_existing(&url).await.unwrap();
+        let changed = store
+            .connection()
+            .execute(
+                Query::update()
+                    .table(Alias::new("weft_item_operation"))
+                    .value("change_summary", invalid)
+                    .and_where(Expr::col("workspace_id").eq("last")),
+            )
+            .await
+            .unwrap();
+        assert_eq!(changed.rows_affected(), 1);
+        store.close().await.unwrap();
+        assert!(matches!(
+            unchanged_check(dir.path()).await,
+            Err(StoreError::Schema)
+        ));
     }
 }

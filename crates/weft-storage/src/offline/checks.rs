@@ -31,7 +31,7 @@ pub(super) async fn check(connection: &impl ConnectionTrait) -> Result<(), Store
                     col("r", "change_sequence").is_null().or(Expr::from(
                         sea_orm::sea_query::Func::cust("length").arg(col("r", "change_summary")),
                     )
-                    .not_between(2, crate::items::MAX_CHANGE_SUMMARY_BYTES as i32)),
+                    .not_between(2, crate::items::MAX_ITEM_PAGE_BYTES as i32)),
                 )),
         ),
         ("weft_item_body_update", col("r", "applied").eq(false)),
@@ -43,7 +43,7 @@ pub(super) async fn check(connection: &impl ConnectionTrait) -> Result<(), Store
     ] {
         reject(connection, table, condition).await?;
     }
-    Ok(())
+    crate::items::check_paged_summaries(connection).await
 }
 
 async fn references(connection: &impl ConnectionTrait) -> Result<(), StoreError> {

@@ -7,10 +7,14 @@ use crate::{Store, repository::db};
 use sea_orm::{
     ColumnTrait, ConnectionTrait, DatabaseTransaction, EntityTrait, QueryFilter, QueryOrder,
     QuerySelect,
-    sea_query::{Alias, Expr, ExprTrait, Query, WithClause},
+    sea_query::{Alias, Expr, ExprTrait, Func, Query, WithClause},
 };
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
+
+mod pages;
+pub(super) use pages::CommitSummary;
+pub(crate) use pages::check_paged_summaries;
 
 pub const MAX_CHANGE_SUMMARY_IDS: usize = 256;
 pub const MAX_CHANGE_SUMMARY_NAMES: usize = 256;
@@ -177,10 +181,6 @@ impl ItemChangeSummary {
         definitions_changed: bool,
     ) -> ItemResult<()> {
         self.definitions_changed |= definitions_changed;
-        // Readers conservatively invalidate on overflow; avoid more per-owner work in large batches.
-        if self.items_overflow || self.sets_overflow {
-            return Ok(());
-        }
         let item = &new.summary;
         let id = &item.id;
         let old_types: Vec<String> = old
@@ -286,9 +286,6 @@ impl ItemChangeSummary {
         child: &str,
         properties: &ItemProperties,
     ) -> ItemResult<()> {
-        if self.edges_overflow || self.sets_overflow {
-            return Ok(());
-        }
         add(
             &mut self.relations,
             relation.into(),
@@ -331,8 +328,28 @@ impl ItemChangeSummary {
         }
         self.record_properties(old.map(|r| r.properties.as_str()), properties)
     }
-    fn overflowed(&self) -> bool {
-        self.items_overflow || self.edges_overflow || self.sets_overflow
+
+    // Check the actual set sizes on read as well as the writer's overflow
+    // flags. Complete multi-page unions never go through a single-page API.
+    fn exceeds_page(&self) -> bool {
+        self.items_overflow
+            || self.edges_overflow
+            || self.sets_overflow
+            || self.touched_item_ids.len() > MAX_CHANGE_SUMMARY_IDS
+            || self.created_item_ids.len() > MAX_CHANGE_SUMMARY_IDS
+            || self.membership_item_ids.len() > MAX_CHANGE_SUMMARY_IDS
+            || self.title_item_ids.len() > MAX_CHANGE_SUMMARY_IDS
+            || self.untyped_item_ids.len() > MAX_CHANGE_SUMMARY_IDS
+            || self.file_item_ids.len() > MAX_CHANGE_SUMMARY_IDS
+            || self.edge_endpoint_ids.len() > MAX_CHANGE_SUMMARY_IDS
+            || self.added_edges.len() > MAX_CHANGE_SUMMARY_IDS
+            || self.touched_types.len() > MAX_CHANGE_SUMMARY_NAMES
+            || self.membership_types.len() > MAX_CHANGE_SUMMARY_NAMES
+            || self.removed_membership_types.len() > MAX_CHANGE_SUMMARY_NAMES
+            || self.title_types.len() > MAX_CHANGE_SUMMARY_NAMES
+            || self.properties.len() > MAX_CHANGE_SUMMARY_NAMES
+            || self.property_paths.len() > MAX_CHANGE_SUMMARY_NAMES
+            || self.relations.len() > MAX_CHANGE_SUMMARY_NAMES
     }
 
     // Only called on complete, individual summaries. Any edge edit also
@@ -351,13 +368,17 @@ impl ItemChangeSummary {
             && !self.edge_reparented
     }
 
-    pub(super) fn encoded(&self) -> ItemResult<Option<Vec<u8>>> {
-        if self.overflowed() {
+    fn encoded(&self) -> ItemResult<Option<Vec<u8>>> {
+        if self.exceeds_page() {
             return Ok(None);
         }
-        let bytes = serde_json::to_vec(self).map_err(|_| ItemError::Schema)?;
-        Ok((bytes.len() <= MAX_CHANGE_SUMMARY_BYTES).then_some(bytes))
+        match transport::bounded_json(self, MAX_CHANGE_SUMMARY_BYTES) {
+            Ok(bytes) => Ok(Some(bytes)),
+            Err(ItemError::Capacity) => Ok(None),
+            Err(error) => Err(error),
+        }
     }
+
     fn merge(&mut self, other: Self) {
         self.definitions_changed |= other.definitions_changed;
         self.removed_membership_types_unknown |= other.removed_membership_types_unknown;
@@ -370,36 +391,22 @@ impl ItemChangeSummary {
         self.items_overflow |= other.items_overflow;
         self.edges_overflow |= other.edges_overflow;
         self.sets_overflow |= other.sets_overflow;
-        macro_rules! merge_sets { ($limit:ident, $overflow:ident, $($field:ident),+) => {
-            $(for val in other.$field {add(&mut self.$field,val,$limit,&mut self.$overflow);})+
-        }}
-        merge_sets!(
-            MAX_CHANGE_SUMMARY_IDS,
-            items_overflow,
-            touched_item_ids,
-            created_item_ids,
-            membership_item_ids,
-            title_item_ids,
-            untyped_item_ids,
-            file_item_ids
-        );
-        merge_sets!(
-            MAX_CHANGE_SUMMARY_IDS,
-            edges_overflow,
-            edge_endpoint_ids,
-            added_edges
-        );
-        merge_sets!(
-            MAX_CHANGE_SUMMARY_NAMES,
-            sets_overflow,
-            touched_types,
-            membership_types,
-            removed_membership_types,
-            title_types,
-            properties,
-            property_paths,
-            relations
-        );
+        self.touched_item_ids.extend(other.touched_item_ids);
+        self.created_item_ids.extend(other.created_item_ids);
+        self.membership_item_ids.extend(other.membership_item_ids);
+        self.title_item_ids.extend(other.title_item_ids);
+        self.untyped_item_ids.extend(other.untyped_item_ids);
+        self.file_item_ids.extend(other.file_item_ids);
+        self.edge_endpoint_ids.extend(other.edge_endpoint_ids);
+        self.added_edges.extend(other.added_edges);
+        self.touched_types.extend(other.touched_types);
+        self.membership_types.extend(other.membership_types);
+        self.removed_membership_types
+            .extend(other.removed_membership_types);
+        self.title_types.extend(other.title_types);
+        self.properties.extend(other.properties);
+        self.property_paths.extend(other.property_paths);
+        self.relations.extend(other.relations);
     }
 }
 
@@ -447,14 +454,38 @@ impl Store {
         if from.epoch != live.epoch || from.change_head >= live.change_head {
             return Ok(false);
         }
-        let Some(changes) = read_summaries(tx, key, from, live).await? else {
+        let count = live.change_head - from.change_head;
+        if count > MAX_CHANGE_SUMMARY_BATCHES {
             return Ok(false);
-        };
-        Ok(changes.iter().all(|change| {
-            !change.definitions_changed
-                && !change.existing_edges_changed
-                && change.touched_item_ids == change.created_item_ids
-        }))
+        }
+        let rows = summary_rows(tx, key, from.change_head, count, MAX_CHANGE_SUMMARY_BYTES).await?;
+        if rows.len() as u64 != count {
+            return Ok(false);
+        }
+        let mut budget = MAX_ITEM_PAGE_BYTES;
+        for (offset, (sequence, bytes)) in rows.into_iter().enumerate() {
+            let Some(bytes) = bytes else {
+                return Ok(false);
+            };
+            if sequence as u64 != from.change_head + offset as u64 + 1 {
+                return Ok(false);
+            }
+            let bytes = load_commit(tx, key, sequence, bytes).await?;
+            let Some(remaining) = budget.checked_sub(bytes.len()) else {
+                return Ok(false);
+            };
+            budget = remaining;
+            let Some(change) = pages::decode(&bytes)? else {
+                return Ok(false);
+            };
+            if change.definitions_changed
+                || change.existing_edges_changed
+                || change.touched_item_ids != change.created_item_ids
+            {
+                return Ok(false);
+            }
+        }
+        Ok(true)
     }
 
     pub async fn item_change_summary(
@@ -472,13 +503,18 @@ impl Store {
             if from.epoch != expected.epoch || from.change_head > expected.change_head {
                 return Ok(ItemChangeDelta::EpochChanged);
             }
-            let Some(changes) = read_summaries(&tx, key, from, expected).await? else {
+            let count = expected.change_head - from.change_head;
+            if count > MAX_CHANGE_SUMMARY_BATCHES {
                 return Ok(ItemChangeDelta::Overflow);
-            };
-            Ok(match summarize(changes) {
-                Some(summary) => ItemChangeDelta::Summary(summary),
-                None => ItemChangeDelta::Overflow,
-            })
+            }
+            Ok(
+                match read_summary_page(&tx, key, from, count, false, |_| true).await? {
+                    Some(page) if page.through == *expected => {
+                        ItemChangeDelta::Summary(page.summary)
+                    }
+                    _ => ItemChangeDelta::Overflow,
+                },
+            )
         }
         .await;
         queries::finish_read(tx, result).await
@@ -523,6 +559,36 @@ impl Store {
         end: u64,
         properties_relevant: impl Fn(&ItemChangeSummary) -> bool,
     ) -> ItemResult<Option<ItemChangeSummaryPage>> {
+        self.checked_summary_page(key, from, expected, end, false, properties_relevant)
+            .await
+    }
+
+    /// A checked prefix for consumers that can process a whole multi-page
+    /// commit. Such a commit occupies its own window: only after validation
+    /// are its pages unioned, filtered once, and acknowledged by `through`.
+    /// The union can exceed one page's set limits. Bound subsequent probes
+    /// independently, including calls to `item_relations_checked`.
+    pub async fn item_change_summary_window_through_filtered(
+        &self,
+        key: &ItemSpaceKey,
+        from: &ItemReadVersion,
+        expected: &ItemReadVersion,
+        end: u64,
+        properties_relevant: impl Fn(&ItemChangeSummary) -> bool,
+    ) -> ItemResult<Option<ItemChangeSummaryPage>> {
+        self.checked_summary_page(key, from, expected, end, true, properties_relevant)
+            .await
+    }
+
+    async fn checked_summary_page(
+        &self,
+        key: &ItemSpaceKey,
+        from: &ItemReadVersion,
+        expected: &ItemReadVersion,
+        end: u64,
+        include_multi: bool,
+        properties_relevant: impl Fn(&ItemChangeSummary) -> bool,
+    ) -> ItemResult<Option<ItemChangeSummaryPage>> {
         let tx = self.item_query_snapshot().await?;
         let result = async {
             check_version(&tx, key, expected).await?;
@@ -537,7 +603,7 @@ impl Store {
                     summary: Box::new(ItemChangeSummary::default()),
                 }));
             }
-            read_summary_page(&tx, key, from, count, properties_relevant).await
+            read_summary_page(&tx, key, from, count, include_multi, properties_relevant).await
         }
         .await;
         queries::finish_read(tx, result).await
@@ -655,7 +721,7 @@ fn summarize(
     let mut merged = ItemChangeSummary::default();
     for change in changes {
         merged.merge(change);
-        if merged.overflowed() {
+        if merged.exceeds_page() {
             return None;
         }
     }
@@ -664,18 +730,51 @@ fn summarize(
     Some(Box::new(merged))
 }
 
-async fn read_summaries(
+// Never fetch 256 full multi-page blobs to decide where one window ends.
+// SQLite BLOB and PostgreSQL bytea substrings use the same byte offsets.
+async fn summary_rows(
     tx: &DatabaseTransaction,
     key: &ItemSpaceKey,
-    from: &ItemReadVersion,
-    through: &ItemReadVersion,
-) -> ItemResult<Option<Vec<ItemChangeSummary>>> {
-    let count = through.change_head - from.change_head;
-    if count > MAX_CHANGE_SUMMARY_BATCHES {
-        return Ok(None);
+    after: u64,
+    count: u64,
+    limit: usize,
+) -> ItemResult<Vec<(i64, Option<Vec<u8>>)>> {
+    let bytes = Func::cust("substr").args([
+        Expr::col(operation::Column::ChangeSummary),
+        Expr::val(1_i32),
+        Expr::val((limit + 1) as i32),
+    ]);
+    Ok(db!(persistence::operations(key)
+        .select_only()
+        .column(operation::Column::ChangeSequence)
+        .expr_as(bytes, "summary")
+        .filter(operation::Column::ChangeSequence.gt(after as i64))
+        .filter(operation::Column::ChangeSequence.lte((after + count) as i64))
+        .order_by_asc(operation::Column::ChangeSequence)
+        .limit(count)
+        .into_tuple::<(i64, Option<Vec<u8>>)>()
+        .all(tx))?)
+}
+
+async fn load_commit(
+    tx: &DatabaseTransaction,
+    key: &ItemSpaceKey,
+    sequence: i64,
+    prefix: Vec<u8>,
+) -> ItemResult<Vec<u8>> {
+    if prefix.len() <= MAX_CHANGE_SUMMARY_BYTES || !pages::multiple(&prefix) {
+        return Ok(prefix);
     }
-    let changes = read_summary_prefix(tx, key, from, count).await?;
-    Ok((changes.len() as u64 == count).then_some(changes))
+    let Some((_, Some(bytes))) = summary_rows(tx, key, sequence as u64 - 1, 1, MAX_ITEM_PAGE_BYTES)
+        .await?
+        .pop()
+    else {
+        return Err(ItemError::Schema);
+    };
+    if !bytes.starts_with(&prefix) {
+        return Err(ItemError::Schema);
+    }
+    Ok(bytes)
 }
 
 async fn read_summary_page(
@@ -683,20 +782,10 @@ async fn read_summary_page(
     key: &ItemSpaceKey,
     from: &ItemReadVersion,
     count: u64,
+    include_multi: bool,
     properties_relevant: impl Fn(&ItemChangeSummary) -> bool,
 ) -> ItemResult<Option<ItemChangeSummaryPage>> {
-    let rows = db!(persistence::operations(key)
-        .select_only()
-        .columns([
-            operation::Column::ChangeSequence,
-            operation::Column::ChangeSummary
-        ])
-        .filter(operation::Column::ChangeSequence.gt(from.change_head as i64))
-        .filter(operation::Column::ChangeSequence.lte((from.change_head + count) as i64))
-        .order_by_asc(operation::Column::ChangeSequence)
-        .limit(count)
-        .into_tuple::<(i64, Option<Vec<u8>>)>()
-        .all(tx))?;
+    let rows = summary_rows(tx, key, from.change_head, count, MAX_CHANGE_SUMMARY_BYTES).await?;
     let mut raw = ItemChangeSummary::default();
     let mut summary = ItemChangeSummary::default();
     let mut advanced: u64 = 0;
@@ -707,15 +796,27 @@ async fn read_summary_page(
         if sequence as u64 != from.change_head + offset as u64 + 1 {
             break;
         }
-        if bytes.len() > MAX_CHANGE_SUMMARY_BYTES {
-            return Err(ItemError::Schema);
+        if pages::multiple(&bytes) {
+            if !include_multi || advanced != 0 {
+                break;
+            }
+            let bytes = load_commit(tx, key, sequence, bytes).await?;
+            let Some(change) = pages::decode(&bytes)? else {
+                return Ok(None);
+            };
+            if !change.existing_item_properties_only() || properties_relevant(&change) {
+                summary = change;
+            }
+            advanced = 1;
+            break;
         }
-        let change: ItemChangeSummary =
-            serde_json::from_slice(&bytes).map_err(|_| ItemError::Schema)?;
+        let Some(change) = pages::decode(&bytes)? else {
+            break;
+        };
         // Check capacity before filtering. An overflowing row ends the page
         // without changing the previously accepted projection.
         raw.merge(change.clone());
-        if raw.overflowed() {
+        if raw.exceeds_page() {
             break;
         }
         if !change.existing_item_properties_only() || properties_relevant(&change) {
@@ -730,45 +831,6 @@ async fn read_summary_page(
         },
         summary: Box::new(summary),
     }))
-}
-
-async fn read_summary_prefix(
-    tx: &DatabaseTransaction,
-    key: &ItemSpaceKey,
-    from: &ItemReadVersion,
-    count: u64,
-) -> ItemResult<Vec<ItemChangeSummary>> {
-    let rows = db!(persistence::operations(key)
-        .select_only()
-        .columns([
-            operation::Column::ChangeSequence,
-            operation::Column::ChangeSummary
-        ])
-        .filter(operation::Column::ChangeSequence.gt(from.change_head as i64))
-        .filter(operation::Column::ChangeSequence.lte((from.change_head + count) as i64))
-        .order_by_asc(operation::Column::ChangeSequence)
-        .limit(count)
-        .into_tuple::<(i64, Option<Vec<u8>>)>()
-        .all(tx))?;
-    let mut changes = Vec::with_capacity(rows.len());
-    for (offset, row) in rows.into_iter().enumerate() {
-        let (sequence, Some(bytes)) = row else {
-            break;
-        };
-        if sequence as u64 != from.change_head + offset as u64 + 1 {
-            break;
-        }
-        if bytes.len() > MAX_CHANGE_SUMMARY_BYTES {
-            return Err(ItemError::Schema);
-        }
-        let change: ItemChangeSummary =
-            serde_json::from_slice(&bytes).map_err(|_| ItemError::Schema)?;
-        if change.overflowed() {
-            break;
-        }
-        changes.push(change);
-    }
-    Ok(changes)
 }
 
 #[cfg(test)]

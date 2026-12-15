@@ -245,8 +245,11 @@ pub(super) fn receipt(row: &operation::Model, duplicate: bool) -> ItemBatchRecei
     }
 }
 pub(super) fn manifest(row: &operation::Model) -> ItemResult<ItemManifest> {
-    let bytes = row.manifest.as_deref().ok_or(ItemError::Schema)?;
-    if bytes.len() != row.manifest_bytes as usize || bytes.len() > MAX_ITEM_MANIFEST_BYTES {
+    decode_manifest(row.manifest.as_deref(), row.manifest_bytes)
+}
+pub(super) fn decode_manifest(bytes: Option<&[u8]>, size: i32) -> ItemResult<ItemManifest> {
+    let bytes = bytes.ok_or(ItemError::Schema)?;
+    if bytes.len() != size as usize || bytes.len() > MAX_ITEM_MANIFEST_BYTES {
         return Err(ItemError::Schema);
     }
     serde_json::from_slice(bytes).map_err(|_| ItemError::Schema)

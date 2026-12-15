@@ -275,7 +275,50 @@ async fn synced_summary_contract(left: Store, right: Store) {
     let bulk = (0..=MAX_CHANGE_SUMMARY_IDS)
         .map(|i| create(&format!("bulk-{i}"), None))
         .collect::<Vec<_>>();
-    left.item_mutate(&key, "bulk", None, &bulk).await.unwrap();
+    item_support::forward(&left, &right, &key).await;
+    let replica_before = version(&right, &key).await;
+    let applied = left.item_mutate(&key, "bulk", None, &bulk).await.unwrap();
+    let retried = left.item_mutate(&key, "bulk", None, &bulk).await.unwrap();
+    assert!(retried.receipt.duplicate);
+    assert_eq!(retried.receipt.batch_id, applied.receipt.batch_id);
+    assert_eq!(retried.state.change_head, before.change_head + 1);
+    item_support::forward(&left, &right, &key).await;
+    item_support::forward(&left, &right, &key).await;
+    for (store, from) in [(&left, &before), (&right, &replica_before)] {
+        let to = version(store, &key).await;
+        assert_eq!(to.change_head, from.change_head + 1);
+        let changes = store
+            .item_changes(&key, Some(&from.epoch), from.change_head, 2)
+            .await
+            .unwrap();
+        assert_eq!(changes.entries.len(), 1);
+        assert_eq!(changes.entries[0].batch_id, applied.receipt.batch_id);
+        let page = store
+            .item_change_summary_window_through_filtered(&key, from, &to, to.change_head, |_| {
+                panic!("creates must never be filtered")
+            })
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(page.through, to);
+        assert_eq!(
+            page.summary.created_item_ids,
+            applied.created_items.values().cloned().collect()
+        );
+        assert_eq!(page.summary.touched_item_ids, page.summary.created_item_ids);
+        assert_eq!(
+            page.summary.membership_item_ids,
+            page.summary.created_item_ids
+        );
+        assert_eq!(page.summary.title_item_ids, page.summary.created_item_ids);
+        let tx = store.item_query_snapshot().await.unwrap();
+        assert!(
+            Store::item_can_publish_pinned(&tx, &key, from, &to)
+                .await
+                .unwrap()
+        );
+        tx.rollback().await.unwrap();
+    }
     assert_eq!(
         left.item_change_summary(&key, &before, &version(&left, &key).await)
             .await
@@ -602,7 +645,7 @@ async fn batches_keep_the_complete_in_memory_summary_past_the_persisted_byte_lim
 }
 
 #[tokio::test]
-async fn a_single_large_record_and_too_many_merged_items_still_overflow() {
+async fn a_large_commit_keeps_its_own_window_without_changing_single_page_limits() {
     let dir = tempfile::tempdir().unwrap();
     let url = format!("sqlite://{}?mode=rwc", dir.path().join("items").display());
     let store = Store::open(&url).await.unwrap();
@@ -643,6 +686,21 @@ async fn a_single_large_record_and_too_many_merged_items_still_overflow() {
             .unwrap()
             .is_none()
     );
+
+    let large = store
+        .item_change_summary_window_through_filtered(
+            &key,
+            &before,
+            &after,
+            after.change_head,
+            |_| true,
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(large.through, after);
+    assert_eq!(large.summary.created_item_ids.len(), oversized.len());
+    assert!(serde_json::to_vec(&large.summary).unwrap().len() > MAX_CHANGE_SUMMARY_BYTES);
 
     let mut previous = after.clone();
     let count = MAX_CHANGE_SUMMARY_IDS + 1;
@@ -703,6 +761,32 @@ async fn a_single_large_record_and_too_many_merged_items_still_overflow() {
             .unwrap()
             .is_none()
     );
+    let first = store
+        .item_change_summary_window_through_filtered(
+            &key,
+            &initial,
+            &previous,
+            previous.change_head,
+            |_| true,
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(first, prefix);
+    assert_eq!(
+        store
+            .item_change_summary_window_through_filtered(
+                &key,
+                &first.through,
+                &previous,
+                previous.change_head,
+                |_| true
+            )
+            .await
+            .unwrap()
+            .unwrap(),
+        large
+    );
     let mut through = after;
     let mut seen = std::collections::BTreeSet::new();
     let mut pages = 0;
@@ -754,5 +838,128 @@ async fn a_single_large_record_and_too_many_merged_items_still_overflow() {
         .unwrap();
     assert_eq!(filtered.through, raw.through);
     assert_eq!(*filtered.summary, ItemChangeSummary::default());
+    store.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn multi_page_filter_and_publication_proofs_require_the_complete_commit_after_reopen() {
+    let dir = tempfile::tempdir().unwrap();
+    let url = format!("sqlite://{}?mode=rwc", dir.path().join("items").display());
+    let store = Store::open(&url).await.unwrap();
+    let key = ItemSpaceKey {
+        app_id: "change-summary".into(),
+        workspace_id: "whole-operation".into(),
+    };
+    let owners = (0..=MAX_CHANGE_SUMMARY_IDS)
+        .map(|i| create(&format!("o-{i}"), None))
+        .collect::<Vec<_>>();
+    let made = store
+        .item_mutate(&key, "seed", None, &owners)
+        .await
+        .unwrap();
+    let before = version(&store, &key).await;
+    let edits = made
+        .created_items
+        .values()
+        .enumerate()
+        .map(|(i, id)| ItemMutation::SetProperty {
+            item: ItemRef::Id(id.clone()),
+            key: if i == MAX_CHANGE_SUMMARY_IDS {
+                "test:relevant"
+            } else {
+                "test:other"
+            }
+            .into(),
+            value: Some(json!({"one": true})),
+        })
+        .collect::<Vec<_>>();
+    store.item_mutate(&key, "edit", None, &edits).await.unwrap();
+    let edited = version(&store, &key).await;
+    let mut mixed = owners;
+    mixed.push(ItemMutation::SetTitle {
+        item: ItemRef::Id(made.created_items["o-0"].clone()),
+        title: "changed existing owner".into(),
+    });
+    store
+        .item_mutate(&key, "mixed", None, &mixed)
+        .await
+        .unwrap();
+    let latest = version(&store, &key).await;
+    store.close().await.unwrap();
+    let store = Store::open_existing(&url).await.unwrap();
+    let page = store
+        .item_change_summary_window_through_filtered(
+            &key,
+            &before,
+            &latest,
+            latest.change_head,
+            |commit| {
+                assert_eq!(commit.touched_item_ids.len(), MAX_CHANGE_SUMMARY_IDS + 1);
+                commit.properties.contains("test:relevant")
+            },
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(page.through, edited);
+    assert_eq!(
+        page.summary.touched_item_ids,
+        made.created_items.values().cloned().collect()
+    );
+    assert!(page.summary.properties.contains("test:other"));
+    let skipped = store
+        .item_change_summary_window_through_filtered(
+            &key,
+            &before,
+            &latest,
+            edited.change_head,
+            |_| false,
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(skipped.through, edited);
+    assert_eq!(*skipped.summary, ItemChangeSummary::default());
+    let mixed_page = store
+        .item_change_summary_window_through_filtered(
+            &key,
+            &edited,
+            &latest,
+            latest.change_head,
+            |_| panic!("not property-only"),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(mixed_page.through, latest);
+    assert_eq!(
+        mixed_page.summary.created_item_ids.len(),
+        MAX_CHANGE_SUMMARY_IDS + 1
+    );
+    assert!(
+        mixed_page
+            .summary
+            .title_item_ids
+            .contains(&made.created_items["o-0"])
+    );
+    let tx = store.item_query_snapshot().await.unwrap();
+    assert!(
+        !Store::item_can_publish_pinned(&tx, &key, &edited, &latest)
+            .await
+            .unwrap()
+    );
+    tx.rollback().await.unwrap();
+    assert_eq!(
+        store
+            .item_change_summary_window_through_filtered(
+                &key,
+                &before,
+                &edited,
+                edited.change_head,
+                |_| true,
+            )
+            .await,
+        Err(ItemError::StaleVersion)
+    );
     store.close().await.unwrap();
 }

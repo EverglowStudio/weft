@@ -470,12 +470,18 @@ async fn load_shard_batch_inputs(
         }
         let mut map = HashMap::with_capacity(batch_ids.len());
         for ids in batch_ids.chunks(MANIFEST_QUERY_CHUNK) {
+            // Genesis replay needs the manifests, never a batch of projection summaries.
+            use operation::Column::{BatchId, Manifest, ManifestBytes};
             let ops = raw_timer.check(db!(persistence::operations(key)
-                .filter(operation::Column::BatchId.is_in(ids.to_vec()))
+                .select_only()
+                .columns([BatchId, Manifest, ManifestBytes])
+                .filter(BatchId.is_in(ids.to_vec()))
+                .into_tuple::<(String, Option<Vec<u8>>, i32)>()
                 .all(tx)))?;
-            for op in ops {
-                let manifest = raw_timer.check(persistence::manifest(&op))?;
-                map.insert(op.batch_id, manifest);
+            for (batch_id, bytes, size) in ops {
+                let manifest =
+                    raw_timer.check(persistence::decode_manifest(bytes.as_deref(), size))?;
+                map.insert(batch_id, manifest);
             }
         }
         raw_timer.finish(Ok::<_, ItemError>(()))?;
