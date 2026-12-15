@@ -1,6 +1,9 @@
 //! Assertion identity survives shared targets and converging relation paths.
 use super::*;
 
+#[cfg(not(target_arch = "wasm32"))]
+mod pinned;
+
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct Position {
@@ -38,7 +41,6 @@ pub(super) fn select(
     request: &ItemAssertionRequest,
     after: Option<&Position>,
 ) -> ItemResult<SelectStatement> {
-    let (input, key, backend) = (&plan.input, &plan.key, plan.input.backend());
     let boundary = after.map(|p| p.boundary(&request.order)).transpose()?;
     let mut ids = pairs(plan);
     if let Some(identity) = &request.identity {
@@ -51,6 +53,17 @@ pub(super) fn select(
     }
     let mut with = plan.with.clone();
     with.define("selection_assertions", ids);
+    ordered(&plan.input, &plan.key, with, request, boundary)
+}
+
+fn ordered(
+    input: &QuerySource,
+    key: &ItemSpaceKey,
+    with: WithClause,
+    request: &ItemAssertionRequest,
+    boundary: Option<(&[SortKey], Expr)>,
+) -> ItemResult<SelectStatement> {
+    let backend = input.backend();
     let mut select = Query::select();
     select
         .from_as("selection_assertions", "a")

@@ -206,6 +206,22 @@ pub struct ItemAssertionRequest {
     pub limit: u32,
 }
 
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) struct PinnedAssertionWindow {
+    pub(super) fingerprint: String,
+    pub(super) through: String,
+    pub(super) complete: bool,
+    pub(super) rows: std::collections::VecDeque<AssertionKey>,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+pub(super) struct AssertionKey {
+    pub unit: [u8; 16],
+    pub edge: [u8; 16],
+    pub item: [u8; 16],
+    pub priority: Option<i32>,
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ItemAssertion {

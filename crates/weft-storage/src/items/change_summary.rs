@@ -695,7 +695,7 @@ impl Store {
             .to_owned();
         #[cfg(not(target_arch = "wasm32"))]
         let row = if let Some(snapshot) = &self.item_read_snapshot {
-            snapshot.query_one(&query).await?
+            snapshot.tx.query_one(&query).await?
         } else {
             self.connection.query_one(&query).await?
         };

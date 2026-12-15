@@ -286,7 +286,28 @@ impl Store {
         item_selection_groups / item_selection_groups_checked(ItemGroupRequest) -> ItemGroupPage: read;
         item_selection_members / item_selection_members_checked(ItemSelectionMemberRequest) -> ItemSelectionMemberPage: read;
         item_selection_count / item_selection_count_checked(ItemSelectionCountRequest) -> DateCount: read;
-        item_selection_assertions(ItemAssertionRequest) -> ItemAssertionPage: read, selection.expected;
+    }
+
+    pub async fn item_selection_assertions(
+        &self,
+        key: &ItemSpaceKey,
+        request: &ItemAssertionRequest,
+    ) -> ItemResult<ItemAssertionPage> {
+        request.validate()?;
+        self.read_item_query(key, Some(&request.selection.expected), async |read| {
+            let prepared = request.query().prepare(read).await?;
+            #[cfg(not(target_arch = "wasm32"))]
+            if let Some(pin) = &self.item_read_snapshot
+                && request.identity.is_none()
+                && request.limit >= MAX_ITEM_PAGE - 1
+                && !prepared.cursor.done
+            {
+                return pin.assertion_page(read, request, prepared).await;
+            }
+            let rows = read.all(&prepared.select).await?;
+            request.page(prepared, rows)
+        })
+        .await
     }
 
     /// Use the same snapshot, expected version, cursor and production statement as the corresponding read.
@@ -398,15 +419,12 @@ impl ItemSelectionCountRequest {
 }
 
 impl ItemAssertionRequest {
-    async fn read(&self, read: Snapshot<'_>) -> ItemResult<ItemAssertionPage> {
+    fn page(&self, prepared: Prepared, rows: Vec<QueryResult>) -> ItemResult<ItemAssertionPage> {
         let Prepared {
-            select,
-            mut cursor,
-            date,
-            ..
-        } = self.query().prepare(read).await?;
+            mut cursor, date, ..
+        } = prepared;
         let entries = cursor.page(
-            read.all(&select).await?,
+            rows,
             self.limit,
             |row| {
                 let (field_used, family) = match &date {

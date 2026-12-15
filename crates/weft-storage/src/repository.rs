@@ -63,10 +63,18 @@ pub struct Store {
     pub(crate) body_cache: std::sync::Mutex<crate::items::BodyCache>,
     pub(crate) item_cache: std::sync::Mutex<crate::items::ItemCache>,
     #[cfg(not(target_arch = "wasm32"))]
-    pub(crate) item_read_snapshot: Option<sea_orm::DatabaseTransaction>,
+    pub(crate) item_read_snapshot: Option<PinnedItemReads>,
     // Field drop order releases the SQLite connection before closing the OPFS handle.
     #[cfg(target_arch = "wasm32")]
     _lease: crate::browser::Lease,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) struct PinnedItemReads {
+    pub tx: sea_orm::DatabaseTransaction,
+    pub assertions: std::sync::Mutex<Option<crate::items::PinnedAssertionWindow>>,
+    #[cfg(test)]
+    pub assertion_scans: std::sync::atomic::AtomicUsize,
 }
 
 /// A stable Item projection on a separate, read-only SQLite connection.
@@ -447,7 +455,12 @@ impl Store {
                 read_connection: None,
                 body_cache: Default::default(),
                 item_cache: Default::default(),
-                item_read_snapshot: Some(tx),
+                item_read_snapshot: Some(PinnedItemReads {
+                    tx,
+                    assertions: Default::default(),
+                    #[cfg(test)]
+                    assertion_scans: Default::default(),
+                }),
             }),
             version: (&state).into(),
         })

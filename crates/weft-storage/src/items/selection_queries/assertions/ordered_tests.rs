@@ -5,6 +5,8 @@ use crate::{Store, items::*};
 use serde_json::{Value, json};
 use std::collections::BTreeSet;
 
+mod pinned;
+
 fn create(name: &str, kind: &str, properties: Value) -> ItemMutation {
     ItemMutation::Create {
         temp_id: name.into(),

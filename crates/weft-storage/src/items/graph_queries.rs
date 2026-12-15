@@ -730,7 +730,7 @@ impl Store {
     pub async fn item_query_snapshot(&self) -> ItemResult<DatabaseTransaction> {
         #[cfg(not(target_arch = "wasm32"))]
         if let Some(snapshot) = &self.item_read_snapshot {
-            return Ok(snapshot.begin().await?);
+            return Ok(snapshot.tx.begin().await?);
         }
         // PostgreSQL needs repeatable-read to bind declaration admission to the
         // query snapshot. SQLite's deferred read transaction already does this,
