@@ -42,6 +42,7 @@ pub(super) enum RefreshLane {
 pub(super) struct RefreshRound {
     lane: RefreshLane,
     waiting: BTreeSet<String>,
+    last: Option<String>,
 }
 
 impl RefreshLane {
@@ -49,6 +50,7 @@ impl RefreshLane {
         RefreshRound {
             lane: self,
             waiting: BTreeSet::new(),
+            last: None,
         }
     }
 }
@@ -68,6 +70,7 @@ impl RefreshRound {
         let key = |row: &DerivedGeneration| {
             (
                 !self.waiting.contains(&row.boundary_id),
+                self.last.as_ref() == Some(&row.boundary_id),
                 derived_refresh_lag(row),
             )
         };
@@ -948,7 +951,7 @@ impl Inner {
         round.order(&mut candidates);
         for selected in candidates {
             // A busy or superseded boundary must not hold the round open.
-            round.waiting.remove(&selected.boundary_id);
+            round.last = round.waiting.take(&selected.boundary_id);
             let boundary = self.derived_boundary(&selected.boundary_id);
             let _serial = if publication_candidate(&rows, selected)
                 .is_some_and(|row| row.phase == DerivedPhase::Preparing)
@@ -1550,11 +1553,11 @@ mod tests {
         let (send, mut installed) = tokio::sync::mpsc::unbounded_channel();
         let resume = Arc::new(tokio::sync::Notify::new());
         let wait = resume.clone();
-        let first = AtomicBool::new(true);
+        let installed_count = AtomicUsize::new(0);
         *mount.inner.test_derived_switch.lock().unwrap() =
             Some(Arc::new(move |catalog, switch| {
                 let send = send.clone();
-                let pause = first.swap(false, Ordering::SeqCst);
+                let pause = installed_count.fetch_add(1, Ordering::SeqCst) < 2;
                 let wait = wait.clone();
                 async move {
                     let name = switch.next.name.clone();
@@ -1588,8 +1591,13 @@ mod tests {
             // Another sync arrives before the foreground loop selects its next boundary.
             change("second change").await;
             resume.notify_one();
+            let b = installed.recv().await.unwrap();
+            // The last view in a round must yield at the start of the next one too.
+            change("third change").await;
+            resume.notify_one();
             [
                 a,
+                b,
                 installed.recv().await.unwrap(),
                 installed.recv().await.unwrap(),
             ]
@@ -1620,7 +1628,7 @@ mod tests {
         );
         assert!(mount.derived_failure().borrow().is_none());
         host.close().await.unwrap();
-        assert_eq!(order, ["first", "second", "first"]);
+        assert_eq!(order, ["first", "second", "first", "second"]);
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
