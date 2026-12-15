@@ -205,7 +205,7 @@ Weft source. `Package.swift`, Sources and the fixed 30-XCFramework/header closur
 are build inputs. `Artifacts/` is ignored, and no private worktree path or floating
 binary version belongs in a production build. AVFoundation remains linked for
 platform dependencies and genuine test writers, independently of player removal.
-The [dependency entry](tools/DEPENDENCIES.md) records the fixed release archive,
+The [dependency entry](tools/DEPENDENCIES.md) describes the required local bundle,
 SHA verification, local installation and exact source reconstruction boundary.
 
 Run the migrated transport contracts in the package test target and the product

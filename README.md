@@ -4,6 +4,8 @@ Shared Rust platform for persistent content, synchronization, native file servic
 
 Weft supplies the storage and runtime used by [Trove](https://github.com/EverglowStudio/trove) and [Aster](https://github.com/EverglowStudio/aster). Applications compose typed Rust services directly or expose the same services through Connect and generated native bindings.
 
+Apple media builds require a separately supplied, hash-verified dependency bundle. The [preparation guide](apple/WeftMedia/tools/DEPENDENCIES.md) describes the required inputs.
+
 ## Components
 
 | Path | Responsibility |
@@ -274,3 +276,11 @@ For optional local performance samples, run `cargo run --manifest-path tools/wef
 Use the component READMEs for API contracts and focused validation commands. Changes to shared interfaces, fixed dependencies or generators also require checking the affected consumers. Compilation, generated bindings, and execution on a real host are separate validation results; historical results do not validate a newly built artifact.
 
 Keep public documentation and code comments in English. Use English Conventional Commits and linear history. Commit only relevant changes, and preserve exact dependency revisions and the existing behavior assertions.
+
+## License
+
+Weft's original source is available under the [MIT License](LICENSE).
+Bundled [SQLite WASM VFS](vendor/sqlite-wasm-vfs/LICENSE),
+[tracing-core](vendor/tracing-core/LICENSE) and its [spin code](vendor/tracing-core/src/spin/LICENSE)
+retain their own notices. The [Git submodules](.gitmodules) and external
+media dependencies retain their respective licenses.

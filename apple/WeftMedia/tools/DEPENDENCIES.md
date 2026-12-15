@@ -20,30 +20,13 @@ Xcode validation and the sole MPV backend remain enabled.
 
 ## Install and verify
 
-The fixed bundle is attached to the private Weft repository release
-`media-native-20260927-r1`. Use the same repository access as the source checkout.
-Acquire it explicitly into a new directory, verify the archive before extraction,
-then install with this source's verifier:
-
-```sh
-mkdir "$WEFT_MEDIA_DOWNLOAD"
-gh release download media-native-20260927-r1 --repo EverglowStudio/weft \
-  --pattern weft-media-mpvkit-1.0.0-angle-c053bf85-r2.tar.gz --dir "$WEFT_MEDIA_DOWNLOAD"
-python3 - "$WEFT_MEDIA_DOWNLOAD/weft-media-mpvkit-1.0.0-angle-c053bf85-r2.tar.gz" <<'PY'
-import hashlib, pathlib, sys
-p = pathlib.Path(sys.argv[1])
-assert p.stat().st_size == 101813062
-with p.open('rb') as f:
-    assert hashlib.file_digest(f, 'sha256').hexdigest() == 'a8efe2f092c3615cbbd565cf11c9af4b5757494796cd2d8f6becda8c8752f30f'
-PY
-tar -xzf "$WEFT_MEDIA_DOWNLOAD/weft-media-mpvkit-1.0.0-angle-c053bf85-r2.tar.gz" \
-  -C "$WEFT_MEDIA_DOWNLOAD"
-python3 -B tools/dependencies.py prepare --bundle "$WEFT_MEDIA_DOWNLOAD/Artifacts"
-```
-
-The release URL, archive length and SHA are also fixed in the lock. A replaced or
-different archive must fail before extraction. The preparation command does not
-download, discover a newer version, or accept an unverified binary receipt.
+This source release does not distribute prebuilt Apple media libraries.
+Obtain an authorized local copy of the bundle or follow the
+[offline assembly instructions](#reconstruct-the-sealed-directory-offline)
+with the exact upstream archives and patched ANGLE outputs. The lock records
+the reference archive's size and SHA-256 for local identification. Validation
+checks the installed files and links independently of the archive.
+A fresh source rebuild that reproduces every pinned byte remains unverified.
 
 Use a complete, separately stored dependency directory containing the 30
 XCFrameworks and `Headers`, at any local path. From this package directory:

@@ -155,11 +155,8 @@ class DependencyContracts(unittest.TestCase):
         self.assertEqual(lock["mpvkit"]["revision"], "288527dffbc6d3e63cce147fc7b520c64a791603")
         self.assertEqual(lock["angle"]["revision"], "c053bf85793bbb83016b1196d04e5df3594b9bcc")
         distribution = lock["distribution"]
-        self.assertEqual(distribution["release_repository"], "EverglowStudio/weft")
-        self.assertEqual(distribution["release_tag"], "media-native-20260927-r1")
-        self.assertEqual(distribution["remote_bundle_url"],
-                         "https://github.com/EverglowStudio/weft/releases/download/"
-                         + distribution["release_tag"] + "/" + distribution["archive_name"])
+        self.assertEqual(distribution["input"], "verified local bundle")
+        self.assertNotIn("remote_bundle_url", distribution)
         self.assertRegex(distribution["archive_sha256"], r"^[a-f0-9]{64}$")
         self.assertGreater(distribution["archive_bytes"], 0)
         self.assertEqual(len(lock["mpvkit"]["archives"]), 28)

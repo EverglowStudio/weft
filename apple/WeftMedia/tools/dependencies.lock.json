@@ -1,11 +1,8 @@
 {
   "schema": 1,
   "distribution": {
-    "input": "fixed release archive or verified local bundle; explicit acquisition, no fallback",
-    "release_repository": "EverglowStudio/weft",
-    "release_tag": "media-native-20260927-r1",
+    "input": "verified local bundle",
     "archive_name": "weft-media-mpvkit-1.0.0-angle-c053bf85-r2.tar.gz",
-    "remote_bundle_url": "https://github.com/EverglowStudio/weft/releases/download/media-native-20260927-r1/weft-media-mpvkit-1.0.0-angle-c053bf85-r2.tar.gz",
     "archive_sha256": "a8efe2f092c3615cbbd565cf11c9af4b5757494796cd2d8f6becda8c8752f30f",
     "archive_bytes": 101813062,
     "status": "Fixed bundle bytes are pinned independently of the acquisition path. Fresh-machine source rebuild and cross-SDK bit-for-bit reproducibility remain unverified."
