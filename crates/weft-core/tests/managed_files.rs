@@ -1,6 +1,7 @@
 #![cfg(not(target_arch = "wasm32"))]
 
 use futures::{future::BoxFuture, poll};
+use rust_runtime::TaskError;
 use std::{
     fs,
     io::{Read, Write},
@@ -12,7 +13,6 @@ use std::{
     time::Duration,
 };
 use tokio::sync::{Notify, watch};
-use uniffi_core::async_runtime::TaskError;
 use weft_core::{
     CancellationToken,
     files::{

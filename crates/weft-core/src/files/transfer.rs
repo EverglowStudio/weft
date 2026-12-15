@@ -7,6 +7,7 @@ use super::{
     validate_hash,
 };
 use futures::{StreamExt, future::BoxFuture, stream::FuturesUnordered};
+use rust_runtime::{CancellationToken, TaskHandle};
 use std::{
     collections::BTreeMap,
     fs::{self, File, OpenOptions},
@@ -15,7 +16,6 @@ use std::{
     sync::Arc,
 };
 use tokio::sync::watch;
-use uniffi_core::async_runtime::{CancellationToken, TaskHandle};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TransferPhase {

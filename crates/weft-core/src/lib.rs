@@ -38,13 +38,13 @@ use weft_storage::random_secret_hex;
 pub fn sleep(duration: std::time::Duration) -> futures::future::BoxFuture<'static, ()> {
     #[cfg(not(target_arch = "wasm32"))]
     {
-        Box::pin(uniffi_core::async_runtime::sleep(duration))
+        Box::pin(rust_runtime::sleep(duration))
     }
     #[cfg(target_arch = "wasm32")]
     {
-        Box::pin(send_wrapper::SendWrapper::new(
-            uniffi_core::async_runtime::sleep(duration),
-        ))
+        Box::pin(send_wrapper::SendWrapper::new(rust_runtime::sleep(
+            duration,
+        )))
     }
 }
 pub async fn timeout<F: std::future::Future>(
@@ -63,6 +63,6 @@ pub use item_body_sync::observation::{
     BodySyncQueueLifecycle, BodySyncQueueObserver, BodySyncQueueSnapshot, BodySyncQueueWindow,
     BodySyncResident, BodySyncWindowSnapshot, BodySyncWindowState,
 };
-pub use uniffi_core::async_runtime::{CancellationToken, spawn};
+pub use rust_runtime::{CancellationToken, spawn};
 
 pub mod peer;

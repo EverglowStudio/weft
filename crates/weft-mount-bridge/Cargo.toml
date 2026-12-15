@@ -11,8 +11,7 @@ crate-type = ["lib", "staticlib"]
 
 [target.'cfg(any(target_os = "macos", target_os = "linux"))'.dependencies]
 weft-core = { path = "../weft-core" }
-uniffi = { path = "../../uniffi-rs/uniffi", default-features = false, features = ["macro-scaffolding", "default-async-runtime-tokio"] }
-uniffi_core.workspace = true
+uniffi.workspace = true
 connectrpc = { workspace = true, features = ["client", "server"] }
 buffa.workspace = true
 serde.workspace = true

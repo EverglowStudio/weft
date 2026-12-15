@@ -1,7 +1,7 @@
 use super::{ItemBatchReceipt, ItemDocumentSaveState, ItemDocumentUiOutcome, ItemVersion};
 use crate::UiError;
+use rust_runtime::{BoxFuture, CancellationToken, SendOutsideWasm};
 use tokio::sync::oneshot;
-use uniffi_core::async_runtime::{BoxFuture, CancellationToken, SendOutsideWasm};
 use weft_core::ConnectError;
 
 #[derive(Clone)]

@@ -6,6 +6,7 @@ use super::{
     layout::{FileLock, lock_file_result, lock_result, sync_parent, unlock_before_close},
     manifest::ManifestFile,
 };
+use rust_runtime::CancellationToken;
 #[cfg(unix)]
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::{
@@ -13,7 +14,6 @@ use std::{
     io,
     path::{Path, PathBuf},
 };
-use uniffi_core::async_runtime::CancellationToken;
 
 /// A shared use of this entire CAS, including activity on unrelated hashes.
 /// Each acquisition independently opens the permanent lock file. Drop explicitly

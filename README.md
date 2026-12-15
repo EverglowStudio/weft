@@ -57,7 +57,7 @@ Weft owns three gitlink-pinned submodules, excluded from its platform Cargo work
 
 | Submodule | Responsibility |
 | --- | --- |
-| `uniffi-rs/` | Runtime, macros, and binding generation |
+| `uniffi-rs/` | FFI scaffolding, macros, and binding generation |
 | `connect-rust/` | Connect runtime and code generation |
 | `loro/` | Official Loro document CRDT, native snapshots, causal Updates and mergeable child containers |
 
@@ -67,7 +67,9 @@ The [media session API](crates/weft-media/README.md) uses the native CAS `FileRe
 
 The [archive page API](crates/weft-archive/README.md) supplies one versioned `MediaSource` per encoded image for image sessions. It validates archive structure and checksums without claiming image decoding or presentation. Its README records format restrictions, budget scope, public fixture provenance and the integration owner's validation commands.
 
-Standalone builds use relative path dependencies. Fixed Git consumers resolve the platform and nested dependencies from the same full Weft revision. Connect uses Tokio timers on native targets and gloo-timers directly on WASM, without depending on UniFFI. Binding generation must use the resolved platform's fork, keeping runtime, macros, generator, and generated host on one source. The UniFFI generator uses resolved package sources, removes Cargo's revision query from repository URLs, and pins host dependencies to the full resolved commit. No sibling product checkout is required to build Weft.
+[rust-runtime](https://github.com/EverglowStudio/rust-runtime) and [rust-state](https://github.com/EverglowStudio/rust-state) are pinned by full Git revisions in the workspace manifest. Core tasks, the state runtime and UniFFI calls share one `rust-runtime` package. Platform code can register cleanup on the current UniFFI call. Spawned tasks own independent cancellation tokens. The document actor drives a synchronous `rust_state::Store` for metadata and body watch readiness and recovery. The actor owns snapshots, I/O and shutdown.
+
+Standalone builds resolve the submodules through relative paths. Fixed Git consumers resolve the platform and those nested dependencies from the same full Weft revision. Connect uses Tokio timers on native targets and gloo-timers directly on WASM, without depending on UniFFI. Binding generation must use the resolved platform's fork, keeping runtime, macros, generator, and generated host on one source. The UniFFI generator uses resolved package sources, removes Cargo's revision query from repository URLs, and pins host dependencies to the full resolved commit. No sibling product checkout is required to build Weft.
 
 Run `tools/ci.sh all` from a checkout with its pinned submodules to run the same checks as CI. Individual steps are `fmt`, `clippy`, `native`, `wasm`, and `tools`.
 

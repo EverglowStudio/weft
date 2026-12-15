@@ -22,7 +22,7 @@ pub use cache_source::CacheSource;
 pub use native::LocalFileSource;
 #[cfg(not(target_arch = "wasm32"))]
 pub use native::PinnedFileSource;
+pub use rust_runtime::{BoxFuture, BoxStream, CancellationToken};
 pub use session::MediaSession;
 pub use source::{MediaSource, SourceRead};
 pub use types::*;
-pub use uniffi_core::async_runtime::{BoxFuture, BoxStream, CancellationToken};

@@ -4,6 +4,7 @@ use bytes::Bytes;
 use connectrpc::{ConnectError, client::ClientBody};
 use http_body::{Body as HttpBody, Frame};
 use http_body_util::{BodyExt, Full};
+use rust_runtime::{self as rt, CancellationToken};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::HashMap,
@@ -14,7 +15,6 @@ use std::{
 };
 use tokio::sync::{Semaphore, mpsc, oneshot, watch};
 use tower::ServiceExt;
-use uniffi_core::async_runtime::{self as rt, CancellationToken};
 
 const MAX_CALLS: usize = 8;
 const CHUNK: usize = 16_384;
@@ -238,7 +238,7 @@ impl Endpoint {
                     );
                 }
                 let endpoint = self.clone();
-                crate::spawn(async move {
+                drop(crate::spawn(async move {
                     let work = async {
                         let response = service.oneshot(request).await.unwrap();
                         let (parts, mut body) = response.into_parts();
@@ -301,7 +301,7 @@ impl Endpoint {
                             let _ = endpoint.send(id, Wire::Fault(error.to_string()));
                         }
                     }
-                });
+                }));
             }
             Wire::Response { status, headers } => {
                 let head = self
@@ -386,14 +386,14 @@ impl Endpoint {
                     }
                 }
                 let endpoint = self.clone();
-                crate::spawn(async move {
+                drop(crate::spawn(async move {
                     while !endpoint.state.lock().unwrap().servers.is_empty() {
                         crate::sleep(Duration::from_millis(1)).await;
                     }
                     let _ = endpoint.send(0, Wire::Closed);
                     endpoint.stats.closed.store(true, Ordering::Relaxed);
                     endpoint.outgoing.lock().unwrap().take();
-                });
+                }));
             }
             Wire::Closed => {
                 self.state.lock().unwrap().peer_ack = true;

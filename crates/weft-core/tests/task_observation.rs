@@ -1,8 +1,8 @@
 //! Run the same contract on Tokio and the JavaScript event loop.
 use futures::poll;
+use rust_runtime::{CleanupFailure, current_context};
 use std::time::Duration;
 use tokio::sync::oneshot;
-use uniffi_core::async_runtime::{CleanupFailure, current_context};
 use weft_core::{
     CancellationToken, ConnectError, ErrorCode, client::Client, items::ItemSpaceKey,
     port::Endpoint, task::Owned,
@@ -108,7 +108,7 @@ pub async fn local_result_survives_shared_cleanup_failure() {
     // A unit task can be stored by a Send + Sync service, even though other
     // tasks in the same realm capture, clean up and return local values.
     fn assert_send_sync<T: Send + Sync>() {}
-    assert_send_sync::<uniffi_core::async_runtime::TaskHandle<()>>();
+    assert_send_sync::<rust_runtime::TaskHandle<()>>();
     assert_send_sync::<Owned<()>>();
 
     let value = Rc::new(Cell::new(false));

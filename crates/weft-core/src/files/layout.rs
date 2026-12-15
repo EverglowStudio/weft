@@ -1,10 +1,10 @@
 use super::{FileError, FileResult, FileStore, check_cancelled, validate_hash};
+use rust_runtime::CancellationToken;
 use std::{
     fs::{self, File, OpenOptions},
     io,
     path::{Path, PathBuf},
 };
-use uniffi_core::async_runtime::CancellationToken;
 
 /// RAII guard for a process-local advisory file lock (`flock`) that is never
 /// inherited by a child process.

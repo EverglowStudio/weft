@@ -6,13 +6,13 @@ use super::{
     manifest::ManifestFile,
     release::{ExactFileState, ReleaseStage},
 };
+use rust_runtime::CancellationToken;
 use std::{
     fs::{self, File},
     io,
     path::{Path, PathBuf},
     sync::Arc,
 };
-use uniffi_core::async_runtime::CancellationToken;
 
 #[cfg(test)]
 mod tests;

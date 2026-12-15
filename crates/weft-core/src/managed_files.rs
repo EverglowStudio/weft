@@ -18,6 +18,7 @@ use crate::files::{
     OwnedFileWriter, Transfer, TransferPhase, TransferState, validate_hash,
 };
 use crate::task::Owned;
+use rust_runtime::{CancellationToken, TaskError};
 use std::{
     path::{Path, PathBuf},
     sync::{Arc, Mutex},
@@ -26,7 +27,6 @@ use tokio::{
     sync::{mpsc, oneshot, watch},
     task::JoinSet,
 };
-use uniffi_core::async_runtime::{CancellationToken, TaskError};
 
 pub const MANAGED_FILE_QUEUE_CAPACITY: usize = 16;
 

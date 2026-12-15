@@ -11,13 +11,13 @@ use futures::stream::BoxStream;
 mod organization;
 use organization::cycle;
 pub(crate) use organization::cycle_client;
+use rust_runtime::CancellationToken;
 use std::{
     collections::HashMap,
     sync::{Arc, Mutex, Weak},
     time::Duration,
 };
 use tokio::sync::watch;
-use uniffi_core::async_runtime::CancellationToken;
 use weft_storage::pairings::PairingRecord;
 
 #[derive(Default)]

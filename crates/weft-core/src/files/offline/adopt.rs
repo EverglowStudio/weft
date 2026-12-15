@@ -3,13 +3,13 @@ use crate::files::{
     FileError, FileResult, FileStore, Manifest, check_cancelled, disk::check_source,
     layout::ensure_directory,
 };
+use rust_runtime::CancellationToken;
 use std::{
     fs::{self, File, OpenOptions},
     io,
     os::unix::fs::{MetadataExt, OpenOptionsExt},
     path::{Path, PathBuf},
 };
-use uniffi_core::async_runtime::CancellationToken;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Adoption {

@@ -5,10 +5,11 @@ mod observe;
 use crate::{UiError, UiPhase};
 use commands::{Edit, Input, SaveCompletion};
 use futures::{StreamExt, stream::FuturesUnordered};
-use observe::{Channel, Observation, Update};
+use observe::{Channel, Observation, Update, Watches};
+use rust_runtime::{BoxFuture, BoxStream, CancellationToken};
+use rust_state::{Feature, Store};
 use std::sync::Arc;
 use tokio::sync::{mpsc, oneshot, watch};
-use uniffi_core::async_runtime::{BoxFuture, BoxStream, CancellationToken};
 pub use weft_core::items::{
     ItemBatchReceipt, ItemBodyAvailability, ItemBodyKey, ItemBodyMutationResult, ItemBodySnapshot,
     ItemBodyState, ItemMutationResult, ItemPeerVersion, ItemSnapshot, ItemSpaceKey, ItemVersion,
@@ -106,10 +107,11 @@ impl ItemDocumentSession {
                 })
                 .await?;
         }
+        let watches = Store::new(Watches::default());
         let state = ItemDocumentUiState {
             sequence: 1,
             key,
-            phase: UiPhase::Connecting,
+            phase: watches.state().view(),
             metadata: Some(metadata),
             body: None,
             title_save: ItemDocumentSaveState::default(),
@@ -128,8 +130,7 @@ impl ItemDocumentSession {
             bodies,
             stop: stop.clone(),
             jobs: FuturesUnordered::new(),
-            metadata_watch: Observation::default(),
-            body_watch: Observation::default(),
+            watches,
             last_title: None,
             last_body: None,
         };
@@ -271,8 +272,7 @@ struct Actor {
     bodies: mpsc::Receiver<Input<ItemBodyMutationResult>>,
     stop: CancellationToken,
     jobs: FuturesUnordered<BoxFuture<'static, Completion>>,
-    metadata_watch: Observation,
-    body_watch: Observation,
+    watches: Store<Watches>,
     last_title: Option<Edit>,
     last_body: Option<Edit>,
 }
@@ -331,8 +331,7 @@ impl Actor {
             .error
             .clone()
             .or_else(|| self.state.body_save.error.clone())
-            .or_else(|| self.metadata_watch.error.clone())
-            .or_else(|| self.body_watch.error.clone());
+            .or_else(|| self.watches.state().error().cloned());
         self.publish.send_replace(self.state.clone());
     }
 
@@ -350,7 +349,7 @@ impl Actor {
     }
 
     fn update(&mut self, update: Update) {
-        match update {
+        let signal = match update {
             Update::Metadata(value) => {
                 let stale = self.state.metadata.as_ref().is_some_and(|old| {
                     old.state.peer_id == value.state.peer_id && value.state.head < old.state.head
@@ -358,22 +357,19 @@ impl Actor {
                 if !stale {
                     self.state.metadata = Some(value);
                 }
-                self.metadata_watch.ready();
+                (Channel::Metadata, Observation::Ready)
             }
             Update::Body(value) => {
                 self.merge_body(value, true);
-                self.body_watch.ready();
+                (Channel::Body, Observation::Ready)
             }
             Update::Failed {
                 channel,
                 error,
                 exhausted,
-            } => match channel {
-                Channel::Metadata => self.metadata_watch.failed(error, exhausted),
-                Channel::Body => self.body_watch.failed(error, exhausted),
-            },
-        }
-        self.state.phase = self.metadata_watch.combined_phase(&self.body_watch);
+            } => (channel, Observation::Failed { error, exhausted }),
+        };
+        self.state.phase = self.watches.send(signal).view;
         self.emit();
     }
 
@@ -506,6 +502,6 @@ fn validate_document(snapshot: &ItemSnapshot, key: &ItemBodyKey) -> Result<(), U
     }
     Ok(())
 }
-fn task_error(error: uniffi_core::async_runtime::TaskError) -> UiError {
+fn task_error(error: rust_runtime::TaskError) -> UiError {
     UiError::new("Internal", error.to_string())
 }

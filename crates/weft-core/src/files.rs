@@ -40,8 +40,8 @@ pub use release::{ExactFileState, ExactReleaseGuard, FileUse, ReleaseStage, Remo
 pub use transfer::{Transfer, TransferPhase, TransferState};
 
 use connectrpc::ConnectError;
+use rust_runtime::CancellationToken;
 use std::io;
-use uniffi_core::async_runtime::CancellationToken;
 
 pub const CHUNK_SIZE: usize = 256 * 1024;
 pub const MAX_FILE_SIZE: u64 = crate::file_reads::MAX_FILE_SIZE;
@@ -72,7 +72,7 @@ pub enum FileError {
     #[error("file RPC: {0}")]
     Remote(#[from] ConnectError),
     #[error("file task: {0}")]
-    Task(#[from] uniffi_core::async_runtime::TaskError),
+    Task(#[from] rust_runtime::TaskError),
     #[error("file worker: {0}")]
     Worker(#[from] tokio::task::JoinError),
 }

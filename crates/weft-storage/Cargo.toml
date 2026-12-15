@@ -40,7 +40,7 @@ tokio = { workspace = true }
 sea-orm-sync = { version = "=2.0.2", default-features = false, features = ["sync", "macros", "rusqlite", "sqlite-use-returning-for-3_35"] }
 sqlite-wasm-rs = "0.5.5"
 sqlite-wasm-vfs = { path = "../../vendor/sqlite-wasm-vfs", version = "0.2.0" }
-uniffi_core.workspace = true
+rust-runtime.workspace = true
 futures.workspace = true
 js-sys = "0.3"
 

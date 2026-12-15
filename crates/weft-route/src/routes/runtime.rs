@@ -1419,7 +1419,7 @@ pub(super) async fn attach_route_source(
     owner.ensure_open()?;
     let (runtime, ready, worker) = RouteRuntime::prepare(owner, options, capacity);
     owner.register_close_hook(runtime.clone())?;
-    weft_core::spawn(worker);
+    drop(weft_core::spawn(worker));
     let cancelled_on_drop = runtime.stop.clone().drop_guard();
     if let Err(error) = ready.await.unwrap_or(Err(RouteError::Engine)) {
         let shutdown = runtime.close().await;

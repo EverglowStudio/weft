@@ -1,6 +1,7 @@
 #![cfg(not(target_arch = "wasm32"))]
 
 use futures::{StreamExt, poll};
+use rust_runtime::CancellationToken;
 use std::{
     collections::BTreeMap,
     fmt,
@@ -14,7 +15,6 @@ use tracing::{
     span::{Attributes, Id},
 };
 use tracing_subscriber::{Layer, Registry, filter::LevelFilter, layer::Context, prelude::*};
-use uniffi_core::async_runtime::CancellationToken;
 use weft_core::{ErrorCode, client::Client, items::*, port::Endpoint, service::Owner};
 
 mod support;

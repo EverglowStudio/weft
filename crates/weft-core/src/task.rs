@@ -2,11 +2,11 @@
 //! stop admission; the worker publishes completion only after its resources drain.
 use crate::{CancellationToken, ConnectError};
 use futures::{FutureExt, channel::oneshot, future::Shared};
-use std::sync::{Arc, OnceLock};
-use uniffi_core::async_runtime::{
+use rust_runtime::{
     CleanupFailure, SendOutsideWasm, SharedTask, SyncOutsideWasm, TaskError, TaskOutcome,
     current_context,
 };
+use std::sync::{Arc, OnceLock};
 
 #[derive(Clone)]
 enum Observation<T> {
@@ -253,7 +253,7 @@ mod tests {
         let task = Owned::spawn(
             stop,
             async move {
-                uniffi_core::async_runtime::current_context()
+                rust_runtime::current_context()
                     .unwrap()
                     .defer_cleanup(async move {
                         entered.send(()).unwrap();
@@ -283,7 +283,7 @@ mod tests {
     async fn a_registered_cleanup_panic_publishes_one_loss_to_every_observer() {
         let task = Owned::observe(
             async {
-                uniffi_core::async_runtime::current_context()
+                rust_runtime::current_context()
                     .unwrap()
                     .defer_cleanup(async {
                         panic!("registered cleanup failed");

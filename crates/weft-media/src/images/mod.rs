@@ -432,7 +432,7 @@ impl Shared {
         // `weft-media` cleanup waits for the actual input/candidate/surface leases.
         let _ = self.media.command(MediaCommand::Close);
         let shared = self.clone();
-        weft_core::spawn(async move {
+        drop(weft_core::spawn(async move {
             // Image close remains a scalar projection; media retains the full report.
             let media_error = match shared.media.close().await {
                 Ok(report) => report.first_error,
@@ -448,7 +448,7 @@ impl Shared {
             core.state.close_complete = true;
             core.state.phase = ImagePhase::Closed;
             shared.publish(&mut core);
-        });
+        }));
     }
 }
 

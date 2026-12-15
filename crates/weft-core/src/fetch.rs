@@ -177,10 +177,10 @@ impl Drop for LocalBody {
                 let _ = JsFuture::from(promise).await;
                 reader.release_lock();
             };
-            if let Some(context) = uniffi_core::async_runtime::current_context() {
+            if let Some(context) = rust_runtime::current_context() {
                 let _ = context.defer_cleanup(cleanup);
             } else {
-                crate::spawn(cleanup);
+                drop(crate::spawn(cleanup));
             }
         }
     }

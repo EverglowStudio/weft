@@ -2,12 +2,12 @@
 #![cfg(not(target_arch = "wasm32"))]
 mod support;
 use futures::{StreamExt, stream::BoxStream};
+use rust_runtime::CancellationToken;
 use std::{
     sync::{Arc, atomic::Ordering},
     time::Duration,
 };
 use tokio::net::TcpListener;
-use uniffi_core::async_runtime::CancellationToken;
 use weft_core::{
     ConnectError, ErrorCode,
     client::Client,

@@ -4,12 +4,12 @@ use bytes::Bytes;
 use connectrpc::client::{ClientTransport, HttpClient};
 use http::{Method, Request, StatusCode};
 use http_body_util::{BodyExt, Full};
+use rust_runtime::CancellationToken;
 use std::{
     sync::{Arc, atomic::Ordering},
     time::Duration,
 };
 use tokio::net::TcpListener;
-use uniffi_core::async_runtime::CancellationToken;
 use weft_core::{
     ErrorCode,
     lan::{self, LanConfig},

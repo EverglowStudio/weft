@@ -4,12 +4,12 @@ use crate::{
     files::{FileRemote, Manifest, TransferPhase, fixed_file_remote},
     service::Operation,
 };
+use rust_runtime::CancellationToken;
 use std::{
     collections::{BTreeMap, BTreeSet},
     time::Instant,
 };
 use tokio::sync::{mpsc, oneshot, watch};
-use uniffi_core::async_runtime::CancellationToken;
 
 const SCAN_INTERVAL: Duration = Duration::from_secs(1);
 const CHANGE_COALESCE: Duration = Duration::from_millis(100);

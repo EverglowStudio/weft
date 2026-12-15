@@ -2,11 +2,11 @@
 use crate::stats::Stats;
 use connectrpc::ConnectError;
 use futures::StreamExt;
+use rust_runtime::CancellationToken;
 #[cfg(not(target_arch = "wasm32"))]
 use std::sync::Mutex;
 use std::sync::{Arc, atomic::Ordering};
 use tokio::sync::{mpsc, oneshot, watch};
-use uniffi_core::async_runtime::CancellationToken;
 use weft_storage::{Store, StoreError};
 
 /// Storage futures run inside the owning actor; browser SQLite stays in its local realm.

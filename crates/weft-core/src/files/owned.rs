@@ -6,13 +6,13 @@ use super::{
     manifest::{ManifestFile, ManifestWriter, write_header},
 };
 use crate::diagnostics::file_io::{Io, IoKind};
+use rust_runtime::CancellationToken;
 use std::{
     fs::{self, File, OpenOptions},
     io::{self, Write},
     path::{Path, PathBuf},
     sync::Arc,
 };
-use uniffi_core::async_runtime::CancellationToken;
 
 /// An exclusive sequential CAS writer. The caller owns its blocking worker and
 /// staging-directory exclusion until publication/cleanup, just as for `weft-writeback` sealing.

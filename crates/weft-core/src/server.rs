@@ -6,10 +6,10 @@ use hyper_util::{
     rt::{TokioExecutor, TokioIo},
     service::TowerToHyperService,
 };
+use rust_runtime::CancellationToken;
 use std::{io, sync::Arc, time::Duration};
 use tokio::task::JoinSet;
 use tower::Service;
-use uniffi_core::async_runtime::CancellationToken;
 
 pub async fn serve_tcp(
     listener: tokio::net::TcpListener,

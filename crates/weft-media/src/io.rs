@@ -29,7 +29,7 @@ impl MediaSession {
         let source = self.source.clone();
         let shared = self.shared.clone();
         let (reply, receive) = oneshot::channel();
-        weft_core::spawn(async move {
+        drop(weft_core::spawn(async move {
             let read_result =
                 AssertUnwindSafe(read(source, descriptor, offset, length, &mut lease))
                     .catch_unwind()
@@ -47,7 +47,7 @@ impl MediaSession {
             };
             // If abandoned, dropping this result frees bytes before their lease.
             let _ = reply.send(result);
-        });
+        }));
         Ok(ReadTask {
             receive: Some(receive),
             cancel,
@@ -73,7 +73,7 @@ impl MediaSession {
         let shared = self.shared.clone();
         let source = self.source.clone();
         let (reply, receive) = oneshot::channel();
-        weft_core::spawn(async move {
+        drop(weft_core::spawn(async move {
             let result = AssertUnwindSafe(async {
                 lease.ensure_current()?;
                 let descriptor = source.renew(lease.cancellation()).await?;
@@ -101,7 +101,7 @@ impl MediaSession {
             // Drop after actual renewal completion, not when the outer wait drops.
             drop(lease);
             let _ = reply.send(result);
-        });
+        }));
         let result = receive.await.map_err(|_| MediaError::Worker)?;
         drop(guard);
         result

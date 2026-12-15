@@ -8,7 +8,7 @@ publish.workspace = true
 
 [dependencies]
 weft-core = { path = "../weft-core" }
-uniffi_core.workspace = true
+rust-runtime.workspace = true
 bytes.workspace = true
 futures.workspace = true
 tokio.workspace = true

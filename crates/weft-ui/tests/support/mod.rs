@@ -218,7 +218,7 @@ pub struct Bridge {
     pub server: Arc<Endpoint>,
     pub paused: Arc<AtomicBool>,
     pub resume: Arc<Notify>,
-    pumps: Vec<uniffi_core::async_runtime::TaskHandle<()>>,
+    pumps: Vec<rust_runtime::TaskHandle<()>>,
 }
 impl Bridge {
     pub fn new(owner: Arc<Owner>, generation: u32) -> Self {

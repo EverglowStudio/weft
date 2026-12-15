@@ -1,6 +1,6 @@
 use crate::{BoxFuture, CancellationToken, MediaError, MediaResult, SourceDescriptor};
 use bytes::Bytes;
-use uniffi_core::async_runtime::{SendOutsideWasm, SyncOutsideWasm};
+use rust_runtime::{SendOutsideWasm, SyncOutsideWasm};
 
 pub struct SourceRead {
     pub source: SourceDescriptor,

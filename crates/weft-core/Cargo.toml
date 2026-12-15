@@ -11,7 +11,7 @@ postgres = ["weft-storage/postgres"]
 
 [dependencies]
 weft-storage = { path = "../weft-storage" }
-uniffi_core.workspace = true
+rust-runtime.workspace = true
 connectrpc.workspace = true
 buffa.workspace = true
 bytes.workspace = true

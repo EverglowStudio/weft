@@ -198,7 +198,7 @@ impl MediaSession {
         }
         let shared = self.shared.clone();
         let source = self.source.clone();
-        weft_core::spawn(async move {
+        drop(weft_core::spawn(async move {
             let mut states = shared.states.subscribe();
             loop {
                 {
@@ -226,7 +226,7 @@ impl MediaSession {
             core.state.close_result = Some(core.close_report.clone());
             core.state.phase = MediaPhase::Closed;
             shared.publish(&mut core);
-        });
+        }));
     }
 }
 

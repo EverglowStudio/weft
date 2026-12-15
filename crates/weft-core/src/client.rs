@@ -1,12 +1,12 @@
 use crate::{service::Owner, stats::Stats, transport::Transport};
 use connectrpc::{ConnectError, client::ClientConfig};
 use futures::{StreamExt, stream::BoxStream};
+use rust_runtime::CancellationToken;
 use std::{
     sync::{Arc, Mutex, Weak, atomic::Ordering},
     time::Duration,
 };
 use tracing::Instrument;
-use uniffi_core::async_runtime::CancellationToken;
 #[derive(Clone)]
 pub(crate) enum Backend {
     Direct(Arc<Owner>),
@@ -178,7 +178,7 @@ impl Client {
             return Err(ConnectError::invalid_argument("Unix socket path is empty"));
         }
         // Synchronous FFI calls may run outside Tokio; enter the same runtime as UniFFI when spawning the connection driver.
-        let transport = uniffi_core::async_runtime::enter_runtime(|| {
+        let transport = rust_runtime::enter_runtime(|| {
             connectrpc::client::Http2Connection::lazy_unix(
                 path,
                 "http://weft.local".parse().unwrap(),

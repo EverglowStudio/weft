@@ -10,7 +10,7 @@ use std::{
 };
 
 use futures::{channel::oneshot, future::pending, poll};
-use uniffi_core::async_runtime::{TaskError, current_context};
+use rust_runtime::{TaskError, current_context};
 
 const PAYLOAD_BYTES: usize = 128 * 1024;
 

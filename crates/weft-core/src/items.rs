@@ -30,9 +30,9 @@ use crate::{
 };
 use connectrpc::{RequestContext, Response, ServiceRequest, ServiceResult, ServiceStream};
 use futures::{StreamExt, stream::BoxStream};
+use rust_runtime::CancellationToken;
 use std::{sync::Arc, time::Duration};
 use tokio::sync::{mpsc, oneshot, watch};
-use uniffi_core::async_runtime::CancellationToken;
 use weft_storage::Store;
 pub use weft_storage::items::*;
 

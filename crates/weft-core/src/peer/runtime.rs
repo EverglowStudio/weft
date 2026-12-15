@@ -14,13 +14,13 @@ use crate::{
     service::Owner,
 };
 use futures::{FutureExt, future::BoxFuture, stream::BoxStream};
+use rust_runtime::CancellationToken;
 use std::{
     panic::AssertUnwindSafe,
     sync::{Arc, Mutex, Weak, atomic::Ordering},
     time::Duration,
 };
 use tokio::sync::{mpsc, oneshot, watch};
-use uniffi_core::async_runtime::CancellationToken;
 use web_time::Instant;
 use weft_storage::pairings::{PairingRecord, PairingRoute};
 

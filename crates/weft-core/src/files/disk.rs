@@ -7,6 +7,7 @@ use super::{
     validate_hash,
 };
 use crate::diagnostics::file_io::{self, Counter, Io, IoKind, Phase, WaitReason};
+use rust_runtime::CancellationToken;
 use std::{
     fs::{self, File},
     io::{self, Read, Seek, SeekFrom, Write},
@@ -14,7 +15,6 @@ use std::{
     path::{Path, PathBuf},
     sync::{Arc, Mutex},
 };
-use uniffi_core::async_runtime::CancellationToken;
 
 #[derive(Clone)]
 pub struct FileStore {

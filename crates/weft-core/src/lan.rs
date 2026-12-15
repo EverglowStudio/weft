@@ -15,12 +15,12 @@ use hyper_util::{
     rt::{TokioExecutor, TokioIo},
     service::TowerToHyperService,
 };
+use rust_runtime::CancellationToken;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, pem::PemObject};
 use std::{convert::Infallible, io, sync::Arc, time::Duration};
 use subtle::ConstantTimeEq;
 use tokio::{net::TcpListener, task::JoinSet};
 use tower::Service;
-use uniffi_core::async_runtime::CancellationToken;
 
 const FILE_ALLOWED_HEADERS: &str = "range, if-range, if-none-match, if-match";
 

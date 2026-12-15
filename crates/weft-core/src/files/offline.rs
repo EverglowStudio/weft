@@ -9,8 +9,8 @@ use super::{
     FileError, FileResult, Manifest, disk::verify_file, layout::sharded_path,
     manifest::ManifestFile,
 };
+use rust_runtime::CancellationToken;
 use std::{fs, fs::File, path::Path};
-use uniffi_core::async_runtime::CancellationToken;
 
 #[cfg(unix)]
 use super::{

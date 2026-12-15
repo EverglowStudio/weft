@@ -1,12 +1,12 @@
 //! Coalesced header discovery and bounded fair raw transfer, one loop per pairing.
 use crate::{ConnectError, client::Client, items::*, proto::weft::items::v1::PeerStatus};
+use rust_runtime::CancellationToken;
 use std::{
     collections::{BTreeSet, VecDeque},
     sync::Arc,
     time::Duration,
 };
 use tokio::sync::watch;
-use uniffi_core::async_runtime::CancellationToken;
 use weft_storage::pairings::PairingRecord;
 
 pub(crate) mod observation;

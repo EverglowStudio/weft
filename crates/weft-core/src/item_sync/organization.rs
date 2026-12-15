@@ -1,9 +1,9 @@
 //! Durable manifest replay and a separate bounded sweep of the persistent inbox.
 use crate::{ConnectError, client::Client, items::*, proto::weft::items::v1::PeerStatus};
 use futures::{StreamExt, stream::BoxStream};
+use rust_runtime::CancellationToken;
 use std::{collections::BTreeSet, time::Duration};
 use tokio::sync::watch;
-use uniffi_core::async_runtime::CancellationToken;
 use weft_storage::pairings::PairingRecord;
 
 const ROUND_MANIFESTS: u32 = 16;

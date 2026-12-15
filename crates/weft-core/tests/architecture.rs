@@ -1,9 +1,9 @@
 use futures::StreamExt;
+use rust_runtime::{self as rt, CallContext, CancellationToken};
 use std::{
     sync::{Arc, atomic::Ordering},
     time::Duration,
 };
-use uniffi_core::async_runtime::{self as rt, CallContext, CancellationToken};
 use weft_core::{ErrorCode, client::Client, items::*, port::Endpoint, service::Owner};
 
 mod support;
@@ -163,22 +163,22 @@ fn port_pair(owner: Arc<Owner>, generation: u32) -> Pair {
     let (server, mut responses) = Endpoint::new(Some(owner), generation).unwrap();
     let server_weak = Arc::downgrade(&server);
     let caller_weak = Arc::downgrade(&caller);
-    rt::spawn(async move {
+    drop(rt::spawn(async move {
         while let Some(bytes) = requests.recv().await {
             let Some(server) = server_weak.upgrade() else {
                 break;
             };
             server.receive(bytes).unwrap();
         }
-    });
-    rt::spawn(async move {
+    }));
+    drop(rt::spawn(async move {
         while let Some(bytes) = responses.recv().await {
             let Some(caller) = caller_weak.upgrade() else {
                 break;
             };
             caller.receive(bytes).unwrap();
         }
-    });
+    }));
     let client = Client::port(caller.clone());
     Pair {
         caller,

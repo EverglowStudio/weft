@@ -5,10 +5,10 @@ use futures::{
     FutureExt,
     future::{LocalBoxFuture, Shared},
 };
+use rust_runtime::{self as rt, current_context};
 use sqlite_wasm_rs::WasmOsCallback;
 use sqlite_wasm_vfs::sahpool::{OpfsSAHError, OpfsSAHPoolCfg, OpfsSAHPoolUtil, install};
 use std::{cell::RefCell, rc::Rc, time::Duration};
-use uniffi_core::async_runtime::{self as rt, current_context};
 
 type Opening = Shared<LocalBoxFuture<'static, Result<(), StoreError>>>;
 #[derive(Default)]

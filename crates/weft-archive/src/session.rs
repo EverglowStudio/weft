@@ -80,7 +80,7 @@ impl ArchiveSession {
         let cancel = lease.cancellation();
         let worker_cancel = cancel.clone();
         let (reply, receive) = oneshot::channel();
-        weft_core::spawn(async move {
+        drop(weft_core::spawn(async move {
             let result = AssertUnwindSafe(async {
                 let index = match format {
                     ArchiveFormat::Zip => {
@@ -122,7 +122,7 @@ impl ArchiveSession {
                 }
             };
             let _ = reply.send(result);
-        });
+        }));
         Ok(ArchiveTask {
             receive: Some(receive),
             cancel,
@@ -283,7 +283,7 @@ impl ArchiveSession {
         drop(core);
         let shared = self.shared.clone();
         let worker_cancel = cancel.clone();
-        weft_core::spawn(async move {
+        drop(weft_core::spawn(async move {
             let active = Active {
                 shared: shared.clone(),
                 job,
@@ -355,7 +355,7 @@ impl ArchiveSession {
             drop(index);
             drop(active);
             let _ = reply.send(result);
-        });
+        }));
         Ok(ArchiveTask {
             receive: Some(receive),
             cancel,
@@ -387,9 +387,9 @@ impl Drop for ArchiveSession {
     fn drop(&mut self) {
         self.shared.begin_close();
         let media = self.shared.media.clone();
-        weft_core::spawn(async move {
+        drop(weft_core::spawn(async move {
             let _ = media.close().await;
-        });
+        }));
     }
 }
 
