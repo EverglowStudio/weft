@@ -141,6 +141,19 @@ async fn synced_summary_contract(left: Store, right: Store) {
         assert!(delta.files_changed);
         assert_eq!(delta.file_item_ids, [file.clone()].into());
         assert!(delta.existing_edges_changed);
+        let page = store
+            .item_change_summary_page_through_filtered(
+                &key,
+                &from,
+                &expected,
+                expected.change_head,
+                |_| panic!("mixed and edge commits must bypass the property filter"),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(page.through, expected);
+        assert_eq!(page.summary, delta);
         assert_eq!(
             delta.edge_endpoint_ids,
             [parent.clone(), other.clone(), file.clone()].into()
@@ -284,6 +297,108 @@ fn link(id: &str, parent: ItemRef, child: ItemRef, relation: &str) -> ItemMutati
         order: ItemOrderTarget::End,
         properties: Default::default(),
     }
+}
+
+#[tokio::test]
+async fn property_filter_keeps_whole_commits_and_preserves_other_changes_to_the_same_item() {
+    let dir = tempfile::tempdir().unwrap();
+    let url = format!("sqlite://{}?mode=rwc", dir.path().join("items").display());
+    let store = Store::open(&url).await.unwrap();
+    let key = ItemSpaceKey {
+        app_id: "change-summary".into(),
+        workspace_id: "property-filter".into(),
+    };
+    let base = store
+        .item_mutate(&key, "base", None, &[create("a", None), create("b", None)])
+        .await
+        .unwrap();
+    let a = &base.created_items["a"];
+    let b = &base.created_items["b"];
+    let set = |id: &String, key: &str| ItemMutation::SetProperty {
+        item: ItemRef::Id(id.clone()),
+        key: key.into(),
+        value: Some(json!({"nested": true})),
+    };
+    let from = version(&store, &key).await;
+    store
+        .item_mutate(&key, "unrelated", None, &[set(a, "summary:unrelated")])
+        .await
+        .unwrap();
+    let middle = version(&store, &key).await;
+    store
+        .item_mutate(
+            &key,
+            "related",
+            None,
+            &[set(a, "summary:other"), set(b, "summary:used")],
+        )
+        .await
+        .unwrap();
+    let related = version(&store, &key).await;
+    store
+        .item_mutate(
+            &key,
+            "mixed",
+            None,
+            &[
+                set(b, "summary:mixed"),
+                ItemMutation::Delete {
+                    item: ItemRef::Id(a.clone()),
+                },
+            ],
+        )
+        .await
+        .unwrap();
+    let end = version(&store, &key).await;
+    let relevant = |s: &ItemChangeSummary| s.properties.contains("summary:used");
+    let filtered = store
+        .item_change_summary_page_through_filtered(&key, &from, &end, end.change_head, relevant)
+        .await
+        .unwrap()
+        .unwrap();
+    let expected = store
+        .item_change_summary_page(&key, &middle, &end)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(filtered, expected);
+    assert!(filtered.summary.touched_item_ids.contains(a));
+    assert!(filtered.summary.properties.contains("summary:other"));
+    assert!(filtered.summary.properties.contains("summary:mixed"));
+    assert!(filtered.summary.membership_item_ids.contains(a));
+    let skipped = store
+        .item_change_summary_page_through_filtered(&key, &from, &end, middle.change_head, relevant)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(skipped.through, middle);
+    assert_eq!(*skipped.summary, ItemChangeSummary::default());
+    let mixed = store
+        .item_change_summary_page_through_filtered(&key, &from, &end, end.change_head, |_| false)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        mixed,
+        store
+            .item_change_summary_page(&key, &related, &end)
+            .await
+            .unwrap()
+            .unwrap()
+    );
+    assert_eq!(
+        store
+            .item_change_summary_page_through_filtered(
+                &key,
+                &from,
+                &middle,
+                middle.change_head,
+                relevant
+            )
+            .await,
+        Err(ItemError::StaleVersion)
+    );
+    store.close().await.unwrap();
 }
 
 #[tokio::test]
@@ -565,6 +680,19 @@ async fn a_single_large_record_and_too_many_merged_items_still_overflow() {
     assert_eq!(prefix.summary.created_item_ids.len(), 1);
     assert!(
         store
+            .item_change_summary_page_through_filtered(
+                &key,
+                &before,
+                &previous,
+                previous.change_head,
+                |_| false
+            )
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        store
             .item_change_summary_page_through(
                 &key,
                 &prefix.through,
@@ -594,5 +722,37 @@ async fn a_single_large_record_and_too_many_merged_items_still_overflow() {
     }
     assert!(pages > 1);
     assert_eq!(seen.len(), count);
+
+    // The raw ID bound also applies when every property commit is skipped.
+    let edits = seen
+        .into_iter()
+        .map(|id| ItemMutation::SetProperty {
+            item: ItemRef::Id(id),
+            key: "summary:ignored".into(),
+            value: Some(json!(true)),
+        })
+        .collect::<Vec<_>>();
+    for (batch, chunk) in edits.chunks(64).enumerate() {
+        store
+            .item_mutate(&key, &format!("edit-{batch}"), None, chunk)
+            .await
+            .unwrap();
+    }
+    let end = version(&store, &key).await;
+    let raw = store
+        .item_change_summary_page(&key, &previous, &end)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(raw.through.change_head < end.change_head);
+    let filtered = store
+        .item_change_summary_page_through_filtered(&key, &previous, &end, end.change_head, |_| {
+            false
+        })
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(filtered.through, raw.through);
+    assert_eq!(*filtered.summary, ItemChangeSummary::default());
     store.close().await.unwrap();
 }

@@ -334,6 +334,23 @@ impl ItemChangeSummary {
     fn overflowed(&self) -> bool {
         self.items_overflow || self.edges_overflow || self.sets_overflow
     }
+
+    // Only called on complete, individual summaries. Any edge edit also
+    // records a relation, even when only its properties changed.
+    fn existing_item_properties_only(&self) -> bool {
+        !self.properties.is_empty()
+            && !self.touched_item_ids.is_empty()
+            && !self.definitions_changed
+            && !self.files_changed
+            && self.created_item_ids.is_empty()
+            && self.membership_item_ids.is_empty()
+            && self.title_item_ids.is_empty()
+            && self.relations.is_empty()
+            && !self.lifecycle_membership
+            && !self.removed_membership_types_unknown
+            && !self.edge_reparented
+    }
+
     pub(super) fn encoded(&self) -> ItemResult<Option<Vec<u8>>> {
         if self.overflowed() {
             return Ok(None);
@@ -489,6 +506,23 @@ impl Store {
         expected: &ItemReadVersion,
         end: u64,
     ) -> ItemResult<Option<ItemChangeSummaryPage>> {
+        self.item_change_summary_page_through_filtered(key, from, expected, end, |_| true)
+            .await
+    }
+
+    /// Like `item_change_summary_page_through`, with a relevance check only for
+    /// commits that exclusively changed properties on existing Items. Return
+    /// false only when the entire commit is irrelevant to the projection.
+    /// The unfiltered prefix determines capacity and `through`, even if every
+    /// commit is skipped and the returned summary is empty.
+    pub async fn item_change_summary_page_through_filtered(
+        &self,
+        key: &ItemSpaceKey,
+        from: &ItemReadVersion,
+        expected: &ItemReadVersion,
+        end: u64,
+        properties_relevant: impl Fn(&ItemChangeSummary) -> bool,
+    ) -> ItemResult<Option<ItemChangeSummaryPage>> {
         let tx = self.item_query_snapshot().await?;
         let result = async {
             check_version(&tx, key, expected).await?;
@@ -503,7 +537,7 @@ impl Store {
                     summary: Box::new(ItemChangeSummary::default()),
                 }));
             }
-            read_summary_page(&tx, key, from, count).await
+            read_summary_page(&tx, key, from, count, properties_relevant).await
         }
         .await;
         queries::finish_read(tx, result).await
@@ -649,6 +683,7 @@ async fn read_summary_page(
     key: &ItemSpaceKey,
     from: &ItemReadVersion,
     count: u64,
+    properties_relevant: impl Fn(&ItemChangeSummary) -> bool,
 ) -> ItemResult<Option<ItemChangeSummaryPage>> {
     let rows = db!(persistence::operations(key)
         .select_only()
@@ -662,7 +697,8 @@ async fn read_summary_page(
         .limit(count)
         .into_tuple::<(i64, Option<Vec<u8>>)>()
         .all(tx))?;
-    let mut merged: Option<ItemChangeSummary> = None;
+    let mut raw = ItemChangeSummary::default();
+    let mut summary = ItemChangeSummary::default();
     let mut advanced: u64 = 0;
     for (offset, row) in rows.into_iter().enumerate() {
         let (sequence, Some(bytes)) = row else {
@@ -676,26 +712,18 @@ async fn read_summary_page(
         }
         let change: ItemChangeSummary =
             serde_json::from_slice(&bytes).map_err(|_| ItemError::Schema)?;
-        if change.overflowed() {
+        // Check capacity before filtering. An overflowing row ends the page
+        // without changing the previously accepted projection.
+        raw.merge(change.clone());
+        if raw.overflowed() {
             break;
         }
-        match merged.as_ref() {
-            None => {
-                merged = Some(change);
-                advanced = 1;
-            }
-            Some(current) => {
-                let mut candidate = current.clone();
-                candidate.merge(change);
-                if candidate.overflowed() {
-                    break;
-                }
-                merged = Some(candidate);
-                advanced += 1;
-            }
+        if !change.existing_item_properties_only() || properties_relevant(&change) {
+            summary.merge(change);
         }
+        advanced += 1;
     }
-    Ok(merged.map(|summary| ItemChangeSummaryPage {
+    Ok((advanced != 0).then(|| ItemChangeSummaryPage {
         through: ItemReadVersion {
             epoch: from.epoch.clone(),
             change_head: from.change_head + advanced,
