@@ -43,7 +43,10 @@ generation throughout.
 
 The existing change scheduler coalesces dirty heads, prepares a candidate and
 publishes through the original native queue. A product can opt a view into
-foreground refresh alongside one background compilation. `refresh_derived() -> Result<bool>`
+foreground refresh alongside one background compilation. Each foreground round
+starts with the shortest lag. A view dirtied again during its refresh yields
+to the other waiting views before its next turn. Each step rechecks the current
+generation and pending publications. `refresh_derived() -> Result<bool>`
 also drives one bounded maintenance step; true means more work. The
 `derived_failure()` watch receiver reports failed preparation/refresh without
 making an intact current boundary unreadable. A failed preparation is retried

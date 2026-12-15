@@ -112,7 +112,7 @@ async fn observed_refresh(
     let logging = Logging::open(temp.path(), "weft::mount_derived=info").unwrap();
     let result = mount
         .inner
-        .refresh_derived(lane)
+        .refresh_derived(&mut lane.round())
         .with_subscriber(logging.dispatch())
         .await;
     let counts = logging.close().await.unwrap();

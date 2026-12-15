@@ -788,11 +788,12 @@ impl Inner {
                     if changes.borrow_and_update().is_err() { return; }
                 }
             }
+            let mut round = derived::RefreshLane::Foreground.round();
             loop {
                 let active = *mounted.borrow();
                 if !active
                     || self.scheduler_stop.is_cancelled()
-                    || !self.refresh_step(derived::RefreshLane::Foreground).await
+                    || !self.refresh_step(&mut round).await
                 {
                     break;
                 }
@@ -801,9 +802,9 @@ impl Inner {
         }
     }
 
-    async fn refresh_step(&self, lane: derived::RefreshLane) -> bool {
+    async fn refresh_step(&self, round: &mut derived::RefreshRound) -> bool {
         let started = Instant::now();
-        match self.refresh_derived(lane).await {
+        match self.refresh_derived(round).await {
             Ok(derived::DerivedRefreshStep::Idle) => false,
             Ok(derived::DerivedRefreshStep::More) => true,
             Ok(derived::DerivedRefreshStep::BoundaryFailed { error, more }) => {
@@ -878,8 +879,10 @@ impl Inner {
                                 changed
                             });
                         }
-                        let derived_more =
-                            mounted && self.refresh_step(derived::RefreshLane::Background).await;
+                        let derived_more = mounted
+                            && self
+                                .refresh_step(&mut derived::RefreshLane::Background.round())
+                                .await;
                         if mounted && (more || derived_more) {
                             tokio::task::yield_now().await;
                         } else {

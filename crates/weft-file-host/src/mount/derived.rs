@@ -39,6 +39,46 @@ pub(super) enum RefreshLane {
     Manual,
 }
 
+pub(super) struct RefreshRound {
+    lane: RefreshLane,
+    waiting: BTreeSet<String>,
+}
+
+impl RefreshLane {
+    pub(super) fn round(self) -> RefreshRound {
+        RefreshRound {
+            lane: self,
+            waiting: BTreeSet::new(),
+        }
+    }
+}
+
+impl RefreshRound {
+    // Keep the shortest lag first within a foreground round. A new sync can
+    // dirty its leader again before the next step. Give the remaining siblings
+    // their turns first, retaining only identities, never plans or generations.
+    fn order(&mut self, rows: &mut [&DerivedGeneration]) {
+        if self.lane == RefreshLane::Foreground
+            && !rows
+                .iter()
+                .any(|row| self.waiting.contains(&row.boundary_id))
+        {
+            self.waiting = rows.iter().map(|row| row.boundary_id.clone()).collect();
+        }
+        let key = |row: &DerivedGeneration| {
+            (
+                !self.waiting.contains(&row.boundary_id),
+                derived_refresh_lag(row),
+            )
+        };
+        rows.sort_by(|a, b| {
+            key(a)
+                .cmp(&key(b))
+                .then_with(|| a.boundary_id.cmp(&b.boundary_id))
+        });
+    }
+}
+
 fn boundary_is_dirty(row: &DerivedGeneration) -> bool {
     row.dirty.epoch != row.binding.input.version.epoch
         || row.dirty.through != row.binding.input.version.change_head
@@ -521,7 +561,10 @@ impl MountHost {
             .owned(None, |inner| {
                 async move {
                     let _serial = inner.derived_refresh.write().await;
-                    match inner.refresh_derived(RefreshLane::Manual).await? {
+                    match inner
+                        .refresh_derived(&mut RefreshLane::Manual.round())
+                        .await?
+                    {
                         DerivedRefreshStep::Idle => Ok(false),
                         DerivedRefreshStep::More => Ok(true),
                         DerivedRefreshStep::BoundaryFailed { error, .. } => Err(error),
@@ -834,7 +877,11 @@ impl Inner {
         Ok(self.publisher.publish_generation(switch)?.wait().await?)
     }
 
-    pub(super) async fn refresh_derived(&self, lane: RefreshLane) -> Result<DerivedRefreshStep> {
+    pub(super) async fn refresh_derived(
+        &self,
+        round: &mut RefreshRound,
+    ) -> Result<DerivedRefreshStep> {
+        let lane = round.lane;
         let _automatic = if lane != RefreshLane::Manual {
             Some(self.derived_refresh.read().await)
         } else {
@@ -893,24 +940,15 @@ impl Inner {
                     .iter()
                     .any(|request| request.request.next.boundary_id == row.boundary_id)
         };
-        let mut candidates: Vec<&DerivedGeneration> =
-            rows.iter().filter(|row| eligible(row, &pending)).collect();
-        // Refresh smaller catch-up lags first (tie-broken deterministically by
-        // `boundary_id`) so near-current interactive views are not head-of-line
-        // starved behind a heavily backlogged view in the same refresh lane.
-        candidates.sort_by(|a, b| {
-            derived_refresh_lag(a)
-                .cmp(&derived_refresh_lag(b))
-                .then_with(|| a.boundary_id.cmp(&b.boundary_id))
-        });
+        let mut candidates: Vec<_> = rows.iter().filter(|row| eligible(row, &pending)).collect();
+        {
+            let blocked = self.derived_blocked.lock().expect("derived blocked");
+            candidates.retain(|row| boundary_needs_work(&rows, row, &blocked));
+        }
+        round.order(&mut candidates);
         for selected in candidates {
-            if !boundary_needs_work(
-                &rows,
-                selected,
-                &self.derived_blocked.lock().expect("derived blocked"),
-            ) {
-                continue;
-            }
+            // A busy or superseded boundary must not hold the round open.
+            round.waiting.remove(&selected.boundary_id);
             let boundary = self.derived_boundary(&selected.boundary_id);
             let _serial = if publication_candidate(&rows, selected)
                 .is_some_and(|row| row.phase == DerivedPhase::Preparing)
@@ -1437,14 +1475,14 @@ mod tests {
         (temporary, host, mount)
     }
 
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn failing_view_plan_refresh_does_not_stall_healthy_sibling_or_spin() {
-        let views = Arc::new(SiblingViews::default());
-        let (temporary, host, mount) = open_derived_mount(views.clone()).await;
-        let mount_id = mount.inner.options.catalog.mount_id.clone();
-        let space = mount.inner.options.catalog.space.clone();
-
-        let payload = b"sibling scheduler bytes";
+    async fn seed_sibling_file(
+        temporary: &tempfile::TempDir,
+        host: &FileHost,
+        mount: &MountHost,
+        views: &SiblingViews,
+        payload: &[u8],
+    ) -> String {
+        let space = &mount.inner.options.catalog.space;
         let path = temporary.path().join("leaf.bin");
         std::fs::write(&path, payload).unwrap();
         let blob = mount.inner.files.import_file(&path).unwrap();
@@ -1456,7 +1494,7 @@ mod tests {
         let created = host
             .platform()
             .item_mutate(
-                &space,
+                space,
                 &id(),
                 None,
                 &[ItemMutation::Create {
@@ -1472,6 +1510,128 @@ mod tests {
             .unwrap();
         let leaf_id = created.created_items["leaf"].clone();
         views.file.set((leaf_id.clone(), file)).unwrap();
+        leaf_id
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn foreground_publishes_the_waiting_sibling_before_refreshing_the_leader_again() {
+        let views = Arc::new(SiblingViews::default());
+        let (temporary, host, mount) = open_derived_mount(views.clone()).await;
+        seed_sibling_file(&temporary, &host, &mount, &views, b"refresh").await;
+        let catalog = &mount.inner.options.catalog;
+        for (name, suffix) in [("first", 1), ("second", 2)] {
+            let next = mount
+                .prepare_derived(DerivedMount {
+                    boundary_id: format!("00000000-0000-7000-8000-{suffix:012}"),
+                    parent: OccurrenceId::ROOT,
+                    name: name.into(),
+                    plan: DerivedPlan {
+                        format: 1,
+                        bytes: name.as_bytes().to_vec(),
+                        digest: "a".repeat(64),
+                        root: DerivedDirectory {
+                            key: b"view-b".to_vec(),
+                        },
+                    },
+                })
+                .await
+                .unwrap();
+            settle_switch(
+                mount.inner.catalog.clone(),
+                GenerationSwitch {
+                    operation_id: id(),
+                    next,
+                    expected: None,
+                },
+            )
+            .await
+            .unwrap();
+        }
+        let (send, mut installed) = tokio::sync::mpsc::unbounded_channel();
+        let resume = Arc::new(tokio::sync::Notify::new());
+        let wait = resume.clone();
+        let first = AtomicBool::new(true);
+        *mount.inner.test_derived_switch.lock().unwrap() =
+            Some(Arc::new(move |catalog, switch| {
+                let send = send.clone();
+                let pause = first.swap(false, Ordering::SeqCst);
+                let wait = wait.clone();
+                async move {
+                    let name = switch.next.name.clone();
+                    let result = settle_switch(catalog, switch).await?;
+                    send.send(name).unwrap();
+                    if pause {
+                        wait.notified().await;
+                    }
+                    Ok(result)
+                }
+                .boxed()
+            }));
+        let change = async |title: &str| {
+            host.platform()
+                .item_mutate(
+                    &catalog.space,
+                    &id(),
+                    None,
+                    &[ItemMutation::SetTitle {
+                        item: ItemRef::Id(catalog.root_item_id.clone()),
+                        title: title.into(),
+                    }],
+                )
+                .await
+                .unwrap();
+        };
+        let order = tokio::time::timeout(Duration::from_secs(10), async {
+            change("first change").await;
+            mount.inner.wake.notify_one();
+            let a = installed.recv().await.unwrap();
+            // Another sync arrives before the foreground loop selects its next boundary.
+            change("second change").await;
+            resume.notify_one();
+            [
+                a,
+                installed.recv().await.unwrap(),
+                installed.recv().await.unwrap(),
+            ]
+        })
+        .await
+        .unwrap();
+        let head = host
+            .platform()
+            .item_state(&catalog.space)
+            .await
+            .unwrap()
+            .change_head;
+        let rows = mount
+            .inner
+            .catalog
+            .derived_generations(&catalog.mount_id)
+            .await
+            .unwrap();
+        let current: Vec<_> = rows
+            .iter()
+            .filter(|row| row.phase == DerivedPhase::Current)
+            .collect();
+        assert_eq!(current.len(), 2);
+        assert!(
+            current
+                .iter()
+                .all(|row| row.binding.input.version.change_head == head)
+        );
+        assert!(mount.derived_failure().borrow().is_none());
+        host.close().await.unwrap();
+        assert_eq!(order, ["first", "second", "first"]);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn failing_view_plan_refresh_does_not_stall_healthy_sibling_or_spin() {
+        let views = Arc::new(SiblingViews::default());
+        let (temporary, host, mount) = open_derived_mount(views.clone()).await;
+        let mount_id = mount.inner.options.catalog.mount_id.clone();
+        let space = mount.inner.options.catalog.space.clone();
+
+        let payload = b"sibling scheduler bytes";
+        let leaf_id = seed_sibling_file(&temporary, &host, &mount, &views, payload).await;
 
         let boundary_a = "00000000-0000-7000-8000-000000000001".to_string();
         let boundary_b = "00000000-0000-7000-8000-000000000002".to_string();
@@ -3286,7 +3446,7 @@ mod tests {
         );
         let step = mount
             .inner
-            .refresh_derived(RefreshLane::Background)
+            .refresh_derived(&mut RefreshLane::Background.round())
             .await
             .unwrap();
         assert!(matches!(step, DerivedRefreshStep::Idle));
@@ -3679,17 +3839,14 @@ mod tests {
                 },
             }
         };
-        let mut rows = [
+        let rows = [
             make_row("01a25802-date-type", "epoch-a", 13_357, 18_850),
             make_row("01a25817-native", "epoch-a", 13_355, 18_850),
             make_row("01a26433-similar-media", "epoch-a", 18_379, 18_850),
             make_row("01a25802-epoch-mismatch", "epoch-old", 18_850, 18_850),
         ];
-        rows.sort_by(|a, b| {
-            derived_refresh_lag(a)
-                .cmp(&derived_refresh_lag(b))
-                .then_with(|| a.boundary_id.cmp(&b.boundary_id))
-        });
+        let mut rows: Vec<_> = rows.iter().collect();
+        RefreshLane::Foreground.round().order(&mut rows);
         let names: Vec<&str> = rows.iter().map(|r| r.boundary_id.as_str()).collect();
         assert_eq!(
             names,

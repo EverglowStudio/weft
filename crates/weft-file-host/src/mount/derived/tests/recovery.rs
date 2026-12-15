@@ -206,7 +206,7 @@ async fn refresh_replaces_an_unowned_preparing_generation_in_the_same_mount() {
         let step = f
             .mount
             .inner
-            .refresh_derived(RefreshLane::Manual)
+            .refresh_derived(&mut RefreshLane::Manual.round())
             .await
             .unwrap();
         if !matches!(step, DerivedRefreshStep::More) {
