@@ -647,7 +647,7 @@ impl Inner {
         };
         let guard = cancel.drop_guard();
         let result = task.await?;
-        guard.disarm();
+        drop(guard.disarm());
         result
     }
 

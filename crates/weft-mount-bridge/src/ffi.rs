@@ -491,7 +491,7 @@ impl Inner {
         });
         async move {
             let result = task.wait().await.map_err(|_| task_error())?;
-            cancel.disarm();
+            drop(cancel.disarm());
             result
         }
         .boxed()
