@@ -1,9 +1,7 @@
 use super::{ItemBodyKey, ItemBodySnapshot, ItemSnapshot, item_key, task_error};
-use crate::{UiError, UiPhase};
+use crate::UiError;
 use futures::StreamExt;
 use rust_runtime::{self as rt, BoxStream, CancellationToken};
-use rust_state::{Context, Feature, Input};
-use std::convert::Infallible;
 use std::time::Duration;
 use tokio::sync::mpsc;
 use weft_core::client::Client;
@@ -11,7 +9,7 @@ use weft_core::client::Client;
 // Core sends two-second heartbeats, including unchanged snapshots.
 const WATCH_IDLE_TIMEOUT: Duration = Duration::from_secs(6);
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum Channel {
     Metadata,
     Body,
@@ -25,78 +23,6 @@ pub(super) enum Update {
         exhausted: bool,
     },
 }
-#[derive(Clone, Default, PartialEq, Eq)]
-pub(super) enum Observation {
-    #[default]
-    Connecting,
-    Ready,
-    Failed {
-        error: UiError,
-        exhausted: bool,
-    },
-}
-
-// Only connection signals enter the store. Snapshots stay with the document actor.
-#[derive(Clone, Default, PartialEq, Eq)]
-pub(super) struct Watches {
-    metadata: Observation,
-    body: Observation,
-}
-
-impl Watches {
-    pub fn error(&self) -> Option<&UiError> {
-        match (&self.metadata, &self.body) {
-            (Observation::Failed { error, .. }, _) | (_, Observation::Failed { error, .. }) => {
-                Some(error)
-            }
-            _ => None,
-        }
-    }
-}
-
-impl Feature for Watches {
-    const SCHEMA: &'static str = "weft.document.watches.v1";
-    type Intent = (Channel, Observation);
-    type Reply = Infallible;
-    type Work = Infallible;
-    type Fact = Infallible;
-    type View = UiPhase;
-    type Metric = Infallible;
-
-    fn view(&self) -> UiPhase {
-        use Observation::{Connecting, Failed, Ready};
-        match (&self.metadata, &self.body) {
-            (
-                Failed {
-                    exhausted: true, ..
-                },
-                _,
-            )
-            | (
-                _,
-                Failed {
-                    exhausted: true, ..
-                },
-            ) => UiPhase::Disconnected,
-            (Failed { .. }, _) | (_, Failed { .. }) => UiPhase::Reconnecting,
-            (Connecting, _) | (_, Connecting) => UiPhase::Connecting,
-            (Ready, Ready) => UiPhase::Ready,
-        }
-    }
-
-    fn reduce(
-        &mut self,
-        input: &Input<Self::Intent, Self::Reply>,
-        _: &mut Context<Self::Work, Self::Fact>,
-    ) {
-        match input {
-            Input::Send((Channel::Metadata, status)) => self.metadata = status.clone(),
-            Input::Send((Channel::Body, status)) => self.body = status.clone(),
-            Input::Receive { reply, .. } => match *reply {},
-        }
-    }
-}
-
 pub(super) async fn run(
     client: Client,
     key: ItemBodyKey,
@@ -199,43 +125,5 @@ async fn once(
             Some(Err(error)) => return Some((error, items)),
             None => return Some((UiError::new("Unavailable", "Item 文档状态订阅结束"), items)),
         }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use rust_state::TestStore;
-
-    #[test]
-    fn readiness_and_recovery_require_both_watches() {
-        let mut watches = TestStore::new(Watches::default(), UiPhase::Connecting);
-        watches.send((Channel::Body, Observation::Ready), |e| {
-            e.state.body = Observation::Ready;
-        });
-        watches.send((Channel::Metadata, Observation::Ready), |e| {
-            e.state.metadata = Observation::Ready;
-            *e.view = UiPhase::Ready;
-        });
-        let retrying = Observation::Failed {
-            error: UiError::new("Unavailable", "metadata watch ended"),
-            exhausted: false,
-        };
-        watches.send((Channel::Metadata, retrying.clone()), |e| {
-            e.state.metadata = retrying;
-            *e.view = UiPhase::Reconnecting;
-        });
-        let exhausted = Observation::Failed {
-            error: UiError::new("Unavailable", "body watch ended"),
-            exhausted: true,
-        };
-        watches.send((Channel::Body, exhausted.clone()), |e| {
-            e.state.body = exhausted;
-            *e.view = UiPhase::Disconnected;
-        });
-        watches.send((Channel::Metadata, Observation::Ready), |e| {
-            e.state.metadata = Observation::Ready;
-        });
-        watches.finish();
     }
 }

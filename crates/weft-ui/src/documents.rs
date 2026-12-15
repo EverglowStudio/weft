@@ -1,6 +1,7 @@
 //! Editing sessions for existing document Items, with independent metadata and body commands.
 mod commands;
 mod observe;
+mod projection;
 mod saves;
 mod workspace;
 pub use saves::{DocumentField, DocumentSaveMetric};
@@ -9,7 +10,8 @@ pub use workspace::ItemDocumentWorkspace;
 use crate::{UiError, UiPhase};
 use commands::{Input, SaveCompletion};
 use futures::{StreamExt, stream::FuturesUnordered};
-use observe::{Channel, Observation, Update, Watches};
+use observe::{Channel, Update};
+use projection::Watches;
 use rust_runtime::{BoxFuture, BoxStream, CancellationToken};
 use rust_state::{Batch, Feature, Store, TaskId};
 use saves::{Command, Edit, Fact, Intent, Write, busy, interrupted};
@@ -127,7 +129,7 @@ impl ItemDocumentSession {
                 })
                 .await?;
         }
-        let watches = Store::new(Watches::default());
+        let watches = Store::new(Watches::opened(metadata.state.head));
         let (editor, views) = Editor::join(&client, key.clone(), &metadata)?;
         let metrics = editor.metrics.clone();
         let [title_save, body_save] = views
@@ -148,13 +150,12 @@ impl ItemDocumentSession {
             body_save,
             error: None,
         };
-        let (publish, state_rx) = watch::channel(state.clone());
+        let (publish, state_rx) = watch::channel(state);
         let (title_inbox, titles) = mpsc::channel(COMMAND_CAPACITY);
         let (body_inbox, bodies) = mpsc::channel(COMMAND_CAPACITY);
         let stop = CancellationToken::new();
         let actor = Actor {
             client,
-            state,
             publish,
             titles,
             bodies,
@@ -344,7 +345,6 @@ enum Completion {
 }
 struct Actor {
     client: Client,
-    state: ItemDocumentUiState,
     publish: watch::Sender<ItemDocumentUiState>,
     titles: mpsc::Receiver<Input<ItemMutationResult>>,
     bodies: mpsc::Receiver<Input<ItemBodyMutationResult>>,
@@ -363,7 +363,7 @@ impl Actor {
             (!recovery_only).then(|| {
                 weft_core::spawn(observe::run(
                     self.client.clone(),
-                    self.state.key.clone(),
+                    self.publish.borrow().key.clone(),
                     channel,
                     tx.clone(),
                     self.stop.clone(),
@@ -402,88 +402,31 @@ impl Actor {
             self.complete(done);
         }
         self.editor.metrics.set_enabled(false);
-        self.state.phase = UiPhase::Closed;
-        self.emit();
+        self.change(|state, _| state.phase = UiPhase::Closed);
         self.cleanup
     }
 
     fn emit(&mut self) {
-        let ready = self.state.phase == UiPhase::Ready;
-        let can_title = self.restriction(false).is_none();
-        let can_body = self.restriction(true).is_none();
-        let views = self.views.borrow_and_update();
-        self.state.title_save =
-            views[DocumentField::Title as usize].for_child(self.editor.id, ready, can_title);
-        self.state.body_save =
-            views[DocumentField::Body as usize].for_child(self.editor.id, ready, can_body);
-        self.state.sequence += 1;
-        self.state.error = self
-            .state
-            .title_save
-            .error
-            .clone()
-            .or_else(|| self.state.body_save.error.clone())
-            .or_else(|| self.watches.state().error().cloned());
-        self.publish.send_replace(self.state.clone());
+        self.change(|_, _| {});
     }
 
-    fn merge_body(&mut self, value: ItemBodySnapshot, authoritative: bool) {
-        if let Some(old) = &self.state.body {
-            if old.state.peer_id == value.state.peer_id {
-                if value.state.head < old.state.head {
-                    return;
-                }
-            } else if !authoritative {
-                return;
-            }
-        }
-        self.state.body = Some(value);
+    // Only subscribers needing a snapshot pay to copy the document body.
+    fn change(&mut self, apply: impl FnOnce(&mut ItemDocumentUiState, &mut Store<Watches>)) {
+        let views = self.views.borrow_and_update();
+        self.publish.send_modify(|state| {
+            apply(state, &mut self.watches);
+            state.project(self.editor.id, &views, self.watches.state());
+        });
     }
 
     fn update(&mut self, update: Update) {
-        let signal = match update {
-            Update::Metadata(value) => {
-                if !self.editor.matches(&value) {
-                    self.stop.cancel();
-                    return;
-                }
-                let stale = self.state.metadata.as_ref().is_some_and(|old| {
-                    old.state.peer_id == value.state.peer_id && value.state.head < old.state.head
-                });
-                if !stale {
-                    self.state.metadata = Some(value);
-                }
-                (Channel::Metadata, Observation::Ready)
-            }
-            Update::Body(value) => {
-                self.merge_body(value, true);
-                (Channel::Body, Observation::Ready)
-            }
-            Update::Failed {
-                channel,
-                error,
-                exhausted,
-            } => (channel, Observation::Failed { error, exhausted }),
-        };
-        self.state.phase = self.watches.send(signal).view;
-        self.emit();
-    }
-
-    fn restriction(&self, body: bool) -> Option<UiError> {
-        let Some(metadata) = &self.state.metadata else {
-            return Some(UiError::new("Unavailable", "尚未观察到 Item 元数据"));
-        };
-        if let Err(error) = validate_document(metadata, &self.state.key) {
-            return Some(error);
-        }
-        if body
-            && !self.state.body.as_ref().is_some_and(|v| {
-                v.state.availability == ItemBodyAvailability::Ready && v.text.is_some()
-            })
+        if let Update::Metadata(value) = &update
+            && !self.editor.matches(value)
         {
-            return Some(UiError::new("FailedPrecondition", "Item 正文尚未初始化"));
+            self.stop.cancel();
+            return;
         }
-        None
+        self.change(|state, watches| state.observe(watches, update));
     }
 
     fn start<R>(
@@ -491,26 +434,13 @@ impl Actor {
         field: DocumentField,
         input: Input<R>,
     ) -> Option<(Input<R>, TaskId, Write)> {
-        let version = match field {
-            DocumentField::Title => self
-                .state
-                .metadata
-                .as_ref()
-                .map(|v| v.state.applied_version.clone()),
-            DocumentField::Body => self
-                .state
-                .body
-                .as_ref()
-                .map(|v| v.state.applied_version.clone()),
-        };
-        let result = self.editor.start(Intent::Submit {
-            child: self.editor.id,
+        let intent = self.publish.borrow().submission(
+            self.editor.id,
             field,
-            command: input.command.clone(),
-            version,
-            restriction: self.restriction(field == DocumentField::Body),
-            cancelled: input.cancel.is_cancelled(),
-        });
+            input.command.clone(),
+            input.cancel.is_cancelled(),
+        );
+        let result = self.editor.start(intent);
         self.emit();
         match result {
             Ok((id, work)) => Some((input, id, work)),
@@ -526,7 +456,7 @@ impl Actor {
             return;
         };
         let client = self.client.clone();
-        let key = self.state.key.clone();
+        let key = self.publish.borrow().key.clone();
         let edit = work.edit.clone();
         let write = Box::pin(async move {
             client
@@ -559,7 +489,7 @@ impl Actor {
             return;
         };
         let client = self.client.clone();
-        let key = self.state.key.clone();
+        let key = self.publish.borrow().key.clone();
         let edit = work.edit.clone();
         let write = Box::pin(async move {
             client
@@ -587,31 +517,36 @@ impl Actor {
     fn complete(&mut self, completion: Completion) {
         match completion {
             // Only the observer's JOIN can pair a title with a new organization version.
-            Completion::Title(done) => self.settle(done, |_, _| {}),
-            Completion::Body(done) => self.settle(done, |actor, value| {
-                actor.merge_body(value.snapshot.clone(), false);
-            }),
+            Completion::Title(done) => self.settle(done, |_| None),
+            Completion::Body(done) => self.settle(done, |value| Some(&value.snapshot)),
         }
     }
 
-    fn settle<R>(&mut self, done: SaveCompletion<R>, apply: impl FnOnce(&mut Self, &R)) {
+    fn settle<R>(
+        &mut self,
+        done: SaveCompletion<R>,
+        body: impl FnOnce(&R) -> Option<&ItemBodySnapshot>,
+    ) {
         if self.cleanup.is_ok() {
             self.cleanup = done.cleanup;
         }
         let step = self.editor.dispatch(done.event);
         let result = match step.facts.as_slice() {
-            [Fact::Finished(event)] if event.outcome == ItemDocumentUiOutcome::Acknowledged => {
-                if let Ok(value) = &done.result {
-                    apply(self, value);
-                }
-                done.result
-            }
             [Fact::Finished(event)] if event.outcome != ItemDocumentUiOutcome::OutcomeUnknown => {
+                self.change(|state, watches| {
+                    if event.outcome == ItemDocumentUiOutcome::Acknowledged
+                        && let Some(snapshot) = done.result.as_ref().ok().and_then(body)
+                    {
+                        state.acknowledge(watches, snapshot);
+                    }
+                });
                 done.result
             }
-            _ => Err(interrupted()),
+            _ => {
+                self.emit();
+                Err(interrupted())
+            }
         };
-        self.emit();
         let _ = done.reply.send(result);
     }
 }
