@@ -207,16 +207,16 @@ async fn download(
     check_cancelled(stop)?;
     let progress_manifest = store.progress_manifest_path(hash)?;
     // A resumed transfer must retain its table if object publication fails.
-    // Only the compact hash table needs a separate staging name on Android.
-    #[cfg(target_os = "android")]
+    // Only the compact hash table needs a separate staging name on Android and HarmonyOS.
+    #[cfg(any(target_os = "android", target_env = "ohos"))]
     let table = {
         let mut staged = store.staging("manifest")?;
         io::copy(&mut File::open(&progress_manifest)?, &mut staged.file)?;
         staged
     };
-    #[cfg(target_os = "android")]
+    #[cfg(any(target_os = "android", target_env = "ohos"))]
     let candidate = &table.path;
-    #[cfg(not(target_os = "android"))]
+    #[cfg(not(any(target_os = "android", target_env = "ohos")))]
     let candidate = &progress_manifest;
     store.publish_manifest(candidate, &manifest.summary, stop)?;
     let destination = store.publish_object(&partial_path, &manifest.summary, stop)?;
@@ -227,7 +227,7 @@ async fn download(
     match fs::remove_file(&partial_path) {
         Ok(()) => {}
         // A successful exclusive rename has already consumed the partial.
-        #[cfg(target_os = "android")]
+        #[cfg(any(target_os = "android", target_env = "ohos"))]
         Err(error) if error.kind() == io::ErrorKind::NotFound => {}
         Err(error) => return Err(error.into()),
     }

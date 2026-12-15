@@ -178,7 +178,7 @@ impl OwnedFileWriter {
 impl FileStore {
     /// Create a private CAS inode with a new recovery name in the caller's
     /// exclusively owned staging directory. Recovery uses a hard link when available on the same device.
-    /// Across devices and in Android apps a streamed mirror preserves the original raw byte budget
+    /// Across devices and in Android and HarmonyOS apps a streamed mirror preserves the original raw byte budget
     /// and crash recovery. Existing paths are never adopted or replaced.
     /// All methods on the returned writer belong on the caller's joined blocking worker.
     pub fn create_owned_file(
@@ -200,9 +200,9 @@ impl FileStore {
         }
         ensure_directory(&self.root.join("staging"))?;
         let blob = create_private(self.owned_path(&path, "data"))?;
-        #[cfg(target_os = "android")]
+        #[cfg(any(target_os = "android", target_env = "ohos"))]
         let needs_mirror = true;
-        #[cfg(not(target_os = "android"))]
+        #[cfg(not(any(target_os = "android", target_env = "ohos")))]
         let needs_mirror = match fs::hard_link(&blob.path, &path) {
             Ok(()) => false,
             Err(error) if error.kind() == io::ErrorKind::CrossesDevices => true,

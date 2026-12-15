@@ -16,11 +16,12 @@ use std::{
     sync::{Arc, Mutex},
 };
 
-// Android app storage forbids hard links. Move only private staging names,
+// Android and HarmonyOS app storage restricts hard links. Move only private staging names,
 // never an import source or the caller's recovery file. A racing destination
 // must still reach the full existing-file verification below.
 #[cfg(any(
     target_os = "android",
+    target_env = "ohos",
     all(test, any(target_vendor = "apple", target_os = "linux"))
 ))]
 fn rename_exclusive(source: &Path, destination: &Path) -> io::Result<()> {
@@ -34,9 +35,9 @@ fn rename_exclusive(source: &Path, destination: &Path) -> io::Result<()> {
     )?)
 }
 
-#[cfg(target_os = "android")]
+#[cfg(any(target_os = "android", target_env = "ohos"))]
 use rename_exclusive as publish_staged;
-#[cfg(not(target_os = "android"))]
+#[cfg(not(any(target_os = "android", target_env = "ohos")))]
 use std::fs::hard_link as publish_staged;
 
 #[derive(Clone)]
