@@ -19,6 +19,7 @@ pub(super) struct SaveCompletion<R> {
     pub result: Result<R, UiError>,
     pub reply: oneshot::Sender<Result<R, UiError>>,
     pub event: Event<Intent, Reply>,
+    pub cleanup: Result<(), UiError>,
 }
 
 pub(super) fn dispatch<R: SendOutsideWasm + 'static>(
@@ -55,9 +56,9 @@ pub(super) fn dispatch<R: SendOutsideWasm + 'static>(
     });
     Box::pin(async move {
         // Don't retire a cancelled slot until the runtime has drained CallContext cleanup.
-        let (result, event) = match task
-            .wait()
-            .await
+        let outcome = task.wait_outcome().await;
+        let (result, event) = match outcome
+            .business
             .unwrap_or_else(|_| Some(Err(interrupted())))
         {
             Some(result) => {
@@ -81,6 +82,7 @@ pub(super) fn dispatch<R: SendOutsideWasm + 'static>(
         SaveCompletion {
             result,
             reply: input.reply,
+            cleanup: outcome.cleanup.map_err(super::cleanup_error),
             event,
         }
     })

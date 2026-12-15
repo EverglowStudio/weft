@@ -103,11 +103,12 @@ pub(super) async fn run(
     channel: Channel,
     tx: mpsc::Sender<Update>,
     stop: CancellationToken,
-) {
+) -> Result<(), UiError> {
+    let mut cleanup = Ok(());
     let mut failures = 0_u32;
     loop {
         if stop.is_cancelled() {
-            return;
+            return cleanup;
         }
         // Await the previous attempt's CallContext cleanup before publishing failure or resubscribing.
         let task = weft_core::spawn(once(
@@ -117,9 +118,11 @@ pub(super) async fn run(
             tx.clone(),
             stop.clone(),
         ));
-        let (error, items) = match task.wait().await {
+        let outcome = task.wait_outcome().await;
+        cleanup = cleanup.and(outcome.cleanup.map_err(super::cleanup_error));
+        let (error, items) = match outcome.business {
             Ok(Some(value)) => value,
-            Ok(None) => return,
+            Ok(None) => return cleanup,
             Err(error) => (task_error(error), 0),
         };
         if items > 2 {
@@ -127,13 +130,13 @@ pub(super) async fn run(
         }
         failures += 1;
         let exhausted = failures > 6;
-        tokio::select! { biased; _ = stop.cancelled() => return,
-            result = tx.send(Update::Failed { channel, error, exhausted }) => if result.is_err() { return; }
+        tokio::select! { biased; _ = stop.cancelled() => return cleanup,
+            result = tx.send(Update::Failed { channel, error, exhausted }) => if result.is_err() { return cleanup; }
         }
         if exhausted {
-            return;
+            return cleanup;
         }
-        tokio::select! { biased; _ = stop.cancelled() => return,
+        tokio::select! { biased; _ = stop.cancelled() => return cleanup,
             _ = rt::sleep(Duration::from_millis(250 * (1_u64 << (failures - 1).min(4)))) => {}
         }
     }

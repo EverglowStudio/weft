@@ -1429,7 +1429,7 @@ async fn lost_port_receipt_survives_child_and_database_reopen_only_on_original_t
     bridge.caller.peer_lost();
     bridge.server.peer_lost();
     assert_eq!(save.await.unwrap().unwrap_err().code, "OutcomeUnknown");
-    first.close().await.unwrap();
+    assert_eq!(first.close().await.unwrap_err().code, "Unavailable");
     assert_eq!(
         current(&first).await.body_save.outcome,
         ItemDocumentUiOutcome::OutcomeUnknown
@@ -1490,7 +1490,8 @@ async fn lost_port_receipt_survives_child_and_database_reopen_only_on_original_t
             .save_draft(
                 weft_ui::documents::DocumentField::Body,
                 saved.body_save.last_expected_version.clone().unwrap(),
-                "stored".into()
+                "stored".into(),
+                "new-control".into(),
             )
             .await
             .unwrap_err()
@@ -1632,17 +1633,26 @@ async fn ui_drafts_reuse_their_rust_command_only_for_the_same_field_version_and_
     let initial = ready(&session).await;
     let title = initial.metadata.unwrap().state.applied_version;
     let body = initial.body.unwrap().state.applied_version;
-    let save = async || {
+    let save = async |attempt: u32| {
         let (a, b) = tokio::join!(
-            session.save_draft(Title, title.clone(), "title".into()),
-            session.save_draft(Body, body.clone(), "body".into())
+            session.save_draft(
+                Title,
+                title.clone(),
+                "title".into(),
+                format!("title-{attempt}")
+            ),
+            session.save_draft(Body, body.clone(), "body".into(), format!("body-{attempt}"))
         );
         a.unwrap();
         b.unwrap();
         current(&session).await
     };
-    let first = save().await;
-    let again = save().await;
+    let first = save(1).await;
+    let again = save(2).await;
+    assert_eq!(first.title_save.last_draft_id.as_deref(), Some("title-1"));
+    assert_eq!(again.title_save.last_draft_id.as_deref(), Some("title-2"));
+    assert_eq!(first.body_save.last_draft_id.as_deref(), Some("body-1"));
+    assert_eq!(again.body_save.last_draft_id.as_deref(), Some("body-2"));
     assert_ne!(
         first.title_save.last_command_id,
         first.body_save.last_command_id
@@ -1661,7 +1671,7 @@ async fn ui_drafts_reuse_their_rust_command_only_for_the_same_field_version_and_
         assert!(!a.last_ack.unwrap().duplicate && b.last_ack.unwrap().duplicate);
     }
     let err = session
-        .save_draft(Body, body, "changed".into())
+        .save_draft(Body, body, "changed".into(), "input-change".into())
         .await
         .unwrap_err();
     assert_eq!(err.code, "Conflict");
@@ -1675,6 +1685,7 @@ async fn ui_drafts_reuse_their_rust_command_only_for_the_same_field_version_and_
             Body,
             first.body.unwrap().state.applied_version,
             "changed".into(),
+            "next-input".into(),
         )
         .await
         .unwrap();
@@ -1689,5 +1700,169 @@ async fn ui_drafts_reuse_their_rust_command_only_for_the_same_field_version_and_
     );
     session.close().await.unwrap();
     client.close().await;
+    owner.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn recover_deleted_document_only_while_the_original_receipt_is_unknown() {
+    use weft_ui::documents::ItemDocumentWorkspace;
+    let dir = tempfile::tempdir().unwrap();
+    let db = format!("sqlite:{}", dir.path().join("receipts.db").display());
+    let owner = Owner::open(&db).await.unwrap();
+    let key = create(&owner, "notes", "draft").await;
+    let parent = ItemDocumentWorkspace::default();
+    let bridge = Bridge::new(owner.clone(), 177);
+    let client = Client::port(bridge.caller.clone());
+    parent.attach(&client, "original").unwrap();
+    let first = ItemDocumentSession::open_selected(client.clone(), key.clone())
+        .await
+        .unwrap();
+    ready(&first).await;
+    bridge.paused.store(true, Ordering::SeqCst);
+    let writer = first.clone();
+    let pending = tokio::spawn(async move {
+        writer
+            .save_body("body-original".into(), "stored".into())
+            .await
+    });
+    wait_committed(&owner, &key, "stored").await;
+    let committed = owner.item_body_get(key.clone()).await.unwrap();
+    bridge.caller.peer_lost();
+    bridge.server.peer_lost();
+    assert_eq!(pending.await.unwrap().unwrap_err().code, "OutcomeUnknown");
+    assert_eq!(first.close().await.unwrap_err().code, "Unavailable");
+    client.close().await;
+    bridge.close().await;
+    apply(
+        &owner,
+        &key,
+        "delete",
+        vec![ItemMutation::Delete {
+            item: ItemRef::Id(key.item_id.clone()),
+        }],
+    )
+    .await;
+    owner.close().await.unwrap();
+
+    let owner = Owner::open(&db).await.unwrap();
+    let other = Client::direct(owner.clone());
+    parent.attach(&other, "other").unwrap();
+    assert_eq!(
+        ItemDocumentSession::open(other.clone(), key.clone())
+            .await
+            .err()
+            .unwrap()
+            .code,
+        "NotFound"
+    );
+    other.close().await;
+    let client = Client::direct(owner.clone());
+    parent.attach(&client, "original").unwrap();
+    let recovery = ItemDocumentSession::open_selected(client.clone(), key.clone())
+        .await
+        .unwrap();
+    let state = until(&recovery, |s| s.body_save.can_retry).await;
+    assert!(!state.body_save.can_edit && !state.title_save.can_edit);
+    assert_eq!(state.body_save.last_command_id, "body-original");
+    assert_eq!(
+        recovery
+            .save_title("new".into(), "no".into())
+            .await
+            .unwrap_err()
+            .code,
+        "NotFound"
+    );
+    assert_eq!(
+        recovery
+            .save_body("other".into(), "no".into())
+            .await
+            .unwrap_err()
+            .code,
+        "OutcomeUnknown"
+    );
+    let receipt = recovery.retry_body().await.unwrap().receipt;
+    assert!(receipt.duplicate && receipt.applied && receipt.durable);
+    assert_eq!(
+        owner.item_body_get(key.clone()).await.unwrap().state.head,
+        committed.state.head
+    );
+    assert!(!current(&recovery).await.body_save.can_retry);
+    recovery.close().await.unwrap();
+    assert_eq!(
+        ItemDocumentSession::open(client.clone(), key.clone())
+            .await
+            .err()
+            .unwrap()
+            .code,
+        "NotFound"
+    );
+    client.close().await;
+    owner.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn lost_cancellation_ack_is_retained_by_close_without_overwriting_a_write() {
+    use weft_ui::documents::ItemDocumentWorkspace;
+    let owner = Owner::open("sqlite::memory:").await.unwrap();
+    let key = create(&owner, "notes", "draft").await;
+    let parent = ItemDocumentWorkspace::default();
+    let bridge = Bridge::new(owner.clone(), 178);
+    let client = Client::port(bridge.caller.clone());
+    parent.attach(&client, "original").unwrap();
+    let first = ItemDocumentSession::open_selected(client.clone(), key.clone())
+        .await
+        .unwrap();
+    ready(&first).await;
+    tokio::time::timeout(Duration::from_secs(4), async {
+        while bridge.server.active_watches() != 2 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    bridge.paused.store(true, Ordering::SeqCst);
+    let writer = first.clone();
+    let pending = tokio::spawn(async move {
+        writer
+            .save_body("body-cancel".into(), "stored".into())
+            .await
+    });
+    wait_committed(&owner, &key, "stored").await;
+    let mut closing = Box::pin(first.close());
+    assert!(futures::poll!(&mut closing).is_pending());
+    tokio::time::timeout(Duration::from_secs(4), async {
+        while bridge.server.active_calls() != 0 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(bridge.caller.active_calls(), 3);
+    assert!(futures::poll!(&mut closing).is_pending());
+    bridge.caller.peer_lost();
+    bridge.server.peer_lost();
+    let error = closing.await.unwrap_err();
+    assert_eq!(error.code, "Unavailable");
+    assert_eq!(first.close().await.unwrap_err(), error);
+    assert_eq!(pending.await.unwrap().unwrap_err().code, "OutcomeUnknown");
+    let state = current(&first).await;
+    assert_eq!(state.phase, UiPhase::Closed);
+    assert_eq!(
+        state.body_save.outcome,
+        ItemDocumentUiOutcome::OutcomeUnknown
+    );
+    assert_eq!(bridge.caller.active_calls(), 0);
+    client.close().await;
+    bridge.close().await;
+    let next = Client::direct(owner.clone());
+    parent.attach(&next, "original").unwrap();
+    let second = ItemDocumentSession::open(next.clone(), key).await.unwrap();
+    assert_eq!(
+        ready(&second).await.body_save.last_command_id,
+        "body-cancel"
+    );
+    assert!(second.retry_body().await.unwrap().receipt.duplicate);
+    second.close().await.unwrap();
+    next.close().await;
     owner.close().await.unwrap();
 }

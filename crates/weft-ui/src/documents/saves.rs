@@ -28,6 +28,7 @@ pub struct DocumentSaveMetric {
 #[derive(Clone, PartialEq, Eq)]
 pub(super) struct Edit {
     pub command_id: String,
+    pub draft_id: Option<String>,
     pub expected_version: Option<ItemVersion>,
     pub value: Arc<str>,
 }
@@ -36,6 +37,7 @@ impl Edit {
     pub fn new(command_id: String, expected_version: Option<ItemVersion>, value: String) -> Self {
         Self {
             command_id,
+            draft_id: None,
             expected_version,
             value: value.into(),
         }
@@ -151,6 +153,7 @@ impl Edit {
     fn state(&self) -> ItemDocumentSaveState {
         ItemDocumentSaveState {
             last_command_id: self.command_id.clone(),
+            last_draft_id: self.draft_id.clone(),
             last_expected_version: self.expected_version.clone(),
             ..Default::default()
         }
@@ -205,12 +208,16 @@ impl Lane {
             }
             // New drafts never acknowledge an unknown write. Only an explicit retry can do so.
             Command::Draft(_) if self.unknown.is_some() => return Err(interrupted()),
-            Command::Draft(edit) => previous
-                .filter(|old| {
-                    old.expected_version == edit.expected_version && old.value == edit.value
-                })
-                .unwrap_or(edit)
-                .clone(),
+            Command::Draft(edit) => {
+                let mut next = edit.clone();
+                if let Some(old) = previous
+                    && old.expected_version == edit.expected_version
+                    && old.value == edit.value
+                {
+                    next.command_id.clone_from(&old.command_id);
+                }
+                next
+            }
             Command::Save(edit) => edit.clone(),
         };
         if edit.expected_version.is_none() {
@@ -282,6 +289,10 @@ impl Lane {
 }
 
 impl Saves {
+    pub fn has_unknown(&self) -> bool {
+        self.lanes.iter().any(|lane| lane.unknown.is_some())
+    }
+
     pub fn needs_recovery(&self) -> bool {
         self.lanes
             .iter()

@@ -47,6 +47,8 @@ pub struct ItemDocumentSaveState {
     /// Commands in flight in this channel, independent of persisted causal pending batches.
     pub pending: u32,
     pub last_command_id: String,
+    /// Opaque input tag; only its originating control can use it to retire a draft.
+    pub last_draft_id: Option<String>,
     pub last_expected_version: Option<ItemVersion>,
     pub outcome: ItemDocumentUiOutcome,
     /// Only the original receipt proves a command's durable/applied outcome.
@@ -60,6 +62,7 @@ impl Default for ItemDocumentSaveState {
             can_retry: false,
             pending: 0,
             last_command_id: String::new(),
+            last_draft_id: None,
             last_expected_version: None,
             outcome: ItemDocumentUiOutcome::Idle,
             last_ack: None,
@@ -112,8 +115,11 @@ impl ItemDocumentSession {
     ) -> Result<Arc<Self>, UiError> {
         let guard = client.child_guard()?;
         let metadata = client.item_snapshot(item_key(&key)).await?;
-        validate_document(&metadata, &key)?;
-        if select_body {
+        let recovery_only = !metadata.item.summary.alive;
+        if !recovery_only {
+            validate_document(&metadata, &key)?;
+        }
+        if select_body && !recovery_only {
             client
                 .item_body_select(SelectItemBody {
                     key: key.clone(),
@@ -122,16 +128,20 @@ impl ItemDocumentSession {
                 .await?;
         }
         let watches = Store::new(Watches::default());
-        let (editor, views) = Editor::join(&client, key.clone(), &metadata);
+        let (editor, views) = Editor::join(&client, key.clone(), &metadata)?;
         let metrics = editor.metrics.clone();
         let [title_save, body_save] = views
             .borrow()
             .each_ref()
-            .map(|v| v.for_child(editor.id, false, false));
+            .map(|v| v.for_child(editor.id, recovery_only, false));
         let state = ItemDocumentUiState {
             sequence: 1,
             key,
-            phase: watches.state().view(),
+            phase: if recovery_only {
+                UiPhase::Ready
+            } else {
+                watches.state().view()
+            },
             metadata: Some(metadata),
             body: None,
             title_save,
@@ -150,16 +160,16 @@ impl ItemDocumentSession {
             bodies,
             stop: stop.clone(),
             jobs: FuturesUnordered::new(),
+            cleanup: Ok(()),
             watches,
             editor,
             views,
         };
-        let task = weft_core::spawn(async move {
-            let _guard = guard;
-            actor.run().await
-        });
         let done = weft_core::task::Owned::observe(
-            async move { task.wait().await.map_err(task_error)? },
+            async move {
+                let _guard = guard;
+                actor.run(recovery_only).await
+            },
             || Err(UiError::new("Internal", "Item 文档 UI 任务意外退出")),
         );
         Ok(Arc::new(Self {
@@ -246,12 +256,21 @@ impl ItemDocumentSession {
         field: DocumentField,
         expected_version: ItemVersion,
         value: String,
+        draft_id: String,
     ) -> Result<(), UiError> {
-        let command = Command::Draft(Edit::new(
+        if draft_id.is_empty() || draft_id.len() > 128 || draft_id.contains('\0') {
+            return Err(UiError::new(
+                "InvalidArgument",
+                "草稿 ID 须为 1..128 UTF-8 字节且不包含 NUL",
+            ));
+        }
+        let mut edit = Edit::new(
             uuid::Uuid::now_v7().to_string(),
             Some(expected_version),
             value,
-        ));
+        );
+        edit.draft_id = Some(draft_id);
+        let command = Command::Draft(edit);
         match field {
             DocumentField::Title => self.submit(&self.title_inbox, command).await.map(drop),
             DocumentField::Body => self.submit(&self.body_inbox, command).await.map(drop),
@@ -308,7 +327,11 @@ impl ItemDocumentSession {
     /// Cancel and drain this session's calls and watches without closing the borrowed Client/Owner.
     pub async fn close(&self) -> Result<(), UiError> {
         self.stop.cancel();
-        self.done.wait().await
+        let outcome = self.done.wait_outcome().await;
+        outcome
+            .business
+            .map_err(task_error)?
+            .and(outcome.cleanup.map_err(cleanup_error))
     }
 }
 impl Drop for ItemDocumentSession {
@@ -329,22 +352,25 @@ struct Actor {
     bodies: mpsc::Receiver<Input<ItemBodyMutationResult>>,
     stop: CancellationToken,
     jobs: FuturesUnordered<BoxFuture<'static, Completion>>,
+    cleanup: Result<(), UiError>,
     watches: Store<Watches>,
     editor: Arc<Editor>,
     views: watch::Receiver<saves::Views>,
 }
 impl Actor {
-    async fn run(mut self) -> Result<(), UiError> {
+    async fn run(mut self, recovery_only: bool) -> Result<(), UiError> {
         let client_lifetime = self.client.lifetime();
         let (tx, mut updates) = mpsc::channel(8);
         let observers = [Channel::Metadata, Channel::Body].map(|channel| {
-            weft_core::spawn(observe::run(
-                self.client.clone(),
-                self.state.key.clone(),
-                channel,
-                tx.clone(),
-                self.stop.clone(),
-            ))
+            (!recovery_only).then(|| {
+                weft_core::spawn(observe::run(
+                    self.client.clone(),
+                    self.state.key.clone(),
+                    channel,
+                    tx.clone(),
+                    self.stop.clone(),
+                ))
+            })
         });
         drop(tx);
         loop {
@@ -367,11 +393,12 @@ impl Actor {
         while let Some(input) = self.bodies.recv().await {
             let _ = input.reply.send(Err(UiError::closed()));
         }
-        let mut cleanup = Ok(());
-        for observer in observers {
-            if let Err(error) = observer.wait().await {
-                cleanup = cleanup.and(Err(task_error(error)));
-            }
+        for observer in observers.into_iter().flatten() {
+            let outcome = observer.wait_outcome().await;
+            self.cleanup = self
+                .cleanup
+                .and(outcome.business.map_err(task_error).and_then(|r| r))
+                .and(outcome.cleanup.map_err(cleanup_error));
         }
         while let Some(done) = self.jobs.next().await {
             self.complete(done);
@@ -379,7 +406,7 @@ impl Actor {
         self.editor.metrics.lock().unwrap().set_enabled(false);
         self.state.phase = UiPhase::Closed;
         self.emit();
-        cleanup
+        self.cleanup
     }
 
     fn emit(&mut self) {
@@ -570,6 +597,9 @@ impl Actor {
     }
 
     fn settle<R>(&mut self, done: SaveCompletion<R>, apply: impl FnOnce(&mut Self, &R)) {
+        if self.cleanup.is_ok() {
+            self.cleanup = done.cleanup;
+        }
         let step = self.editor.dispatch(done.event);
         let result = match step.facts.as_slice() {
             [Fact::Finished(event)] if event.outcome == ItemDocumentUiOutcome::Acknowledged => {
@@ -607,6 +637,14 @@ fn validate_document(snapshot: &ItemSnapshot, key: &ItemBodyKey) -> Result<(), U
         ));
     }
     Ok(())
+}
+fn cleanup_error(error: rust_runtime::CleanupFailure) -> UiError {
+    if let rust_runtime::CleanupFailure::Reported(cause) = &error
+        && let Some(e) = cause.downcast_ref::<weft_core::ConnectError>()
+    {
+        return UiError::from(e.clone());
+    }
+    UiError::new("Internal", error.to_string())
 }
 fn task_error(error: rust_runtime::TaskError) -> UiError {
     UiError::new("Internal", error.to_string())

@@ -85,7 +85,7 @@ impl Editor {
         client: &Client,
         key: ItemBodyKey,
         metadata: &ItemSnapshot,
-    ) -> (Arc<Self>, watch::Receiver<Views>) {
+    ) -> Result<(Arc<Self>, watch::Receiver<Views>), UiError> {
         let Binding { workspace, target } = client.session_state(Binding::default);
         let route = Arc::new(Route {
             target,
@@ -94,6 +94,15 @@ impl Editor {
             peer_id: metadata.state.peer_id,
         });
         let mut registry = workspace.0.lock().unwrap();
+        // A tombstone may be opened only to reconcile a previously admitted write.
+        if !metadata.item.summary.alive
+            && !registry
+                .documents
+                .get(&route)
+                .is_some_and(|d| d.store.state().has_unknown())
+        {
+            return Err(UiError::new("NotFound", "Item 已删除"));
+        }
         registry.child = registry
             .child
             .checked_add(1)
@@ -103,7 +112,7 @@ impl Editor {
         document.children += 1;
         let views = document.views.subscribe();
         drop(registry);
-        (
+        Ok((
             Arc::new(Self {
                 id,
                 workspace,
@@ -111,7 +120,7 @@ impl Editor {
                 metrics: Arc::new(Mutex::new(Metrics::new(NonZeroUsize::new(64).unwrap()))),
             }),
             views,
-        )
+        ))
     }
 
     pub fn matches(&self, metadata: &ItemSnapshot) -> bool {
