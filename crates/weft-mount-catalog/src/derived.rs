@@ -20,7 +20,7 @@ use crate::{
 use sea_orm::{
     ColumnTrait, Condition, ConnectionTrait, DatabaseTransaction, EntityTrait, IntoActiveModel,
     PaginatorTrait, QueryFilter, QueryOrder, QuerySelect, Set,
-    sea_query::{Expr, ExprTrait, Query},
+    sea_query::{Expr, ExprTrait, Order, Query},
 };
 use std::{collections::BTreeSet, time::Instant};
 use weft_storage::{
@@ -1250,18 +1250,30 @@ impl CatalogStore {
 
     /// Reclaim released rows without reusing an occurrence identifier.
     pub async fn prune_derived(&self, mount: &str) -> CatalogResult<bool> {
+        self.prune_derived_batch(mount, None).await
+    }
+
+    /// Reclaim one batch of this released generation under the host's CAS-use
+    /// guard. Returns false when absent, still active or already reclaimed.
+    pub async fn prune_released_generation(&self, mount: &str, id: &str) -> CatalogResult<bool> {
+        self.prune_derived_batch(mount, Some(id)).await
+    }
+
+    async fn prune_derived_batch(&self, mount: &str, id: Option<&str>) -> CatalogResult<bool> {
         let tx = self.begin().await?;
         let result = async {
-            let row = derived::Entity::find()
+            let mut released = derived::Entity::find()
                 .filter(derived::Column::MountId.eq(mount))
-                .filter(derived::Column::Phase.eq("released"))
-                .order_by_asc(derived::Column::GenSeq)
-                .one(&tx)
-                .await?;
-            if let Some(row) = row {
+                .filter(derived::Column::Phase.eq("released"));
+            if let Some(id) = id {
+                released = released.filter(derived::Column::GenerationId.eq(id));
+            } else {
+                released = released.order_by_asc(derived::Column::GenSeq);
+            }
+            if let Some(row) = released.one(&tx).await? {
                 return Ok((true, prune_generation(&tx, &row).await?));
             }
-            Ok((prune_reclaim(&tx, mount).await?, false))
+            Ok((id.is_none() && prune_reclaim(&tx, mount).await?, false))
         }
         .await;
         self.finish_prune(tx, result).await
@@ -1312,6 +1324,8 @@ impl CatalogStore {
     }
 }
 
+// One budget across physical entries, residual edges, queued slices and link
+// overrides. An entry may also release one edge and enqueue one backing slice.
 pub(crate) const PRUNE_BATCH: u64 = 1024;
 
 async fn release_outgoing_subtree_edges(
@@ -1321,18 +1335,18 @@ async fn release_outgoing_subtree_edges(
     edges: &[(i64, i64, i64)],
 ) -> CatalogResult<()> {
     for chunk in edges.chunks(400) {
-        let owner_inodes: Vec<i64> = chunk.iter().map(|&(owner, _, _)| owner).collect();
         vfs_subtree::Entity::delete_many()
             .filter(vfs_subtree::Column::MountId.eq(mount))
             .filter(vfs_subtree::Column::OwnerGen.eq(owner_gen))
-            .filter(vfs_subtree::Column::OwnerInode.is_in(owner_inodes))
+            .filter(vfs_subtree::Column::OwnerInode.is_in(chunk.iter().map(|edge| edge.0)))
             .exec(tx)
             .await?;
-        for &(_, target_gen, target_parent) in chunk {
-            shared::enqueue_reclaim(tx, mount, target_gen, target_parent).await?;
-        }
     }
-    Ok(())
+    let targets: Vec<_> = edges
+        .iter()
+        .map(|&(_, source, parent)| (source, parent))
+        .collect();
+    shared::enqueue_reclaims(tx, mount, &targets).await
 }
 
 pub(crate) fn reclaim_parent_slice_query(
@@ -1382,15 +1396,13 @@ async fn reclaim_parent_slice(
         inodes.push(child_inode);
         if kind == 1 {
             if children_gen == gen_seq && children_parent == child_inode {
-                own_subdirs.push(child_inode);
+                own_subdirs.push((gen_seq, child_inode));
             } else if children_gen > 0 && children_parent > 0 {
                 shared_edges.push((child_inode, children_gen, children_parent));
             }
         }
     }
-    for subdir in own_subdirs {
-        shared::enqueue_reclaim(tx, mount, gen_seq, subdir).await?;
-    }
+    shared::enqueue_reclaims(tx, mount, &own_subdirs).await?;
     if !shared_edges.is_empty() {
         release_outgoing_subtree_edges(tx, mount, gen_seq, &shared_edges).await?;
     }
@@ -1406,12 +1418,12 @@ async fn reclaim_parent_slice(
     Ok(removed)
 }
 
-async fn cleanup_empty_slab(
+async fn has_generation_entries(
     tx: &DatabaseTransaction,
     mount: &str,
     gen_seq: i64,
-) -> CatalogResult<()> {
-    let has_rows = vfs_entry::Entity::find()
+) -> CatalogResult<bool> {
+    Ok(vfs_entry::Entity::find()
         .select_only()
         .column(vfs_entry::Column::ChildInode)
         .filter(vfs_entry::Column::MountId.eq(mount))
@@ -1419,8 +1431,15 @@ async fn cleanup_empty_slab(
         .into_tuple::<i64>()
         .one(tx)
         .await?
-        .is_some();
-    if has_rows {
+        .is_some())
+}
+
+async fn cleanup_empty_slab(
+    tx: &DatabaseTransaction,
+    mount: &str,
+    gen_seq: i64,
+) -> CatalogResult<()> {
+    if has_generation_entries(tx, mount, gen_seq).await? {
         return Ok(());
     }
     let has_reclaim = vfs_reclaim::Entity::find()
@@ -1486,76 +1505,10 @@ async fn prune_generation(tx: &DatabaseTransaction, row: &derived::Model) -> Cat
         reclaim_parent_slice(tx, mount, gen_seq, row.root_inode, PRUNE_BATCH).await?
     };
 
+    let complete = removed < PRUNE_BATCH
+        && prune_generation_tail(tx, row, has_incoming, PRUNE_BATCH - removed).await?;
     let mut released = removed;
-    if removed < PRUNE_BATCH {
-        if !has_incoming {
-            // Reclaim any remaining outgoing edges left if rows were previously trimmed.
-            let stray: Vec<(i64, i64, i64)> = vfs_subtree::Entity::find()
-                .select_only()
-                .columns([
-                    vfs_subtree::Column::OwnerInode,
-                    vfs_subtree::Column::SourceGen,
-                    vfs_subtree::Column::SourceParentInode,
-                ])
-                .filter(vfs_subtree::Column::MountId.eq(mount))
-                .filter(vfs_subtree::Column::OwnerGen.eq(gen_seq))
-                .into_tuple()
-                .all(tx)
-                .await?;
-            if !stray.is_empty() {
-                release_outgoing_subtree_edges(tx, mount, gen_seq, &stray).await?;
-            }
-            vfs_reclaim::Entity::delete_many()
-                .filter(vfs_reclaim::Column::MountId.eq(mount))
-                .filter(vfs_reclaim::Column::GenSeq.eq(gen_seq))
-                .exec(tx)
-                .await?;
-            vfs_slab::Entity::delete_by_id((mount.to_owned(), gen_seq))
-                .exec(tx)
-                .await?;
-        } else {
-            let still_has_rows = vfs_entry::Entity::find()
-                .select_only()
-                .column(vfs_entry::Column::ChildInode)
-                .filter(vfs_entry::Column::MountId.eq(mount))
-                .filter(vfs_entry::Column::GenerationSequence.eq(gen_seq))
-                .into_tuple::<i64>()
-                .one(tx)
-                .await?
-                .is_some();
-            if still_has_rows {
-                vfs_slab::Entity::insert(vfs_slab::ActiveModel {
-                    mount_id: Set(mount.clone()),
-                    gen_seq: Set(gen_seq),
-                    app_id: Set(row.app_id.clone()),
-                    workspace_id: Set(row.workspace_id.clone()),
-                })
-                .on_conflict(
-                    sea_orm::sea_query::OnConflict::columns([
-                        vfs_slab::Column::MountId,
-                        vfs_slab::Column::GenSeq,
-                    ])
-                    .do_nothing()
-                    .to_owned(),
-                )
-                .exec_without_returning(tx)
-                .await?;
-            } else {
-                vfs_reclaim::Entity::delete_many()
-                    .filter(vfs_reclaim::Column::MountId.eq(mount))
-                    .filter(vfs_reclaim::Column::GenSeq.eq(gen_seq))
-                    .exec(tx)
-                    .await?;
-                vfs_slab::Entity::delete_by_id((mount.to_owned(), gen_seq))
-                    .exec(tx)
-                    .await?;
-            }
-        }
-        vfs_link_override::Entity::delete_many()
-            .filter(vfs_link_override::Column::MountId.eq(mount))
-            .filter(vfs_link_override::Column::GenSeq.eq(gen_seq))
-            .exec(tx)
-            .await?;
+    if complete {
         released += entry::Entity::delete_by_id((mount.clone(), row.root_inode))
             .exec(tx)
             .await?
@@ -1570,8 +1523,10 @@ async fn prune_generation(tx: &DatabaseTransaction, row: &derived::Model) -> Cat
             return Err(CatalogError::Schema);
         }
     }
-    subtract_entries(tx, mount, released).await?;
-    Ok(removed < PRUNE_BATCH
+    if released > 0 {
+        subtract_entries(tx, mount, released).await?;
+    }
+    Ok(complete
         && derived::Entity::find()
             .filter(derived::Column::MountId.eq(mount))
             .count(tx)
@@ -1579,7 +1534,109 @@ async fn prune_generation(tx: &DatabaseTransaction, row: &derived::Model) -> Cat
             == MAX_DERIVED_GENERATIONS - 1)
 }
 
-pub(super) fn eligible_reclaim_query(mount: &str) -> sea_orm::Select<vfs_reclaim::Entity> {
+// Leave the released header as the durable work marker until every private
+// table has drained. Each retry seeks the first remaining key in the same
+// generation. Incoming references can change between transactions.
+async fn prune_generation_tail(
+    tx: &DatabaseTransaction,
+    row: &derived::Model,
+    has_incoming: bool,
+    mut remaining: u64,
+) -> CatalogResult<bool> {
+    let mount = &row.mount_id;
+    let gen_seq = row.gen_seq;
+    let keep_slab = has_incoming && has_generation_entries(tx, mount, gen_seq).await?;
+
+    if !keep_slab {
+        // Prior trims may have left outgoing edges after their owners went away.
+        let edges: Vec<(i64, i64, i64)> = vfs_subtree::Entity::find()
+            .select_only()
+            .columns([
+                vfs_subtree::Column::OwnerInode,
+                vfs_subtree::Column::SourceGen,
+                vfs_subtree::Column::SourceParentInode,
+            ])
+            .filter(vfs_subtree::Column::MountId.eq(mount))
+            .filter(vfs_subtree::Column::OwnerGen.eq(gen_seq))
+            .order_by_asc(vfs_subtree::Column::OwnerInode)
+            .limit(remaining)
+            .into_tuple()
+            .all(tx)
+            .await?;
+        release_outgoing_subtree_edges(tx, mount, gen_seq, &edges).await?;
+        remaining -= edges.len() as u64;
+        if remaining == 0 {
+            return Ok(false);
+        }
+        let parents = Query::select()
+            .column(vfs_reclaim::Column::ParentInode)
+            .from(vfs_reclaim::Entity)
+            .and_where(vfs_reclaim::Column::MountId.eq(mount))
+            .and_where(vfs_reclaim::Column::GenSeq.eq(gen_seq))
+            .order_by(vfs_reclaim::Column::ParentInode, Order::Asc)
+            .limit(remaining)
+            .to_owned();
+        remaining -= vfs_reclaim::Entity::delete_many()
+            .filter(vfs_reclaim::Column::MountId.eq(mount))
+            .filter(vfs_reclaim::Column::GenSeq.eq(gen_seq))
+            .filter(Expr::col(vfs_reclaim::Column::ParentInode).in_subquery(parents))
+            .exec(tx)
+            .await?
+            .rows_affected;
+        if remaining == 0 {
+            return Ok(false);
+        }
+    }
+
+    let files = Query::select()
+        .column(vfs_link_override::Column::FileId)
+        .from(vfs_link_override::Entity)
+        .and_where(vfs_link_override::Column::MountId.eq(mount))
+        .and_where(vfs_link_override::Column::GenSeq.eq(gen_seq))
+        .order_by(vfs_link_override::Column::FileId, Order::Asc)
+        .limit(remaining)
+        .to_owned();
+    let deleted = vfs_link_override::Entity::delete_many()
+        .filter(vfs_link_override::Column::MountId.eq(mount))
+        .filter(vfs_link_override::Column::GenSeq.eq(gen_seq))
+        .filter(Expr::col(vfs_link_override::Column::FileId).in_subquery(files))
+        .exec(tx)
+        .await?;
+    if deleted.rows_affected == remaining {
+        return Ok(false);
+    }
+
+    if keep_slab {
+        vfs_slab::Entity::insert(vfs_slab::ActiveModel {
+            mount_id: Set(mount.clone()),
+            gen_seq: Set(gen_seq),
+            app_id: Set(row.app_id.clone()),
+            workspace_id: Set(row.workspace_id.clone()),
+        })
+        .on_conflict(
+            sea_orm::sea_query::OnConflict::columns([
+                vfs_slab::Column::MountId,
+                vfs_slab::Column::GenSeq,
+            ])
+            .do_nothing()
+            .to_owned(),
+        )
+        .exec_without_returning(tx)
+        .await?;
+    } else {
+        vfs_slab::Entity::delete_by_id((mount.clone(), gen_seq))
+            .exec(tx)
+            .await?;
+    }
+    Ok(true)
+}
+
+// A held generation can have an arbitrarily long queue after partial trims.
+// Probe just its first key, then seek past the entire prefix if still active.
+async fn next_reclaim_generation(
+    db: &impl ConnectionTrait,
+    mount: &str,
+) -> CatalogResult<Option<i64>> {
     let active_gen = Query::select()
         .expr(Expr::val(1))
         .from(derived::Entity)
@@ -1592,59 +1649,60 @@ pub(super) fn eligible_reclaim_query(mount: &str) -> sea_orm::Select<vfs_reclaim
         )
         .and_where(derived::Column::Phase.ne("released"))
         .to_owned();
-    vfs_reclaim::Entity::find()
-        .filter(vfs_reclaim::Column::MountId.eq(mount))
-        .filter(Expr::exists(active_gen).not())
+    let mut after = 0;
+    for _ in 0..=MAX_DERIVED_GENERATIONS {
+        let Some((sequence, active)) = vfs_reclaim::Entity::find()
+            .select_only()
+            .column(vfs_reclaim::Column::GenSeq)
+            .column_as(Expr::exists(active_gen.clone()), "active")
+            .filter(vfs_reclaim::Column::MountId.eq(mount))
+            .filter(vfs_reclaim::Column::GenSeq.gt(after))
+            .order_by_asc(vfs_reclaim::Column::GenSeq)
+            .into_tuple::<(i64, bool)>()
+            .one(db)
+            .await?
+        else {
+            return Ok(None);
+        };
+        if !active {
+            return Ok(Some(sequence));
+        }
+        after = sequence;
+    }
+    Err(CatalogError::Schema)
 }
 
 async fn prune_reclaim(tx: &DatabaseTransaction, mount: &str) -> CatalogResult<bool> {
+    let Some(gen_seq) = next_reclaim_generation(tx, mount).await? else {
+        return Ok(false);
+    };
+    let parents = vfs_reclaim::Entity::find()
+        .select_only()
+        .column(vfs_reclaim::Column::ParentInode)
+        .filter(vfs_reclaim::Column::MountId.eq(mount))
+        .filter(vfs_reclaim::Column::GenSeq.eq(gen_seq))
+        .order_by_asc(vfs_reclaim::Column::ParentInode)
+        .limit(64)
+        .into_tuple::<i64>()
+        .all(tx)
+        .await?;
     let mut remaining = PRUNE_BATCH;
-    let mut total_removed = 0u64;
-    let mut touched_slabs = BTreeSet::new();
-    let mut did_work = false;
-    let mut steps = 0usize;
-    while remaining > 0 && steps < 64 {
-        steps += 1;
-        let Some((gen_seq, parent_inode)) = eligible_reclaim_query(mount)
-            .select_only()
-            .columns([
-                vfs_reclaim::Column::GenSeq,
-                vfs_reclaim::Column::ParentInode,
-            ])
-            .order_by_asc(vfs_reclaim::Column::GenSeq)
-            .order_by_asc(vfs_reclaim::Column::ParentInode)
-            .into_tuple::<(i64, i64)>()
-            .one(tx)
-            .await?
-        else {
-            break;
-        };
-        did_work = true;
-        if shared::is_slice_protected(tx, mount, gen_seq, parent_inode).await? {
-            vfs_reclaim::Entity::delete_by_id((mount.to_owned(), gen_seq, parent_inode))
-                .exec(tx)
-                .await?;
-            continue;
+    for parent_inode in parents {
+        if !shared::is_slice_protected(tx, mount, gen_seq, parent_inode).await? {
+            remaining -= reclaim_parent_slice(tx, mount, gen_seq, parent_inode, remaining).await?;
+            if remaining == 0 {
+                break;
+            }
         }
-        let removed = reclaim_parent_slice(tx, mount, gen_seq, parent_inode, remaining).await?;
-        total_removed += removed;
-        if removed < remaining {
-            vfs_reclaim::Entity::delete_by_id((mount.to_owned(), gen_seq, parent_inode))
-                .exec(tx)
-                .await?;
-            touched_slabs.insert(gen_seq);
-            remaining -= removed;
-        } else {
-            break;
-        }
+        vfs_reclaim::Entity::delete_by_id((mount.to_owned(), gen_seq, parent_inode))
+            .exec(tx)
+            .await?;
     }
-    for gen_seq in touched_slabs {
-        cleanup_empty_slab(tx, mount, gen_seq).await?;
+    cleanup_empty_slab(tx, mount, gen_seq).await?;
+    if remaining < PRUNE_BATCH {
+        subtract_entries(tx, mount, PRUNE_BATCH - remaining).await?;
     }
-    if total_removed > 0 {
-        subtract_entries(tx, mount, total_removed).await?;
-    }
-    Ok(did_work)
+    Ok(true)
 }
 
 async fn subtract_entries(

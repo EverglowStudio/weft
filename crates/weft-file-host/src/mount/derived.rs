@@ -347,7 +347,7 @@ impl MountHost {
                         return Err(CatalogError::StaleDirectory.into());
                     }
                     if let Some(candidate) = publication_candidate(&rows, current) {
-                        match candidate.phase {
+                        let released = match candidate.phase {
                             DerivedPhase::Ready
                                 if candidate.binding.plan.digest == desired.plan.digest =>
                             {
@@ -374,26 +374,27 @@ impl MountHost {
                                     .catalog
                                     .release_derived(mount, &candidate.binding.generation_id)
                                     .await?;
-                                while !inner.scheduler_stop.is_cancelled()
-                                    && inner.catalog.prune_derived(mount).await?
-                                {}
+                                true
                             }
                             DerivedPhase::Preparing => {
                                 // Holding `_serial` proves no active compiler on this
                                 // mount host owns this preparation.
-                                if inner
+                                inner
                                     .catalog
                                     .release_unowned_preparation(mount, candidate)
                                     .await?
-                                {
-                                    while !inner.scheduler_stop.is_cancelled()
-                                        && inner.catalog.prune_derived(mount).await?
-                                    {}
-                                }
                             }
                             DerivedPhase::Current
                             | DerivedPhase::Retiring
-                            | DerivedPhase::Released => {}
+                            | DerivedPhase::Released => false,
+                        };
+                        if released {
+                            let cleanup = inner
+                                .prune_candidate(&candidate.binding.generation_id, || !stop.is_cancelled())
+                                .await;
+                            // A cancelled replacement can leave more released work.
+                            inner.wake.notify_one();
+                            cleanup?;
                         }
                     }
                     let namespace = inner
@@ -486,10 +487,7 @@ impl MountHost {
                         Err(error) => {
                             let cleanup = async {
                                 inner.catalog.release_derived(mount, &gen_id).await?;
-                                while !inner.scheduler_stop.is_cancelled()
-                                    && inner.catalog.prune_derived(mount).await?
-                                {}
-                                Ok(())
+                                inner.prune_candidate(&gen_id, || false).await
                             }
                             .await;
                             inner.wake.notify_one();
@@ -506,7 +504,7 @@ impl MountHost {
             .await
     }
 
-    /// Release and prune orphaned `phase='preparing'` generations scoped to one
+    /// Release and start pruning orphaned `phase='preparing'` generations scoped to one
     /// boundary while holding the mount host's per-boundary lock non-blockingly.
     /// Returns `Ok(0)` immediately if the boundary is currently compiling.
     pub async fn cleanup_orphan_derived_preparations(
@@ -536,15 +534,17 @@ impl MountHost {
                             writeback_use = Some(inner.acquire_writeback_use().await?);
                         }
                         match inner.catalog.release_unowned_preparation(mount, &row).await {
-                            Ok(true) => cleaned += 1,
+                            Ok(true) => {
+                                inner
+                                    .prune_candidate(&row.binding.generation_id, || false)
+                                    .await?;
+                                cleaned += 1;
+                            }
                             Ok(false) | Err(CatalogError::StaleDirectory) => {}
                             Err(error) => return Err(error.into()),
                         }
                     }
                     if cleaned > 0 {
-                        while !inner.scheduler_stop.is_cancelled()
-                            && inner.catalog.prune_derived(mount).await?
-                        {}
                         inner
                             .derived_blocked
                             .lock()
@@ -633,6 +633,20 @@ impl Inner {
             Compilation::Unchanged => Err(CatalogError::Conflict.into()),
             Compilation::NoSlot => Err(CatalogError::Capacity.into()),
         }
+    }
+
+    // Only an immediate replacement needs the whole candidate's entry budget
+    // back. Otherwise maintenance or reopen continues after the first batch.
+    async fn prune_candidate(&self, id: &str, retrying: impl Fn() -> bool) -> Result<()> {
+        let mount = &self.options.catalog.mount_id;
+        while !self.scheduler_stop.is_cancelled() {
+            let progress = self.catalog.prune_released_generation(mount, id).await?;
+            if !progress || !retrying() {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+        Ok(())
     }
 
     async fn compile_derived(
@@ -797,11 +811,7 @@ impl Inner {
             if let Some(id) = candidate {
                 let cleanup = async {
                     self.catalog.release_derived(mount, &id).await?;
-                    // Reopen can prune the released rows in bounded batches.
-                    while !self.scheduler_stop.is_cancelled()
-                        && self.catalog.prune_derived(mount).await?
-                    {}
-                    Ok(())
+                    self.prune_candidate(&id, || stale && attempt < 4).await
                 }
                 .await;
                 self.wake.notify_one();

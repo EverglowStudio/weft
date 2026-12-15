@@ -258,6 +258,132 @@ async fn derived_prepare_failure_releases_only_its_owner_and_keeps_host_open() {
     f.host.close().await.unwrap();
 }
 
+#[tokio::test]
+async fn large_candidate_cleanup_yields_unless_an_immediate_retry_needs_capacity() {
+    struct Interrupted {
+        stale_once: AtomicBool,
+    }
+    impl DerivedNamespace for Interrupted {
+        fn prepare<'a>(
+            &'a self,
+            plan: &'a DerivedPlan,
+            _: &'a DerivedInputVersion,
+        ) -> DerivedFuture<'a, DerivedPlan> {
+            Box::pin(async move { Ok(plan.clone()) })
+        }
+        fn page<'a>(
+            &'a self,
+            _: &'a DerivedBinding,
+            directory: &'a DerivedDirectory,
+            after: &'a str,
+            limit: u32,
+        ) -> DerivedFuture<'a, DerivedPage> {
+            Box::pin(async move {
+                let empty = || DerivedPage {
+                    entries: vec![],
+                    through: after.into(),
+                    has_more: false,
+                };
+                let cutoff = match directory.key.as_slice() {
+                    b"interrupted" => 4096,
+                    b"retry" => 6144,
+                    _ => return Ok(empty()),
+                };
+                let first = if after.is_empty() {
+                    0
+                } else {
+                    after.parse::<u32>().unwrap()
+                };
+                if first >= cutoff {
+                    if directory.key == b"interrupted" {
+                        return Err(CatalogError::Unsupported);
+                    }
+                    if self.stale_once.swap(false, Ordering::SeqCst) {
+                        return Err(CatalogError::StaleDirectory);
+                    }
+                    return Ok(empty());
+                }
+                let end = first + limit;
+                Ok(DerivedPage {
+                    entries: (first..end)
+                        .map(|i| {
+                            let name = format!("directory-{i}");
+                            weft_mount_catalog::DerivedEntry {
+                                identity: name.as_bytes().to_vec(),
+                                target: weft_mount_catalog::DerivedTarget::Directory(
+                                    DerivedDirectory {
+                                        key: name.as_bytes().to_vec(),
+                                    },
+                                ),
+                                name,
+                                mtime_ns: None,
+                            }
+                        })
+                        .collect(),
+                    through: end.to_string(),
+                    has_more: true,
+                })
+            })
+        }
+    }
+    let f = Fixture::with_namespace(Some(Arc::new(Interrupted {
+        stale_once: AtomicBool::new(true),
+    })))
+    .await;
+    let mount = &f.options.catalog.mount_id;
+    let catalog = CatalogStore::open(&f.host.platform()).await.unwrap();
+    let ready = f.mount.prepare_derived(request("ready")).await.unwrap();
+    let other = f.mount.prepare_derived(request("other")).await.unwrap();
+    catalog
+        .release_derived(mount, &other.generation_id)
+        .await
+        .unwrap();
+    let failed = request("interrupted");
+    assert!(matches!(
+        f.mount.prepare_derived(failed.clone()).await,
+        Err(weft_file_host::Error::Catalog(CatalogError::Unsupported))
+    ));
+    // This host is unmounted. No scheduler can drain the queues between calls.
+    let rows = catalog.derived_generations(mount).await.unwrap();
+    assert_eq!(rows.len(), 3);
+    assert!(rows.iter().any(|row| row.boundary_id == failed.boundary_id
+        && row.phase == DerivedPhase::Released));
+    assert!(
+        rows.iter()
+            .any(|row| row.binding.generation_id == other.generation_id
+                && row.phase == DerivedPhase::Released)
+    );
+    f.host.close().await.unwrap();
+
+    let reopened = FileHost::open(config(f.host.root())).await.unwrap();
+    let host = reopened.open_mount(f.options.clone()).await.unwrap();
+    let catalog = CatalogStore::open(&reopened.platform()).await.unwrap();
+    assert!(catalog.derived_retirement(mount).await.unwrap().0);
+    for _ in 0..8 {
+        if !host.refresh_derived().await.unwrap() {
+            break;
+        }
+    }
+    let rows = catalog.derived_generations(mount).await.unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].phase, DerivedPhase::Ready);
+    assert_eq!(
+        catalog
+            .generation_root(mount, &ready.generation_id)
+            .await
+            .unwrap(),
+        ready
+    );
+    // With 10,000 slots, a second 6,144-entry attempt cannot finish if only
+    // the first 1,024 rows of the stale candidate have been reclaimed.
+    let retried = host.prepare_derived(request("retry")).await.unwrap();
+    assert_eq!(retried.nodes, 6144);
+    let rows = catalog.derived_generations(mount).await.unwrap();
+    assert_eq!(rows.len(), 2);
+    assert!(rows.iter().all(|row| row.phase == DerivedPhase::Ready));
+    reopened.close().await.unwrap();
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn derived_requires_explicit_namespace_before_creating_a_generation() {
     let f = Fixture::new().await;

@@ -33,7 +33,13 @@ A view has one current generation and one publication candidate at a time.
 Source changes can publish while open directories or file handles retain older
 generations, including unvisited members. All generations share the mount's
 64-generation limit and realized-entry budget.
-After release, pruning reclaims rows in transactions of up to 4,096 entries.
+For a released generation, one transaction processes up to 1,024 physical entries,
+residual subtree references, queued slices and link overrides in total. Each
+entry may also release a subtree reference and queue its backing slice. A
+released header remains durable until the private rows drain. Its deletion
+transfers any shared rows to a backing slab and reopens a full mount's slot
+after commit. Separate slab maintenance reclaims up to 1,024 entries across
+at most 64 queued parents per transaction.
 Occurrence IDs are never reused. Stable product identities survive a refresh.
 
 ## Frozen generation publication boundary (source candidate)

@@ -1,7 +1,7 @@
 //! Reclaim unreachable members of a superseded generation incrementally.
 use super::{
-    derived, eligible_reclaim_query, release_outgoing_subtree_edges, shared, sql, subtract_entries,
-    vfs_entry,
+    derived, next_reclaim_generation, release_outgoing_subtree_edges, shared, sql,
+    subtract_entries, vfs_entry,
 };
 use crate::{CatalogError, CatalogResult, CatalogStore, OccurrenceId};
 use sea_orm::{ColumnTrait, ConnectionTrait, EntityTrait, QueryFilter, QueryOrder, QuerySelect};
@@ -99,13 +99,7 @@ impl CatalogStore {
             }
         }
         if !released {
-            released = eligible_reclaim_query(mount)
-                .select_only()
-                .column(crate::entities::vfs_reclaim::Column::ParentInode)
-                .into_tuple::<i64>()
-                .one(db)
-                .await?
-                .is_some();
+            released = next_reclaim_generation(db, mount).await?.is_some();
         }
         Ok((released, retiring))
     }
@@ -201,6 +195,7 @@ impl CatalogStore {
                     continue;
                 }
                 let mut delete_ids = Vec::with_capacity(candidates.len());
+                let mut own_subdirs = Vec::new();
                 let mut shared_edges = Vec::new();
                 for (child_inode, parent_inode, kind, children_gen, children_parent) in candidates {
                     if has_incoming
@@ -220,7 +215,7 @@ impl CatalogStore {
                     if kind == 1 {
                         if children_gen == sequence && children_parent == child_inode {
                             // Keep an unshared parent reachable for final pruning once released.
-                            shared::enqueue_reclaim(&tx, mount, sequence, child_inode).await?;
+                            own_subdirs.push((sequence, child_inode));
                         } else if children_gen > 0 && children_parent > 0 {
                             shared_edges.push((child_inode, children_gen, children_parent));
                         }
@@ -229,6 +224,7 @@ impl CatalogStore {
                 if delete_ids.is_empty() {
                     continue;
                 }
+                shared::enqueue_reclaims(&tx, mount, &own_subdirs).await?;
                 if !shared_edges.is_empty() {
                     release_outgoing_subtree_edges(&tx, mount, sequence, &shared_edges).await?;
                 }

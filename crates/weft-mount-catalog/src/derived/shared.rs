@@ -645,28 +645,31 @@ pub(crate) async fn commit_subtrees(
     Ok(())
 }
 
-pub(crate) async fn enqueue_reclaim(
+pub(crate) async fn enqueue_reclaims(
     tx: &DatabaseTransaction,
     mount: &str,
-    gen_seq: i64,
-    parent_inode: i64,
+    slices: &[(i64, i64)],
 ) -> CatalogResult<()> {
-    vfs_reclaim::Entity::insert(vfs_reclaim::ActiveModel {
-        mount_id: Set(mount.to_owned()),
-        gen_seq: Set(gen_seq),
-        parent_inode: Set(parent_inode),
-    })
-    .on_conflict(
-        OnConflict::columns([
-            vfs_reclaim::Column::MountId,
-            vfs_reclaim::Column::GenSeq,
-            vfs_reclaim::Column::ParentInode,
-        ])
-        .do_nothing()
-        .to_owned(),
-    )
-    .exec_without_returning(tx)
-    .await?;
+    for chunk in slices.chunks(256) {
+        vfs_reclaim::Entity::insert_many(chunk.iter().map(|&(gen_seq, parent_inode)| {
+            vfs_reclaim::ActiveModel {
+                mount_id: Set(mount.to_owned()),
+                gen_seq: Set(gen_seq),
+                parent_inode: Set(parent_inode),
+            }
+        }))
+        .on_conflict(
+            OnConflict::columns([
+                vfs_reclaim::Column::MountId,
+                vfs_reclaim::Column::GenSeq,
+                vfs_reclaim::Column::ParentInode,
+            ])
+            .do_nothing()
+            .to_owned(),
+        )
+        .exec_without_returning(tx)
+        .await?;
+    }
     Ok(())
 }
 
