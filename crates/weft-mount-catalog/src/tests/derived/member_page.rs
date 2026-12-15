@@ -1272,3 +1272,44 @@ async fn sqlite_item_rebuild_reconciles_persisted_vfs_entry_item_keys_and_partia
     }
     f.close().await;
 }
+
+#[tokio::test]
+async fn only_the_committed_header_deletion_reopens_a_full_mount() {
+    let mut f = Materialized::open().await;
+    let mount = &f.config.mount_id;
+    f.catalog = f
+        .catalog
+        .clone()
+        .with_derived_namespace(Some(Arc::new(ManyAliases {
+            canonical: f.items["old"].clone(),
+            file: f.old.clone(),
+            count: crate::derived::PRUNE_BATCH as u32,
+        })));
+    let request = f.request(&id(), false);
+    let (candidate, _) = f.prepare(&request).await;
+    f.catalog
+        .release_derived(mount, &candidate.binding.generation_id)
+        .await
+        .unwrap();
+    for _ in 1..crate::MAX_DERIVED_GENERATIONS {
+        let filler = f.catalog.begin_derived(mount, &request).await.unwrap();
+        f.catalog
+            .release_derived(mount, &filler.binding.generation_id)
+            .await
+            .unwrap();
+    }
+    let mut slots = f.catalog.derived_slot_available();
+    assert!(f.catalog.prune_derived(mount).await.unwrap());
+    assert!(!slots.has_changed().unwrap());
+    assert!(matches!(
+        f.catalog.begin_derived(mount, &request).await,
+        Err(CatalogError::Capacity)
+    ));
+    assert!(f.catalog.prune_derived(mount).await.unwrap());
+    assert!(slots.has_changed().unwrap());
+    slots.mark_unchanged();
+    assert!(f.catalog.prune_derived(mount).await.unwrap());
+    assert!(!slots.has_changed().unwrap());
+    f.catalog.begin_derived(mount, &request).await.unwrap();
+    f.close().await;
+}

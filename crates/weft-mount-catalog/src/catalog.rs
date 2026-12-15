@@ -18,6 +18,7 @@ pub struct CatalogStore {
     pub(crate) read_connection: DatabaseConnection,
     pub(crate) derived_namespace: Option<std::sync::Arc<dyn crate::DerivedNamespace>>,
     pub(crate) live_derived: crate::derived::live::Boundaries,
+    pub(crate) derived_slot: tokio::sync::watch::Sender<()>,
 }
 
 impl CatalogStore {
@@ -29,6 +30,7 @@ impl CatalogStore {
             read_connection: store.read_connection().clone(),
             derived_namespace: None,
             live_derived: Default::default(),
+            derived_slot: tokio::sync::watch::channel(()).0,
         }
     }
 

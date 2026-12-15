@@ -19,7 +19,7 @@ use crate::{
 };
 use sea_orm::{
     ColumnTrait, Condition, ConnectionTrait, DatabaseTransaction, EntityTrait, IntoActiveModel,
-    QueryFilter, QueryOrder, QuerySelect, Set,
+    PaginatorTrait, QueryFilter, QueryOrder, QuerySelect, Set,
     sea_query::{Expr, ExprTrait, Query},
 };
 use std::{collections::BTreeSet, time::Instant};
@@ -374,6 +374,19 @@ impl CatalogStore {
         request: &DerivedMount,
         snapshot: Option<&DerivedSnapshot<'_>>,
     ) -> CatalogResult<DerivedGeneration> {
+        self.try_begin_derived_using(mount, request, snapshot)
+            .await?
+            .ok_or(CatalogError::Capacity)
+    }
+
+    /// Only a full generation table defers reservation. Other capacity
+    /// constraints remain errors even when a concurrent refresh wins a slot.
+    pub async fn try_begin_derived_using(
+        &self,
+        mount: &str,
+        request: &DerivedMount,
+        snapshot: Option<&DerivedSnapshot<'_>>,
+    ) -> CatalogResult<Option<DerivedGeneration>> {
         request.plan.validate()?;
         sql::uuid(&request.boundary_id)?;
         if names::normalize_name(&request.name)? != request.name {
@@ -392,8 +405,11 @@ impl CatalogStore {
                 .limit(MAX_DERIVED_GENERATIONS + 1)
                 .all(&tx)
                 .await?;
-            if rows.len() as u64 >= MAX_DERIVED_GENERATIONS {
-                return Err(CatalogError::Capacity);
+            if rows.len() as u64 == MAX_DERIVED_GENERATIONS {
+                return Ok(None);
+            }
+            if rows.len() as u64 > MAX_DERIVED_GENERATIONS {
+                return Err(CatalogError::Schema);
             }
             let same: Vec<_> = rows
                 .iter()
@@ -477,7 +493,7 @@ impl CatalogStore {
             derived::Entity::insert(row.clone().into_active_model())
                 .exec(&tx)
                 .await?;
-            decode(&row)
+            decode(&row).map(Some)
         }
         .await;
         sql::finish(tx, result).await
@@ -1214,6 +1230,24 @@ impl CatalogStore {
         sql::finish(tx, result).await
     }
 
+    /// A coalesced wake after a committed deletion takes a full mount below
+    /// the limit. Subscribers must recheck admission in their own transaction.
+    pub fn derived_slot_available(&self) -> tokio::sync::watch::Receiver<()> {
+        self.derived_slot.subscribe()
+    }
+
+    async fn finish_prune(
+        &self,
+        tx: DatabaseTransaction,
+        result: CatalogResult<(bool, bool)>,
+    ) -> CatalogResult<bool> {
+        let (progress, freed_slot) = sql::finish(tx, result).await?;
+        if freed_slot {
+            self.derived_slot.send_replace(());
+        }
+        Ok(progress)
+    }
+
     /// Reclaim released rows without reusing an occurrence identifier.
     pub async fn prune_derived(&self, mount: &str) -> CatalogResult<bool> {
         let tx = self.begin().await?;
@@ -1225,13 +1259,12 @@ impl CatalogStore {
                 .one(&tx)
                 .await?;
             if let Some(row) = row {
-                prune_generation(&tx, &row).await?;
-                return Ok(true);
+                return Ok((true, prune_generation(&tx, &row).await?));
             }
-            prune_reclaim(&tx, mount).await
+            Ok((prune_reclaim(&tx, mount).await?, false))
         }
         .await;
-        sql::finish(tx, result).await
+        self.finish_prune(tx, result).await
     }
 
     /// End only this owned publication attempt's exact, unpublished candidate.
@@ -1255,7 +1288,7 @@ impl CatalogStore {
                     .await?
                     .is_some()
             {
-                return Ok(false);
+                return Ok((false, false));
             }
             let root =
                 generation::Entity::find_by_id((mount.clone(), candidate.generation_id.clone()))
@@ -1272,11 +1305,10 @@ impl CatalogStore {
                 .exec(&tx)
                 .await?;
             // Remove one bounded batch here. The maintenance loop drains larger candidates.
-            prune_generation(&tx, &row).await?;
-            Ok(true)
+            Ok((true, prune_generation(&tx, &row).await?))
         }
         .await;
-        sql::finish(tx, result).await
+        self.finish_prune(tx, result).await
     }
 }
 
@@ -1409,7 +1441,7 @@ async fn cleanup_empty_slab(
     Ok(())
 }
 
-async fn prune_generation(tx: &DatabaseTransaction, row: &derived::Model) -> CatalogResult<()> {
+async fn prune_generation(tx: &DatabaseTransaction, row: &derived::Model) -> CatalogResult<bool> {
     let mount = &row.mount_id;
     let gen_seq = row.gen_seq;
     let has_incoming = shared::has_incoming_subtrees(tx, mount, gen_seq).await?;
@@ -1531,11 +1563,20 @@ async fn prune_generation(tx: &DatabaseTransaction, row: &derived::Model) -> Cat
         generation::Entity::delete_by_id((mount.clone(), row.generation_id.clone()))
             .exec(tx)
             .await?;
-        derived::Entity::delete_by_id((mount.clone(), row.generation_id.clone()))
+        let deleted = derived::Entity::delete_by_id((mount.clone(), row.generation_id.clone()))
             .exec(tx)
             .await?;
+        if deleted.rows_affected != 1 {
+            return Err(CatalogError::Schema);
+        }
     }
-    subtract_entries(tx, mount, released).await
+    subtract_entries(tx, mount, released).await?;
+    Ok(removed < PRUNE_BATCH
+        && derived::Entity::find()
+            .filter(derived::Column::MountId.eq(mount))
+            .count(tx)
+            .await?
+            == MAX_DERIVED_GENERATIONS - 1)
 }
 
 pub(super) fn eligible_reclaim_query(mount: &str) -> sea_orm::Select<vfs_reclaim::Entity> {

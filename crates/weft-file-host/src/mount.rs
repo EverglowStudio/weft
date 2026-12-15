@@ -776,6 +776,7 @@ impl Inner {
 
     async fn run_foreground_refresh(&self, mut mounted: watch::Receiver<bool>) {
         let mut changes = self.owner.changes();
+        let mut slots = self.catalog.derived_slot_available();
         loop {
             tokio::select! {
                 biased;
@@ -783,6 +784,7 @@ impl Inner {
                 changed = mounted.changed() => {
                     if changed.is_err() { return; }
                 },
+                _ = slots.changed() => {},
                 changed = changes.changed() => {
                     if changed.is_err() { return; }
                     if changes.borrow_and_update().is_err() { return; }
@@ -834,12 +836,14 @@ impl Inner {
 
     async fn run_maintenance(self: &Arc<Self>, mount_state: Option<watch::Sender<bool>>) {
         let mut changes = self.owner.changes();
+        let mut slots = self.catalog.derived_slot_available();
         let inspector = self.inspector();
         loop {
             tokio::select! {
                 biased;
                 _ = self.scheduler_stop.cancelled() => break,
                 _ = self.wake.notified() => {},
+                _ = slots.changed() => {},
                 changed = changes.changed() => {
                     if changed.is_err() { self.fail(Error::Closed); break; }
                     if let Err(error) = changes.borrow_and_update().clone() { self.fail(error.into()); break; }

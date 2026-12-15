@@ -26,6 +26,12 @@ pub struct DerivedRuleSwitchReuse {
     pub dirty_subtrees: BTreeSet<Vec<u8>>,
 }
 
+enum Compilation {
+    Ready(Box<GenerationRootRef>),
+    Unchanged,
+    NoSlot,
+}
+
 pub(super) enum DerivedRefreshStep {
     Idle,
     More,
@@ -619,9 +625,14 @@ impl Inner {
     }
 
     async fn prepare_derived(&self, request: DerivedMount) -> Result<GenerationRootRef> {
-        self.compile_derived(&request, None, RefreshLane::Manual)
+        match self
+            .compile_derived(&request, None, RefreshLane::Manual)
             .await?
-            .ok_or_else(|| CatalogError::Conflict.into())
+        {
+            Compilation::Ready(root) => Ok(*root),
+            Compilation::Unchanged => Err(CatalogError::Conflict.into()),
+            Compilation::NoSlot => Err(CatalogError::Capacity.into()),
+        }
     }
 
     async fn compile_derived(
@@ -629,7 +640,7 @@ impl Inner {
         request: &DerivedMount,
         current: Option<&DerivedBinding>,
         lane: RefreshLane,
-    ) -> Result<Option<GenerationRootRef>> {
+    ) -> Result<Compilation> {
         let check = || {
             if self.stopping_refresh(lane) {
                 Err(CatalogError::Closed)
@@ -685,7 +696,7 @@ impl Inner {
                                 .advance_derived_unchanged(mount, old, &target, &plan)
                                 .await?
                             {
-                                return Ok(None);
+                                return Ok(Compilation::Unchanged);
                             }
                             return Err(CatalogError::StaleDirectory);
                         }
@@ -712,10 +723,13 @@ impl Inner {
                 } else {
                     None
                 };
-                let next = self
+                let Some(next) = self
                     .catalog
-                    .begin_derived_using(mount, request, snapshot.as_ref())
-                    .await?;
+                    .try_begin_derived_using(mount, request, snapshot.as_ref())
+                    .await?
+                else {
+                    return Ok(Compilation::NoSlot);
+                };
                 candidate = Some(next.binding.generation_id.clone());
                 let reader = snapshot
                     .as_ref()
@@ -763,9 +777,9 @@ impl Inner {
                         .await?
                 {
                     self.wake.notify_one();
-                    return Ok(None);
+                    return Ok(Compilation::Unchanged);
                 }
-                Ok(Some(root))
+                Ok(Compilation::Ready(Box::new(root)))
             }
             .await;
             let error = match result {
@@ -1037,8 +1051,9 @@ impl Inner {
                     )
                     .await
                 {
-                    Ok(Some(next)) => next,
-                    Ok(None) => {
+                    Ok(Compilation::Ready(next)) => *next,
+                    Ok(Compilation::NoSlot) => continue,
+                    Ok(Compilation::Unchanged) => {
                         self.derived_blocked
                             .lock()
                             .expect("derived blocked")
@@ -1141,6 +1156,7 @@ mod tests {
     };
     use weft_storage::items::{ItemContentKind, ItemFile, ItemMutation, ItemRef, ItemSpaceKey};
 
+    mod capacity;
     mod observation;
     mod recovery;
 
