@@ -3034,7 +3034,7 @@ dependencies = [
 [[package]]
 name = "rust-state"
 version = "0.1.0"
-source = "git+https://github.com/EverglowStudio/rust-state.git?rev=e3efdbb4f6d823cc4d3ffa7e071562a174d092ca#e3efdbb4f6d823cc4d3ffa7e071562a174d092ca"
+source = "git+https://github.com/EverglowStudio/rust-state.git?rev=9583107116c928d88585c59775f2de285f2e8947#9583107116c928d88585c59775f2de285f2e8947"
 dependencies = [
  "futures-util",
  "rust-runtime",
