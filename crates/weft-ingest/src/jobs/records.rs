@@ -276,10 +276,16 @@ fn object_checked(row: &object::Model) -> JobResult<(PublicationObject, Item)> {
 }
 
 pub(super) fn target(row: target::Model) -> JobResult<TargetSnapshot> {
+    target_with_base(row).map(|(target, _)| target)
+}
+
+pub(super) fn target_with_base(
+    row: target::Model,
+) -> JobResult<(TargetSnapshot, Option<PublicationBase>)> {
     target_checked(row).map_err(|_| JobError::Schema)
 }
 
-fn target_checked(row: target::Model) -> JobResult<TargetSnapshot> {
+fn target_checked(row: target::Model) -> JobResult<(TargetSnapshot, Option<PublicationBase>)> {
     let source = SourceTarget::decode_control(&row.source)?;
     let failure: Option<JobFailure> = row.failure.as_deref().map(decode).transpose()?;
     let checkpoint_before = match (row.checkpoint_position, row.checkpoint_before) {
@@ -471,7 +477,7 @@ fn target_checked(row: target::Model) -> JobResult<TargetSnapshot> {
             }
         }
     }
-    Ok(TargetSnapshot {
+    let target = TargetSnapshot {
         key: row.target_key,
         source,
         parent_item_id: row.parent_item_id,
@@ -490,7 +496,8 @@ fn target_checked(row: target::Model) -> JobResult<TargetSnapshot> {
         failure,
         checkpoint_before,
         publication,
-    })
+    };
+    Ok((target, base))
 }
 pub(super) fn placement(row: placement::Model) -> JobResult<PlacementSnapshot> {
     validate_uuid(&row.parent_item_id)?;

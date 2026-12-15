@@ -108,9 +108,19 @@ type-changed Items produce a conflict.
 Across jobs, a directory's provider display name can change independently of
 its version. Each existing placement keeps its original Entry ID and name
 after the full baseline check. The Item title also stays unchanged. A new
-parent uses the name supplied for that placement. Files still require a
-matching placement name. Conflicting names for the same placement within
-one job still fail discovery.
+parent uses the name supplied for that placement.
+
+Existing File placements require a matching name with one exception. A
+provider may refine a lowercase `.bin` suffix to a single ASCII alphanumeric
+extension other than `bin` (case-insensitive). The NFC-normalized stem
+must match exactly, contain a non-whitespace character and have no trailing
+dot. Both primary and additional placements require the target's effective
+`Existing` pin, unchanged ledger revision and baseline,
+the same nonempty source version and the exact ItemFile (including media
+type). Publication keeps the original Entry ID, name, Item and revision.
+The target records the provider's proposed name and an `Unchanged` receipt.
+A competing `Absent` pin does not qualify. Conflicting names for the same
+placement within one job still fail discovery.
 
 Before reading a file, the ingest worker pins the current object
 revision and its published Item baseline (or Absent). No space version

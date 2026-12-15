@@ -4,7 +4,7 @@ use super::{
     ledger,
     records::{self, FinalPlan, PublicationBase},
     store::{changed, finish, job_key, placement_key, target_key},
-    types::{decode, encode},
+    types::encode,
     *,
 };
 use sea_orm::{
@@ -391,12 +391,12 @@ pub async fn publish_job_placement(
             return Ok((placement.publication, CommittedItems::default()));
         }
         ledger::lock_scope(&tx, request).await?;
-        let target = super::targets::read(&tx, &request.key, key).await?;
-        let target_object = &target
+        let (target, base) = super::targets::read_with_base(&tx, &request.key, key).await?;
+        let publication = target
             .publication
             .as_ref()
-            .ok_or(JobError::Invalid("target is not published"))?
-            .object;
+            .ok_or(JobError::Invalid("target is not published"))?;
+        let target_object = &publication.object;
         let state = publication_state(&tx, &request.space).await?;
         let source_member = source_member_key(claim, &target)?;
         if request.incremental.is_some()
@@ -428,6 +428,10 @@ pub async fn publish_job_placement(
         {
             return Err(JobError::Conflict);
         }
+        // An Unchanged receipt alone also covers a competing Absent pin.
+        let unchanged_existing = publication.effect == PublicationEffect::Unchanged
+            && matches!(&base, Some(PublicationBase::Existing { object: pinned, baseline: prior })
+                if pinned.as_ref() == &object && prior.as_ref() == &baseline);
         let old = placement_check(
             &tx,
             &request.space,
@@ -435,6 +439,7 @@ pub async fn publish_job_placement(
             parent_item_id,
             Some(&object),
             &placement.name,
+            unchanged_existing,
         )
         .await?;
         let mutations = if old.is_some() {
@@ -579,15 +584,7 @@ async fn plan_target(
     let request = &claim.snapshot.request;
     let item_temp = format!("item-{index}");
     let edge_temp = format!("entry-{index}");
-    let raw = target::Entity::find_by_id((
-        request.key.namespace.clone(),
-        request.key.command_id.clone(),
-        key.to_owned(),
-    ))
-    .one(tx)
-    .await?
-    .ok_or(JobError::NotFound)?;
-    let mut value = records::target(raw.clone())?;
+    let (mut value, base) = super::targets::read_with_base(tx, &request.key, key).await?;
     // Read the historical result before consulting today's ledger or space version.
     if let Some(receipt) = value.publication {
         return Ok(Some(Planned::Existing(Box::new(receipt))));
@@ -608,7 +605,7 @@ async fn plan_target(
     if intent.file.is_some() && !value.sealed {
         return Err(JobError::Invalid("file is not sealed"));
     }
-    let base: PublicationBase = decode(raw.publication_base.as_deref().ok_or(JobError::Schema)?)?;
+    let base = base.ok_or(JobError::Schema)?;
     let reference = ledger::reference(request, key);
     let row = ledger::object_row(tx, &reference).await?;
     let current = row.as_ref().map(records::object).transpose()?;
@@ -713,6 +710,8 @@ async fn plan_target(
                 parent,
                 current.as_ref().map(|(object, _)| object),
                 &value.name,
+                effect == PublicationEffect::Unchanged
+                    && matches!(base, PublicationBase::Existing { .. }),
             )
             .await?
         }
@@ -792,6 +791,7 @@ async fn placement_check(
     parent: &str,
     child: Option<&PublicationObject>,
     name: &str,
+    unchanged_existing: bool,
 ) -> JobResult<Option<ItemEdge>> {
     if !publication_item(tx, space, parent)
         .await?
@@ -804,19 +804,37 @@ async fn placement_check(
     };
     let child = child.ok_or(JobError::Conflict)?;
     let baseline = records::edge_baseline(&row.baseline)?;
-    // Directory display names can drift across jobs, even at the same version.
-    // The live Entry must still match the full baseline, including its name.
+    // Provider hints never override the live Entry's full baseline.
     let name = publication_name(name)?;
+    let name_matches = child.kind == ItemContentKind::Metadata
+        || baseline.name == name
+        || (unchanged_existing && refines_placeholder(&baseline.name, &name));
     if baseline.id != row.edge_id
         || baseline.parent != parent
         || baseline.child != child.item_id
-        || (child.kind != ItemContentKind::Metadata && baseline.name != name)
+        || !name_matches
         || publication_edge(tx, space, &row.edge_id).await?.as_ref() != Some(&baseline)
     {
         return Err(JobError::Conflict);
     }
     Ok(Some(baseline))
 }
+
+fn refines_placeholder(previous: &str, proposed: &str) -> bool {
+    let Some(stem) = previous.strip_suffix(".bin") else {
+        return false;
+    };
+    let Some((new_stem, extension)) = proposed.rsplit_once('.') else {
+        return false;
+    };
+    !stem.trim().is_empty()
+        && !stem.ends_with('.')
+        && stem == new_stem
+        && !extension.is_empty()
+        && !extension.eq_ignore_ascii_case("bin")
+        && extension.bytes().all(|byte| byte.is_ascii_alphanumeric())
+}
+
 async fn save_placement(
     tx: &DatabaseTransaction,
     space: &ItemSpaceKey,

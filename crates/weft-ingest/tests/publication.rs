@@ -4,6 +4,8 @@
 mod file_revision;
 #[path = "support/store.rs"]
 mod fixture_store;
+#[path = "publication/placeholder.rs"]
+mod placeholder;
 use weft_ingest::jobs::*;
 use weft_storage::{
     Store, StoreError,
@@ -253,13 +255,14 @@ async fn prepare(
 }
 
 async fn stage_file(jobs: &JobStore, claim: &JobClaim, key: &str, bytes: &[u8]) {
+    stage_descriptor(jobs, claim, key, file(bytes)).await;
+}
+
+async fn stage_descriptor(jobs: &JobStore, claim: &JobClaim, key: &str, f: ItemFile) {
     jobs.pin_publication(claim, key).await.unwrap();
     let stage = format!("{}.part", uuid::Uuid::now_v7());
     jobs.start_staging(claim, key, &stage).await.unwrap();
-    jobs.progress(claim, key, &stage, bytes.len() as u64)
-        .await
-        .unwrap();
-    let f = file(bytes);
+    jobs.progress(claim, key, &stage, f.size).await.unwrap();
     jobs.prepare(claim, key, Some(f.clone())).await.unwrap();
     jobs.sealed(claim, key, &f.hash, f.size).await.unwrap();
 }

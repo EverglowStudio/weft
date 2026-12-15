@@ -46,6 +46,7 @@ async fn resumed_absent_pin_reuses_a_competing_publication_before_describe_or_re
     let mut paused = winner.clone();
     paused.key.command_id = uuid::Uuid::now_v7().to_string();
     paused.parent_item_id = Some(parent.clone());
+    paused.name = "clip.bin".into();
     jobs.submit(paused.clone()).await.unwrap();
     let claim = jobs
         .claim(&paused.key, &paused.target_node, "interrupted", 60_000)
@@ -109,6 +110,57 @@ async fn resumed_absent_pin_reuses_a_competing_publication_before_describe_or_re
             .1
             .bytes_done_total,
         7
+    );
+    // A new job sees the published object and a more specific provider name.
+    // Reuse the actual Ready manifest without rewriting the user's directory.
+    let mut refined = paused.clone();
+    refined.key.command_id = uuid::Uuid::now_v7().to_string();
+    refined.name = "clip.mp4".into();
+    let id = &original.object.item_id;
+    let state = h.store.item_state(&paused.space).await.unwrap();
+    let entries = h
+        .store
+        .item_parents(&paused.space, id, "", 10)
+        .await
+        .unwrap();
+    assert_eq!(entries.entries[0].edge.as_ref().unwrap().name, "clip.bin");
+    let item = h.store.item_get(&paused.space, id).await.unwrap().unwrap();
+    assert_eq!(
+        run(&h.runtime, &h.plugin, &refined).await.state,
+        JobState::Completed
+    );
+    let second = jobs.target(&refined.key, &target.key).await.unwrap();
+    assert_eq!(second.name, refined.name);
+    assert_eq!(second.edge_id, reused.edge_id);
+    assert_eq!((second.stage_name, second.staged_bytes), (None, 0));
+    assert_eq!(
+        jobs.query_with_transfer(&refined.key)
+            .await
+            .unwrap()
+            .1
+            .bytes_done_total,
+        0
+    );
+    assert_eq!(calls().1, before.1);
+    let receipt = second.publication.unwrap();
+    assert_eq!(receipt.effect, PublicationEffect::Unchanged);
+    assert_eq!(receipt.object, original.object);
+    assert_eq!(
+        receipt.first_published_at_ms,
+        original.first_published_at_ms
+    );
+    assert!(receipt.item_receipt.is_none() && receipt.replaced_at_ms.is_none());
+    assert_eq!(h.store.item_state(&paused.space).await.unwrap(), state);
+    assert_eq!(
+        h.store.item_get(&paused.space, id).await.unwrap(),
+        Some(item)
+    );
+    assert_eq!(
+        h.store
+            .item_parents(&paused.space, id, "", 10)
+            .await
+            .unwrap(),
+        entries
     );
     let mut isolated = winner.clone();
     isolated.publication_scope = uuid::Uuid::now_v7().to_string();

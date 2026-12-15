@@ -1172,6 +1172,16 @@ pub(super) async fn read(
     key: &JobKey,
     target: &str,
 ) -> JobResult<TargetSnapshot> {
+    read_with_base(connection, key, target)
+        .await
+        .map(|(target, _)| target)
+}
+
+pub(super) async fn read_with_base(
+    connection: &impl ConnectionTrait,
+    key: &JobKey,
+    target: &str,
+) -> JobResult<(TargetSnapshot, Option<super::records::PublicationBase>)> {
     E::find_by_id((
         key.namespace.clone(),
         key.command_id.clone(),
@@ -1180,7 +1190,7 @@ pub(super) async fn read(
     .one(connection)
     .await?
     .ok_or(JobError::NotFound)
-    .and_then(super::records::target)
+    .and_then(super::records::target_with_base)
 }
 
 async fn insert(
