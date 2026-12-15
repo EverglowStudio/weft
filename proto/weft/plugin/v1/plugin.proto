@@ -111,8 +111,32 @@ message DiscoveryFrame {
   uint64 sequence = 6; // Per-stream credit, including the final batch.
   // Terminal frame only. A candidate becomes durable after successful publication.
   bytes candidate_checkpoint = 7;
-  uint64 confirmed_skips = 8; // Non-file source records accounted for in this batch.
+  uint64 confirmed_skips = 8; // Skipped records and attachments in this directory page.
   repeated TargetCheckpoint checkpoints = 9;
+  // One primary reason per skipped source object. When present the groups
+  // must be unique, positive and sum to confirmed_skips. Absent means unknown.
+  repeated DiscoverySkip skip_counts = 10;
+}
+enum SkipUnit {
+  SKIP_UNIT_UNKNOWN = 0;
+  SKIP_UNIT_RECORD = 1;
+  SKIP_UNIT_ATTACHMENT = 2;
+}
+enum SkipReason {
+  SKIP_REASON_UNKNOWN = 0;
+  SKIP_REASON_PERMISSION_DENIED = 1;
+  SKIP_REASON_PREVIEW_ONLY = 2;
+  SKIP_REASON_ALREADY_DOWNLOADED = 3;
+  SKIP_REASON_FILTERED_OUT = 4;
+  SKIP_REASON_NO_MEDIA = 5;
+  SKIP_REASON_ALREADY_PROCESSED = 6;
+  SKIP_REASON_SUPPRESSED = 7;
+  SKIP_REASON_QUARANTINED = 8;
+}
+message DiscoverySkip {
+  SkipUnit unit = 1;
+  SkipReason reason = 2;
+  uint64 count = 3;
 }
 // Optional evidence for a flat incremental root. In ascending position order,
 // checkpoint resumes immediately before target_id. It must cover neither that

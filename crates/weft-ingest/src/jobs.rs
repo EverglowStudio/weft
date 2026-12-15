@@ -15,6 +15,8 @@ pub use delivery::{RecordedDelivery, deliver_with_exclusion, publish_delivered_f
 pub use file_obligations::*;
 mod recovery;
 mod schema;
+mod skips;
+pub use skips::pending_skip_counts;
 mod store;
 mod targets;
 mod types;

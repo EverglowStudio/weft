@@ -543,7 +543,9 @@ async fn release_after_resolution_exposes_excluded_member() {
                 identity: |_, source| {
                     Ok((source.public_metadata == b"member").then(|| source.id.clone()))
                 },
-                excluded: |_, _, _| Box::pin(async { Ok(true) }),
+                excluded: |_, _, _| {
+                    Box::pin(async { Ok(Some(weft_plugin_sdk::SkipReason::Suppressed)) })
+                },
                 before_publish: None,
             },
         )
@@ -602,10 +604,13 @@ fn incremental_exclusion_events_match_committed_targets_and_placements() {
                     // The extra placement is checked only after the primary file commits.
                     let file = JobStore::target_connection(tx, &request.key, key).await?;
                     match request.publication_scope.as_str() {
-                        "skip-file" => Ok(true),
-                        "skip-placement" => Ok(file.publication.is_some()),
+                        "skip-file" => Ok(Some(weft_plugin_sdk::SkipReason::Suppressed)),
+                        "skip-placement" => Ok(file
+                            .publication
+                            .is_some()
+                            .then_some(weft_plugin_sdk::SkipReason::Suppressed)),
                         "fail-placement" if file.publication.is_some() => Err(JobError::Conflict),
-                        _ => Ok(false),
+                        _ => Ok(None),
                     }
                 })
             },
@@ -1950,6 +1955,7 @@ async fn non_incremental_zero_media_projection_blocks_compaction_and_incremental
                 checkpoints: &bad_ckpt,
                 candidate_checkpoint: b"cursor-final",
                 confirmed_skips: 0,
+                skip_counts: &[],
             },
         )
         .await,
@@ -1974,6 +1980,7 @@ async fn non_incremental_zero_media_projection_blocks_compaction_and_incremental
                 checkpoints: &good_ckpt,
                 candidate_checkpoint: b"cursor-final",
                 confirmed_skips: 0,
+                skip_counts: &[],
             },
         )
         .await

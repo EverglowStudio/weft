@@ -216,8 +216,7 @@ async fn inspect(connection: &impl ConnectionTrait, recovery_node: Option<&str>)
         if !placements_valid {
             return Err(JobError::Schema);
         }
-        if let Some(bytes) = row.result {
-            let receipt = CompletedJobReceipt::decode_control(&bytes)?;
+        if let Some(receipt) = records::completion(&row)? {
             let object = db!(object::Entity::find_by_id((
                 receipt.root.namespace.clone(),
                 receipt.root.publication_scope.clone(),

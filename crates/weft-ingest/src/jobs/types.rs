@@ -1,5 +1,6 @@
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
+pub use weft_plugin_sdk::{SkipCounts, SkipReason, SkipUnit};
 use weft_storage::items::{ItemBatchReceipt, ItemContentKind, ItemError, ItemFile, ItemSpaceKey};
 
 /// Structural limit for charged full/compacting jobs, independent of a handle's budget.
@@ -233,6 +234,7 @@ pub struct JobSnapshot {
     /// Proposed by the root's terminal page. Product checkpoint promotion follows projection.
     pub candidate_checkpoint: Option<Vec<u8>>,
     pub confirmed_skips: u64,
+    pub skip_counts: SkipCounts,
     pub targets: u64,
     pub placements: u64,
     pub published_files: u64,
@@ -266,12 +268,13 @@ pub struct JobTransfer {
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-pub type TargetPublishHook = for<'a> fn(
-    &'a sea_orm::DatabaseTransaction,
-    &'a SubmitJob,
-    &'a SourceTarget,
-    &'a str,
-) -> futures::future::BoxFuture<'a, JobResult<bool>>;
+pub type TargetPublishHook =
+    for<'a> fn(
+        &'a sea_orm::DatabaseTransaction,
+        &'a SubmitJob,
+        &'a SourceTarget,
+        &'a str,
+    ) -> futures::future::BoxFuture<'a, JobResult<Option<SkipReason>>>;
 
 /// The host checks its durable exclusion record on the publisher's transaction.
 /// Only incremental discovery jobs use this decision; their root is a directory.
@@ -286,10 +289,10 @@ pub struct TargetExclusion {
         &'a sea_orm::DatabaseTransaction,
         &'a SubmitJob,
         &'a str,
-    ) -> futures::future::BoxFuture<'a, JobResult<bool>>,
+    ) -> futures::future::BoxFuture<'a, JobResult<Option<SkipReason>>>,
     /// Optional write-phase check and ownership reservation executed inside
     /// `publish_in_transaction` under the ledger write fence right before
-    /// `weft_publication_object` / `SetFile` commits. Returning `Ok(true)` marks
+    /// `weft_publication_object` / `SetFile` commits. Returning a reason marks
     /// the target excluded without writing ledger state; returning `Err(_)` rolls
     /// back the entire publication transaction.
     pub before_publish: Option<TargetPublishHook>,
@@ -302,10 +305,10 @@ impl TargetExclusion {
         tx: &sea_orm::DatabaseTransaction,
         request: &SubmitJob,
         source: &SourceTarget,
-    ) -> JobResult<bool> {
+    ) -> JobResult<Option<SkipReason>> {
         match (self.identity)(request, source)? {
             Some(key) => (self.excluded)(tx, request, &key).await,
-            None => Ok(false),
+            None => Ok(None),
         }
     }
 
@@ -314,17 +317,17 @@ impl TargetExclusion {
         tx: &sea_orm::DatabaseTransaction,
         request: &SubmitJob,
         source: &SourceTarget,
-    ) -> JobResult<bool> {
+    ) -> JobResult<Option<SkipReason>> {
         match (self.identity)(request, source)? {
             Some(key) => match self.before_publish {
                 Some(hook) => {
                     let excluded = hook(tx, request, source, &key).await?;
-                    Ok(request.incremental.is_some() && excluded)
+                    Ok(excluded.filter(|_| request.incremental.is_some()))
                 }
                 None if request.incremental.is_some() => (self.excluded)(tx, request, &key).await,
-                None => Ok(false),
+                None => Ok(None),
             },
-            None => Ok(false),
+            None => Ok(None),
         }
     }
 }
@@ -394,6 +397,7 @@ pub struct DiscoveryPage<'a> {
     pub checkpoints: &'a [weft_plugin_sdk::TargetCheckpoint],
     pub candidate_checkpoint: &'a [u8],
     pub confirmed_skips: u64,
+    pub skip_counts: &'a [weft_plugin_sdk::DiscoverySkip],
 }
 
 impl DiscoveryPage<'_> {
@@ -403,6 +407,7 @@ impl DiscoveryPage<'_> {
             cursor: self.next_cursor.to_vec(),
             candidate_checkpoint: self.candidate_checkpoint.to_vec(),
             confirmed_skips: self.confirmed_skips,
+            skip_counts: self.skip_counts.to_vec(),
             ..Default::default()
         };
         let mut payload = self.next_cursor.len() + self.candidate_checkpoint.len();
@@ -615,7 +620,7 @@ pub(super) trait ControlRecord: Serialize + serde::de::DeserializeOwned {
 }
 
 impl ControlRecord for SourceTarget {}
-impl ControlRecord for CompletedJobReceipt {}
+
 impl ControlRecord for SubmitJob {
     // The expected root and listing bounds originate in two independent wire messages.
     const MAX_BYTES: usize = 2 * (MAX_CONTROL_BYTES + 16 * 1024);
@@ -725,6 +730,8 @@ pub struct CompletedJobReceipt {
     pub root_object_revision: u64,
     pub candidate_checkpoint: Option<Vec<u8>>,
     pub confirmed_skips: u64,
+    #[serde(with = "super::skips::receipt_counts")]
+    pub skip_counts: SkipCounts,
     pub targets: u64,
     pub placements: u64,
     pub published_files: u64,

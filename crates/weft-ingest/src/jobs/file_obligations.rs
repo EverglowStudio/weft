@@ -309,11 +309,7 @@ impl JobStore {
             {
                 return Err(JobError::Schema);
             }
-            let completion = row
-                .result
-                .as_deref()
-                .map(CompletedJobReceipt::decode_control)
-                .transpose()?;
+            let completion = records::completion(&row)?;
             let role = if job.state() == JobState::Completed {
                 if projected.as_deref() != Some(hash) || target.publication.is_none() {
                     return Err(JobError::Schema);

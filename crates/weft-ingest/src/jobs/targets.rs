@@ -133,7 +133,7 @@ impl JobStore {
         let excluded = check
             .check(&observed, &claim.snapshot.request, &target.source)
             .await;
-        if !finish_quiet(observed, excluded).await? {
+        if finish_quiet(observed, excluded).await?.is_none() {
             return Ok(false);
         }
         let tx = self.begin_reference_write().await?;
@@ -184,9 +184,9 @@ impl JobStore {
         } else {
             check.check(tx, request, &target.source).await?
         };
-        if !excluded {
+        let Some(reason) = excluded else {
             return Ok(false);
-        }
+        };
         E::update_many()
             .col_expr(C::Excluded, Expr::val(true))
             .col_expr(C::Intent, Expr::val(Option::<Vec<u8>>::None))
@@ -199,18 +199,11 @@ impl JobStore {
             .filter(C::TargetKey.eq(&target.key))
             .exec(tx)
             .await?;
-        let counted = job::Entity::update_many()
-            .col_expr(
-                job::Column::ConfirmedSkips,
-                Expr::col(job::Column::ConfirmedSkips).add(1_i64),
-            )
-            .filter(job_key(&request.key))
-            .filter(job::Column::ConfirmedSkips.lt(i64::MAX))
-            .exec(tx)
-            .await?;
-        if counted.rows_affected != 1 {
-            return Err(JobError::Capacity);
-        }
+        let mut counts = SkipCounts::default();
+        counts
+            .add(SkipUnit::Attachment, reason, 1)
+            .map_err(|_| JobError::Capacity)?;
+        super::skips::accumulate(tx, &request.key, None, &[], 1, counts).await?;
         changed(tx, &request.key).await?;
         Ok(true)
     }
@@ -433,10 +426,11 @@ impl JobStore {
             checkpoints,
             candidate_checkpoint,
             confirmed_skips,
+            skip_counts,
         } = page;
-        let incremental_result =
-            !candidate_checkpoint.is_empty() || confirmed_skips != 0 || !checkpoints.is_empty();
-        let skips = i64::try_from(confirmed_skips).map_err(|_| JobError::Capacity)?;
+        let incremental_result = !candidate_checkpoint.is_empty() || !checkpoints.is_empty();
+        let counts = SkipCounts::from_page(confirmed_skips, skip_counts)
+            .map_err(|_| JobError::Invalid("invalid discovery skip counts"))?;
         if sources.len() > MAX_PAGE as usize
             || checkpoints.len() > sources.len()
             || next.len() > MAX_CONTROL_BYTES
@@ -583,22 +577,16 @@ impl JobStore {
                 .exec(&tx)
                 .await?;
             count_discoveries(&tx, key, &discovered, new_placements, finished).await?;
-            if incremental_result {
-                use job::Column as J;
-                let mut update = job::Entity::update_many()
-                    .col_expr(J::ConfirmedSkips, Expr::col(J::ConfirmedSkips).add(skips))
-                    .filter(job_key(key))
-                    .filter(J::RootTarget.eq(directory))
-                    .filter(J::ConfirmedSkips.lte(i64::MAX - skips));
-                if !candidate_checkpoint.is_empty() {
-                    update = update.col_expr(
-                        J::CandidateCheckpoint,
-                        Expr::val(candidate_checkpoint.to_vec()),
-                    );
-                }
-                if update.exec(&tx).await?.rows_affected != 1 {
-                    return Err(JobError::Invalid("invalid root discovery progress"));
-                }
+            if incremental_result || confirmed_skips != 0 {
+                super::skips::accumulate(
+                    &tx,
+                    key,
+                    incremental_result.then_some(directory),
+                    candidate_checkpoint,
+                    confirmed_skips,
+                    counts,
+                )
+                .await?;
             }
             Ok(discovered)
         }

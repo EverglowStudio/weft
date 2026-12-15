@@ -293,6 +293,14 @@ async fn incremental_root(store: &Store, jobs: &JobStore) -> (SubmitJob, JobClai
         after: vec![1],
         through: vec![9],
     });
+    directory_root(store, jobs, request).await
+}
+
+async fn directory_root(
+    store: &Store,
+    jobs: &JobStore,
+    request: SubmitJob,
+) -> (SubmitJob, JobClaim, TargetSnapshot) {
     jobs.submit(request.clone()).await.unwrap();
     let claim = jobs
         .claim(&request.key, &request.target_node, "page-worker", 60_000)
@@ -1302,4 +1310,197 @@ async fn job_schema_requires_current_version() {
         assert_eq!(stored, old_version);
     }
     conn.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn skip_groups_follow_committed_pages_across_failure_resume_and_compaction() {
+    use weft_plugin_sdk::DiscoverySkip;
+    let tmp = tempfile::tempdir().unwrap();
+    let url = format!("sqlite:{}", tmp.path().join("skips.db").display());
+    let store = fixture_store::open(&url).await.unwrap();
+    let jobs = JobStore::new(&store);
+    let (request, claim, root) = incremental_root(&store, &jobs).await;
+    let skip = |unit: SkipUnit, reason: SkipReason| DiscoverySkip {
+        unit: unit.into(),
+        reason: reason.into(),
+        count: 1,
+        ..Default::default()
+    };
+    let attachments = [
+        skip(SkipUnit::Attachment, SkipReason::PreviewOnly),
+        skip(SkipUnit::Attachment, SkipReason::PermissionDenied),
+    ];
+    let first = |total| DiscoveryPage {
+        next_cursor: b"second",
+        confirmed_skips: total,
+        skip_counts: &attachments,
+        ..Default::default()
+    };
+    assert!(
+        jobs.record_page(&claim, &root.key, &[], first(3))
+            .await
+            .is_err()
+    );
+    assert!(
+        jobs.target(&request.key, &root.key)
+            .await
+            .unwrap()
+            .cursor
+            .is_empty()
+    );
+    jobs.record_page(&claim, &root.key, &[], first(2))
+        .await
+        .unwrap();
+    let failed = jobs
+        .fail(
+            &claim,
+            JobFailure {
+                kind: FailureKind::Provider,
+                operation: "discover".into(),
+                detail: "unavailable".into(),
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(failed.confirmed_skips, 2);
+    assert_eq!(failed.candidate_checkpoint, None);
+    assert_eq!(
+        failed.skip_counts,
+        SkipCounts::from_page(2, &attachments).unwrap()
+    );
+    fixture_store::check(store.connection()).await.unwrap();
+    drop(jobs);
+    store.close().await.unwrap();
+
+    let store = Store::open_existing(&url).await.unwrap();
+    let jobs = JobStore::new(&store);
+    assert_eq!(
+        jobs.query(&request.key).await.unwrap().into_full().unwrap(),
+        failed
+    );
+    let claim = jobs
+        .claim(&request.key, &request.target_node, "resumed", 60_000)
+        .await
+        .unwrap();
+    assert!(matches!(
+        jobs.record_page(&claim, &root.key, &[], first(2)).await,
+        Err(JobError::Conflict)
+    ));
+    jobs.record_page(
+        &claim,
+        &root.key,
+        b"second",
+        DiscoveryPage {
+            next_cursor: b"third",
+            confirmed_skips: 4,
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    jobs.record_page(
+        &claim,
+        &root.key,
+        b"third",
+        DiscoveryPage {
+            confirmed_skips: 2,
+            skip_counts: &[
+                skip(SkipUnit::Record, SkipReason::NoMedia),
+                attachments[0].clone(),
+            ],
+            candidate_checkpoint: b"head",
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    let done = jobs.complete(&claim).await.unwrap();
+    assert_eq!(done.confirmed_skips, 8);
+    assert_eq!(
+        done.skip_counts.iter().collect::<Vec<_>>(),
+        [
+            (SkipUnit::Unknown, SkipReason::Unknown, 4),
+            (SkipUnit::Record, SkipReason::NoMedia, 1),
+            (SkipUnit::Attachment, SkipReason::PermissionDenied, 1),
+            (SkipUnit::Attachment, SkipReason::PreviewOnly, 2),
+        ]
+    );
+    let receipt = jobs.compact_completed(&request.key).await.unwrap();
+    assert_eq!(receipt.skip_counts, done.skip_counts);
+    assert_eq!(
+        receipt.candidate_checkpoint.as_deref(),
+        Some(b"head".as_slice())
+    );
+    drop(jobs);
+    store.close().await.unwrap();
+
+    let store = Store::open_existing(&url).await.unwrap();
+    let jobs = JobStore::new(&store);
+    assert_eq!(
+        jobs.submit(request.clone()).await.unwrap(),
+        JobRecord::Compacted(receipt)
+    );
+    fixture_store::check(store.connection()).await.unwrap();
+    let mut bytes: Vec<u8> = store
+        .connection()
+        .query_one(
+            Query::select()
+                .column("result")
+                .from("weft_ingest_job")
+                .and_where(Expr::col("command_id").eq(&request.key.command_id)),
+        )
+        .await
+        .unwrap()
+        .unwrap()
+        .try_get("", "result")
+        .unwrap();
+    bytes.pop();
+    store
+        .connection()
+        .execute(
+            Query::update()
+                .table("weft_ingest_job")
+                .value("result", bytes)
+                .and_where(Expr::col("command_id").eq(&request.key.command_id)),
+        )
+        .await
+        .unwrap();
+    assert!(matches!(
+        jobs.query(&request.key).await,
+        Err(JobError::Schema)
+    ));
+    assert!(fixture_store::check(store.connection()).await.is_err());
+    drop(jobs);
+    store.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn ordinary_directory_records_filters_without_incremental_bounds() {
+    let store = fixture_store::open("sqlite::memory:").await.unwrap();
+    let jobs = JobStore::new(&store);
+    let (request, claim, root) = directory_root(&store, &jobs, request(&store).await).await;
+    assert!(request.incremental.is_none());
+    let groups = [weft_plugin_sdk::DiscoverySkip {
+        unit: SkipUnit::Record.into(),
+        reason: SkipReason::FilteredOut.into(),
+        count: 2,
+        ..Default::default()
+    }];
+    let page = |head| DiscoveryPage {
+        confirmed_skips: 2,
+        skip_counts: &groups,
+        candidate_checkpoint: head,
+        ..Default::default()
+    };
+    assert!(
+        jobs.record_page(&claim, &root.key, &[], page(b"head"))
+            .await
+            .is_err()
+    );
+    jobs.record_page(&claim, &root.key, &[], page(&[]))
+        .await
+        .unwrap();
+    let done = jobs.complete(&claim).await.unwrap();
+    assert_eq!(done.skip_counts, SkipCounts::from_page(2, &groups).unwrap());
+    assert!(done.candidate_checkpoint.is_none());
 }

@@ -401,7 +401,7 @@ pub async fn publish_job_placement(
         let source_member = source_member_key(claim, &target)?;
         if request.incremental.is_some()
             && let (Some(policy), Some(member)) = (claim.exclusion, source_member.as_deref())
-            && (policy.excluded)(&tx, request, member).await?
+            && (policy.excluded)(&tx, request, member).await?.is_some()
         {
             // SQL NULL means pending. JSON null records a settled exclusion.
             let excluded = encode(&Option::<PublicationPlacementReceipt>::None)?;

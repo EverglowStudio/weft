@@ -188,9 +188,7 @@ impl DiscoveryValidator {
             return Err(ConnectError::data_loss("invalid Describe release lease"));
         }
         if (!self.incremental
-            && (frame.confirmed_skips != 0
-                || !frame.candidate_checkpoint.is_empty()
-                || !frame.checkpoints.is_empty()))
+            && (!frame.candidate_checkpoint.is_empty() || !frame.checkpoints.is_empty()))
             || (self.incremental && !entry.directory)
             || (!frame.r#final && !frame.candidate_checkpoint.is_empty())
         {
@@ -208,7 +206,7 @@ impl DiscoveryValidator {
             || frame.r#final != frame.cursor.is_empty()
             || (!frame.r#final && frame.cursor == self.cursor)
             || ((self.describe_only || !entry.directory)
-                && (!frame.r#final || !frame.targets.is_empty()))
+                && (!frame.r#final || !frame.targets.is_empty() || frame.confirmed_skips != 0))
         {
             return Err(ConnectError::data_loss(
                 "invalid discovery batch or continuation",
@@ -220,6 +218,7 @@ impl DiscoveryValidator {
                 return Err(ConnectError::data_loss("release lease on listed target"));
             }
         }
+        SkipCounts::from_page(frame.confirmed_skips, &frame.skip_counts)?;
         check_target_checkpoints(frame)?;
         if self.entry.is_none() {
             self.entry = Some(entry.clone());
@@ -507,6 +506,26 @@ mod tests {
         plain_request.incremental = Default::default();
         let mut plain = DiscoveryValidator::new(&plain_request).unwrap();
         assert_eq!(plain.accept(&frame).unwrap_err().code, ErrorCode::DataLoss);
+        let listing = DiscoveryFrame {
+            checkpoints: vec![],
+            confirmed_skips: 1,
+            skip_counts: vec![DiscoverySkip {
+                unit: SkipUnit::Record.into(),
+                reason: SkipReason::FilteredOut.into(),
+                count: 1,
+                ..Default::default()
+            }],
+            ..frame.clone()
+        };
+        assert!(
+            plain
+                .accept(&DiscoveryFrame {
+                    confirmed_skips: 2,
+                    ..listing.clone()
+                })
+                .is_err()
+        );
+        plain.accept(&listing).unwrap();
         stream.accept(&frame).unwrap();
         frame.sequence = 2;
         frame.r#final = true;

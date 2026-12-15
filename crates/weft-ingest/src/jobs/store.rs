@@ -702,6 +702,7 @@ impl JobStore {
                 root_object_revision: root.revision,
                 candidate_checkpoint: current.candidate_checkpoint,
                 confirmed_skips: current.confirmed_skips,
+                skip_counts: current.skip_counts,
                 targets: current.targets,
                 placements: current.placements,
                 published_files: current.published_files,
@@ -727,9 +728,12 @@ impl JobStore {
         failure: Option<&JobFailure>,
         result: Option<Vec<u8>>,
     ) -> JobResult<JobSnapshot> {
-        let ended = clear_claim(state)
-            .col_expr(C::Failure, Expr::val(failure.map(encode).transpose()?))
-            .col_expr(C::Result, Expr::val(result))
+        let mut update =
+            clear_claim(state).col_expr(C::Failure, Expr::val(failure.map(encode).transpose()?));
+        if let Some(receipt) = result {
+            update = update.col_expr(C::Result, Expr::val(receipt));
+        }
+        let ended = update
             .filter(claim_row(claim))
             .filter(Expr::col(C::LeaseUntilMs).gt(now_ms(tx.get_database_backend())))
             .exec(tx)

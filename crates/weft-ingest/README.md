@@ -200,8 +200,11 @@ are UTC milliseconds owned by the publishing transaction.
 When a file exhausts its retries, `TargetSnapshot.failure` records the error
 for the current claim. Other files can still publish. A mixed result ends the
 job in `Failed`. A new claim can retry the missing files.
-The completion receipt retains the candidate checkpoint and confirmed skips
-after compaction. A compaction request with pending projections returns to its
+Each directory page records confirmed skips by unit and reason in the cursor
+transaction. A failed claim keeps committed pages and their counts. The
+completion receipt retains the candidate checkpoint and skip counts after
+compaction. Counts without attribution remain unknown. The job result contains
+the running aggregate until completion writes the receipt. A compaction request with pending projections returns to its
 caller. The completion observer runs when compaction proceeds.
 
 ### Verified remote file delivery

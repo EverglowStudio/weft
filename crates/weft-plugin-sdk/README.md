@@ -66,11 +66,17 @@ children. The next request can resume from the last committed cursor.
 Providers may lower the host's per-provider ingest job limit through
 `Manifest.max_concurrent_jobs`.
 
+Each directory page can report `confirmed_skips`. Providers with evidence set
+`skip_counts` to positive, unique (unit, reason) counts that sum to that total.
+Count each omitted record or attachment once, without IDs or source text.
+Use unknown for unproven decisions. A total without groups has unknown unit
+and reason. Describe and single-file results cannot report skips.
+
 Providers that implement bounded incremental listings set
 `Manifest.incremental_discovery`. An empty `IncrementalDiscovery` starts a
 first run. Subsequent runs take a public opaque checkpoint or an explicit
 `(after, through]` range. The listing cursor resumes pages within that same
-run. Each page reports confirmed skips. The terminal page can propose a
+run. The terminal page can propose a
 checkpoint for the whole listing. On a flat incremental root, each page can
 also supply `DiscoveryFrame.checkpoints` for its files. Each
 `TargetCheckpoint` binds a file ID and provider-defined position to the opaque

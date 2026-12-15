@@ -77,14 +77,7 @@ pub(super) fn record(row: job::Model) -> JobResult<JobRecord> {
     {
         return Err(JobError::Schema);
     }
-    let result = row
-        .result
-        .as_deref()
-        .map(CompletedJobReceipt::decode_control)
-        .transpose()?;
-    if (row.state == "completed") != result.is_some() {
-        return Err(JobError::Schema);
-    }
+    let result = completion(&row)?;
     if let Some(v) = &result {
         v.root.validate()?;
         validate_uuid(&v.root_item_id)?;
@@ -106,11 +99,11 @@ pub(super) fn record(row: job::Model) -> JobResult<JobRecord> {
         }
     }
     match row.details.as_str() {
-        "full" | super::compact::RETAINED => Ok(JobRecord::Full(Box::new(full(row)?))),
+        "full" | super::compact::RETAINED => Ok(JobRecord::Full(Box::new(full(row, result)?))),
         super::compact::ARCHIVED | super::compact::SETTLED_FULL
             if matches!(row.state.as_str(), "failed" | "cancelled") =>
         {
-            Ok(JobRecord::Full(Box::new(full(row)?)))
+            Ok(JobRecord::Full(Box::new(full(row, result)?)))
         }
         "compacting" | "compacted"
             if row.request.is_none()
@@ -129,7 +122,20 @@ pub(super) fn record(row: job::Model) -> JobResult<JobRecord> {
         _ => Err(JobError::Schema),
     }
 }
-pub(super) fn full(row: job::Model) -> JobResult<JobSnapshot> {
+pub(super) fn completion(row: &job::Model) -> JobResult<Option<CompletedJobReceipt>> {
+    (row.state == "completed")
+        .then(|| {
+            CompletedJobReceipt::decode_control(row.result.as_deref().ok_or(JobError::Schema)?)
+        })
+        .transpose()
+}
+
+fn full(row: job::Model, result: Option<CompletedJobReceipt>) -> JobResult<JobSnapshot> {
+    let confirmed_skips = u64::try_from(row.confirmed_skips).map_err(|_| JobError::Schema)?;
+    let skip_counts = match result {
+        Some(receipt) => receipt.skip_counts,
+        None => pending_skip_counts(confirmed_skips, row.result.as_deref())?,
+    };
     let request = SubmitJob::decode_control(row.request.as_deref().ok_or(JobError::Schema)?)?;
     if request.key.namespace != row.namespace
         || request.key.command_id != row.command_id
@@ -139,8 +145,7 @@ pub(super) fn full(row: job::Model) -> JobResult<JobSnapshot> {
         || request.space.app_id != row.app_id
         || request.space.workspace_id != row.workspace_id
         || request.digest()? != row.request_digest
-        || (request.incremental.is_none()
-            && (row.candidate_checkpoint.is_some() || row.confirmed_skips != 0))
+        || (request.incremental.is_none() && row.candidate_checkpoint.is_some())
         || row.attempt < 0
         || row.revision < 1
         || row.targets < 0
@@ -202,7 +207,8 @@ pub(super) fn full(row: job::Model) -> JobResult<JobSnapshot> {
         revision: row.revision as u64,
         root_target: row.root_target,
         candidate_checkpoint: row.candidate_checkpoint,
-        confirmed_skips: u64::try_from(row.confirmed_skips).map_err(|_| JobError::Schema)?,
+        confirmed_skips,
+        skip_counts,
         targets: row.targets as u64,
         placements: row.placements as u64,
         published_files: row.published_files as u64,

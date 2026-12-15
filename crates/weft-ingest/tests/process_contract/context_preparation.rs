@@ -106,7 +106,7 @@ async fn resumable_denial_is_persisted_with_the_shortest_lease() {
             Arc::new(|_, _| Box::pin(async { Ok(Vec::new()) })),
             weft_ingest::jobs::TargetExclusion {
                 identity: |_, _| Ok(None),
-                excluded: |_, _, _| Box::pin(async { Ok(false) }),
+                excluded: |_, _, _| Box::pin(async { Ok(None) }),
                 before_publish: None,
             },
         )
