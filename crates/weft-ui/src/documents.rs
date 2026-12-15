@@ -290,14 +290,12 @@ impl ItemDocumentSession {
     /// The default is off. Revocation clears unexported events and loss counters.
     pub fn set_metrics_enabled(&self, enabled: bool) {
         self.metrics
-            .lock()
-            .unwrap()
             .set_enabled(enabled && !self.stop.is_cancelled());
     }
 
     /// Single-consumer, destructive read of the bounded, identifier-free buffer.
     pub fn drain_metrics(&self) -> Batch<DocumentSaveMetric> {
-        self.metrics.lock().unwrap().drain()
+        self.metrics.drain()
     }
 
     async fn submit<R>(
@@ -403,7 +401,7 @@ impl Actor {
         while let Some(done) = self.jobs.next().await {
             self.complete(done);
         }
-        self.editor.metrics.lock().unwrap().set_enabled(false);
+        self.editor.metrics.set_enabled(false);
         self.state.phase = UiPhase::Closed;
         self.emit();
         self.cleanup

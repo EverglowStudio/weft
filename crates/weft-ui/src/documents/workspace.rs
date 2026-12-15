@@ -1,9 +1,8 @@
 //! Shared admission for editors attached to one client, including after reconnection.
 use super::{DocumentSaveMetric, ItemBodyKey, ItemSnapshot, UiError, saves::*};
-use rust_state::{Effect, Input, Metrics, Step, Store};
+use rust_state::{Effect, Input, SharedMetrics, Step, Store};
 use std::{
     collections::BTreeMap,
-    num::NonZeroUsize,
     sync::{Arc, Mutex},
 };
 use tokio::sync::watch;
@@ -71,7 +70,7 @@ impl ItemDocumentWorkspace {
     }
 }
 
-pub(super) type Sink = Arc<Mutex<Metrics<DocumentSaveMetric>>>;
+pub(super) type Sink = SharedMetrics<DocumentSaveMetric>;
 
 pub(super) struct Editor {
     workspace: ItemDocumentWorkspace,
@@ -117,7 +116,7 @@ impl Editor {
                 id,
                 workspace,
                 route,
-                metrics: Arc::new(Mutex::new(Metrics::new(NonZeroUsize::new(64).unwrap()))),
+                metrics: Sink::default(),
             }),
             views,
         ))
@@ -132,7 +131,7 @@ impl Editor {
         let document = registry.documents.get_mut(&self.route).unwrap();
         let ms = document.started.elapsed().as_millis() as u64;
         let tx = document.store.dispatch_at(ms, input);
-        self.metrics.lock().unwrap().extend(tx.metrics);
+        self.metrics.record_all(tx.metrics);
         document.views.send_if_modified(|views| {
             if *views == tx.view {
                 return false;

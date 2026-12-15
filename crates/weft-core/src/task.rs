@@ -83,13 +83,16 @@ impl<T: Clone + SendOutsideWasm + SyncOutsideWasm + 'static> Owned<T> {
         self.wait().now_or_never()
     }
 
-    /// Return the domain value or the single retained loss value. Use
-    /// `wait_outcome` to inspect a separately reported runtime cleanup failure.
+    /// Project a task or cleanup panic to the same retained loss for all
+    /// observers. Use `wait_outcome` for the committed value and release report.
     pub async fn wait(&self) -> T {
-        self.wait_outcome()
-            .await
-            .business
-            .unwrap_or_else(|_| self.loss.get_or_init(self.lost).clone())
+        let outcome = self.wait_outcome().await;
+        if let Ok(value) = outcome.business
+            && !matches!(outcome.cleanup, Err(CleanupFailure::Panicked))
+        {
+            return value;
+        }
+        self.loss.get_or_init(self.lost).clone()
     }
 
     /// Observe both phases before domain loss projection. An external tracker
@@ -298,7 +301,7 @@ mod tests {
         assert_eq!(a, b);
         assert_eq!(task.completed(), Some(a));
         let outcome = task.wait_outcome().await;
-        assert_eq!(outcome.business, Err(TaskError::Panicked));
+        assert_eq!(outcome.business, Ok(None));
         assert!(matches!(outcome.cleanup, Err(CleanupFailure::Panicked)));
     }
 
