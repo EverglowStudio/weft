@@ -221,6 +221,7 @@ pub struct JobFailure {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(remote = "Self")]
 pub struct JobSnapshot {
     pub request: SubmitJob,
     pub request_digest: String,
@@ -234,6 +235,7 @@ pub struct JobSnapshot {
     /// Proposed by the root's terminal page. Product checkpoint promotion follows projection.
     pub candidate_checkpoint: Option<Vec<u8>>,
     pub confirmed_skips: u64,
+    #[serde(default)]
     pub skip_counts: SkipCounts,
     pub targets: u64,
     pub placements: u64,
@@ -721,7 +723,7 @@ pub struct PublicationPlacementReceipt {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[serde(remote = "Self", deny_unknown_fields)]
 pub struct CompletedJobReceipt {
     pub key: JobKey,
     pub request_digest: String,
@@ -730,7 +732,7 @@ pub struct CompletedJobReceipt {
     pub root_object_revision: u64,
     pub candidate_checkpoint: Option<Vec<u8>>,
     pub confirmed_skips: u64,
-    #[serde(with = "super::skips::receipt_counts")]
+    #[serde(default, with = "super::skips::receipt_counts")]
     pub skip_counts: SkipCounts,
     pub targets: u64,
     pub placements: u64,

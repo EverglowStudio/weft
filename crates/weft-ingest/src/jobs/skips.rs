@@ -77,6 +77,52 @@ pub(super) async fn accumulate(
     Ok(())
 }
 
+// Keep the derived, positional postcard representations intact. Only a
+// human-readable projection may omit the inline attribution field.
+macro_rules! job_serde {
+    ($name:ident, $($before:ident),+ ; $($after:ident),+) => {
+        impl serde::Serialize for $name {
+            fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+                use serde::ser::SerializeStruct;
+                if !s.is_human_readable() {
+                    return Self::serialize(self, s);
+                }
+                let Self { $($before,)+ skip_counts, $($after,)+ } = self;
+                if skip_counts.iter().next().is_some() {
+                    skip_counts.validate(self.confirmed_skips).map_err(serde::ser::Error::custom)?;
+                    return Self::serialize(self, s);
+                }
+                let len = [$(stringify!($before),)+ $(stringify!($after),)+].len();
+                let mut output = s.serialize_struct(stringify!($name), len)?;
+                $(output.serialize_field(stringify!($before), $before)?;)+
+                $(output.serialize_field(stringify!($after), $after)?;)+
+                output.end()
+            }
+        }
+
+        impl<'de> serde::Deserialize<'de> for $name {
+            fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+                let human = d.is_human_readable();
+                let mut value = Self::deserialize(d)?;
+                if human {
+                    if value.skip_counts.iter().next().is_none() {
+                        value.skip_counts = SkipCounts::unknown(value.confirmed_skips);
+                    } else {
+                        value.skip_counts.validate(value.confirmed_skips).map_err(serde::de::Error::custom)?;
+                    }
+                }
+                Ok(value)
+            }
+        }
+    };
+}
+
+job_serde!(JobSnapshot, request, request_digest, state, paused_by_user, attempt,
+    worker_id, lease_until_ms, revision, root_target, candidate_checkpoint, confirmed_skips;
+    targets, placements, published_files, published_bytes, failure);
+job_serde!(CompletedJobReceipt, key, request_digest, root, root_item_id, root_object_revision,
+    candidate_checkpoint, confirmed_skips; targets, placements, published_files, published_bytes);
+
 // A postcard receipt is the fixed control body plus an optional, canonical
 // attribution tail. Human-readable JobRecord projections include it inline.
 pub(super) mod receipt_counts {

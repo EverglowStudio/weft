@@ -1313,6 +1313,76 @@ async fn job_schema_requires_current_version() {
 }
 
 #[tokio::test]
+async fn skip_counts_are_optional_in_job_json_and_checked_when_present() {
+    let store = fixture_store::open("sqlite::memory:").await.unwrap();
+    let jobs = JobStore::new(&store);
+    let (request, claim, root) = incremental_root(&store, &jobs).await;
+    jobs.record_page(&claim, &root.key, &[], Default::default())
+        .await
+        .unwrap();
+    let snapshot = jobs.complete(&claim).await.unwrap();
+    let receipt = jobs.compact_completed(&request.key).await.unwrap();
+    // The snapshot's empty vector occupies a byte. The receipt's attribution
+    // belongs to a separate tail and must never shift the control fields.
+    let bytes = postcard::to_allocvec(&snapshot).unwrap();
+    assert_eq!(
+        postcard::from_bytes::<JobSnapshot>(&bytes).unwrap(),
+        snapshot
+    );
+    let body = postcard::to_allocvec(&(
+        &receipt.key,
+        &receipt.request_digest,
+        &receipt.root,
+        &receipt.root_item_id,
+        receipt.root_object_revision,
+        &receipt.candidate_checkpoint,
+        receipt.confirmed_skips,
+        receipt.targets,
+        receipt.placements,
+        receipt.published_files,
+        receipt.published_bytes,
+    ))
+    .unwrap();
+    assert_eq!(postcard::to_allocvec(&receipt).unwrap(), body);
+    assert_eq!(
+        postcard::from_bytes::<CompletedJobReceipt>(&body).unwrap(),
+        receipt
+    );
+    for record in [
+        JobRecord::Full(Box::new(snapshot)),
+        JobRecord::Compacting(receipt.clone()),
+        JobRecord::Compacted(receipt),
+    ] {
+        let mut json = serde_json::to_value(&record).unwrap();
+        json["value"].as_object_mut().unwrap().remove("skip_counts");
+        assert_eq!(
+            serde_json::from_value::<JobRecord>(json.clone()).unwrap(),
+            record
+        );
+        assert_eq!(serde_json::to_value(&record).unwrap(), json);
+        json["value"]["skip_counts"] = serde_json::json!([]);
+        assert_eq!(
+            serde_json::from_value::<JobRecord>(json.clone()).unwrap(),
+            record
+        );
+        json["value"].as_object_mut().unwrap().remove("skip_counts");
+        json["value"]["confirmed_skips"] = 3.into();
+        let decoded = serde_json::from_value::<JobRecord>(json.clone()).unwrap();
+        let counts = match decoded {
+            JobRecord::Full(job) => job.skip_counts,
+            JobRecord::Compacting(receipt) | JobRecord::Compacted(receipt) => receipt.skip_counts,
+        };
+        assert_eq!(counts, SkipCounts::unknown(3));
+        json["value"]["skip_counts"] = serde_json::Value::Null;
+        assert!(serde_json::from_value::<JobRecord>(json.clone()).is_err());
+        json["value"]["skip_counts"] = serde_json::to_value(SkipCounts::unknown(2)).unwrap();
+        assert!(serde_json::from_value::<JobRecord>(json).is_err());
+    }
+    drop(jobs);
+    store.close().await.unwrap();
+}
+
+#[tokio::test]
 async fn skip_groups_follow_committed_pages_across_failure_resume_and_compaction() {
     use weft_plugin_sdk::DiscoverySkip;
     let tmp = tempfile::tempdir().unwrap();
@@ -1427,6 +1497,13 @@ async fn skip_groups_follow_committed_pages_across_failure_resume_and_compaction
     );
     let receipt = jobs.compact_completed(&request.key).await.unwrap();
     assert_eq!(receipt.skip_counts, done.skip_counts);
+    for record in [
+        JobRecord::Full(Box::new(done)),
+        JobRecord::Compacted(receipt.clone()),
+    ] {
+        let json = serde_json::to_vec(&record).unwrap();
+        assert_eq!(serde_json::from_slice::<JobRecord>(&json).unwrap(), record);
+    }
     assert_eq!(
         receipt.candidate_checkpoint.as_deref(),
         Some(b"head".as_slice())
