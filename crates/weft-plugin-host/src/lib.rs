@@ -12,7 +12,7 @@ pub use attempt::Attempt;
 pub use calls::{DiscoveryStream, FrameStream, ReadStream};
 pub use process::{
     CONTROL_TIMEOUT, Endpoint, Executable, ExitReport, Host, ObservedCacheStats, PluginHandle,
-    Registration,
+    ProcessCapacity, ProcessReservation, Registration,
 };
 pub use progress::{ProgressAvailability, ProgressReceiver, ProgressSink, ProgressUpdate};
 pub use slots::FileSlotStatus;

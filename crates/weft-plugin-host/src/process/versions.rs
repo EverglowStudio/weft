@@ -1,6 +1,6 @@
 //! Exercise the host against separate SDK processes with independently pinned manifests.
 use super::*;
-use crate::{Attempt, DiscoveryStream, ReadStream};
+use crate::{Attempt, DiscoveryStream, ProcessCapacity, ProcessReservation, ReadStream};
 use std::path::Path;
 use tokio::{
     io::AsyncReadExt,
@@ -106,6 +106,7 @@ impl sdk::Plugin for Fixture {
 #[ignore = "spawned by the version tests as a plugin executable"]
 async fn worker() {
     let artifact = std::env::var("ARTIFACT").unwrap();
+    let hold_exit = artifact == "hold-exit";
     if artifact == "stall" {
         hold().await;
     }
@@ -122,6 +123,9 @@ async fn worker() {
         .serve(listener, CancellationToken::new())
         .await
         .unwrap();
+    if hold_exit {
+        hold().await;
+    }
 }
 
 fn registration(id: &str, artifact: &str, gate: &Path) -> Registration {
@@ -493,6 +497,320 @@ async fn executor_handshakes_and_ordinary_versions_share_the_process_limit() {
 }
 
 #[tokio::test]
+async fn graceful_unload_holds_capacity_through_timeout_and_natural_exit() {
+    let dir = tempfile::tempdir().unwrap();
+    let gate = dir.path().join("gate");
+    let listener = UnixListener::bind(&gate).unwrap();
+    let host = Arc::new(Host::new());
+    let mut reservation: ProcessReservation = host.reserve_processes(MAX_REGISTERED).unwrap();
+    let old = reservation
+        .register_version(registration("p", "hold-exit", &gate))
+        .await
+        .unwrap();
+    check_read(read(&old, "before"), "hold-exit").await;
+    assert_eq!(host.process_capacity().resident, 1);
+    assert_eq!(host.process_capacity().reserved, MAX_REGISTERED - 1);
+    let (result, exit) = tokio::join!(host.unload_version("p", "hold-exit"), held(&listener));
+    assert!(matches!(result, Err(Error::Timeout)));
+    assert!(old.is_stopped());
+    assert_eq!(host.process_capacity().exiting, 1);
+    assert!(matches!(host.reserve_processes(1), Err(Error::Capacity)));
+    // A conflicting registration may only join the unload. It cannot grant
+    // permission to kill the old process, even after a second full timeout.
+    tokio::select! {
+        biased;
+        _ = host.register_version(registration("p", "hold-exit", &gate)) => panic!("reused a live process slot"),
+        result = host.unload_version("p", "hold-exit") => assert!(matches!(result, Err(Error::Timeout))),
+    }
+    drop(exit);
+    let report = timeout(WAIT, old.wait_exit()).await.unwrap().unwrap();
+    assert!(!report.forced);
+    assert!(report.status.unwrap().success());
+    assert_eq!(host.process_capacity().exiting, 0);
+    let mut freed = host.reserve_processes(1).unwrap();
+    let mut candidate = registration("p", "new", &gate);
+    candidate.shutdown_timeout = WAIT;
+    let new = freed.register_executor("one", candidate).await.unwrap();
+    assert_eq!(host.process_capacity().executor_replicas, 1);
+    check_read(read(&new, "after"), "new").await;
+    let report = host.unload_executor("one", "p", "new").await.unwrap();
+    assert!(!report.forced);
+    assert_eq!(host.process_capacity().executor_replicas, 0);
+    assert!(matches!(
+        freed
+            .register_version(registration("p", "another", &gate))
+            .await,
+        Err(Error::Capacity)
+    ));
+    drop(reservation);
+    assert_eq!(host.process_capacity().reserved, 0);
+    host.close().await.unwrap();
+}
+
+const EMPTY: ProcessCapacity = ProcessCapacity {
+    limit: 64,
+    resident: 0,
+    starting: 0,
+    exiting: 0,
+    reserved: 0,
+    executor_replicas: 0,
+};
+
+#[tokio::test]
+async fn overlapping_reservations_exclude_direct_starts_and_return_only_unused_slots() {
+    let dir = tempfile::tempdir().unwrap();
+    let host = Arc::new(Host::new());
+    let version = || registration("p", "v1", dir.path());
+    let ordinary = host.register(version()).await.unwrap();
+    let barrier = std::sync::Barrier::new(2);
+    let reserve = || {
+        barrier.wait();
+        host.reserve_processes(63)
+    };
+    let contenders = std::thread::scope(|scope| {
+        let rival = scope.spawn(reserve);
+        (reserve(), rival.join().unwrap())
+    });
+    let mut slots = match contenders {
+        (Ok(slots), Err(Error::Capacity)) | (Err(Error::Capacity), Ok(slots)) => slots,
+        _ => panic!("exactly one reservation must fit"),
+    };
+    let next = || registration("other", "v2", dir.path());
+    assert!(matches!(
+        host.reserve_processes(usize::MAX),
+        Err(Error::Capacity)
+    ));
+    let mut empty = host.reserve_processes(0).unwrap();
+    assert!(matches!(
+        empty.register_version(next()).await,
+        Err(Error::Capacity)
+    ));
+    assert!(matches!(host.register(next()).await, Err(Error::Capacity)));
+    assert!(matches!(
+        host.register_version(next()).await,
+        Err(Error::Capacity)
+    ));
+    assert!(matches!(
+        host.register_executor("a", version()).await,
+        Err(Error::Capacity)
+    ));
+    assert!(matches!(
+        slots.register_executor("", version()).await,
+        Err(Error::Invalid(_))
+    ));
+    assert!(matches!(
+        slots.register_version(version()).await,
+        Err(Error::Invalid(_))
+    ));
+    assert_eq!(
+        host.process_capacity(),
+        ProcessCapacity {
+            resident: 1,
+            reserved: 63,
+            ..EMPTY
+        }
+    );
+    let replica = slots.register_executor("a", version()).await.unwrap();
+    assert_eq!(
+        host.process_capacity(),
+        ProcessCapacity {
+            resident: 2,
+            reserved: 62,
+            executor_replicas: 1,
+            ..EMPTY
+        }
+    );
+    drop(slots);
+    let mut remaining = host.reserve_processes(62).unwrap();
+    assert!(matches!(host.reserve_processes(1), Err(Error::Capacity)));
+    check_read(read(&ordinary, "ordinary"), "v1").await;
+    check_read(read(&replica, "replica"), "v1").await;
+    host.close().await.unwrap();
+    assert!(matches!(host.reserve_processes(1), Err(Error::Closed)));
+    assert!(matches!(
+        remaining.register_version(next()).await,
+        Err(Error::Closed)
+    ));
+    drop(remaining);
+    assert_eq!(host.process_capacity(), EMPTY);
+}
+
+#[tokio::test]
+async fn cancelled_and_failed_handshakes_keep_their_slots_until_reaping() {
+    let dir = tempfile::tempdir().unwrap();
+    let gate = dir.path().join("gate");
+    let listener = UnixListener::bind(&gate).unwrap();
+    let host = Arc::new(Host::new());
+    let mut slots = host.reserve_processes(64).unwrap();
+    let mut stalled = registration("p", "stall", &gate);
+    stalled.artifact = "v1".into();
+    let mut start = Box::pin(slots.register_executor("a", stalled));
+    let mut child = tokio::select! {
+        _ = &mut start => panic!("startup completed without a handshake"),
+        socket = held(&listener) => socket,
+    };
+    assert_eq!(
+        host.process_capacity(),
+        ProcessCapacity {
+            starting: 1,
+            reserved: 63,
+            executor_replicas: 1,
+            ..EMPTY
+        }
+    );
+    // The current-thread supervisor cannot reap between drop and this snapshot.
+    drop(start);
+    assert_eq!(
+        host.process_capacity(),
+        ProcessCapacity {
+            exiting: 1,
+            reserved: 63,
+            executor_replicas: 1,
+            ..EMPTY
+        }
+    );
+    assert!(matches!(host.reserve_processes(1), Err(Error::Capacity)));
+    drop(slots);
+    let mut next = host.reserve_processes(63).unwrap();
+    let plugin = next
+        .register_executor("a", registration("p", "v1", &gate))
+        .await
+        .unwrap();
+    assert_eq!(
+        timeout(WAIT, child.read(&mut [0])).await.unwrap().unwrap(),
+        0
+    );
+    let mut mismatch = registration("p", "wrong", &gate);
+    mismatch.artifact = "v2".into();
+    assert!(matches!(
+        next.register_version(mismatch).await,
+        Err(Error::Identity)
+    ));
+    assert_eq!(
+        host.process_capacity(),
+        ProcessCapacity {
+            resident: 1,
+            reserved: 61,
+            executor_replicas: 1,
+            ..EMPTY
+        }
+    );
+    let _freed = host.reserve_processes(2).unwrap();
+    assert!(matches!(host.reserve_processes(1), Err(Error::Capacity)));
+    check_read(read(&plugin, "recovered"), "v1").await;
+    host.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn close_drains_a_stalled_executor_after_its_unload_waiter_is_cancelled() {
+    let dir = tempfile::tempdir().unwrap();
+    let gate = dir.path().join("gate");
+    let listener = UnixListener::bind(&gate).unwrap();
+    let host = Arc::new(Host::new());
+    let replica = host
+        .register_executor("a", registration("p", "hold-exit", &gate))
+        .await
+        .unwrap();
+    tokio::select! {
+        biased;
+        _ = host.unload_executor("a", "p", "hold-exit") => panic!("unload completed before shutdown"),
+        _ = std::future::ready(()) => {}
+    }
+    let mut child = held(&listener).await;
+    assert_eq!(
+        host.process_capacity(),
+        ProcessCapacity {
+            exiting: 1,
+            executor_replicas: 1,
+            ..EMPTY
+        }
+    );
+    let _unused = host.reserve_processes(63).unwrap();
+    assert!(matches!(host.reserve_processes(1), Err(Error::Capacity)));
+    assert!(matches!(
+        host.unload_executor("a", "p", "hold-exit").await,
+        Err(Error::Timeout)
+    ));
+    timeout(WAIT, host.close()).await.unwrap().unwrap();
+    let report = replica.wait_exit().await.unwrap();
+    assert!(report.forced);
+    assert_eq!(
+        timeout(WAIT, child.read(&mut [0])).await.unwrap().unwrap(),
+        0
+    );
+    assert_eq!(
+        host.process_capacity(),
+        ProcessCapacity {
+            reserved: 63,
+            ..EMPTY
+        }
+    );
+}
+
+#[tokio::test]
+async fn a_full_host_reuses_one_slot_for_65_replacements_only_after_each_exit() {
+    let dir = tempfile::tempdir().unwrap();
+    let gate = dir.path().join("gate");
+    let listener = UnixListener::bind(&gate).unwrap();
+    let host = Arc::new(Host::new());
+    let mut first = registration("p", "hold-exit", &gate);
+    first.shutdown_timeout = WAIT;
+    let old = host.register_version(first).await.unwrap();
+    let mut survivors = Vec::new();
+    for i in 1..64 {
+        survivors.push(
+            host.register_version(registration("p", &i.to_string(), &gate))
+                .await
+                .unwrap(),
+        );
+    }
+    let full = ProcessCapacity {
+        resident: 64,
+        ..EMPTY
+    };
+    assert_eq!(host.process_capacity(), full);
+    assert!(matches!(host.reserve_processes(1), Err(Error::Capacity)));
+    let mut unload = std::pin::pin!(host.unload_version("p", "hold-exit"));
+    let exit = tokio::select! {
+        _ = &mut unload => panic!("unload completed while the child was still alive"),
+        socket = held(&listener) => socket,
+    };
+    assert_eq!(
+        host.process_capacity(),
+        ProcessCapacity {
+            resident: 63,
+            exiting: 1,
+            ..EMPTY
+        }
+    );
+    assert!(matches!(host.reserve_processes(1), Err(Error::Capacity)));
+    assert!(matches!(
+        host.register_version(registration("p", "new", &gate)).await,
+        Err(Error::Capacity)
+    ));
+    check_read(read(&survivors[0], "during"), "1").await;
+    drop(exit);
+    assert!(!unload.await.unwrap().forced);
+    assert!(old.wait_exit().await.unwrap().status.unwrap().success());
+    for revision in 1..=65 {
+        let version = format!("new-{revision}");
+        let mut candidate = registration("p", &version, &gate);
+        candidate.shutdown_timeout = WAIT;
+        let mut freed = host.reserve_processes(1).unwrap();
+        let next = freed.register_version(candidate).await.unwrap();
+        assert_eq!(host.process_capacity(), full);
+        check_read(read(&next, "after"), &version).await;
+        if revision < 65 {
+            let report = host.unload_version("p", &version).await.unwrap();
+            assert!(!report.forced && report.status.unwrap().success());
+        }
+    }
+    check_read(read(&survivors[62], "original"), "63").await;
+    host.close().await.unwrap();
+    assert_eq!(host.process_capacity(), EMPTY);
+}
+
+#[tokio::test]
 async fn candidate_startup_failure_cancellation_and_crash_leave_the_original_available() {
     let dir = tempfile::tempdir().unwrap();
     let gate = dir.path().join("gate");
@@ -525,6 +843,14 @@ async fn candidate_startup_failure_cancellation_and_crash_leave_the_original_ava
         0
     );
     assert!(list(&new, "crash").message().await.is_err());
+    assert!(matches!(new.wait_exit().await, Err(Error::Crashed(_))));
+    assert_eq!(
+        host.process_capacity(),
+        ProcessCapacity {
+            resident: 1,
+            ..EMPTY
+        }
+    );
     assert!(
         matches!(host.remove_version("p", "new").await, Err(Error::Crashed(status)) if status.code() == Some(73))
     );

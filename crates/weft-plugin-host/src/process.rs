@@ -25,6 +25,9 @@ use weft_plugin_sdk::{
     PROTOCOL_VERSION, ProviderCapacity, UnixClient,
 };
 
+mod capacity;
+pub use capacity::{ProcessCapacity, ProcessReservation};
+
 pub const CONTROL_TIMEOUT: Duration = Duration::from_secs(5);
 const MAX_REGISTERED: usize = 64;
 
@@ -148,6 +151,7 @@ struct Registered {
     plugin_id: String,
     artifact: String,
     executor: Option<String>,
+    shutdown_timeout: Duration,
     runtime: Arc<Runtime>,
     retiring: bool,
 }
@@ -164,7 +168,8 @@ struct Supervisor {
 struct Registry {
     closing: bool,
     next_plugin_key: u64,
-    // Bounded by MAX_REGISTERED. Keep reservations visible during handshake and reaping.
+    reserved: usize,
+    // Reaped failures remain addressable by remove and close until retired.
     plugins: Vec<Registered>,
 }
 impl Registry {
@@ -172,7 +177,7 @@ impl Registry {
     // the process bound until the supervisor publishes its one terminal result.
     fn discard_reaped(&mut self) {
         self.plugins
-            .retain(|p| !p.retiring || matches!(p.runtime.done.has_changed(), Ok(false)));
+            .retain(|p| !p.retiring || p.runtime.occupies_slot());
     }
 
     fn forget(&mut self, runtime: &Arc<Runtime>) {
@@ -184,10 +189,9 @@ impl Registry {
         registration: &Registration,
         executor: Option<&str>,
         scheduler: &Arc<Scheduler>,
+        reservation: Option<&mut usize>,
     ) -> Result<Supervisor, Error> {
-        if self.plugins.len() >= MAX_REGISTERED {
-            return Err(Error::Capacity);
-        }
+        self.claim_process(reservation)?;
         // All versions and executors of a provider share both admission lanes.
         let (plugin_key, listings) = match self
             .plugins
@@ -208,6 +212,7 @@ impl Registry {
         let runtime = Arc::new(Runtime {
             gate: Mutex::new(false),
             stop: CancellationToken::new(),
+            force_after_grace: CancellationToken::new(),
             tracker: TaskTracker::new(),
             client: Mutex::new(None),
             manifest: OnceLock::new(),
@@ -222,6 +227,7 @@ impl Registry {
             plugin_id: registration.plugin_id.clone(),
             artifact: registration.artifact.clone(),
             executor: executor.map(str::to_owned),
+            shutdown_timeout: registration.shutdown_timeout,
             runtime: runtime.clone(),
             retiring: false,
         });
@@ -244,6 +250,7 @@ pub struct PluginHandle {
 pub(crate) struct Runtime {
     pub gate: Mutex<bool>,
     pub stop: CancellationToken,
+    force_after_grace: CancellationToken,
     pub tracker: TaskTracker,
     client: Mutex<Option<Arc<UnixClient>>>,
     pub manifest: OnceLock<Manifest>,
@@ -254,9 +261,29 @@ pub(crate) struct Runtime {
     cache_stats: Mutex<Option<ObservedCacheStats>>,
     done: watch::Receiver<Option<Result<ExitReport, Error>>>,
 }
+
+#[derive(Clone, Copy)]
+enum Stop {
+    Unload,
+    Remove,
+    Abort,
+}
+
 impl Runtime {
-    pub fn stop(&self) {
-        *self.gate.lock().expect("plugin admission lock") = true;
+    // Waiters only advance clones of this receiver. The supervisor publishes
+    // once, after reaping the child and closing the socket directory.
+    fn occupies_slot(&self) -> bool {
+        matches!(self.done.has_changed(), Ok(false))
+    }
+
+    fn stop(&self, reason: Stop) {
+        let was_closing =
+            std::mem::replace(&mut *self.gate.lock().expect("plugin admission lock"), true);
+        // An explicit removal or close can drain a stalled unload. A failure
+        // during graceful cleanup must not implicitly grant permission to kill.
+        if matches!(reason, Stop::Remove) || (!was_closing && matches!(reason, Stop::Abort)) {
+            self.force_after_grace.cancel();
+        }
         self.stop.cancel();
         self.tracker.close();
     }
@@ -265,7 +292,7 @@ impl Runtime {
             &mut self.failure.lock().expect("plugin failure lock"),
             error,
         );
-        self.stop();
+        self.stop(Stop::Abort);
     }
     pub fn stopped_error(&self) -> Error {
         self.failure
@@ -539,6 +566,7 @@ impl Host {
             registry: Mutex::new(Registry {
                 closing: false,
                 next_plugin_key: 1,
+                reserved: 0,
                 plugins: Vec::new(),
             }),
             scheduler: Arc::new(Scheduler {
@@ -566,7 +594,7 @@ impl Host {
 
     /// Register the only process for this plugin ID, rejecting any existing version.
     pub async fn register(&self, registration: Registration) -> Result<PluginHandle, Error> {
-        self.register_inner(registration, false, None).await
+        self.register_inner(registration, false, None, None).await
     }
 
     /// Register an artifact in the non-executor namespace.
@@ -575,7 +603,7 @@ impl Host {
         &self,
         registration: Registration,
     ) -> Result<PluginHandle, Error> {
-        self.register_inner(registration, true, None).await
+        self.register_inner(registration, true, None, None).await
     }
 
     /// Register one process per (executor, plugin ID, artifact). The executor
@@ -585,10 +613,7 @@ impl Host {
         executor: &str,
         registration: Registration,
     ) -> Result<PluginHandle, Error> {
-        if executor.is_empty() || executor.len() > 256 {
-            return Err(Error::Invalid("invalid executor identity"));
-        }
-        self.register_inner(registration, true, Some(executor))
+        self.register_inner(registration, true, Some(executor), None)
             .await
     }
 
@@ -597,7 +622,11 @@ impl Host {
         registration: Registration,
         allow_versions: bool,
         executor: Option<&str>,
+        reservation: Option<&mut usize>,
     ) -> Result<PluginHandle, Error> {
+        if executor.is_some_and(|id| id.is_empty() || id.len() > 256) {
+            return Err(Error::Invalid("invalid executor identity"));
+        }
         if registration.plugin_id.is_empty()
             || registration.plugin_id.len() > 256
             || registration.artifact.is_empty()
@@ -631,13 +660,18 @@ impl Host {
                 }
                 match conflicts.next() {
                     None => {
-                        break registry.reserve(&registration, executor, &self.scheduler)?;
+                        break registry.reserve(
+                            &registration,
+                            executor,
+                            &self.scheduler,
+                            reservation,
+                        )?;
                     }
                     Some(p) => p.runtime.clone(),
                 }
             };
             // Join a cancelled startup or an in-flight removal before reusing its slot.
-            let _ = self.retire(&retiring).await;
+            let _ = self.wait_for_removal(&retiring).await;
         };
         let runtime = supervisor.runtime.clone();
         let (ready_tx, ready) = oneshot::channel();
@@ -658,7 +692,8 @@ impl Host {
             }
             other => {
                 let error = other.err().unwrap_or_else(|| runtime.stopped_error());
-                let _ = self.retire(&runtime).await;
+                runtime.stop(Stop::Abort);
+                let _ = self.wait_for_removal(&runtime).await;
                 guard.pending.take();
                 Err(error)
             }
@@ -667,7 +702,7 @@ impl Host {
 
     /// Remove the only registered process. Ambiguous IDs leave all processes running.
     pub async fn remove(&self, plugin_id: &str) -> Result<ExitReport, Error> {
-        self.remove_inner(plugin_id, None, None).await
+        self.remove_inner(plugin_id, None, None, Stop::Remove).await
     }
 
     /// Stop and reap the non-executor registration of the selected artifact.
@@ -676,7 +711,8 @@ impl Host {
         plugin_id: &str,
         artifact: &str,
     ) -> Result<ExitReport, Error> {
-        self.remove_inner(plugin_id, Some(artifact), None).await
+        self.remove_inner(plugin_id, Some(artifact), None, Stop::Remove)
+            .await
     }
 
     /// Stop and reap only this executor's process for the selected artifact.
@@ -686,7 +722,29 @@ impl Host {
         plugin_id: &str,
         artifact: &str,
     ) -> Result<ExitReport, Error> {
-        self.remove_inner(plugin_id, Some(artifact), Some(executor))
+        self.remove_inner(plugin_id, Some(artifact), Some(executor), Stop::Remove)
+            .await
+    }
+
+    /// Request graceful shutdown of an idle version. A timeout only ends this
+    /// wait. The supervisor retains the slot until the process is reaped.
+    pub async fn unload_version(
+        &self,
+        plugin_id: &str,
+        artifact: &str,
+    ) -> Result<ExitReport, Error> {
+        self.remove_inner(plugin_id, Some(artifact), None, Stop::Unload)
+            .await
+    }
+
+    /// Gracefully unload only the named executor's instance of this version.
+    pub async fn unload_executor(
+        &self,
+        executor: &str,
+        plugin_id: &str,
+        artifact: &str,
+    ) -> Result<ExitReport, Error> {
+        self.remove_inner(plugin_id, Some(artifact), Some(executor), Stop::Unload)
             .await
     }
 
@@ -695,8 +753,9 @@ impl Host {
         plugin_id: &str,
         artifact: Option<&str>,
         executor: Option<&str>,
+        reason: Stop,
     ) -> Result<ExitReport, Error> {
-        let runtime = {
+        let (runtime, timeout) = {
             let mut registry = self.registry.lock().expect("plugin registry lock");
             registry.discard_reaped();
             let mut matches = registry.plugins.iter_mut().filter(|p| {
@@ -712,13 +771,20 @@ impl Host {
             }
             // Removal is committed even if the caller drops the wait for reaping.
             plugin.retiring = true;
-            plugin.runtime.clone()
+            (plugin.runtime.clone(), plugin.shutdown_timeout)
         };
-        self.retire(&runtime).await
+        runtime.stop(reason);
+        let wait = self.wait_for_removal(&runtime);
+        if matches!(reason, Stop::Unload) {
+            tokio::time::timeout(timeout, wait)
+                .await
+                .map_err(|_| Error::Timeout)?
+        } else {
+            wait.await
+        }
     }
 
-    async fn retire(&self, runtime: &Arc<Runtime>) -> Result<ExitReport, Error> {
-        runtime.stop();
+    async fn wait_for_removal(&self, runtime: &Arc<Runtime>) -> Result<ExitReport, Error> {
         let result = runtime.wait().await;
         self.registry
             .lock()
@@ -735,7 +801,7 @@ impl Host {
             registry.plugins.iter().map(|p| p.runtime.clone()).collect()
         };
         for plugin in &plugins {
-            plugin.stop();
+            plugin.stop(Stop::Remove);
         }
         let mut failure = None;
         for plugin in plugins {
@@ -755,7 +821,7 @@ impl Drop for Host {
             .plugins
             .iter()
         {
-            plugin.runtime.stop();
+            plugin.runtime.stop(Stop::Remove);
         }
     }
 }
@@ -766,7 +832,7 @@ struct RegisterGuard<'a> {
 impl Drop for RegisterGuard<'_> {
     fn drop(&mut self) {
         if let Some(runtime) = &self.pending {
-            runtime.stop();
+            runtime.stop(Stop::Abort);
             let mut registry = self.host.registry.lock().expect("plugin registry lock");
             if let Some(p) = registry
                 .plugins
@@ -819,7 +885,7 @@ impl PluginHandle {
         self.runtime.cache_stats()
     }
     pub async fn close(&self) -> Result<ExitReport, Error> {
-        self.runtime.stop();
+        self.runtime.stop(Stop::Remove);
         self.runtime.wait().await
     }
     pub async fn wait_exit(&self) -> Result<ExitReport, Error> {
@@ -895,7 +961,6 @@ async fn supervise(
             }
         }
     }
-    runtime.stop();
     // Calls cancel their exact leases before transport and process cleanup.
     runtime.tracker.wait().await;
     let result = reap(
@@ -903,6 +968,7 @@ async fn supervise(
         status,
         request_shutdown(runtime.client().ok()),
         registration.shutdown_timeout,
+        &runtime.force_after_grace,
     )
     .await;
     // Failed preparation may still own an unconsumed descriptor. Close it before
@@ -1040,6 +1106,7 @@ async fn reap(
     status: Option<ExitStatus>,
     shutdown: impl Future<Output = bool>,
     grace: Duration,
+    force_after_grace: &CancellationToken,
 ) -> Result<ExitReport, Error> {
     let Some(child) = child.as_mut() else {
         return Ok(ExitReport {
@@ -1053,9 +1120,13 @@ async fn reap(
         // The socket can close before waitpid can observe the child's exit.
         // A reply, including an SDK error, identifies a handled Shutdown.
         let replied = shutdown.await;
-        match tokio::time::timeout(grace, child.wait()).await {
-            Ok(result) => (result?, replied),
-            Err(_) => {
+        tokio::select! {
+            biased;
+            result = child.wait() => (result?, replied),
+            _ = async {
+                tokio::time::sleep(grace).await;
+                force_after_grace.cancelled().await;
+            } => {
                 // Always wait, including when signalling the child fails.
                 let kill = child.start_kill();
                 let status = child.wait().await;
@@ -1119,9 +1190,15 @@ mod tests {
             drop(exit_gate);
             replied
         };
-        let crash = reap(&mut Some(child), None, shutdown, Duration::from_secs(5))
-            .await
-            .unwrap_err();
+        let crash = reap(
+            &mut Some(child),
+            None,
+            shutdown,
+            Duration::from_secs(5),
+            &CancellationToken::new(),
+        )
+        .await
+        .unwrap_err();
         retain_failure(&mut failure, crash);
         assert!(matches!(failure, Some(Error::Crashed(status)) if status.code() == Some(73)));
     }
@@ -1295,6 +1372,7 @@ mod tests {
         let runtime = Arc::new(Runtime {
             gate: Mutex::new(false),
             stop: CancellationToken::new(),
+            force_after_grace: CancellationToken::new(),
             tracker: TaskTracker::new(),
             client: Mutex::new(None),
             manifest: OnceLock::new(),

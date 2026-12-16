@@ -12,8 +12,7 @@ pool independently admits up to `global` calls across the host, up to
 128 waiters across the host. The host sets `WEFT_PLUGIN_SLOTS` on the owned executable,
 overriding registration environment entries. For development sockets,
 set that value when starting the server. `Host::new()` defaults to 12 global
-and four per provider in each pool. At most 64 plugin processes can be
-registered at once.
+and four per provider in each pool. The host has 64 process slots.
 
 External calls return `Error::Capacity` immediately when their queue is full.
 Ingest uses `describe_when_ready`, `discover_stream_when_ready`,
@@ -140,11 +139,32 @@ artifact. `register_version` and `remove_version` address only registrations
 outside the executor pool. Every process counts against the host limit,
 including pending handshakes and processes being reaped.
 
+`host.process_capacity()` reports occupied slots as the sum of `starting`,
+`resident` and `exiting`. The `executor_replicas` count is a subset. Add
+`reserved` to get the total committed against `limit`. A reaped failure
+remains available to `remove` and `close` without occupying a slot.
+
+On an `Arc<Host>`, `host.reserve_processes(count)?` reserves all requested
+slots atomically, including a valid request for zero. Use the returned
+reservation's `register_version` and `register_executor` methods to start
+processes. An admitted start consumes one reservation slot before handshake.
+Cancelled or failed starts return that slot to the host only after cleanup.
+Dropping the reservation releases any unused slots. Direct registrations
+share the same limit and cannot use another caller's reservation.
+
 The caller selects which handle to lend to new work and tracks durable pins.
 While preventing new borrows, check `handle.is_exclusively_held()` before
 retiring a version. It accounts for handle clones, queued and running calls,
 unconsumed streams and pending worker cleanup. It cannot detect durable pins or
 owners sharing the same handle through an outer pointer.
+
+For an idle version, `host.unload_version(id, artifact).await` and
+`host.unload_executor(executor, id, artifact).await` request graceful
+shutdown without authorizing a kill. The wait is bounded by the registration's
+`shutdown_timeout`. On `Error::Timeout` or cancellation the supervisor
+continues waiting, and the slot remains in `exiting` through process and socket
+cleanup. The original handle's `wait_exit()` observes the final result.
+Explicit removal or close can still enforce the normal shutdown deadline.
 
 `host.remove_version(id, artifact).await` stops and reaps the ordinary process.
 `host.remove_executor(executor, id, artifact).await` targets only the named
