@@ -1,6 +1,6 @@
 use crate::{
-    CatalogCursor, CatalogError, CatalogResult, DesiredEntry, DirectoryPage, Entry, EntryKind,
-    MAX_PAGE, MountConfig, OccurrenceId,
+    CatalogCursor, CatalogError, CatalogResult, DesiredEntry, DirectoryPage, DirectoryPageError,
+    Entry, EntryKind, MAX_PAGE, MountConfig, OccurrenceId,
     entities::{derived, entry, mount, object},
     graph, names, schema, sql, staging,
 };
@@ -89,6 +89,13 @@ impl CatalogStore {
     /// Immediate SQLite transactions fence file metadata before catalog SQL.
     /// Callers composing `weft-writeback` must roll back this entire transaction on any error.
     pub async fn begin(&self) -> CatalogResult<DatabaseTransaction> {
+        self.begin_with(CatalogError::from).await
+    }
+
+    async fn begin_with<E: From<CatalogError>>(
+        &self,
+        begin_error: impl FnOnce(sea_orm::DbErr) -> E,
+    ) -> Result<DatabaseTransaction, E> {
         self.check_backend()?;
         let tx = self
             .connection
@@ -96,7 +103,8 @@ impl CatalogStore {
                 sqlite_transaction_mode: Some(sea_orm::SqliteTransactionMode::Immediate),
                 ..Default::default()
             })
-            .await?;
+            .await
+            .map_err(begin_error)?;
         if let Err(error) = weft_storage::lock_file_lifecycle(&tx).await {
             // Preserve the helper's safe database cause without exposing raw SQL.
             let primary = match error {
@@ -105,7 +113,7 @@ impl CatalogStore {
                 }
                 _ => CatalogError::Schema,
             };
-            return sql::finish(tx, Err(primary)).await;
+            return sql::finish(tx, Err(primary)).await.map_err(E::from);
         }
         Ok(tx)
     }
@@ -346,6 +354,20 @@ impl CatalogStore {
         limit: u32,
         lease_generation: Option<&str>,
     ) -> CatalogResult<DirectoryPage> {
+        self.page_for_mount(mount, parent, after, limit, lease_generation)
+            .await
+            .map_err(CatalogError::from)
+    }
+
+    /// Preserve the exact failure stage for native directory enumeration.
+    pub async fn page_for_mount(
+        &self,
+        mount: &str,
+        parent: OccurrenceId,
+        after: &str,
+        limit: u32,
+        lease_generation: Option<&str>,
+    ) -> Result<DirectoryPage, DirectoryPageError> {
         let public_parent = parent;
         use crate::derived::read::{self, Directory};
         if let Some(page) = read::probe::page(
@@ -382,13 +404,13 @@ impl CatalogStore {
                     limit,
                 )
                 .await;
-                return sql::finish(tx, result).await;
+                return sql::finish(tx, result).await.map_err(Into::into);
             }
             Ok(Directory::Current(parent)) => sql::finish(tx, Ok(parent)).await?,
-            Err(error) => return sql::finish(tx, Err(error)).await,
+            Err(error) => return sql::finish(tx, Err(error)).await.map_err(Into::into),
         };
         if !(1..=MAX_PAGE).contains(&limit) {
-            return Err(CatalogError::Invalid);
+            return Err(CatalogError::Invalid.into());
         }
         let (after_id, after_occurrence, saved_generation) = if after.is_empty() {
             (String::new(), 0, String::new())
@@ -401,19 +423,19 @@ impl CatalogStore {
                 String,
             ) = sql::decode(after).map_err(|_| CatalogError::Invalid)?;
             if saved_mount != mount {
-                return Err(CatalogError::Invalid);
+                return Err(CatalogError::Invalid.into());
             }
             if saved_parent != public_parent {
                 return Err(if generation.is_empty() {
-                    CatalogError::Invalid
+                    CatalogError::Invalid.into()
                 } else {
-                    CatalogError::StaleDirectory
+                    CatalogError::StaleDirectory.into()
                 });
             }
             sql::uuid(&id)?;
             (id, sql::number(occurrence)?, generation)
         };
-        let tx = self.begin().await?;
+        let tx = self.begin_with(DirectoryPageError::BeginImmediate).await?;
         let result = async {
             let current_generation = match lease_generation {
                 Some(generation) => generation.to_owned(),
@@ -564,7 +586,7 @@ impl CatalogStore {
             })
         }
         .await;
-        sql::finish(tx, result).await
+        sql::finish(tx, result).await.map_err(Into::into)
     }
 
     /// Query one desired edge for `weft-mount-publisher`. Reading it never changes an applied row.

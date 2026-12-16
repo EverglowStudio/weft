@@ -427,6 +427,12 @@ Immutable local reads use the FileReader's own CAS pin for their full lifetime.
 Admission uses owned tasks: dropping a request or close observer never cancels
 the accepted SQL/disk work or its refresh, and failures reach `wait_failure`.
 
+If an ordinary directory page's first `BEGIN IMMEDIATE` returns SQLite
+`SQLITE_BUSY` (query code 5), the host records the anonymous database diagnostic
+and returns `Capacity` (EBUSY). The caller can submit the same lease and cursor
+again. The host does not retry. A second observation under CAS use, lifecycle
+work, commits, rollback and mutations retain their existing failure handling.
+
 ## Native content incarnations
 
 Wire `Snapshot.native_incarnation` and `ItemRequest.native_incarnation` are

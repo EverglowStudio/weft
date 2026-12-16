@@ -871,6 +871,221 @@ fn assert_db_failure_pool_timeout_records(
 }
 
 #[tokio::test(flavor = "current_thread")]
+async fn db_failure_native_page_busy_preserves_the_lease_and_cursor() {
+    use std::time::Duration;
+    use weft_host_logging::{Counts, Logging};
+    use weft_storage::sea_orm::{
+        ConnectionTrait, SqliteTransactionMode, TransactionOptions, TransactionTrait,
+        sea_query::{Alias, Query},
+    };
+
+    const WAIT: Duration = Duration::from_secs(15);
+    let logs = tempfile::tempdir().unwrap();
+    let logging = Logging::open(logs.path(), "off,weft::db_failure=warn").unwrap();
+    let _default = tracing::dispatcher::set_default(&logging.dispatch());
+    let f = Fixture::new().await;
+    let inner = &f.mount.inner;
+    let root = f.mount.get_root(f.session.mount_id.clone()).await.unwrap();
+    let parent = target(&f.session, &root);
+    let lease = f
+        .mount
+        .begin_directory(wire::BeginDirectoryRequest {
+            target: parent.clone(),
+            lease_id: id(),
+        })
+        .await
+        .unwrap();
+    assert!(lease.generation.is_empty());
+    let mut page = wire::PageRequest {
+        target: parent.clone(),
+        through: String::new(),
+        limit: 1,
+        lease_id: Some(lease.lease_id.clone()),
+        include_dots: false,
+    };
+    let first = f.mount.page(page.clone()).await.unwrap();
+    assert_eq!(first.entries.len(), 1);
+    assert!(first.has_more && !first.through.is_empty());
+    page.through = first.through;
+    let items = inner.items.lock().unwrap().len();
+    let cursor = inner.catalog.cursor(&f.session.mount_id).await.unwrap();
+
+    // The Owner has an independent pool on the same WAL database. Keep
+    // maintenance queued there while the platform pool serves the page.
+    let (locked, ready) = tokio::sync::oneshot::channel();
+    let (release, done) = tokio::sync::oneshot::channel();
+    let writer = inner.owner.storage(move |store| {
+        Box::pin(async move {
+            let tx = store
+                .connection()
+                .begin_with_options(TransactionOptions {
+                    sqlite_transaction_mode: Some(SqliteTransactionMode::Immediate),
+                    ..Default::default()
+                })
+                .await
+                .unwrap();
+            let mode = tx
+                .query_one(
+                    Query::select()
+                        .column(Alias::new("journal_mode"))
+                        .from(Alias::new("pragma_journal_mode")),
+                )
+                .await
+                .unwrap()
+                .unwrap()
+                .try_get::<String>("", "journal_mode")
+                .unwrap();
+            assert_eq!(mode, "wal");
+            locked.send(()).unwrap();
+            done.await.unwrap();
+            tx.rollback().await.unwrap();
+            Ok(())
+        })
+    });
+    let request = async {
+        ready.await.unwrap();
+        let result = f.mount.page(page.clone()).await;
+        release.send(()).unwrap();
+        result
+    };
+    let (writer, result) = tokio::time::timeout(WAIT, async { tokio::join!(writer, request) })
+        .await
+        .unwrap();
+    writer.unwrap();
+    assert!(matches!(
+        result,
+        Err(wire::MountError::Failure {
+            code: wire::FailureCode::Capacity,
+            ..
+        })
+    ));
+    assert!(inner.failure.borrow().is_none());
+    assert!(inner.host_failure.borrow().is_none());
+    assert!(!inner.admission.lock().unwrap().closing);
+    assert!(!inner.scheduler_stop.is_cancelled());
+    assert_eq!(inner.items.lock().unwrap().len(), items);
+    assert_eq!(inner.page_lease(&page).unwrap(), Some(lease.generation));
+    assert_eq!(
+        inner.catalog.cursor(&f.session.mount_id).await.unwrap(),
+        cursor
+    );
+
+    let next = f.mount.page(page).await.unwrap();
+    assert_eq!(next.entries.len(), 1);
+    assert!(!next.has_more);
+    let expected = if first.entries[0].entry.identity() == f.first.entry.identity() {
+        &f.alias
+    } else {
+        assert_eq!(first.entries[0].entry.identity(), f.alias.entry.identity());
+        &f.first
+    };
+    assert_eq!(next.entries[0].entry.identity(), expected.entry.identity());
+    assert_eq!(
+        next.entries[0].native_incarnation,
+        expected.native_incarnation
+    );
+    f.mount
+        .end_directory(wire::EndDirectoryRequest {
+            session: f.session.clone(),
+            lease_id: lease.lease_id,
+        })
+        .await
+        .unwrap();
+    f.mount
+        .reclaim(wire::ReclaimRequest {
+            target: parent,
+            retain_id: root.retain_id.unwrap(),
+        })
+        .await
+        .unwrap();
+    tokio::time::timeout(WAIT, f.finish()).await.unwrap();
+
+    assert_eq!(logging.close().await.unwrap(), Counts::default());
+    let output = std::fs::read(logs.path().join(weft_host_logging::ACTIVE_FILE)).unwrap();
+    let mut record: serde_json::Value = serde_json::from_slice(&output).unwrap();
+    super::check_diagnostic_frame(&mut record, 1);
+    assert_eq!(record["target"], "weft::db_failure");
+    assert_eq!(record["level"], "WARN");
+    assert_eq!(
+        record["fields"],
+        serde_json::json!({
+            "entry": "native",
+            "op": "page",
+            "pool": "platform",
+            "scope": "native_work",
+            "db_category": "query",
+            "sqlite_code": 5,
+            "elapsed_us": record["fields"]["elapsed_us"].as_u64().unwrap(),
+        })
+    );
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn db_failure_native_page_closed_writer_pool_remains_fatal() {
+    use std::time::Duration;
+    use weft_storage::{DatabaseCategory, DatabaseError};
+
+    const WAIT: Duration = Duration::from_secs(15);
+    let f = Fixture::new().await;
+    let inner = &f.mount.inner;
+    let root = f.mount.get_root(f.session.mount_id.clone()).await.unwrap();
+    let page = wire::PageRequest {
+        target: target(&f.session, &root),
+        through: String::new(),
+        limit: 1,
+        lease_id: None,
+        include_dots: false,
+    };
+    inner
+        .store
+        .connection()
+        .get_sqlite_connection_pool()
+        .close()
+        .await;
+    assert!(matches!(
+        f.mount.page(page.clone()).await,
+        Err(wire::MountError::Failure {
+            code: wire::FailureCode::Io,
+            ..
+        })
+    ));
+    let Some(crate::Error::Catalog(catalog::CatalogError::Database(cause))) =
+        inner.failure.borrow().clone()
+    else {
+        panic!("the original catalog failure must remain fatal");
+    };
+    let safe = DatabaseError::from(cause.as_ref().clone());
+    assert_eq!(safe.category(), DatabaseCategory::PoolClosed);
+    let Some(crate::Error::Catalog(catalog::CatalogError::Database(host_cause))) =
+        inner.host_failure.borrow().clone()
+    else {
+        panic!("the host must retain the same failure");
+    };
+    assert!(Arc::ptr_eq(&cause, &host_cause));
+    assert!(inner.admission.lock().unwrap().closing);
+    assert!(inner.scheduler_stop.is_cancelled());
+    assert!(matches!(
+        f.mount.page(page).await,
+        Err(wire::MountError::Failure {
+            code: wire::FailureCode::Closed,
+            ..
+        })
+    ));
+    assert!(
+        tokio::time::timeout(WAIT, f.mount.detach(f.session.clone()))
+            .await
+            .unwrap()
+            .is_err()
+    );
+    assert!(
+        tokio::time::timeout(WAIT, f.host.close())
+            .await
+            .unwrap()
+            .is_err()
+    );
+}
+
+#[tokio::test(flavor = "current_thread")]
 async fn db_failure_native_read_pool_timeout_is_retryable_in_the_same_session() {
     use std::time::Duration;
     use weft_host_logging::{Counts, Logging};

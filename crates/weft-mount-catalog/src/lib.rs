@@ -36,7 +36,7 @@ pub use derived::live::{DeferredLiveChanges, FIRST_DIRECTORY_ALIAS, LiveChange, 
 pub use derived::retirement::RETIRING_BATCH_LIMIT;
 pub use derived::shared::shared_occurrence_ordinal;
 pub use derived_types::*;
-pub use error::{CallbackObsoleteReason, CatalogError, CatalogResult};
+pub use error::{CallbackObsoleteReason, CatalogError, CatalogResult, DirectoryPageError};
 pub use generation::{
     DerivedPlanIdentity, FrozenGeneration, FrozenNode, FrozenNodeKind, GenerationExecution,
     GenerationPublication, GenerationPublicationPhase, GenerationRootRef, GenerationStep,

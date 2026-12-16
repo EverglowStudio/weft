@@ -487,6 +487,12 @@ shadows an unpublished replacement. Such candidates advance the cursor and can
 produce a short page; callers continue while `has_more` is true. Cursors describe
 live keyset traversal, not a frozen concurrent graph snapshot.
 
+`page_for_mount` preserves a failed `BEGIN IMMEDIATE` as
+`DirectoryPageError::BeginImmediate` before the file lifecycle fence or any page
+write. Snapshot reads, the fence, page work, commit and rollback keep their
+catalog errors. `page` and `page_with_generation` return the original
+`CatalogError` for every stage.
+
 `rename(&Store, &RenameEntry)` and `unlink(&Store, &UnlinkEntry)` use actual Item storage
 mutations, catalog changes and an operation receipt in one Immediate transaction.
 Use the same Store passed to the catalog. Rename/move preserves the source edge,

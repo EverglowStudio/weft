@@ -11,7 +11,7 @@ use std::{
 use tracing::instrument::WithSubscriber;
 use weft_mount_bridge::{self as wire, MountFuture, MountService};
 use weft_mount_catalog as catalog;
-use weft_storage::{DatabaseCategory, DatabaseError};
+use weft_storage::{DatabaseBackend, DatabaseCategory, DatabaseError};
 
 enum NativeOperation {
     ReadOnly(&'static str),
@@ -35,6 +35,28 @@ fn retry_catalog_acquire(op: &'static str, started: Instant, error: Error) -> Er
     } else {
         error
     }
+}
+
+fn page_catalog_error(
+    started: Instant,
+    first_observation: bool,
+    error: catalog::DirectoryPageError,
+) -> Error {
+    const SQLITE_BUSY: i32 = 5;
+    if first_observation && let catalog::DirectoryPageError::BeginImmediate(cause) = &error {
+        let diagnostic = DatabaseError::from(cause.clone());
+        if diagnostic.category() == DatabaseCategory::Query
+            && diagnostic.code().is_some_and(|code| {
+                code.backend() == DatabaseBackend::Sqlite
+                    && code.value().parse::<i32>() == Ok(SQLITE_BUSY)
+            })
+        {
+            let error = catalog::CatalogError::from(error).into();
+            super::database_failure("native", "page", "native_work", started.elapsed(), &error);
+            return Error::Capacity;
+        }
+    }
+    catalog::CatalogError::from(error).into()
 }
 
 fn observe_result<T>(
@@ -755,10 +777,11 @@ impl MountService for MountHost {
                                     .inspect_err(|e| {
                                         super::resource_failure("host_page_target", e, 0, 0);
                                     })?;
-                                wake_publisher = generation.as_deref().is_none_or(str::is_empty);
+                                let ordinary = generation.as_deref().is_none_or(str::is_empty);
+                                wake_publisher = ordinary;
                                 let page = inner
                                     .catalog
-                                    .page_with_generation(
+                                    .page_for_mount(
                                         &inner.options.catalog.mount_id,
                                         catalog::OccurrenceId(request.target.item.occurrence_id),
                                         &request.through,
@@ -766,13 +789,13 @@ impl MountService for MountHost {
                                         generation.as_deref(),
                                     )
                                     .await
+                                    // A second observation under CAS use follows an
+                                    // already committed page. Preserve its failures.
+                                    .map_err(|error| {
+                                        page_catalog_error(started, ordinary && file_use.is_none(), error)
+                                    })
                                     .inspect_err(|e| {
-                                        super::resource_failure(
-                                            "host_page_catalog",
-                                            &Error::Catalog(e.clone()),
-                                            0,
-                                            0,
-                                        )
+                                        super::resource_failure("host_page_catalog", e, 0, 0)
                                     })?;
                                 let dots = if request.include_dots {
                                     Some(
@@ -1353,4 +1376,52 @@ impl MountService for MountHost {
         }
         .boxed()
     }
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn db_failure_page_busy_requires_the_initial_writer_reservation() {
+    use catalog::{CatalogError, CatalogStore, DirectoryPageError};
+    use weft_storage::Store;
+
+    let directory = tempfile::tempdir().unwrap();
+    let url = format!("sqlite://{}/page.sqlite", directory.path().display());
+    let owner = Store::open(&url).await.unwrap();
+    let platform = Store::open_existing(&url).await.unwrap();
+    let writer = CatalogStore::new(&owner).begin().await.unwrap();
+    let Err(CatalogError::Database(cause)) = CatalogStore::new(&platform).begin().await else {
+        panic!("an ordinary catalog writer must retain its database failure");
+    };
+    writer.rollback().await.unwrap();
+    platform.close().await.unwrap();
+    owner.close().await.unwrap();
+    let diagnostic = DatabaseError::from(cause.as_ref().clone());
+    assert_eq!(diagnostic.category(), DatabaseCategory::Query);
+    let code = diagnostic.code().unwrap();
+    assert_eq!(code.backend(), DatabaseBackend::Sqlite);
+    assert_eq!(code.value(), "5");
+
+    // Reuse the real driver cause to isolate the phase check. A commit
+    // failure reaches the service through the ordinary Catalog variant.
+    let started = Instant::now();
+    let direct = CatalogError::Database(cause.clone());
+    let begin = DirectoryPageError::BeginImmediate(cause.as_ref().clone());
+    for error in [
+        page_catalog_error(started, false, begin),
+        page_catalog_error(started, true, direct.clone().into()),
+        retry_catalog_acquire("set_xattr", started, direct.clone().into()),
+    ] {
+        let Error::Catalog(CatalogError::Database(retained)) = error else {
+            panic!("only the first page reservation may return capacity");
+        };
+        assert_eq!(DatabaseError::from(retained.as_ref().clone()), diagnostic);
+    }
+    let rollback = CatalogError::Rollback {
+        primary: Box::new(direct),
+        rollback: cause,
+    };
+    assert!(matches!(
+        page_catalog_error(started, true, rollback.into()),
+        Error::Catalog(CatalogError::Rollback { .. })
+    ));
 }

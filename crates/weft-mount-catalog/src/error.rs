@@ -69,3 +69,22 @@ impl From<sea_orm::DbErr> for CatalogError {
 }
 
 pub type CatalogResult<T> = Result<T, CatalogError>;
+
+/// Only a failed writer reservation precedes the lifecycle fence and all
+/// page writes. SQLite can report the same driver code from commit.
+#[derive(Debug, thiserror::Error)]
+pub enum DirectoryPageError {
+    #[error("directory page writer reservation failed")]
+    BeginImmediate(#[source] sea_orm::DbErr),
+    #[error(transparent)]
+    Catalog(#[from] CatalogError),
+}
+
+impl From<DirectoryPageError> for CatalogError {
+    fn from(error: DirectoryPageError) -> Self {
+        match error {
+            DirectoryPageError::BeginImmediate(cause) => cause.into(),
+            DirectoryPageError::Catalog(error) => error,
+        }
+    }
+}
