@@ -51,8 +51,26 @@ pub enum InitError {
     SubscriberGone,
     #[error("a global tracing subscriber is already installed")]
     GlobalSubscriberInstalled,
+    #[error(transparent)]
+    InstallCleanup(Box<InstallCleanup>),
     #[error("logging is closing or failed")]
     Closed,
+}
+
+/// Both causes remain available to the host. The writer's private path and
+/// I/O details must not enter startup diagnostics through Display or Debug.
+#[derive(thiserror::Error)]
+#[error("global logging installation and writer cleanup failed")]
+pub struct InstallCleanup {
+    #[source]
+    pub install: InitError,
+    pub cleanup: Failure,
+}
+
+impl std::fmt::Debug for InstallCleanup {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        std::fmt::Display::fmt(self, f)
+    }
 }
 
 #[derive(Debug, Clone)]

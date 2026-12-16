@@ -9,7 +9,7 @@ mod file;
 mod record;
 
 #[cfg(not(target_arch = "wasm32"))]
-pub use control::{Counts, Failure, InitError, Logging, Observer, Status};
+pub use control::{Counts, Failure, InitError, InstallCleanup, Logging, Observer, Status};
 #[cfg(not(target_arch = "wasm32"))]
 pub use file::{ACTIVE_FILE, HISTORY_FILES, MAX_FILE_BYTES, OutputError};
 #[cfg(not(target_arch = "wasm32"))]

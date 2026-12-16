@@ -8,7 +8,7 @@ use std::{
     process::ExitCode,
     time::Duration,
 };
-use weft_host_logging::{InitError, Logging};
+use weft_host_logging::{InitError, InstallCleanup, Logging};
 
 #[cfg(unix)]
 mod unix;
@@ -66,14 +66,20 @@ pub fn exit_code<E>(result: Result<(), E>, failed: impl FnOnce(E)) -> ExitCode {
     }
 }
 
+/// Join a rejected writer before returning. If its shutdown also fails,
+/// `InitError::InstallCleanup` retains both causes for the host.
 pub async fn install_logging(
     directory: impl AsRef<Path>,
     filter: &str,
 ) -> Result<Logging, InitError> {
     let logging = Logging::open(directory, filter)?;
-    if let Err(error) = logging.install_global() {
-        let _ = logging.close().await;
-        return Err(error);
+    if let Err(install) = logging.install_global() {
+        return Err(match logging.close().await {
+            Ok(_) => install,
+            Err(cleanup) => {
+                InitError::InstallCleanup(Box::new(InstallCleanup { install, cleanup }))
+            }
+        });
     }
     Ok(logging)
 }
