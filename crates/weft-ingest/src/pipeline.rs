@@ -455,7 +455,9 @@ impl Pipeline<'_> {
         let progress = &scoped;
         let result = async {
             attempt.ensure_current()?;
-            if target.item_id.is_some() || self.excluded(&target).await? {
+            if target.item_id.is_some()
+                || (!self.defer_exclusion(&target) && self.excluded(&target).await?)
+            {
                 return Ok(None);
             }
             if target.source.directory {
@@ -489,6 +491,17 @@ impl Pipeline<'_> {
             Err(error) => Err(with_cleanup(error, cleanup.err())),
             Ok(value) => cleanup.map(|()| value),
         }
+    }
+
+    // An unversioned listing without public metadata may identify only a slot.
+    // Describe must supply the source used for the first ownership check.
+    fn defer_exclusion(&self, target: &TargetSnapshot) -> bool {
+        self.claim.snapshot().request.incremental.is_some()
+            && !target.excluded
+            && !target.source.directory
+            && target.intent.is_none()
+            && target.source.version.is_empty()
+            && target.source.public_metadata.is_empty()
     }
 
     async fn excluded(&self, target: &TargetSnapshot) -> Result<bool> {
@@ -711,7 +724,9 @@ async fn prepare_file(
                 None
             };
             let target = resolved.as_ref().unwrap_or(previous);
-            if previous.source.public_metadata != target.source.public_metadata
+            // A deferred check is mandatory even if Describe returned no metadata.
+            if (pipeline.defer_exclusion(previous)
+                || previous.source.public_metadata != target.source.public_metadata)
                 && pipeline.excluded(target).await?
             {
                 return Ok(None);
