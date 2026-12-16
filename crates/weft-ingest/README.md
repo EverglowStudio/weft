@@ -66,11 +66,13 @@ does not transfer or release route ownership.
 
 `RunHandle::wait` joins the attempt. Dropping the handle detaches the observer,
 not the operation. `jobs()` exposes bounded durable `query`, `list` and target
-queries through `JobStore::new(&Store)`. `cancel_and_wait` requests local
-cancellation, commits withdrawal, joins provider and disk cleanup, then removes
-that job's recorded import scratch files. It still joins the attempt if the SQL
-withdrawal fails, and propagates that failure. Once withdrawal is durable and the
-worker has joined, cleanup still runs when that worker returned a business error.
+queries through `JobStore::new(&Store)`. `cancel_and_wait` commits withdrawal
+before signalling the local worker, joins provider and disk cleanup, then removes
+that job's recorded import scratch files. If completion commits first, it drains
+any stale local attempt and preserves the completed receipt. If SQL withdrawal
+fails, it requests a local pause, joins the worker, keeps recoverable scratch
+and reports the failure. Once withdrawal is durable and the worker has joined,
+cleanup still runs when that worker returned a business error.
 The cancellation result retains both business and cleanup errors; query the
 durable state to observe a withdrawal that completed despite an error result.
 Calling cancellation again after a finished failure retries cleanup while

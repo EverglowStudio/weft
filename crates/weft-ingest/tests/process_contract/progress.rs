@@ -308,6 +308,172 @@ async fn five_files_with_an_unannounced_length_keep_byte_and_retry_totals() {
     h.close(true).await;
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn withdrawal_joins_a_committed_publication_without_reversing_it() {
+    use std::sync::Arc;
+    use tokio::sync::Semaphore;
+
+    let mut h = Harness::open("normal", WAIT, SIZE * 4).await;
+    let release = Arc::new(Semaphore::new(0));
+    install_completion(&mut h, {
+        let release = release.clone();
+        Arc::new(move || {
+            let release = release.clone();
+            Box::pin(async move {
+                release.acquire().await.unwrap().forget();
+                Ok(())
+            })
+        })
+    })
+    .await;
+    let request = h.request("a").await;
+    let key = &request.key;
+    h.runtime.submit(request.clone()).await.unwrap();
+    let run = h
+        .runtime
+        .start(key, h.plugin.clone(), Vec::new())
+        .await
+        .unwrap();
+    observe(&mut run.progress(), |snapshot| {
+        snapshot.durable_state == Some(JobState::Completed)
+            && matches!(snapshot.outcome, ProgressOutcome::Draining)
+    })
+    .await;
+    let completed = h
+        .runtime
+        .jobs()
+        .query(key)
+        .await
+        .unwrap()
+        .into_full()
+        .unwrap();
+    assert_eq!(
+        (completed.state, completed.published_files),
+        (JobState::Completed, 1)
+    );
+
+    let mut cancel = Box::pin(h.runtime.cancel_and_wait(key));
+    assert!(futures::poll!(cancel.as_mut()).is_pending());
+    release.add_permits(1);
+    assert_eq!(
+        tokio::time::timeout(WAIT, run.wait())
+            .await
+            .unwrap()
+            .unwrap(),
+        completed
+    );
+    assert!(futures::poll!(cancel.as_mut()).is_pending());
+    release.add_permits(1);
+    let result = tokio::time::timeout(WAIT, cancel).await.unwrap().unwrap();
+    assert_eq!(result, h.runtime.jobs().query(key).await.unwrap());
+    assert_eq!(result.into_full().unwrap(), completed);
+    assert_eq!(h.runtime.active_attempts(), 0);
+    h.close(false).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn failed_sql_withdrawal_pauses_and_retains_scratch_and_both_errors() {
+    use std::sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    };
+    use weft_ingest::{Error, jobs::JobError};
+    use weft_storage::sea_orm::{ConnectionTrait, sea_query::Index};
+
+    let mut h = Harness::open("stall", WAIT, SIZE * 4).await;
+    let fail_worker = AtomicBool::new(true);
+    install_completion(
+        &mut h,
+        Arc::new(move || {
+            let fail = fail_worker.swap(false, Ordering::SeqCst);
+            Box::pin(async move {
+                if fail {
+                    return Err(weft_core::ConnectError::unavailable("worker notification"));
+                }
+                Ok(())
+            })
+        }),
+    )
+    .await;
+    let seed = h.request("seed").await;
+    h.runtime.submit(seed.clone()).await.unwrap();
+    h.runtime.jobs().cancel(&seed.key).await.unwrap();
+    let request = h.request("a").await;
+    let key = &request.key;
+    h.runtime.submit(request.clone()).await.unwrap();
+    let run = h
+        .runtime
+        .start(key, h.plugin.clone(), Vec::new())
+        .await
+        .unwrap();
+    let writing = observe(&mut run.progress(), |snapshot| snapshot.received_bytes > 0).await;
+    let target = h
+        .runtime
+        .jobs()
+        .target(key, writing.target_key.as_deref().unwrap())
+        .await
+        .unwrap();
+    let stage = h
+        .root
+        .path()
+        .join("staging")
+        .join(target.stage_name.unwrap());
+
+    // The other row is already Cancelled. Only the attempted withdrawal
+    // violates this temporary constraint. A local pause remains writable.
+    let index = "one_job_per_state";
+    h.store
+        .connection()
+        .execute(
+            Index::create()
+                .name(index)
+                .table("weft_ingest_job")
+                .col("state")
+                .unique(),
+        )
+        .await
+        .unwrap();
+    let result = tokio::time::timeout(WAIT, h.runtime.cancel_and_wait(key))
+        .await
+        .unwrap();
+    let Err(Error::Cleanup { cause, cleanup }) = result else {
+        panic!("missing the SQL or worker failure");
+    };
+    assert!(matches!(cause.as_ref(), Error::Job(JobError::Database(db))
+        if db.code().is_some_and(|code| code.value() == "2067")));
+    assert!(matches!(cleanup.as_ref(), Error::Cleanup { cleanup, .. }
+        if matches!(cleanup.as_ref(), Error::Completion(_))));
+    assert!(matches!(
+        run.progress().latest().outcome,
+        ProgressOutcome::Failed(_)
+    ));
+    assert_eq!(h.runtime.active_attempts(), 0);
+    assert_eq!(
+        h.runtime.jobs().query(key).await.unwrap().state(),
+        JobState::Paused
+    );
+    assert!(stage.metadata().unwrap().len() > 0);
+    assert!(h.runtime.reserved_staging_bytes() > 0);
+
+    h.store
+        .connection()
+        .execute(Index::drop().name(index))
+        .await
+        .unwrap();
+    let retry = tokio::time::timeout(WAIT, h.runtime.cancel_and_wait(key))
+        .await
+        .unwrap();
+    assert!(matches!(retry, Err(Error::Cleanup { cause, .. })
+        if matches!(cause.as_ref(), Error::Job(JobError::Database(_)))));
+    assert_eq!(
+        h.runtime.jobs().query(key).await.unwrap().state(),
+        JobState::Cancelled
+    );
+    assert_staging_drained(&h);
+    assert_eq!(h.runtime.reserved_staging_bytes(), 0);
+    h.close(true).await;
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn interleaved_concurrent_targets_keep_active_targets_separate_and_remove_finished_targets() {
     use tokio::io::AsyncWriteExt;

@@ -766,6 +766,8 @@ impl IngestRuntime {
         Ok(record)
     }
 
+    /// Commit permanent withdrawal before signalling the worker. On a SQL
+    /// failure, pause the local attempt, join it and retain recoverable scratch.
     pub async fn cancel_and_wait(&self, key: &JobKey) -> Result<JobRecord> {
         key.validate()?;
         let done = {
@@ -791,27 +793,21 @@ impl IngestRuntime {
                 if !active.contains_key(key) && active.len() >= self.inner.config.max_active() {
                     return Err(Error::Capacity);
                 }
-                let progress = active
-                    .get(key)
+                let previous = active.get(key);
+                let progress = previous
                     .map(|entry| entry.progress.control())
                     .unwrap_or_else(|| {
                         ProgressState::new(key.clone(), self.inner.node.clone(), true)
                     });
                 progress.draining();
                 let task_progress = progress.clone();
-                let (stop, worker) = match active.get(key) {
-                    Some(entry) => {
-                        entry.stop.cancel();
-                        (entry.stop.clone(), Some(entry.done.clone()))
-                    }
-                    None => (CancellationToken::new(), None),
-                };
+                let stop = previous.map(|entry| entry.stop.clone()).unwrap_or_default();
+                let worker = previous.map(|entry| (entry.stop.clone(), entry.done.clone()));
                 let inner = self.inner.clone();
                 let task_key = key.clone();
                 let observation = Task::begin(
                     TaskKind::Withdraw,
-                    active
-                        .get(key)
+                    previous
                         .map(|entry| entry.observation_task_id)
                         .filter(|id| *id != 0),
                 );
@@ -1217,7 +1213,7 @@ impl Inner {
     async fn withdraw(
         self: Arc<Self>,
         key: JobKey,
-        worker: Option<Completion>,
+        worker: Option<(CancellationToken, Completion)>,
         progress: &ProgressState,
     ) -> RunResult<JobRecord> {
         let cancelled = file_io::phase(Phase::Sql, WaitReason::Database)
@@ -1228,10 +1224,15 @@ impl Inner {
             progress.durable(record.state());
         }
         let joined = match worker {
-            Some(worker) => file_io::phase(Phase::Execute, WaitReason::OwnedDrain)
-                .observe(worker.wait())
-                .await
-                .map(|_| ()),
+            Some((stop, worker)) => {
+                // Even a completed job can have a stale local attempt waiting
+                // for a permit. On SQL failure this requests only a local pause.
+                stop.cancel();
+                file_io::phase(Phase::Execute, WaitReason::OwnedDrain)
+                    .observe(worker.wait())
+                    .await
+                    .map(|_| ())
+            }
             None => Ok(()),
         };
         // Business failure does not make joined scratch unsafe to reclaim.
