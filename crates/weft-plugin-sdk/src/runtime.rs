@@ -17,7 +17,12 @@ use std::{
     },
     time::Duration,
 };
-use tokio::{net::UnixListener, runtime::Handle, sync::Notify, task::JoinSet};
+use tokio::{
+    net::UnixListener,
+    runtime::Handle,
+    sync::{Notify, watch},
+    task::JoinSet,
+};
 use tokio_util::task::{TaskTracker, task_tracker::TaskTrackerToken};
 
 pub type PluginStream = connectrpc::ServiceStream<ReadFrame>;
@@ -66,6 +71,33 @@ impl Call {
     }
 }
 
+/// Read-only cumulative acknowledgements for a single Read lease. Observing
+/// these never grants credit or changes the SDK's limit on emitted frames.
+pub struct ReadCredit {
+    consumed: watch::Receiver<u64>,
+    cancelled: CancellationToken,
+}
+
+impl ReadCredit {
+    /// Last sequence acknowledged by the host, initially zero.
+    pub fn consumed(&self) -> u64 {
+        *self.consumed.borrow()
+    }
+
+    /// Wait for an acknowledgement strictly beyond `sequence`, including one
+    /// received before this wait started. Cancellation ends the wait.
+    pub async fn wait_after(&mut self, sequence: u64) -> Result<u64, ConnectError> {
+        let cancelled = || ConnectError::canceled("plugin call cancelled");
+        tokio::select! {
+            biased;
+            _ = self.cancelled.cancelled() => Err(cancelled()),
+            result = self.consumed.wait_for(|value| *value > sequence) => {
+                result.map(|value| *value).map_err(|_| cancelled())
+            }
+        }
+    }
+}
+
 // Attach the marker at the provider boundary, before SDK frame validation.
 fn request_error(mut error: ConnectError) -> ConnectError {
     let detail = match error.code {
@@ -111,6 +143,16 @@ pub trait Plugin: Send + Sync + 'static {
         request: ReadRequest,
     ) -> impl Future<Output = Result<PluginStream, ConnectError>> + Send;
 
+    /// Override to bound speculative work by this Read's actual host ACKs.
+    fn read_with_credit(
+        &self,
+        call: Call,
+        request: ReadRequest,
+        _credit: ReadCredit,
+    ) -> impl Future<Output = Result<PluginStream, ConnectError>> + Send {
+        self.read(call, request)
+    }
+
     /// Release retained resources when a described file will not be read.
     /// Match the original Describe lease and caller scope before releasing.
     fn release(
@@ -144,6 +186,7 @@ pub trait Plugin: Send + Sync + 'static {
 struct Credit {
     sent: u64,
     consumed: u64,
+    read_acks: Option<watch::Sender<u64>>,
 }
 struct Active {
     listing: bool,
@@ -252,6 +295,15 @@ impl<P: Plugin> CallGuard<P> {
             invocation: self.active.progress.invocation().clone(),
             cancelled: self.active.cancelled.clone(),
             progress: self.active.progress.clone(),
+        }
+    }
+    fn read_credit(&self) -> ReadCredit {
+        let mut credit = self.active.credit.lock().expect("plugin credit lock");
+        let (sender, consumed) = watch::channel(credit.consumed);
+        credit.read_acks = Some(sender);
+        ReadCredit {
+            consumed,
+            cancelled: self.active.cancelled.clone(),
         }
     }
     async fn credit(&self, limit: u64) -> Result<(), ConnectError> {
@@ -728,7 +780,9 @@ impl<P: Plugin> PluginService for Server<P> {
         let guard = self.begin(request.invocation.as_option(), "read")?;
         let call = guard.call();
         let stream = {
-            let provider = self.plugin.read(call.clone(), request);
+            let provider = self
+                .plugin
+                .read_with_credit(call.clone(), request, guard.read_credit());
             tokio::pin!(provider);
             // Select only borrows the future. Declared after its pinned owner,
             // this guard cancels before provider drop, including RPC drop.
@@ -813,7 +867,16 @@ impl<P: Plugin> PluginService for Server<P> {
                     "invalid cumulative plugin credit",
                 ));
             }
-            credit.consumed = request.sequence;
+            if request.sequence > credit.consumed {
+                credit.consumed = request.sequence;
+                // Publish under the same lock so concurrent ACKs cannot be
+                // observed out of order. The transport keeps its own wakeup.
+                if let Some(acks) = &credit.read_acks
+                    && acks.send(request.sequence).is_err()
+                {
+                    credit.read_acks = None;
+                }
+            }
             drop(credit);
             active.changed.notify_one();
         }

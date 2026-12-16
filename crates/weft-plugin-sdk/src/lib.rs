@@ -109,7 +109,8 @@ pub mod route;
 mod runtime;
 #[cfg(unix)]
 pub use runtime::{
-    Call, DiscoveryStream, Plugin, PluginStream, Server, UnixClient, connect, process_slots,
+    Call, DiscoveryStream, Plugin, PluginStream, ReadCredit, Server, UnixClient, connect,
+    process_slots,
 };
 #[cfg(unix)]
 pub use tokio_util::sync::CancellationToken;

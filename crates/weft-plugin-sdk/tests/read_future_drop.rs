@@ -254,7 +254,7 @@ fn request(lease: &Invocation) -> ReadRequest {
     }
 }
 
-async fn open(server: &Server<ProbePlugin>) -> Invocation {
+async fn open(server: &Server<impl Plugin>) -> Invocation {
     let manifest = direct!(
         server,
         handshake,
@@ -279,6 +279,128 @@ async fn open(server: &Server<ProbePlugin>) -> Invocation {
     )
     .unwrap()
     .body
+}
+
+struct CreditProbe(mpsc::Sender<ReadCredit>);
+
+impl Plugin for CreditProbe {
+    fn manifest(&self) -> Manifest {
+        Manifest {
+            protocol_version: PROTOCOL_VERSION,
+            plugin_id: "read-credit".into(),
+            artifact: "source-contract".into(),
+            capabilities: vec!["read".into()],
+            ..Default::default()
+        }
+    }
+
+    async fn discover_stream(
+        &self,
+        _: Call,
+        _: DiscoverRequest,
+    ) -> Result<DiscoveryStream, ConnectError> {
+        unreachable!()
+    }
+
+    async fn read(&self, call: Call, _: ReadRequest) -> Result<PluginStream, ConnectError> {
+        let frames = (1..=16).map(move |sequence| {
+            Ok(ReadFrame {
+                invocation: call.invocation.clone().into(),
+                sequence,
+                offset: sequence - 1,
+                data: vec![1],
+                ..Default::default()
+            })
+        });
+        Ok(Box::pin(futures::stream::iter(frames)))
+    }
+
+    async fn read_with_credit(
+        &self,
+        call: Call,
+        request: ReadRequest,
+        credit: ReadCredit,
+    ) -> Result<PluginStream, ConnectError> {
+        assert!(self.0.try_send(credit).is_ok());
+        self.read(call, request).await
+    }
+}
+
+fn ack(lease: &Invocation, sequence: u64) -> AcknowledgeRequest {
+    AcknowledgeRequest {
+        invocation: lease.clone().into(),
+        sequence,
+        ..Default::default()
+    }
+}
+
+#[tokio::test]
+async fn read_credit_tracks_only_valid_advances_without_taking_the_transport_wakeup() {
+    let (send, mut receive_credit) = mpsc::channel(1);
+    let server = Server::new(CreditProbe(send)).unwrap();
+    let mut retired = None;
+    for _ in 0..2 {
+        let lease = open(&server).await;
+        let request = ReadRequest {
+            target: Target {
+                id: "file".into(),
+                version: "v1".into(),
+                size: Some(16),
+                ..Default::default()
+            }
+            .into(),
+            ..request(&lease)
+        };
+        let mut stream = direct!(server, read, ReadRequest, request).unwrap().body;
+        let mut credit = receive(&mut receive_credit).await;
+        for sequence in 1..=8 {
+            assert_eq!(
+                bounded(stream.next()).await.unwrap().unwrap().sequence,
+                sequence
+            );
+        }
+        if let Some(old) = retired.take() {
+            direct!(server, acknowledge, AcknowledgeRequest, ack(&old, 8)).unwrap();
+        }
+        assert_eq!(credit.consumed(), 0);
+        let mut observer = Box::pin(credit.wait_after(0));
+        let mut ninth = Box::pin(stream.next());
+        assert!(futures::poll!(observer.as_mut()).is_pending());
+        assert!(futures::poll!(ninth.as_mut()).is_pending());
+        let error = direct!(server, acknowledge, AcknowledgeRequest, ack(&lease, 9)).unwrap_err();
+        assert_eq!(error.code, ErrorCode::OutOfRange);
+        direct!(server, acknowledge, AcknowledgeRequest, ack(&lease, 0)).unwrap();
+        assert!(futures::poll!(observer.as_mut()).is_pending());
+        assert!(futures::poll!(ninth.as_mut()).is_pending());
+        direct!(server, acknowledge, AcknowledgeRequest, ack(&lease, 1)).unwrap();
+        assert_eq!(bounded(observer).await.unwrap(), 1);
+        assert_eq!(bounded(ninth).await.unwrap().unwrap().sequence, 9);
+
+        // The update precedes registration. A duplicate or regression cannot
+        // advance the next wait, and Cancel must interrupt it before cleanup.
+        direct!(server, acknowledge, AcknowledgeRequest, ack(&lease, 3)).unwrap();
+        assert_eq!(bounded(credit.wait_after(1)).await.unwrap(), 3);
+        let error = direct!(server, acknowledge, AcknowledgeRequest, ack(&lease, 2)).unwrap_err();
+        assert_eq!(error.code, ErrorCode::OutOfRange);
+        assert_eq!(credit.consumed(), 3);
+        let mut observer = Box::pin(credit.wait_after(3));
+        assert!(futures::poll!(observer.as_mut()).is_pending());
+        direct!(server, acknowledge, AcknowledgeRequest, ack(&lease, 3)).unwrap();
+        assert!(futures::poll!(observer.as_mut()).is_pending());
+        let mut cancel = Box::pin(async { direct!(server, cancel, Invocation, lease.clone()) });
+        assert!(futures::poll!(cancel.as_mut()).is_pending());
+        assert_eq!(
+            bounded(observer).await.unwrap_err().code,
+            ErrorCode::Canceled
+        );
+        drop(stream);
+        bounded(cancel).await.unwrap();
+        assert_eq!(
+            credit.wait_after(0).await.unwrap_err().code,
+            ErrorCode::Canceled
+        );
+        retired = Some(lease);
+    }
 }
 
 async fn assert_drop_and_finish(events: &mut Events, lease: &Invocation) {

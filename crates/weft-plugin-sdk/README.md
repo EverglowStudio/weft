@@ -236,6 +236,14 @@ provider implementations do not need to call these control RPCs themselves.
    buffering cannot bypass this application window. A late ACK for an
    already retired lease is a harmless no-op; it cannot revive the lease or
    grant credit to another invocation.
+
+   Providers can override `Plugin::read_with_credit` to receive a read-only
+   `ReadCredit` for the current lease. The default calls `Plugin::read`.
+   `consumed()` starts at zero and reports the highest frame sequence
+   acknowledged by the host. `wait_after(sequence)` returns a strictly higher
+   cumulative ACK, even if it arrived before the wait began. Canceling the
+   call interrupts the wait with `Canceled`. The SDK still limits each Read
+   to eight unacknowledged frames.
 5. `Cancel(Invocation)` is idempotent and retires that exact lease, canceling
    and waiting for its provider future/stream to drop **and its finish hook to
    succeed** before acknowledging cleanup. The host sends it after completion and on errors, deadline,
