@@ -278,6 +278,14 @@ pub type TargetPublishHook =
         &'a str,
     ) -> futures::future::BoxFuture<'a, JobResult<Option<SkipReason>>>;
 
+#[cfg(not(target_arch = "wasm32"))]
+pub type TargetExclusionCheck =
+    for<'a> fn(
+        &'a sea_orm::DatabaseTransaction,
+        &'a SubmitJob,
+        &'a str,
+    ) -> futures::future::BoxFuture<'a, JobResult<Option<SkipReason>>>;
+
 /// The host checks its durable exclusion record on the publisher's transaction.
 /// Only incremental discovery jobs use this decision; their root is a directory.
 #[cfg(not(target_arch = "wasm32"))]
@@ -287,11 +295,7 @@ pub struct TargetExclusion {
     pub identity: fn(&SubmitJob, &SourceTarget) -> JobResult<Option<String>>,
     /// Pure read-only exclusion check suitable for deferred pre-download transactions
     /// and post-publication placement checks.
-    pub excluded: for<'a> fn(
-        &'a sea_orm::DatabaseTransaction,
-        &'a SubmitJob,
-        &'a str,
-    ) -> futures::future::BoxFuture<'a, JobResult<Option<SkipReason>>>,
+    pub excluded: TargetExclusionCheck,
     /// Optional write-phase check and ownership reservation executed inside
     /// `publish_in_transaction` under the ledger write fence right before
     /// `weft_publication_object` / `SetFile` commits. Returning a reason marks
