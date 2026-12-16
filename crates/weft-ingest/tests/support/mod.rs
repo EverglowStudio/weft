@@ -257,6 +257,7 @@ impl Plugin for Fixture {
             protocol_version: PROTOCOL_VERSION,
             plugin_id: fixture_plugin_id(&self.mode).into(),
             artifact: "v1".into(),
+            incremental_discovery: self.mode == "resolve-owner",
             max_concurrent_jobs: matches!(self.mode.as_str(), "single-job" | "single-job-lru")
                 .then_some(1),
             capabilities: vec!["discover".into(), "read".into()],
@@ -277,6 +278,18 @@ impl Plugin for Fixture {
         let mut entry = target(&request.target);
         if request.describe_only {
             self.mark("resolve");
+            if self.mode == "resolve-owner" && !entry.directory {
+                entry.release_lease_id = call.invocation.lease_id;
+                entry.public_metadata = match request.context.as_slice() {
+                    b"other" => b"other".to_vec(),
+                    b"missing" => Vec::new(),
+                    b"invalid" => vec![0xff],
+                    _ => b"owner".to_vec(),
+                };
+                if matches!(request.context.as_slice(), b"missing" | b"updated") {
+                    entry.version = "v2".into();
+                }
+            }
             if self.mode == "progress-resolve" {
                 call.progress.begin(
                     ProgressPhase::Resolve,
@@ -309,6 +322,15 @@ impl Plugin for Fixture {
             loop {
                 let (targets, cursor) = if request.describe_only || !entry.directory {
                     (Vec::new(), Vec::new())
+                } else if mode == "resolve-owner" {
+                    let mut file = target("a");
+                    if request.context != b"pinned" {
+                        file.version.clear();
+                    }
+                    if request.context == b"public" {
+                        file.public_metadata = b"owner".to_vec();
+                    }
+                    (vec![file], Vec::new())
                 } else if mode == "target-fanout" {
                     wait_for_checkpoint(&marker.with_extension("listing")).await;
                     ((0..16).map(|i| target(&format!("tiny-{i}"))).collect(), Vec::new())
@@ -375,6 +397,14 @@ impl Plugin for Fixture {
                 if done { break; }
             }
         }))
+    }
+
+    async fn release(&self, _: Call, request: ReleaseRequest) -> Result<(), ConnectError> {
+        assert_eq!(self.mode, "resolve-owner");
+        assert_eq!(request.target.id, "a");
+        assert_ne!(request.target.release_lease_id, 0);
+        self.mark("release");
+        Ok(())
     }
 
     async fn finish_call(&self, call: Call) -> Result<(), ConnectError> {

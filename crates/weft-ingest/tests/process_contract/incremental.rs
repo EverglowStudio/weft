@@ -1,4 +1,4 @@
-use super::support::{WAIT, bytes, fixture_store};
+use super::support::{Harness, SIZE, WAIT, bytes, fixture_store};
 use std::{
     sync::{
         Arc,
@@ -10,7 +10,7 @@ use weft_core::{files::FileStore, managed_files::ManagedFiles};
 use weft_ingest::{
     Config, IncrementalDiscovery, IngestRuntime, JobKey, JobRecord, JobSnapshot, JobState,
     JobStore, SubmitJob,
-    jobs::{JobError, PublicationEffect},
+    jobs::{JobError, PublicationEffect, TargetExclusion},
 };
 use weft_plugin_host::{Endpoint, Executable, Host, PluginHandle, Registration};
 
@@ -18,7 +18,6 @@ const FILE_BYTES: u64 = 1024;
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn resumed_absent_pin_reuses_a_competing_publication_before_describe_or_read() {
-    use super::support::{Harness, SIZE};
     use weft_ingest::jobs::SourceTarget;
     use weft_storage::items::{DIRECTORY_TYPE, ItemContentKind, ItemMutation};
     let h = Harness::open("normal", WAIT, SIZE * 4).await;
@@ -191,6 +190,144 @@ fn next(request: &SubmitJob, bounds: IncrementalDiscovery) -> SubmitJob {
     next.key.command_id = uuid::Uuid::now_v7().to_string();
     next.incremental = Some(bounds);
     next
+}
+
+async fn run_with_exclusion(
+    h: &Harness,
+    request: &SubmitJob,
+    case: &'static str,
+    policy: TargetExclusion,
+) -> weft_ingest::Result<JobSnapshot> {
+    h.runtime.submit(request.clone()).await.unwrap();
+    std::fs::write(&h.marker, []).unwrap();
+    let run = h
+        .runtime
+        .start_resumable(
+            &request.key,
+            h.plugin.clone(),
+            Arc::new(move |_, _| Box::pin(async move { Ok(case.as_bytes().to_vec()) })),
+            policy,
+        )
+        .await
+        .unwrap();
+    tokio::time::timeout(WAIT, run.wait()).await.unwrap()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn unresolved_file_checks_the_published_owner_before_ready_or_read() {
+    let h = Harness::open("resolve-owner", WAIT, SIZE * 4).await;
+    let jobs = h.runtime.jobs();
+    let seed = h.request("root").await;
+    run(&h.runtime, &h.plugin, &seed).await;
+    let key = blake3::hash(b"a").to_hex().to_string();
+    let original = jobs.target(&seed.key, &key).await.unwrap();
+    assert_eq!(original.source.public_metadata, b"owner");
+    let object = original.publication.unwrap().object;
+    // The fixture scope is the original command ID. Compare the durable source
+    // of each candidate with the published source on the policy transaction.
+    assert_eq!(seed.publication_scope, seed.key.command_id);
+    let policy = TargetExclusion {
+        identity: |_, source| Ok(Some(source.key())),
+        excluded: |tx, request, key| {
+            Box::pin(async move {
+                let seed = JobKey {
+                    namespace: request.key.namespace.clone(),
+                    command_id: request.publication_scope.clone(),
+                };
+                let prior = JobStore::target_connection(tx, &seed, key).await?;
+                let current = JobStore::target_connection(tx, &request.key, key).await?;
+                if current.source.public_metadata != prior.source.public_metadata {
+                    return Err(JobError::Conflict);
+                }
+                Ok(None)
+            })
+        },
+        before_publish: None,
+    };
+
+    // A missing identity arrives with a new version, so it would require Read.
+    // The other cases have a Ready hit and must still pass the owner check.
+    for case in ["same", "other", "missing", "invalid"] {
+        let request = next(&seed, IncrementalDiscovery::Initial);
+        let result = run_with_exclusion(&h, &request, case, policy).await;
+        let target = jobs.target(&request.key, &key).await.unwrap();
+        if case == "same" {
+            assert_eq!(result.unwrap().published_files, 1);
+            assert_eq!(target.source.public_metadata, b"owner");
+            let receipt = target.publication.unwrap();
+            assert_eq!(receipt.effect, PublicationEffect::Unchanged);
+            assert_eq!(receipt.object, object);
+        } else {
+            assert!(matches!(
+                result,
+                Err(weft_ingest::Error::Job(JobError::Conflict))
+            ));
+            assert!(target.intent.is_none() && target.publication.is_none());
+            assert!(!target.excluded);
+        }
+        assert!(!target.source.version.is_empty());
+        assert!(target.stage_name.is_none());
+        assert_eq!(
+            std::fs::read_to_string(&h.marker).unwrap(),
+            "resolve\nresolve\nrelease\n"
+        );
+    }
+    assert_eq!(
+        jobs.publication_object(&object.reference).await.unwrap(),
+        Some(object.clone())
+    );
+
+    let updated = next(&seed, IncrementalDiscovery::Initial);
+    run_with_exclusion(&h, &updated, "updated", policy)
+        .await
+        .unwrap();
+    let target = jobs.target(&updated.key, &key).await.unwrap();
+    assert_eq!(target.source.public_metadata, b"owner");
+    let receipt = target.publication.unwrap();
+    assert_eq!(receipt.effect, PublicationEffect::Updated);
+    assert_eq!(receipt.object.item_id, object.item_id);
+    assert_eq!(receipt.object.source_version, "v2");
+    assert_eq!(target.high_water_bytes, SIZE);
+    assert!(
+        std::fs::read_to_string(&h.marker)
+            .unwrap()
+            .lines()
+            .any(|event| event == "read")
+    );
+    h.close(true).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn unresolved_file_keeps_id_suppression_before_read_and_known_files_skip_describe() {
+    let h = Harness::open("resolve-owner", WAIT, SIZE * 4).await;
+    let policy = TargetExclusion {
+        identity: |_, source| Ok(Some(source.id.clone())),
+        excluded: |_, _, id| {
+            Box::pin(
+                async move { Ok((id == "a").then_some(weft_plugin_sdk::SkipReason::Suppressed)) },
+            )
+        },
+        before_publish: None,
+    };
+    for case in ["missing", "pinned", "public"] {
+        let request = next(&h.request("root").await, IncrementalDiscovery::Initial);
+        let job = run_with_exclusion(&h, &request, case, policy)
+            .await
+            .unwrap();
+        assert_eq!((job.confirmed_skips, job.published_files), (1, 0));
+        let key = blake3::hash(b"a").to_hex().to_string();
+        let target = h.runtime.jobs().target(&request.key, &key).await.unwrap();
+        assert!(target.excluded && target.stage_name.is_none() && target.intent.is_none());
+        assert!(target.publication.is_none());
+        let events = std::fs::read_to_string(&h.marker).unwrap();
+        if case == "missing" {
+            assert_eq!(target.source.version, "v2");
+            assert_eq!(events, "resolve\nresolve\nrelease\n");
+        } else {
+            assert_eq!(events, "resolve\n");
+        }
+    }
+    h.close(false).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
