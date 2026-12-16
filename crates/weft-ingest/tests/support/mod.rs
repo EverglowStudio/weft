@@ -579,6 +579,13 @@ impl Plugin for Fixture {
                     data: bytes(offset, length), ..Default::default() };
                 offset += length as u64;
                 sequence += 1;
+                if mode == "account-quota" && call.account_ref() == Some(FIXTURE_ACCOUNT)
+                    && request.target.id == "limited-after-data" && sequence == 2
+                {
+                    let mut error = ConnectError::resource_exhausted("account stream limit");
+                    error.trailers_mut().insert("retry-after", "97".parse().unwrap());
+                    Err(error)?;
+                }
                 if mode.starts_with("capacity-provider-") && sequence == 2 {
                     wait_for_checkpoint(&marker.with_extension("read")).await;
                 }

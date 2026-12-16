@@ -7,7 +7,7 @@ use tokio::{io::AsyncWriteExt, net::UnixListener};
 use weft_core::service::Owner;
 use weft_ingest::{ContextPreparation, ProviderCapacity};
 use weft_plugin_host::{Attempt, Error as HostError};
-use weft_plugin_sdk::{DiscoverRequest, ErrorCode, ReadRequest, Target};
+use weft_plugin_sdk::{ConnectError, DiscoverRequest, ErrorCode, ReadRequest, Target};
 use weft_route::{AcquireRoute, RoutePermit, RouteRuntime, RouteSelection};
 
 #[test]
@@ -49,7 +49,7 @@ async fn request_capacity_preserves_the_other_accounts_in_flight_read() {
         .unwrap()
         .unwrap()
         .0;
-    for source in ["limited", "stream-limit"] {
+    for source in ["limited", "stream-limit", "limited-after-data"] {
         let request = h.request(source).await;
         h.runtime.submit(request.clone()).await.unwrap();
         let error = h
@@ -73,6 +73,15 @@ async fn request_capacity_preserves_the_other_accounts_in_flight_read() {
             if rpc.code == ErrorCode::ResourceExhausted),
             "{error:?}"
         );
+        if source == "limited-after-data" {
+            let rpc = std::iter::successors(std::error::Error::source(&error), |&err| err.source())
+                .find_map(|err| {
+                    err.downcast_ref::<ConnectError>()
+                        .or_else(|| err.downcast_ref::<Arc<ConnectError>>().map(AsRef::as_ref))
+                })
+                .expect("the primary RPC error must remain in the source chain");
+            assert_eq!(rpc.trailers()["retry-after"], "97");
+        }
         let failed = h
             .runtime
             .jobs()
@@ -94,7 +103,7 @@ async fn request_capacity_preserves_the_other_accounts_in_flight_read() {
         (JobState::Completed, 1, SIZE)
     );
     println!(
-        "PROVIDER_ACCOUNT refused_jobs=2 surviving_jobs=1 published_bytes={}",
+        "PROVIDER_ACCOUNT refused_jobs=3 surviving_jobs=1 published_bytes={}",
         done.published_bytes
     );
     h.host.close().await.unwrap();

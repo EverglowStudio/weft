@@ -39,6 +39,7 @@ pub enum Error {
     Completion(#[source] Arc<weft_core::ConnectError>),
     #[error("ingest failed and cleanup also failed")]
     Cleanup {
+        #[source]
         cause: Arc<Error>,
         cleanup: Arc<Error>,
     },
