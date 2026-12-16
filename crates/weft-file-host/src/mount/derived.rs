@@ -679,31 +679,44 @@ impl Inner {
         let mount = &self.options.catalog.mount_id;
         let mut pins = current
             .and_then(|_| namespace.refresh_pins(&request.plan, &self.options.catalog.space));
+        let mut guarded_retry = None;
         for attempt in 1..=4 {
             if check().is_err() {
                 return Err(Error::Closed);
             }
             let mut candidate = None;
+            let mut pinned_incremental = false;
             let result = async {
-                // Only pin a SQLite read snapshot during incremental refreshes
-                // (`current.is_some()`). Holding a single WAL read-mark across
-                // a full view build (`current.is_none()` or `DerivedRefresh::Full`)
-                // blocks SQLite WAL auto-checkpointing across hundreds of thousands
-                // of VFS writes and can bloat `library.sqlite-wal` by tens of GiB.
-                // Instead, unpinned full builds pause background remote item pulls
-                // so incoming sync rounds do not repeatedly abort multi-minute
-                // rebuilds with `ItemError::StaleVersion`.
-                let mut _pull_pause = None;
-                let mut snapshot = if let Some(pins) = &mut pins {
-                    pins.pin().await?
-                } else if current.is_some() {
-                    namespace
-                        .pin(&request.plan, &self.options.catalog.space)
-                        .await?
+                // Full builds pause pulls without retaining a SQLite WAL read-mark
+                // across the entire rebuild. A stale incremental build gets one
+                // retry that drains pulls before the new pin. Both guards end
+                // with the attempt, before cleanup or publication.
+                let guarded = guarded_retry == Some(attempt);
+                let mut _pull_pause = if current.is_none() || guarded {
+                    Some(self.pause_remote_item_pull(lane).await?)
                 } else {
-                    _pull_pause = Some(self.pause_remote_item_pull(lane).await?);
                     None
                 };
+                let mut snapshot = if current.is_some() {
+                    let pin = match &mut pins {
+                        Some(pins) => pins.pin(),
+                        None => namespace.pin(&request.plan, &self.options.catalog.space),
+                    };
+                    // The adapter may pace a pin while sync is behind. Shutdown
+                    // must release the pause even while that wait is pending.
+                    if guarded && lane != RefreshLane::Manual {
+                        tokio::select! {
+                            biased;
+                            _ = self.scheduler_stop.cancelled() => return Err(CatalogError::Closed),
+                            result = pin => result?,
+                        }
+                    } else {
+                        pin.await?
+                    }
+                } else {
+                    None
+                };
+                pinned_incremental = snapshot.is_some();
                 check()?;
                 let planned = if let Some(old) = current {
                     let reader = snapshot
@@ -741,7 +754,10 @@ impl Inner {
                             // and running the full rebuild so SQLite can auto-checkpoint
                             // WAL pages and in-flight pulls can finish without blocking.
                             snapshot = None;
-                            _pull_pause = Some(self.pause_remote_item_pull(lane).await?);
+                            pinned_incremental = false;
+                            if _pull_pause.is_none() {
+                                _pull_pause = Some(self.pause_remote_item_pull(lane).await?);
+                            }
                             check()?;
                             Some((target, plan, None))
                         }
@@ -836,6 +852,11 @@ impl Inner {
             }
             if attempt == 4 || !stale {
                 return Err(error);
+            }
+            // A local edit can still invalidate the protected snapshot. Give
+            // remote pulls their turn again on any remaining retries.
+            if pinned_incremental && guarded_retry.is_none() {
+                guarded_retry = Some(attempt + 1);
             }
         }
         Err(CatalogError::StaleDirectory.into())
@@ -1180,6 +1201,7 @@ mod tests {
 
     mod capacity;
     mod observation;
+    mod pinned_retry;
     mod recovery;
 
     fn id() -> String {
