@@ -55,6 +55,76 @@ fn exhausted() -> JobFailure {
     }
 }
 
+#[tokio::test]
+async fn sqlite_pull_defers_unresolved_file_exclusion_until_version_is_pinned() {
+    let store = fixture_store::open("sqlite::memory:").await.unwrap();
+    let jobs = JobStore::new(&store);
+    let (request, claim, root) = incremental_root(&store, &jobs).await;
+    let mut listed = source("removed", false);
+    listed.version.clear();
+    jobs.record_page(
+        &claim,
+        &root.key,
+        &[],
+        DiscoveryPage {
+            targets: &[listed],
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    let proof = claim.lease_proof();
+    let policy = TargetExclusion {
+        identity: |_, source| {
+            if source.version.is_empty() {
+                return Err(JobError::Conflict);
+            }
+            Ok(Some(source.id.clone()))
+        },
+        excluded: |_, _, id| {
+            Box::pin(async move {
+                Ok((id == "removed").then_some(weft_plugin_sdk::SkipReason::Suppressed))
+            })
+        },
+        before_publish: None,
+    };
+    let dispatch = jobs
+        .bind_lease(&proof)
+        .await
+        .unwrap()
+        .with_target_exclusion(policy);
+    let file = jobs
+        .pending_files(&request.key, "", 1)
+        .await
+        .unwrap()
+        .pop()
+        .unwrap();
+    assert!(!jobs.exclude_if_needed(&dispatch, &file).await.unwrap());
+
+    // A separate pull update pins a version but still has no public metadata.
+    let update = jobs
+        .bind_lease(&proof)
+        .await
+        .unwrap()
+        .with_target_exclusion(policy);
+    let pinned = jobs
+        .resolved(&update, &file.key, source("removed", false))
+        .await
+        .unwrap();
+    assert!(jobs.exclude_if_needed(&update, &pinned).await.unwrap());
+    let skipped = jobs.target(&request.key, &file.key).await.unwrap();
+    assert!(skipped.excluded && skipped.intent.is_none() && skipped.publication.is_none());
+    assert!(
+        jobs.pending_files(&request.key, "", 1)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    let done = jobs.complete_pull(&update).await.unwrap();
+    assert_eq!((done.confirmed_skips, done.published_files), (1, 0));
+    store.close().await.unwrap();
+}
+
 struct Pair {
     request: SubmitJob,
     claim: JobClaim,

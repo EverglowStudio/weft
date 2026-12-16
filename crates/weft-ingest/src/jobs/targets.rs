@@ -111,6 +111,8 @@ impl JobStore {
     }
 
     /// Resolve the host's current decision before starting or resuming a file transfer.
+    /// An unprepared file with neither version nor public metadata may identify only
+    /// a slot. Recheck the result of [`Self::resolved`] before Ready reuse or Read.
     pub async fn exclude_if_needed(
         &self,
         claim: &JobClaim,
@@ -123,6 +125,9 @@ impl JobStore {
             || target.excluded
             || target.source.directory
             || target.publication.is_some()
+            || (target.intent.is_none()
+                && target.source.version.is_empty()
+                && target.source.public_metadata.is_empty())
         {
             return Ok(target.excluded);
         }
