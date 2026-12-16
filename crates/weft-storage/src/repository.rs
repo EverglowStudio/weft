@@ -72,9 +72,34 @@ pub struct Store {
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) struct PinnedItemReads {
     pub tx: sea_orm::DatabaseTransaction,
-    pub assertions: std::sync::Mutex<Option<crate::items::PinnedAssertionWindow>>,
+    pub assertions: std::sync::Mutex<crate::items::PinnedAssertions>,
     #[cfg(test)]
     pub assertion_scans: std::sync::atomic::AtomicUsize,
+    #[cfg(test)]
+    pub assertion_scan_ns: std::sync::atomic::AtomicU64,
+    #[cfg(test)]
+    pub vm_blocks: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+impl PinnedItemReads {
+    // The pin owns one connection. Count approximate instruction blocks on
+    // that connection, including all probes, ordered scans and hydration.
+    async fn count_vm_blocks(
+        pool: &sqlx::SqlitePool,
+    ) -> std::sync::Arc<std::sync::atomic::AtomicUsize> {
+        let steps = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let blocks = steps.clone();
+        let mut conn = pool.acquire().await.unwrap();
+        conn.lock_handle()
+            .await
+            .unwrap()
+            .set_progress_handler(1000, move || {
+                blocks.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                true
+            });
+        steps
+    }
 }
 
 /// A stable Item projection on a separate, read-only SQLite connection.
@@ -446,6 +471,8 @@ impl Store {
             .connect_with(options)
             .await
             .map_err(|error| DbErr::Conn(sea_orm::RuntimeErr::SqlxError(error.into())))?;
+        #[cfg(test)]
+        let vm_blocks = PinnedItemReads::count_vm_blocks(&reads).await;
         let connection = sea_orm::SqlxSqliteConnector::from_sqlx_sqlite_pool(reads);
         let tx = connection.begin().await?;
         let state = Self::item_state_in_transaction(&tx, space).await?;
@@ -460,6 +487,10 @@ impl Store {
                     assertions: Default::default(),
                     #[cfg(test)]
                     assertion_scans: Default::default(),
+                    #[cfg(test)]
+                    assertion_scan_ns: Default::default(),
+                    #[cfg(test)]
+                    vm_blocks,
                 }),
             }),
             version: (&state).into(),

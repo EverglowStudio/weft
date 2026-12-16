@@ -8,6 +8,8 @@ use sea_orm::{
 };
 use std::time::{Duration, Instant};
 
+mod days;
+
 async fn fixture(count: usize) -> (tempfile::TempDir, Store, ItemSpaceKey, ItemAssertionRequest) {
     let dir = tempfile::tempdir().unwrap();
     let url = format!("sqlite://{}", dir.path().join("items.db").display());
@@ -115,7 +117,7 @@ async fn stats(pin: &ItemReadSnapshot) -> (usize, usize) {
             state
                 .assertion_scans
                 .load(std::sync::atomic::Ordering::Relaxed),
-            pending.as_ref().map_or(0, |w| {
+            pending.window.as_ref().map_or(0, |w| {
                 assert!(w.rows.capacity() <= WINDOW_ROWS);
                 w.rows.len()
             }),

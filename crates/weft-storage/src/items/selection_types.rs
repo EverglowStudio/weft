@@ -207,6 +207,27 @@ pub struct ItemAssertionRequest {
 }
 
 #[cfg(not(target_arch = "wasm32"))]
+#[derive(Default)]
+pub(crate) struct PinnedAssertions {
+    pub(super) window: Option<PinnedAssertionWindow>,
+    pub(super) days: Option<(String, PinnedDays)>,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+pub(super) enum PinnedDays {
+    First(DateGroupKey),
+    Complete(Box<[UnitDate]>),
+    Skipped,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+pub(super) struct UnitDate {
+    pub family: i32,
+    pub time: i64,
+    pub unit: i64,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
 pub(crate) struct PinnedAssertionWindow {
     pub(super) fingerprint: String,
     pub(super) through: String,

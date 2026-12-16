@@ -684,6 +684,35 @@ impl Selection {
         Ok(())
     }
 
+    /// A small set of units can still have a large fan-out. Count traversal
+    /// witnesses before DISTINCT or date ranking, once per related selector.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(super) fn source_overflow(
+        &self,
+        units: &SelectStatement,
+        limit: u64,
+    ) -> ItemResult<Option<SelectStatement>> {
+        let mut sources = Vec::new();
+        let mut probe = None;
+        for field in self.value.all_fields() {
+            if matches!(field.source, DateSourceSelector::Unit) || sources.contains(&&field.source)
+            {
+                continue;
+            }
+            sources.push(&field.source);
+            let mut owners = self
+                .relations(None)
+                .owners("pin_units", &field.source, false)?;
+            owners.clear_selects().expr(Expr::Constant(1.into()));
+            sql::union(&mut probe, owners);
+        }
+        Ok(probe.map(|mut query| {
+            let mut with = WithClause::new();
+            with.materialize("pin_units", units.clone());
+            query.with_cte(with).offset(limit).limit(1).take()
+        }))
+    }
+
     pub(super) fn probe_admitted(&self) -> &WithClause {
         self.probe_admitted.as_ref().unwrap_or(&self.admitted)
     }

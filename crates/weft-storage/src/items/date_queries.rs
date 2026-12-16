@@ -6,6 +6,8 @@ mod group_source;
 mod units;
 pub(in crate::items) use units::UnitKey;
 mod groups;
+#[cfg(not(target_arch = "wasm32"))]
+mod pinned;
 pub(in crate::items) use group_source::{GroupCorrelation, GroupValue};
 #[cfg(test)]
 mod plan_tests;

@@ -2,6 +2,12 @@
 use super::*;
 pub(in crate::items) use query_dsl::cte;
 
+enum Driver<'a> {
+    Step(&'a [DateRelationStep], SelectStatement),
+    #[cfg(not(target_arch = "wasm32"))]
+    Day(SelectStatement),
+}
+
 pub(in crate::items) struct Plan {
     pub input: QuerySource,
     pub key: ItemSpaceKey,
@@ -68,7 +74,7 @@ impl Plan {
         scope: &ItemSelectionScope,
         selector: Option<&ItemGroupSelector>,
         materialize_units: bool,
-        step_driver: Option<(&[DateRelationStep], SelectStatement)>,
+        driver: Option<Driver<'_>>,
     ) -> ItemResult<Self> {
         crdt::validate_key(key)?;
         let mut dynamic_groups = false;
@@ -98,13 +104,15 @@ impl Plan {
         scope.groups = normalize_groups(&scope.groups)?;
         let mut used_step_driver = false;
         let mut undriven_item_stream = false;
-        let base = match (&date, &matching) {
-            (Some(date), _) if dynamic_groups => date.candidate_units()?,
-            (Some(date), _) => date.select_with_groups(&scope.groups)?,
-            (None, Some(matching)) => {
+        let base = match (&date, &matching, driver) {
+            (Some(date), _, _) if dynamic_groups => date.candidate_units()?,
+            #[cfg(not(target_arch = "wasm32"))]
+            (Some(date), _, Some(Driver::Day(source))) => date.members_on_candidates(source)?,
+            (Some(date), _, _) => date.select_with_groups(&scope.groups)?,
+            (None, Some(matching), driver) => {
                 if let Some(driven) = target_driven_units(input, key, matching, &scope.groups)? {
                     driven
-                } else if let Some((steps, target_driver)) = step_driver
+                } else if let Some(Driver::Step(steps, target_driver)) = driver
                     && let Some(driven) = step_driven_units(
                         input,
                         key,
@@ -127,7 +135,7 @@ impl Plan {
                         .to_owned()
                 }
             }
-            (None, None) => return Err(ItemError::Schema),
+            (None, None, _) => return Err(ItemError::Schema),
         };
         let mut plan = Self {
             input: input.clone(),
@@ -204,12 +212,22 @@ impl Plan {
         {
             return Ok(None);
         }
+        self.date_units(date, false)
+    }
+
+    pub(super) fn date_units(
+        &self,
+        date: &date_queries::DateUnitPlan,
+        require_target: bool,
+    ) -> ItemResult<Option<SelectStatement>> {
         let (matching, unit) = date.candidate_selection();
         let candidates = if matches!(unit, DateUnitSelector::Identity)
             && let Some(driven) =
                 target_driven_units(&self.input, &self.key, matching, &self.scope.groups)?
         {
             driven
+        } else if require_target {
+            return Ok(None);
         } else {
             date.candidate_units()?
         };
@@ -237,7 +255,7 @@ impl Plan {
         {
             resolve_step_driver(tx, input, key, &steps)
                 .await?
-                .map(|driver| (steps.as_slice(), driver))
+                .map(|driver| Driver::Step(&steps, driver))
         } else {
             None
         };
@@ -250,15 +268,31 @@ impl Plan {
         Ok(result)
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(super) fn day_assertions(
+        read: Snapshot<'_>,
+        selection: &ItemAssertionSelection,
+        source: SelectStatement,
+    ) -> ItemResult<Self> {
+        Self::build_assertions(
+            read.input,
+            read.key,
+            selection,
+            &validate::steps(&selection.steps)?,
+            None,
+            Some(Driver::Day(source)),
+        )
+    }
+
     fn build_assertions(
         input: &QuerySource,
         key: &ItemSpaceKey,
         selection: &ItemAssertionSelection,
         steps: &[DateRelationStep],
         selector: Option<&ItemGroupSelector>,
-        step_driver: Option<(&[DateRelationStep], SelectStatement)>,
+        driver: Option<Driver<'_>>,
     ) -> ItemResult<Self> {
-        let mut anchor = Self::build(input, key, &selection.scope, None, true, step_driver)?;
+        let mut anchor = Self::build(input, key, &selection.scope, None, true, driver)?;
         anchor.add_steps(steps)?;
         let unit_key = date_queries::UnitKey::Assertion {
             steps: steps.to_vec(),
