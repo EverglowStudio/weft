@@ -974,10 +974,10 @@ async fn concurrent_publication(reject: bool) {
         .start(&request.key, h.plugin.clone(), ctx)
         .await
         .unwrap();
-    let (mut gate, _) = tokio::time::timeout(WAIT, listener.accept())
-        .await
-        .unwrap()
-        .unwrap();
+    let (mut gate, _) = tokio::select! {
+        result=tokio::time::timeout(WAIT, listener.accept())=>result.unwrap().unwrap(),
+        ended=leader.wait()=>panic!("leader ended before transfer: {ended:?}"),
+    };
     let live = observe(&mut leader.progress(), |s| {
         s.active_targets
             .iter()

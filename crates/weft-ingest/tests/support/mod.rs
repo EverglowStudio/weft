@@ -257,7 +257,10 @@ impl Plugin for Fixture {
             protocol_version: PROTOCOL_VERSION,
             plugin_id: fixture_plugin_id(&self.mode).into(),
             artifact: "v1".into(),
-            incremental_discovery: self.mode == "resolve-owner",
+            incremental_discovery: matches!(
+                self.mode.as_str(),
+                "resolve-owner" | "publication-claim"
+            ),
             max_concurrent_jobs: matches!(self.mode.as_str(), "single-job" | "single-job-lru")
                 .then_some(1),
             capabilities: vec!["discover".into(), "read".into()],
