@@ -7,7 +7,7 @@ use futures::stream::{FuturesUnordered, StreamExt};
 use std::sync::Arc;
 use tokio::sync::{OwnedSemaphorePermit, mpsc};
 use weft_core::diagnostics::file_io::{self, Counter, Phase, WaitReason};
-use weft_core::files::OwnedFile;
+use weft_core::files::{CHUNK_SIZE, OwnedFile};
 use weft_plugin_host::{Attempt, PluginHandle};
 use weft_plugin_sdk::{
     CancellationToken, DiscoverRequest, DiscoveryFrame, ProgressPhase, ProgressStageState,
@@ -21,6 +21,13 @@ type PendingFile = (TargetSnapshot, Option<Target>);
 // The transfer claim travels with the seal until Ready and the publication
 // receipt commit together. Dropping an unsuccessful batch wakes its waiters.
 type SealedFile = (TargetSnapshot, Option<OwnedSemaphorePermit>);
+
+// One final backfill continuation is allowed only beyond the previous try.
+// SQL can rule out a retry, but only the verified log can authorize its Read.
+struct Continuation {
+    previous_high: u64,
+    failure: Error,
+}
 
 pub(crate) async fn run(
     inner: &Arc<Inner>,
@@ -194,7 +201,7 @@ impl Pipeline<'_> {
             self.attempt.ensure_current()?;
             let progress = self.progress.for_target(&directory.key);
             if directory.item_id.is_none()
-                && let Some(target) = self.prepare_target(directory.clone(), None).await?
+                && let Some(target) = self.prepare_target(directory.clone(), None, None).await?
             {
                 self.commit_targets(std::slice::from_ref(&target)).await?;
             }
@@ -423,9 +430,18 @@ impl Pipeline<'_> {
         } else {
             None
         };
+        let backfill = matches!(
+            request.incremental,
+            Some(crate::IncrementalDiscovery::Backfill { .. })
+        );
         let mut retried = false;
-        loop {
-            match self.prepare_target(target, description.take()).await {
+        let mut continuation = None;
+        let (error, kind) = loop {
+            let previous_high = target.high_water_bytes;
+            let error = match self
+                .prepare_target(target, description.take(), continuation.as_ref())
+                .await
+            {
                 Ok(Some(prepared)) => {
                     sealed
                         .send((prepared, claim))
@@ -434,49 +450,66 @@ impl Pipeline<'_> {
                     return Ok(None);
                 }
                 Ok(None) => return Ok(None),
-                Err(error) => match error.file_failure() {
-                    FileFailure::Abort => return Err(error),
-                    FileFailure::Retry(_) if !retried => {
-                        retried = true;
-                        let progress = self.progress.for_target(&key);
-                        let backoff = progress.stage(ProgressPhase::Queued, "file_retry");
-                        let wake = tokio::select! {
-                            _ = self.writer_stop.cancelled() => Err(Error::Cancelled),
-                            _ = tokio::time::sleep(std::time::Duration::from_millis(200)) => {
-                                self.attempt.ensure_current().map_err(Error::from)
-                            }
-                        };
-                        backoff.result(&wake);
-                        wake?;
-                        progress.reset_active_target();
-                        target = sql(self
-                            .inner
-                            .jobs
-                            .target(&self.claim.snapshot().request.key, &key))
-                        .await?;
-                    }
-                    FileFailure::Record(kind) | FileFailure::Retry(kind) => {
-                        self.attempt.ensure_current()?;
-                        let failure = crate::JobFailure {
-                            kind,
-                            ..error.failure()
-                        };
-                        sql(self
-                            .inner
-                            .jobs
-                            .mark_target_failed(self.claim, &key, failure))
-                        .await?;
-                        return Ok(Some(error));
-                    }
-                },
+                Err(error) => error,
+            };
+            let kind = match error.file_failure() {
+                FileFailure::Abort => return Err(error),
+                FileFailure::Record(kind) => break (error, kind),
+                FileFailure::Retry(kind) => kind,
+            };
+            if continuation.is_some()
+                || self.stop_admission.is_cancelled()
+                || (retried && (!backfill || !error.is_provider_failure()))
+            {
+                break (error, kind);
             }
-        }
+            target = sql(self.inner.jobs.target(&request.key, &key)).await?;
+            if retried {
+                if target.stage_name.is_none()
+                    || target.staged_bytes / CHUNK_SIZE as u64 <= previous_high / CHUNK_SIZE as u64
+                {
+                    break (error, kind);
+                }
+                continuation = Some(Continuation {
+                    previous_high,
+                    failure: error,
+                });
+            }
+            let progress = self.progress.for_target(&key);
+            let backoff = progress.stage(ProgressPhase::Queued, "file_retry");
+            let delay = std::time::Duration::from_millis(if retried { 400 } else { 200 });
+            let wake = tokio::select! {
+                biased;
+                _ = self.writer_stop.cancelled() => Err(Error::Cancelled),
+                _ = self.stop_admission.cancelled() => {
+                    backoff.fail(&Error::Cancelled);
+                    return Ok(None);
+                },
+                _ = tokio::time::sleep(delay) => self.attempt.ensure_current().map_err(Error::from),
+            };
+            backoff.result(&wake);
+            wake?;
+            progress.reset_active_target();
+            retried = true;
+        };
+        self.attempt.ensure_current()?;
+        let failure = crate::JobFailure {
+            kind,
+            ..error.failure()
+        };
+        sql(self
+            .inner
+            .jobs
+            .mark_target_failed(self.claim, &key, failure))
+        .await?;
+        Ok(Some(error))
     }
 
     async fn prepare_target(
         &self,
         mut target: TargetSnapshot,
         mut description: Option<Target>,
+        continuation: Option<&Continuation>,
     ) -> Result<Option<TargetSnapshot>> {
         let Self {
             inner,
@@ -509,7 +542,15 @@ impl Pipeline<'_> {
             } else if target.intent.is_some() {
                 seal(inner, &target, disk_stop, None, None, progress).await?;
             } else {
-                return prepare_file(self, attempt, progress, &target, &mut description).await;
+                return prepare_file(
+                    self,
+                    attempt,
+                    progress,
+                    &target,
+                    &mut description,
+                    continuation,
+                )
+                .await;
             }
             attempt.ensure_current()?;
             Ok(Some(target))
@@ -722,6 +763,7 @@ async fn prepare_file(
     progress: &ProgressState,
     previous: &TargetSnapshot,
     description: &mut Option<Target>,
+    continuation: Option<&Continuation>,
 ) -> Result<Option<TargetSnapshot>> {
     let inner = pipeline.inner;
     let claim = pipeline.claim;
@@ -840,6 +882,11 @@ async fn prepare_file(
                 None
             };
             let read_start = recovered.as_ref().map_or(0, |prefix| prefix.bytes);
+            if let Some(retry) = continuation
+                && (read_start <= retry.previous_high || pipeline.stop_admission.is_cancelled())
+            {
+                return Err(retry.failure.clone());
+            }
             let target = sql(inner.jobs.resolve_for_transfer(
                 claim,
                 &previous.key,

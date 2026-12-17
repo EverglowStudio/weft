@@ -199,6 +199,12 @@ public metadata and historical publication receipt idempotently, then call
 New File receipts preserve `first_published_at_ms` across reuse and revision
 updates. `replaced_at_ms` records a committed byte replacement. Both timestamps
 are UTC milliseconds owned by the publishing transaction.
+A transient file failure normally permits one retry. During backfill, the
+same claim can continue once more if that retry failed with a transient
+provider error after advancing into a new complete block. The recorded high
+water only filters candidates. The immutable source and the local block log
+must verify a prefix beyond the prior high water before another Read.
+A wait requested by the provider does not grant another retry.
 When a file exhausts its retries, `TargetSnapshot.failure` records the error
 for the current claim. Other files can still publish. A mixed result ends the
 job in `Failed`. A new claim can retry the missing files.
