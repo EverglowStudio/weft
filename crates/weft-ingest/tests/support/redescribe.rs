@@ -13,17 +13,28 @@ impl Fixture {
         let mut entry = target(&request.target);
         let mut targets = Vec::new();
         let mut candidate_checkpoint = Vec::new();
+        let mut gate = None;
         if !request.describe_only {
             assert_eq!(entry.id, "root");
-            assert!(matches!(
-                request.incremental.start.as_ref(),
-                Some(incremental_discovery::Start::Checkpoint(value)) if value == b"before"
-            ));
+            match self.mode.as_str() {
+                "redescribe-manual" => assert!(request.incremental.is_unset()),
+                "redescribe-backfill" => assert!(matches!(
+                    request.incremental.start.as_ref(),
+                    Some(incremental_discovery::Start::Backfill(range))
+                        if range.after == b"lo" && range.through == b"hi"
+                )),
+                _ => assert!(matches!(
+                    request.incremental.start.as_ref(),
+                    Some(incremental_discovery::Start::Checkpoint(value)) if value == b"before"
+                )),
+            }
             targets.push(target("a"));
             if self.mode == "redescribe-two" {
                 targets.push(target("b"));
             }
-            candidate_checkpoint = b"after".to_vec();
+            if request.incremental.is_set() {
+                candidate_checkpoint = b"after".to_vec();
+            }
         } else if !entry.directory {
             let index = usize::from(entry.id == "b");
             let n = DESCRIBES[index].fetch_add(1, Ordering::SeqCst) + 1;
@@ -37,17 +48,22 @@ impl Fixture {
                     return Err(error);
                 }
                 (2, "redescribe-hard") => return Err(ConnectError::not_found("file removed")),
+                (2, "redescribe-second-read") => {}
                 (2, _) => return Err(ConnectError::deadline_exceeded("retry Describe timed out")),
                 (3, "redescribe-exhausted") => {
                     return Err(ConnectError::unavailable("still offline"));
                 }
                 (3, "redescribe-changed") => entry.version = "v2".into(),
+                (3, "redescribe-corrupt") => gate = Some(self.marker.with_extension("damage")),
                 _ => {}
             }
             // Only a fresh Describe can supply this private Read metadata.
             entry.metadata = vec![n as u8];
         }
         Ok(Box::pin(async_stream::try_stream! {
+            if let Some(gate) = gate {
+                wait_for_checkpoint(&gate).await;
+            }
             yield DiscoveryFrame {
                 invocation: Some(call.invocation).into(),
                 entry: Some(entry).into(),
@@ -76,6 +92,7 @@ impl Fixture {
         let end = match (generation, self.mode.as_str()) {
             (1, "redescribe-short") => TAIL,
             (1, _) => (seed + 1) * CHUNK_SIZE as u64 + TAIL,
+            (2, "redescribe-second-read") => 2 * CHUNK_SIZE as u64 + TAIL,
             (3, "redescribe-read-again") => 2 * CHUNK_SIZE as u64 + TAIL,
             _ => SIZE,
         };

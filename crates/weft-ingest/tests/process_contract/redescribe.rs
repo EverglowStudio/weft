@@ -6,9 +6,18 @@ use weft_ingest::{
 use weft_plugin_sdk::ErrorCode;
 use weft_storage::items::LocalFileStatus;
 
-async fn run(h: &Harness) -> (SubmitJob, weft_ingest::Result<JobSnapshot>, String) {
+async fn run(h: &Harness, mode: &str) -> (SubmitJob, weft_ingest::Result<JobSnapshot>, String) {
     let mut request = h.request("root").await;
-    request.incremental = Some(IncrementalDiscovery::Checkpoint(b"before".to_vec()));
+    request.incremental = match mode {
+        "redescribe-manual" => None,
+        "redescribe-backfill" => Some(IncrementalDiscovery::Backfill {
+            after: b"lo".to_vec(),
+            through: b"hi".to_vec(),
+        }),
+        _ => Some(IncrementalDiscovery::Checkpoint(b"before".to_vec())),
+    };
+    let gate = (mode == "redescribe-corrupt")
+        .then(|| tokio::net::UnixListener::bind(h.marker.with_extension("damage")).unwrap());
     h.runtime.submit(request.clone()).await.unwrap();
     let context = format!("{}:1", request.key.request_id().unwrap()).into_bytes();
     let run = h
@@ -16,6 +25,27 @@ async fn run(h: &Harness) -> (SubmitJob, weft_ingest::Result<JobSnapshot>, Strin
         .start(&request.key, h.plugin.clone(), context)
         .await
         .unwrap();
+    if let Some(gate) = gate {
+        use tokio::io::AsyncWriteExt;
+        // The first writer has drained. Damage its verified block before
+        // Describe returns, leaving the recorded high water untouched.
+        let (mut peer, _) = tokio::time::timeout(WAIT, gate.accept())
+            .await
+            .unwrap()
+            .unwrap();
+        let files = h.runtime.jobs().targets(&request.key, "", 8).await.unwrap();
+        let target = files.iter().find(|t| t.source.id == "a").unwrap();
+        assert!(target.staged_bytes >= CHUNK_SIZE as u64);
+        let path = h
+            .root
+            .path()
+            .join("staging")
+            .join(target.stage_name.as_ref().unwrap());
+        let mut file = std::fs::OpenOptions::new().write(true).open(path).unwrap();
+        std::io::Write::write_all(&mut file, &[0xff]).unwrap();
+        file.sync_data().unwrap();
+        peer.write_u8(1).await.unwrap();
+    }
     let result = tokio::time::timeout(WAIT, run.wait()).await.unwrap();
     let events = std::fs::read_to_string(&h.marker).unwrap();
     (request, result, events)
@@ -39,9 +69,14 @@ async fn checkpoint_redescribe_is_independent_for_two_files() {
     assert_resumed("redescribe-two", &["a", "b"]).await;
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn backfill_can_resume_when_retry_describe_failed_before_read() {
+    assert_resumed("redescribe-backfill", &["a"]).await;
+}
+
 async fn assert_resumed(mode: &str, ids: &[&str]) {
     let h = Harness::open(mode, WAIT, SIZE * 4).await;
-    let (request, result, events) = run(&h).await;
+    let (request, result, events) = run(&h, mode).await;
     let done = result.unwrap_or_else(|error| panic!("{error:?}\n{events}"));
     assert_eq!(done.request, request);
     assert_eq!((done.state, done.attempt), (JobState::Completed, 1));
@@ -131,6 +166,27 @@ async fn checkpoint_redescribe_cannot_retry_a_third_failure_even_after_more_prog
     assert_eq!(provider_error(&interrupted).code, ErrorCode::Unavailable);
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_corrupt_prefix_never_authorizes_a_final_read_from_zero() {
+    let failure = assert_stopped(
+        "redescribe-corrupt",
+        &["describe 1", "read 1 0", "describe 2", "describe 3"],
+    )
+    .await;
+    assert_eq!(provider_error(&failure).code, ErrorCode::DeadlineExceeded);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn manual_imports_and_ordinary_second_read_failures_keep_their_limit() {
+    let mut trace = vec!["describe 1", "read 1 0", "describe 2"];
+    let manual = assert_stopped("redescribe-manual", &trace).await;
+    assert_eq!(provider_error(&manual).code, ErrorCode::DeadlineExceeded);
+    let read = format!("read 2 {CHUNK_SIZE}");
+    trace.push(&read);
+    let failure = assert_stopped("redescribe-second-read", &trace).await;
+    assert_eq!(provider_error(&failure).code, ErrorCode::Unavailable);
+}
+
 fn provider_error(error: &weft_ingest::Error) -> &weft_plugin_sdk::ConnectError {
     use weft_plugin_host::Error as HostError;
     let mut cause = error;
@@ -145,7 +201,7 @@ fn provider_error(error: &weft_ingest::Error) -> &weft_plugin_sdk::ConnectError 
 
 async fn assert_stopped(mode: &str, expected: &[&str]) -> weft_ingest::Error {
     let h = Harness::open(mode, WAIT, SIZE * 4).await;
-    let (request, result, events) = run(&h).await;
+    let (request, result, events) = run(&h, mode).await;
     let jobs = h.runtime.jobs();
     let job = jobs.query(&request.key).await.unwrap().into_full().unwrap();
     let files = jobs.targets(&request.key, "", 8).await.unwrap();
