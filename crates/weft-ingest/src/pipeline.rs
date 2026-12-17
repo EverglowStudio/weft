@@ -80,13 +80,14 @@ pub(crate) async fn run(
         progress,
         disk_stop,
         writer_stop,
+        stop_admission: CancellationToken::new(),
         root,
     };
     let (files, receive) = mpsc::channel(256);
     let discovery = async {
         let result = pipeline.discover(files, first_file).await;
-        if result.is_err() {
-            pipeline.cancel();
+        if let Err(error) = &result {
+            pipeline.stop_after_failure(error);
         }
         result
     };
@@ -141,6 +142,7 @@ struct Pipeline<'a> {
     progress: &'a ProgressState,
     disk_stop: &'a weft_core::CancellationToken,
     writer_stop: &'a CancellationToken,
+    stop_admission: CancellationToken,
     root: String,
 }
 
@@ -149,6 +151,16 @@ impl Pipeline<'_> {
         self.attempt.cancel();
         self.disk_stop.cancel();
         self.writer_stop.cancel();
+    }
+
+    fn stop_after_failure(&self, error: &Error) {
+        if error.provider_wait() {
+            self.stop_admission.cancel();
+        } else if !matches!(error, Error::Cancelled) || !self.stop_admission.is_cancelled() {
+            // Closing the pending queue also wakes a blocked discovery sender
+            // with Cancelled. It must not turn a provider wait into a hard stop.
+            self.cancel();
+        }
     }
 
     async fn discover(
@@ -349,9 +361,12 @@ impl Pipeline<'_> {
         while open || !active.is_empty() {
             tokio::select! {
                 target = files.recv(), if open && active.len() < self.inner.config.provider_capacity.per_provider() => {
-                    if let Some(target) = target {
+                    // A failed discovery drops its sender but may have already
+                    // buffered files. Only drain the reads that are in flight.
+                    if let Some(target) = target && !self.stop_admission.is_cancelled() {
                         active.push(self.download_file(target, &sealed));
                     } else {
+                        files.close();
                         open = false;
                     }
                 }
@@ -360,11 +375,11 @@ impl Pipeline<'_> {
                         Ok(Some(error)) => { target_failure.get_or_insert(error); }
                         Ok(None) => {}
                         Err(error) => {
-                            if failure.is_none() {
+                            if open {
                                 files.close();
                                 open = false;
-                                self.cancel();
                             }
+                            self.stop_after_failure(&error);
                             failure = Some(match failure.take() {
                                 None => error,
                                 Some(previous) => with_cleanup(previous, Some(error)),

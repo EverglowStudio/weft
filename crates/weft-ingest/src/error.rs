@@ -145,6 +145,22 @@ impl Error {
         }
     }
 
+    /// Stop scheduling the batch without interrupting already admitted work.
+    /// The terminal RPC may also be returned by its own stream join. A second,
+    /// independent cleanup or protocol failure still demands cancellation.
+    pub(crate) fn provider_wait(&self) -> bool {
+        use weft_plugin_host::Error as Host;
+        if !self.is_provider_failure() {
+            return false;
+        }
+        let cause = match self {
+            Self::Cleanup { cause, .. } => cause.as_ref(),
+            other => other,
+        };
+        matches!(cause, Self::Provider(Host::Rpc(rpc) | Host::RemoteTimeout(rpc))
+            if provider_requests_wait(rpc))
+    }
+
     /// Called only after a single file's RPC and disk writer have drained.
     /// A failure of the job, process or storage never becomes a target retry.
     pub(crate) fn file_failure(&self) -> FileFailure {
