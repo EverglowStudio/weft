@@ -1,6 +1,6 @@
 [workspace]
 members = ["crates/weft-core", "crates/weft-storage", "crates/weft-ui", "crates/weft-plugin-sdk", "crates/weft-plugin-host", "crates/weft-media", "crates/weft-archive", "crates/weft-media-derive", "crates/weft-host-logging", "crates/weft-host", "crates/weft-ingest", "crates/weft-route", "crates/weft-account-private", "crates/weft-route-client", "crates/weft-file-host", "crates/weft-mount-catalog", "crates/weft-file-cache", "crates/weft-writeback", "crates/weft-mount-publisher", "crates/weft-mount-bridge"]
-exclude = ["vendor/tracing-core", "vendor/sqlite-wasm-vfs", "uniffi-rs", "connect-rust", "loro", "tools/weft-bindgen", "tools/weft-bench", "plugins/protocol-fixture", "plugins/local-import"]
+exclude = ["vendor/tracing-core", "vendor/sqlite-wasm-vfs", "uniffi-rs", "rust-runtime", "rust-state", "connect-rust", "loro", "tools/weft-bindgen", "tools/weft-bench", "plugins/protocol-fixture", "plugins/local-import"]
 resolver = "3"
 
 [workspace.package]

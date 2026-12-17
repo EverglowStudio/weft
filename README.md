@@ -55,15 +55,29 @@ The toolchain file pins Rust 1.98.0 and includes the WASM target. Cargo defaults
 
 To link the JavaScript event-loop tests, run `cargo build --locked -p weft-core --test task_observation --target wasm32-unknown-unknown`. On macOS, point `AR_wasm32_unknown_unknown` and `RANLIB_wasm32_unknown_unknown` at LLVM's `llvm-ar` and `llvm-ranlib` so the SQLite archive includes WebAssembly objects.
 
-Weft owns three gitlink-pinned submodules, excluded from its platform Cargo workspace:
+Weft pins five Git submodules outside its Cargo workspace.
 
 | Submodule | Responsibility |
 | --- | --- |
 | `uniffi-rs/` | FFI scaffolding, macros, and binding generation |
+| `rust-runtime/` | Editable source for tasks, cancellation, actors and streams |
+| `rust-state/` | Editable source for state transitions, replay, metrics and tests |
 | `connect-rust/` | Connect runtime and code generation |
 | `loro/` | Official Loro document CRDT, native snapshots, causal Updates and mergeable child containers |
 
-The selected Weft revision's gitlinks are the version locks. Initialize these submodules before building; do not replace them with floating branch tips.
+By default, Cargo resolves `rust-runtime` and `rust-state` from the public Git revisions in `Cargo.toml`. Each submodule pins the same commit for editing. A dirty checkout alone does not change a normal build.
+
+To try a library change in the multi-repository workspace, run these commands from the parent directory containing `weft/` and the consumer repositories.
+
+```sh
+just dev-link
+# Edit weft/rust-runtime/src or weft/rust-state/src.
+just runtime-graph weft
+just runtime-graph trove
+just dev-unlink
+```
+
+Rebuild the SDK and regenerate its host while linked. Check that both graphs use the same local libraries. Unlink before committing or publishing. This restores the release manifests and locks and leaves your edits in the two submodules intact.
 
 The [media session API](crates/weft-media/README.md) uses the native CAS `FileReader` for real verified, pinned reads and a byte-only source trait for WASM hosts. Rust owns media intent, backend observations, generations, cancellation and resource accounting. Decoder, rendering and seamless ticket-renewal capability remain pending actual platform validation; synthetic event contract tests do not prove playback.
 
@@ -71,7 +85,7 @@ The [archive page API](crates/weft-archive/README.md) supplies one versioned `Me
 
 [rust-runtime](https://github.com/EverglowStudio/rust-runtime) and [rust-state](https://github.com/EverglowStudio/rust-state) are pinned by full Git revisions in the workspace manifest. Core tasks, the state runtime and UniFFI calls share one `rust-runtime` package. Platform code can register cleanup on the current UniFFI call. Spawned tasks own independent cancellation tokens. The document actor drives a synchronous `rust_state::Store` for metadata and body watch readiness and recovery. The actor owns snapshots, I/O and shutdown.
 
-Standalone builds resolve the submodules through relative paths. Fixed Git consumers resolve the platform and those nested dependencies from the same full Weft revision. Connect uses Tokio timers on native targets and gloo-timers directly on WASM, without depending on UniFFI. Binding generation must use the resolved platform's fork, keeping runtime, macros, generator, and generated host on one source. The UniFFI generator uses resolved package sources, removes Cargo's revision query from repository URLs, and pins host dependencies to the full resolved commit. No sibling product checkout is required to build Weft.
+Standalone builds resolve UniFFI, Connect and Loro through relative paths. Fixed Git consumers resolve the platform and those nested dependencies from the same full Weft revision. Connect uses Tokio timers on native targets and gloo-timers directly on WASM, without depending on UniFFI. Binding generation must use the resolved platform's fork, keeping runtime, macros, generator, and generated host on one source. The UniFFI generator uses resolved package sources, removes Cargo's revision query from repository URLs, and pins host dependencies to the full resolved commit. No sibling product checkout is required to build Weft.
 
 Run `tools/ci.sh all` from a checkout with its pinned submodules to run the same checks as CI. Individual steps are `fmt`, `clippy`, `native`, `wasm`, and `tools`.
 

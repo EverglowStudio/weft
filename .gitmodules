@@ -8,3 +8,11 @@
 [submodule "loro"]
 	path = loro
 	url = https://github.com/loro-dev/loro.git
+[submodule "rust-runtime"]
+	path = rust-runtime
+	url = https://github.com/EverglowStudio/rust-runtime.git
+	branch = main
+[submodule "rust-state"]
+	path = rust-state
+	url = https://github.com/EverglowStudio/rust-state.git
+	branch = main
