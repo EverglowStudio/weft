@@ -837,9 +837,11 @@ impl PluginHandle {
             move |client, invocation, options| async move {
                 request.invocation = Some(invocation.clone()).into();
                 let mut validator = ReadValidator::new(&request)?;
-                lease_tx.send_replace(Some(invocation.clone()));
                 let policy = progress_attempt.admit_data()?;
                 let rpc_error = |error| data_error(policy, error);
+                // Publish the ACK lease only at dispatch. From here even a
+                // failed RPC may have consumed the original description.
+                lease_tx.send_replace(Some(invocation.clone()));
                 let mut stream = client
                     .read_with_options(request, options)
                     .await
@@ -916,6 +918,12 @@ pub struct FrameStream<F> {
     deadline: CallDeadline,
 }
 impl FrameStream<ReadFrame> {
+    /// True only when the worker has drained without dispatching Read.
+    /// The caller still owns any retained Describe lease in that case.
+    pub fn read_skipped(&self) -> bool {
+        self.job_result.is_some() && self.lease.borrow().is_none()
+    }
+
     /// Before draining a Read, expose the worker timeout already returned by
     /// message(). A consumer deadline alone does not prove a worker timeout.
     pub fn cached_read_timeout(&self) -> Option<&Error> {

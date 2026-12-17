@@ -424,6 +424,106 @@ async fn release_fixture() -> (RuntimeHarness, SubmitJob, SubmitJob) {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn release_only_when_shared_cooldown_prevents_read_dispatch() {
+    fn cooldown() -> ConnectError {
+        let mut error = ConnectError::resource_exhausted("shared cooldown");
+        error
+            .trailers_mut()
+            .insert("retry-after", "97".parse().unwrap());
+        error
+    }
+
+    struct Gate {
+        described: Arc<AtomicUsize>,
+        read_checks: AtomicUsize,
+        refuse_at: Option<usize>,
+        failures: AtomicUsize,
+    }
+    impl weft_plugin_host::DataCallPolicy for Gate {
+        fn admit(&self) -> Result<(), ConnectError> {
+            if self.described.load(Ordering::SeqCst) != 0 {
+                let check = self.read_checks.fetch_add(1, Ordering::SeqCst) + 1;
+                if self.refuse_at.is_some_and(|limit| check >= limit) {
+                    return Err(cooldown());
+                }
+            }
+            Ok(())
+        }
+
+        fn failed(&self, _: &ConnectError) {
+            self.failures.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    // After the SDK sees Describe, the next checks guard queue entry and
+    // dispatch after Open/Observe. The server returns the same refusal in case 3.
+    for refuse_at in [Some(1), Some(2), None] {
+        let (h, single, _) = release_fixture().await;
+        if refuse_at.is_none() {
+            h.state.lock().unwrap().next_read_error = Some(cooldown());
+        }
+        let gate = Arc::new(Gate {
+            described: h.describe_calls.clone(),
+            read_checks: AtomicUsize::new(0),
+            refuse_at,
+            failures: AtomicUsize::new(0),
+        });
+        h.runtime.submit(single.clone()).await.unwrap();
+        let policy = gate.clone();
+        let run = h
+            .runtime
+            .start_with_context(
+                &single.key,
+                h.plugin.clone(),
+                Arc::new(move |attempt, _| {
+                    attempt
+                        .bind_account_ref(Some("ba680d2a-4141-4aec-baac-000000000001"))
+                        .unwrap();
+                    attempt.bind_data_policy(policy.clone()).unwrap();
+                    Box::pin(async { Ok(vec![0xff, 0x42]) })
+                }),
+            )
+            .await
+            .unwrap();
+        let error = tokio::time::timeout(WAIT, run.wait())
+            .await
+            .unwrap()
+            .unwrap_err();
+        drop(run);
+        assert!(error.is_provider_failure(), "{error:?}");
+        let mut cause = &error;
+        while let weft_ingest::Error::Cleanup { cause: primary, .. } = cause {
+            cause = primary;
+        }
+        assert!(
+            matches!(cause, weft_ingest::Error::Provider(weft_plugin_host::Error::Rpc(rpc))
+            if rpc.code == ErrorCode::ResourceExhausted && rpc.trailers()["retry-after"] == "97")
+        );
+        let dispatched = usize::from(refuse_at.is_none());
+        assert_eq!(
+            gate.read_checks.load(Ordering::SeqCst),
+            refuse_at.unwrap_or(2)
+        );
+        assert_eq!(gate.failures.load(Ordering::SeqCst), dispatched);
+        assert_eq!(h.describe_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(h.read_calls.load(Ordering::SeqCst), dispatched);
+        {
+            let state = h.state.lock().unwrap();
+            assert!(state.pending.is_none());
+            assert_eq!(state.released.len(), 1 - dispatched);
+        }
+
+        // Recovery must be able to describe again and publish exactly once.
+        let resumed = h.run_job(&single).await;
+        assert_eq!((resumed.attempt, resumed.published_files), (2, 1));
+        assert_eq!(h.describe_calls.load(Ordering::SeqCst), 2);
+        assert_eq!(h.read_calls.load(Ordering::SeqCst), dispatched + 1);
+        assert_eq!(h.state.lock().unwrap().released.len(), 1 - dispatched);
+        h.close_with_failed(true).await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn retry_after_reaches_the_job_without_a_second_file_read() {
     for (mut rpc, wait) in [
         (ConnectError::unavailable("temporary refusal"), "97"),

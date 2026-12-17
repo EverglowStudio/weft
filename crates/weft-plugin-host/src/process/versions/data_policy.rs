@@ -78,11 +78,13 @@ async fn read_failure_blocks_queued_data_before_cleanup_releases_the_slot() {
     );
     drop(cleanup);
     assert!(matches!(stream.message().await, Err(Error::Rpc(e)) if e.code == failure.code));
+    assert!(!stream.read_skipped());
     // The queued provider would connect to the gate if its Read were started.
     let refusal = tokio::select! {
         _ = held(&listener) => panic!("blocked Read reached the provider"),
         result = queued.message() => result.unwrap_err(),
     };
+    assert!(queued.read_skipped());
     assert!(!refusal.requires_quarantine());
     assert!(matches!(refusal, Error::Rpc(e) if e.message.as_deref() == Some("local cooldown")));
     assert!(child.progress.subscribe().latest().finished);

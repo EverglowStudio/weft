@@ -940,10 +940,16 @@ async fn prepare_file(
                     break 'read (Err(error.into()), Ok(()), None);
                 }
                 let (provider_attempt, receiver) = progress.provider_attempt(attempt);
+                // Retain the opt-in description until the worker drains.
+                // Either admission check can still prevent dispatch.
+                let read_target = match description {
+                    Some(target) if target.release_lease_id != 0 => Some(target.clone()),
+                    _ => description.take(),
+                };
                 // One lease covers the entire remaining file, including a zero-length
                 // Read at EOF. Only verified recovery blocks can move the start.
                 let request = ReadRequest {
-                    target: description.take().into(),
+                    target: read_target.into(),
                     offset: read_start,
                     length: size.map(|size| size - read_start),
                     context: pipeline.context.to_vec(),
@@ -1039,6 +1045,9 @@ async fn prepare_file(
                             .observe(stream.cancel_and_wait()),
                     )
                     .await;
+                if !stream.read_skipped() {
+                    *description = None;
+                }
                 (received, cleanup, cached_timeout)
             };
             if received.is_err() || cleanup.is_err() {
