@@ -354,6 +354,7 @@ impl Plugin for Fixture {
             ))?;
         }
         let (ids, next) = match (request.target.as_str(), request.cursor.as_slice()) {
+            ("root", []) if mode == "sibling-wait" => (vec!["a", "b"], Vec::new()),
             ("root", []) if mode == "mixed-sizes" => {
                 (vec!["a", "unannounced", "b", "c", "d"], Vec::new())
             }
@@ -609,6 +610,14 @@ impl Plugin for Fixture {
                     data: bytes(offset, length), ..Default::default() };
                 offset += length as u64;
                 sequence += 1;
+                if mode == "sibling-wait" && sequence == 2 {
+                    wait_for_checkpoint(&marker.with_extension(request.target.id.as_str())).await;
+                    if request.target.id == "b" {
+                        let mut error = ConnectError::resource_exhausted("provider limit");
+                        error.trailers_mut().insert("retry-after", "97".parse().unwrap());
+                        Err(error)?;
+                    }
+                }
                 if mode == "account-quota" && call.account_ref() == Some(FIXTURE_ACCOUNT)
                     && request.target.id == "limited-after-data" && sequence == 2
                 {
