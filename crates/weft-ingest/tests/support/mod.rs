@@ -1,5 +1,6 @@
 #[path = "store.rs"]
 pub(super) mod fixture_store;
+mod redescribe;
 use std::{
     io::Write,
     path::{Path, PathBuf},
@@ -102,7 +103,8 @@ impl Fixture {
             return Err(ConnectError::permission_denied("fixture account mismatch"));
         }
         if (matches!(self.mode.as_str(), "bound-context" | "bound-account")
-            || self.mode.starts_with("capacity-provider-"))
+            || self.mode.starts_with("capacity-provider-")
+            || self.mode.starts_with("redescribe"))
             && context
                 != format!("{}:{}", call.invocation.request_id, call.invocation.attempt).as_bytes()
         {
@@ -260,7 +262,7 @@ impl Plugin for Fixture {
             incremental_discovery: matches!(
                 self.mode.as_str(),
                 "resolve-owner" | "publication-claim"
-            ),
+            ) || self.mode.starts_with("redescribe"),
             max_concurrent_jobs: matches!(self.mode.as_str(), "single-job" | "single-job-lru")
                 .then_some(1),
             capabilities: vec!["discover".into(), "read".into()],
@@ -278,6 +280,9 @@ impl Plugin for Fixture {
         mut request: DiscoverRequest,
     ) -> Result<DiscoveryStream, ConnectError> {
         self.check_context(&call, &request.context)?;
+        if self.mode.starts_with("redescribe") {
+            return self.redescribe_discover(call, request);
+        }
         let mut entry = target(&request.target);
         if request.describe_only {
             self.mark("resolve");
@@ -465,6 +470,9 @@ impl Plugin for Fixture {
     async fn read(&self, call: Call, request: ReadRequest) -> Result<PluginStream, ConnectError> {
         self.mark("read");
         self.check_context(&call, &request.context)?;
+        if self.mode.starts_with("redescribe") {
+            return self.redescribe_read(call, request);
+        }
         if request.target.id.starts_with("continuous-") {
             return self.read_continuous(call, request).await;
         }

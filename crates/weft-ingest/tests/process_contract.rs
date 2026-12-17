@@ -17,6 +17,8 @@ mod incremental;
 mod progress;
 #[path = "process_contract/reclamation.rs"]
 mod reclamation;
+#[path = "process_contract/redescribe.rs"]
+mod redescribe;
 mod support;
 
 use events::until_event;
