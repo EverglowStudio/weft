@@ -1,5 +1,5 @@
 use crate::{
-    Attempt, Error, PluginHandle,
+    Attempt, DataCallPolicy, Error, PluginHandle,
     process::{CONTROL_TIMEOUT, Runtime},
     progress::ObserveValidator,
     protocol,
@@ -499,6 +499,19 @@ impl Runtime {
         }
     }
 }
+
+// Only the data stream handshake and message reads report to the policy.
+// Local validation, ACKs, observation and cleanup have separate error paths.
+fn data_error(policy: Option<&dyn DataCallPolicy>, error: ConnectError) -> Error {
+    let error = Error::from(error);
+    if let Some(policy) = policy
+        && let Error::Rpc(rpc) | Error::RemoteTimeout(rpc) = &error
+    {
+        policy.failed(rpc);
+    }
+    error
+}
+
 fn observation_error(error: ConnectError) -> Error {
     if matches!(
         error.code,
@@ -686,6 +699,7 @@ impl PluginHandle {
         request: DiscoverRequest,
         timeout: Duration,
     ) -> Result<DiscoveryStream, Error> {
+        let _ = attempt.admit_data()?;
         self.discover_stream_admitted(attempt, request, Admission::new(timeout)?)
     }
 
@@ -697,6 +711,7 @@ impl PluginHandle {
         request: DiscoverRequest,
         timeout: Duration,
     ) -> Result<DiscoveryStream, Error> {
+        let _ = attempt.admit_data()?;
         let _holder = self.holders.clone();
         let admission = self
             .runtime
@@ -722,6 +737,7 @@ impl PluginHandle {
         let cancelled = CancellationToken::new();
         let (send, receive) = mpsc::channel(1);
         let (lease_tx, lease) = tokio::sync::watch::channel(None);
+        let data_attempt = attempt.clone();
         let completion = self.runtime.launch(
             attempt.clone(),
             admission,
@@ -731,12 +747,15 @@ impl PluginHandle {
                 request.invocation = Some(invocation.clone()).into();
                 let mut validator = DiscoveryValidator::new(&request)?;
                 lease_tx.send_replace(Some(invocation));
+                let policy = data_attempt.admit_data()?;
+                let rpc_error = |error| data_error(policy, error);
                 let mut stream = client
                     .discover_stream_with_options(request, options)
-                    .await?;
+                    .await
+                    .map_err(rpc_error)?;
                 loop {
                     let permit = send.reserve().await.map_err(|_| Error::Cancelled)?;
-                    match stream.message().await? {
+                    match stream.message().await.map_err(rpc_error)? {
                         Some(frame) => {
                             let frame = frame.to_owned_message();
                             validator.accept(&frame).map_err(protocol)?;
@@ -775,6 +794,7 @@ impl PluginHandle {
         request: ReadRequest,
         timeout: Duration,
     ) -> Result<ReadStream, Error> {
+        let _ = attempt.admit_data()?;
         self.read_admitted(attempt, request, Admission::new(timeout)?)
     }
 
@@ -785,6 +805,7 @@ impl PluginHandle {
         request: ReadRequest,
         timeout: Duration,
     ) -> Result<ReadStream, Error> {
+        let _ = attempt.admit_data()?;
         let _holder = self.holders.clone();
         let admission = self
             .runtime
@@ -817,12 +838,17 @@ impl PluginHandle {
                 request.invocation = Some(invocation.clone()).into();
                 let mut validator = ReadValidator::new(&request)?;
                 lease_tx.send_replace(Some(invocation.clone()));
-                let mut stream = client.read_with_options(request, options).await?;
+                let policy = progress_attempt.admit_data()?;
+                let rpc_error = |error| data_error(policy, error);
+                let mut stream = client
+                    .read_with_options(request, options)
+                    .await
+                    .map_err(rpc_error)?;
                 loop {
                     // Reserve before reading: at most one frame is queued locally.
                     // The SDK's explicit credit separately caps wire production at 8.
                     let permit = send.reserve().await.map_err(|_| Error::Cancelled)?;
-                    match stream.message().await? {
+                    match stream.message().await.map_err(rpc_error)? {
                         Some(frame) => {
                             let frame = frame.to_owned_message();
                             validator.accept(&frame).map_err(protocol)?;

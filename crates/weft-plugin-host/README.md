@@ -28,6 +28,16 @@ or using it with a plugin. Ingest hosts can bind the same `Attempt` inside
 inherit the binding. An unbound attempt uses anonymous scope on first use.
 A superseding attempt snapshots the binding before waking retired work.
 
+An optional `attempt.bind_data_policy(policy)?` binds one host-owned
+`Arc<dyn DataCallPolicy>` across clones, children and superseding attempts.
+Bind before starting data calls. The host checks `admit` before queueing
+and after Open and Observe, immediately before Describe, Discover or Read.
+A local refusal skips the data RPC and still drains any opened lease.
+The host calls `failed` once for an RPC or remote deadline error returned by
+the data stream itself, before cleanup and slot release. Local validation,
+policy refusal, Open, Observe, ACK, cancellation, Release and Action errors
+never feed this hook. Both hooks must return synchronously without blocking.
+
 ```rust,ignore
 let host = Host::new();
 let plugin = host.register(Registration::executable(

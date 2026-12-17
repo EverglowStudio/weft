@@ -1,6 +1,18 @@
 use crate::{Error, ProgressSink, progress::ObserveValidator};
 use std::sync::{Arc, Mutex, OnceLock};
-use weft_plugin_sdk::{CancellationToken, Invocation, ProgressFrame, check_invocation};
+use weft_plugin_sdk::{
+    CancellationToken, ConnectError, Invocation, ProgressFrame, check_invocation,
+};
+
+/// Host-owned policy for Describe, Discover and Read. Both hooks run synchronously
+/// outside host locks and must not block.
+pub trait DataCallPolicy: Send + Sync {
+    /// Read-only check before queueing and again immediately before the data RPC.
+    fn admit(&self) -> Result<(), ConnectError>;
+
+    /// Record a direct RPC failure before observation and cleanup are folded in.
+    fn failed(&self, error: &ConnectError);
+}
 
 struct Current {
     number: u64,
@@ -14,6 +26,7 @@ struct Current {
 pub struct Attempt {
     request_id: Arc<str>,
     account_ref: Arc<OnceLock<Option<String>>>,
+    data_policy: Arc<OnceLock<Arc<dyn DataCallPolicy>>>,
     operation: Option<Arc<str>>,
     number: u64,
     current: Arc<Mutex<Current>>,
@@ -32,6 +45,7 @@ impl Attempt {
         Ok(Self {
             request_id: request_id.into(),
             account_ref: Arc::new(OnceLock::new()),
+            data_policy: Arc::new(OnceLock::new()),
             operation: None,
             number,
             current: Arc::new(Mutex::new(Current {
@@ -61,6 +75,30 @@ impl Attempt {
         Ok(())
     }
 
+    /// Bind once across all clones and child targets. Superseding attempts
+    /// inherit the policy, including its shared state.
+    pub fn bind_data_policy(&self, policy: Arc<dyn DataCallPolicy>) -> Result<(), Error> {
+        let current = self.current.lock().expect("plugin attempt lock");
+        if current.number != self.number {
+            return Err(Error::StaleAttempt);
+        }
+        if self.cancelled.is_cancelled() {
+            return Err(Error::Cancelled);
+        }
+        let result = self.data_policy.set(policy);
+        drop(current);
+        result.map_err(|_| Error::Invalid("attempt data policy is already bound"))
+    }
+
+    pub(crate) fn admit_data(&self) -> Result<Option<&dyn DataCallPolicy>, Error> {
+        let policy = self.data_policy.get().map(Arc::as_ref);
+        if let Some(policy) = policy {
+            self.ensure_current()?;
+            policy.admit().map_err(policy_refusal)?;
+        }
+        Ok(policy)
+    }
+
     /// Atomically fences all old queued, in-flight and already-buffered results.
     pub fn supersede(&self, number: u64) -> Result<Self, Error> {
         let mut current = self.current.lock().expect("plugin attempt lock");
@@ -73,6 +111,7 @@ impl Attempt {
         // Snapshot before waking retired work. Its first invocation read can
         // still bind its own generation to anonymous during cancellation.
         let account_ref = Arc::new((*self.account_ref).clone());
+        let data_policy = Arc::new((*self.data_policy).clone());
         current.cancelled.cancel();
         let cancelled = CancellationToken::new();
         current.number = number;
@@ -80,6 +119,7 @@ impl Attempt {
         Ok(Self {
             request_id: self.request_id.clone(),
             account_ref,
+            data_policy,
             operation: self.operation.clone(),
             number,
             current: self.current.clone(),
@@ -191,6 +231,32 @@ impl Attempt {
     pub(crate) fn invalid_error(&self) -> Error {
         self.ensure_current().err().unwrap_or(Error::Cancelled)
     }
+}
+
+// A local policy refusal is request-scoped. Unmarked wire errors with these
+// codes would otherwise quarantine the process during the worker's cleanup.
+fn policy_refusal(mut error: ConnectError) -> Error {
+    use weft_plugin_sdk::{
+        ErrorCode, ErrorDetail, REQUEST_CAPACITY_DETAIL, REQUEST_DATA_LOSS_DETAIL, RequestCapacity,
+        RequestDataLoss,
+    };
+    let detail = match error.code {
+        ErrorCode::ResourceExhausted => {
+            ErrorDetail::from_message(REQUEST_CAPACITY_DETAIL, &RequestCapacity::default())
+        }
+        ErrorCode::DataLoss => {
+            ErrorDetail::from_message(REQUEST_DATA_LOSS_DETAIL, &RequestDataLoss::default())
+        }
+        _ => return error.into(),
+    };
+    if !error
+        .details
+        .iter()
+        .any(|existing| existing.type_url == detail.type_url)
+    {
+        error.details.push(detail);
+    }
+    error.into()
 }
 
 #[cfg(test)]

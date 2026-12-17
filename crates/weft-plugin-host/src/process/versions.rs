@@ -9,6 +9,8 @@ use tokio::{
 };
 use weft_plugin_sdk::{self as sdk, Call, ConnectError, DiscoverRequest, ReadRequest, Target};
 
+mod data_policy;
+
 const WAIT: Duration = Duration::from_secs(5);
 const SCOPE: &str = "ba680d2a-4141-4aec-baac-000000000001";
 
@@ -35,6 +37,7 @@ impl sdk::Plugin for Fixture {
         match request.target.as_str() {
             "hold" => hold().await,
             "crash" => std::process::exit(73),
+            "deadline" => return Err(ConnectError::deadline_exceeded("discovery deadline")),
             _ => {}
         }
         let retained = request.describe_only && request.target == "retained";
@@ -71,7 +74,24 @@ impl sdk::Plugin for Fixture {
         Ok(())
     }
 
+    async fn action(
+        &self,
+        call: Call,
+        _: sdk::ActionRequest,
+    ) -> Result<sdk::ActionResponse, ConnectError> {
+        Ok(sdk::ActionResponse {
+            invocation: Some(call.invocation).into(),
+            ..Default::default()
+        })
+    }
+
     async fn read(&self, call: Call, _: ReadRequest) -> Result<sdk::PluginStream, ConnectError> {
+        if call.invocation.request_id == "failed-read" {
+            hold().await;
+            return Ok(Box::pin(connectrpc::stream_iter([
+                Err::<sdk::ReadFrame, _>(ConnectError::unavailable("read failed")),
+            ])));
+        }
         if call.invocation.request_id == "hold" {
             hold().await;
         }
@@ -95,7 +115,13 @@ impl sdk::Plugin for Fixture {
     }
 
     async fn finish_call(&self, call: Call) -> Result<(), ConnectError> {
-        if call.invocation.request_id == "cleanup" {
+        if call.invocation.request_id == "failed-cleanup" {
+            return Err(ConnectError::unavailable("cleanup failed"));
+        }
+        if matches!(
+            call.invocation.request_id.as_str(),
+            "cleanup" | "failed-read"
+        ) {
             hold().await;
         }
         Ok(())
@@ -114,7 +140,7 @@ async fn worker() {
         protocol_version: PROTOCOL_VERSION,
         plugin_id: std::env::var("PLUGIN_ID").unwrap(),
         artifact,
-        capabilities: vec!["discover".into(), "read".into()],
+        capabilities: vec!["discover".into(), "read".into(), "action".into()],
         ..Default::default()
     });
     let listener = UnixListener::bind(std::env::var_os("WEFT_PLUGIN_SOCKET").unwrap()).unwrap();

@@ -8,7 +8,7 @@ mod process;
 mod progress;
 mod slots;
 
-pub use attempt::Attempt;
+pub use attempt::{Attempt, DataCallPolicy};
 pub use calls::{DiscoveryStream, FrameStream, ReadStream};
 pub use process::{
     CONTROL_TIMEOUT, Endpoint, Executable, ExitReport, Host, ObservedCacheStats, PluginHandle,
