@@ -812,3 +812,136 @@ async fn retry_after_drains_the_started_sibling_before_failing_the_job() {
         matches!(cause,weft_ingest::Error::Provider(HostError::Rpc(rpc)) if rpc.trailers()["retry-after"]=="97")
     );
 }
+
+#[tokio::test]
+async fn retry_after_during_discovery_holds_buffered_files_but_drains_the_reader() {
+    listing_wait(false).await;
+}
+
+#[tokio::test]
+async fn retry_after_does_not_hide_independent_discovery_cleanup_failure() {
+    listing_wait(true).await;
+}
+
+async fn listing_wait(cleanup_failure: bool) {
+    use std::sync::Arc;
+    use tokio::{io::AsyncWriteExt, net::UnixListener};
+    use weft_plugin_sdk::{ConnectError, ProviderCapacity};
+    struct Notice(tokio::sync::Notify);
+    impl weft_plugin_host::DataCallPolicy for Notice {
+        fn admit(&self) -> Result<(), ConnectError> {
+            Ok(())
+        }
+        fn failed(&self, error: &ConnectError) {
+            if error
+                .trailers()
+                .get("retry-after")
+                .is_some_and(|v| v == "97")
+            {
+                self.0.notify_one();
+            }
+        }
+    }
+    let mode = if cleanup_failure {
+        "listing-wait-cleanup"
+    } else {
+        "listing-wait"
+    };
+    let h = Harness::database_config(
+        mode,
+        Config {
+            lease_ms: 3000,
+            call_timeout: WAIT,
+            provider_capacity: ProviderCapacity::new(2, 1).unwrap(),
+            max_staging_bytes: SIZE * 4,
+        },
+        None,
+    )
+    .await;
+    let read = UnixListener::bind(h.marker.with_extension("reading")).unwrap();
+    let listing = UnixListener::bind(h.marker.with_extension("listing")).unwrap();
+    let request = h.request("root").await;
+    h.runtime.submit(request.clone()).await.unwrap();
+    let wait = Arc::new(Notice(tokio::sync::Notify::new()));
+    let hook = wait.clone();
+    let run = h
+        .runtime
+        .start_with_context(
+            &request.key,
+            h.plugin.clone(),
+            Arc::new(move |attempt, _| {
+                attempt.bind_data_policy(hook.clone()).unwrap();
+                Box::pin(async { Ok(Vec::new()) })
+            }),
+        )
+        .await
+        .unwrap();
+    let mut progress = run.progress();
+    let (mut first, _) = tokio::time::timeout(WAIT, read.accept())
+        .await
+        .unwrap()
+        .unwrap();
+    let (mut next_page, _) = tokio::time::timeout(WAIT, listing.accept())
+        .await
+        .unwrap()
+        .unwrap();
+    observe(&mut progress, |s| {
+        s.active_targets.len() == 1 && s.active_targets[0].received_bytes == MAX_CHUNK_BYTES as u64
+    })
+    .await;
+    // The page was committed and two other files are queued behind a live Read.
+    let entries = h
+        .runtime
+        .jobs()
+        .targets(&request.key, "", 128)
+        .await
+        .unwrap();
+    assert_eq!(entries.iter().filter(|x| !x.source.directory).count(), 3);
+    next_page.write_u8(1).await.unwrap();
+    tokio::time::timeout(WAIT, wait.0.notified()).await.unwrap();
+    if !cleanup_failure {
+        first.write_u8(1).await.unwrap();
+    }
+    let error = tokio::time::timeout(WAIT, run.wait())
+        .await
+        .unwrap()
+        .unwrap_err();
+    let job = h
+        .runtime
+        .jobs()
+        .query(&request.key)
+        .await
+        .unwrap()
+        .into_full()
+        .unwrap();
+    let files = h
+        .runtime
+        .jobs()
+        .targets(&request.key, "", 128)
+        .await
+        .unwrap();
+    let markers = std::fs::read_to_string(&h.marker).unwrap();
+    drop(progress);
+    drop(run);
+    h.close(true).await;
+    assert_eq!(job.state, JobState::Failed);
+    assert_eq!(error.is_provider_failure(), !cleanup_failure, "{error:?}");
+    assert_eq!(
+        markers.lines().any(|s| s == "failed-listing-cleanup"),
+        cleanup_failure
+    );
+    assert_eq!(job.published_files, if cleanup_failure { 0 } else { 1 });
+    assert_eq!(job.published_bytes, if cleanup_failure { 0 } else { SIZE });
+    let root = files.iter().find(|t| t.source.directory).unwrap();
+    assert!(!root.enumerated);
+    assert_eq!(root.cursor, [1]);
+    for file in files.iter().filter(|t| !t.source.directory) {
+        if file.source.id == "a" {
+            assert_eq!(file.item_id.is_some(), !cleanup_failure);
+        } else {
+            assert!(
+                file.item_id.is_none() && file.stage_name.is_none() && file.high_water_bytes == 0
+            );
+        }
+    }
+}

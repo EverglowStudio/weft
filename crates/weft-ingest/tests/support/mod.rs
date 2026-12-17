@@ -331,6 +331,16 @@ impl Plugin for Fixture {
                         file.public_metadata = b"owner".to_vec();
                     }
                     (vec![file], Vec::new())
+                } else if mode.starts_with("listing-wait") {
+                    if request.cursor.is_empty() {
+                        (vec![target("a"), target("b"), target("c")], vec![1])
+                    } else {
+                        wait_for_checkpoint(&marker.with_extension("listing")).await;
+                        let mut error = ConnectError::resource_exhausted("listing limit");
+                        error.trailers_mut().insert("retry-after", "97".parse().unwrap());
+                        Err(error)?;
+                        unreachable!();
+                    }
                 } else if mode == "target-fanout" {
                     wait_for_checkpoint(&marker.with_extension("listing")).await;
                     ((0..16).map(|i| target(&format!("tiny-{i}"))).collect(), Vec::new())
@@ -409,6 +419,10 @@ impl Plugin for Fixture {
     }
 
     async fn finish_call(&self, call: Call) -> Result<(), ConnectError> {
+        if self.mode == "listing-wait-cleanup" && call.invocation.discovery_listing {
+            self.mark("failed-listing-cleanup");
+            return Err(ConnectError::unavailable("listing cleanup failed"));
+        }
         // Only the continuous Read contracts gate provider cleanup.
         if !self.mode.starts_with("continuous-") {
             return Ok(());
@@ -610,6 +624,9 @@ impl Plugin for Fixture {
                     data: bytes(offset, length), ..Default::default() };
                 offset += length as u64;
                 sequence += 1;
+                if mode.starts_with("listing-wait") && sequence == 2 && request.target.id=="a" {
+                    wait_for_checkpoint(&marker.with_extension("reading")).await;
+                }
                 if mode == "sibling-wait" && sequence == 2 {
                     wait_for_checkpoint(&marker.with_extension(request.target.id.as_str())).await;
                     if request.target.id == "b" {
