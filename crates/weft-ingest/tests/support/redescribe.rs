@@ -37,7 +37,11 @@ impl Fixture {
             }
         } else if !entry.directory {
             let index = usize::from(entry.id == "b");
-            let n = DESCRIBES[index].fetch_add(1, Ordering::SeqCst) + 1;
+            let n = if self.mode == "redescribe-recovered" && call.invocation.attempt == 1 {
+                0
+            } else {
+                DESCRIBES[index].fetch_add(1, Ordering::SeqCst) + 1
+            };
             self.mark(&format!("{} describe {n}", entry.id));
             match (n, self.mode.as_str()) {
                 (2, "redescribe-wait") => {
@@ -90,6 +94,8 @@ impl Fixture {
         assert_eq!(request.length, Some(SIZE - request.offset));
         let seed = u64::from(request.target.id == "b");
         let end = match (generation, self.mode.as_str()) {
+            (0, "redescribe-recovered") => CHUNK_SIZE as u64,
+            (1, "redescribe-recovered") => request.offset,
             (1, "redescribe-short") => TAIL,
             (1, _) => (seed + 1) * CHUNK_SIZE as u64 + TAIL,
             (2, "redescribe-second-read") => 2 * CHUNK_SIZE as u64 + TAIL,
@@ -107,6 +113,9 @@ impl Fixture {
                 };
                 offset += count as u64;
                 sequence += 1;
+            }
+            if generation == 0 {
+                call.cancelled.cancelled().await;
             }
             if end < SIZE {
                 Err(ConnectError::unavailable("interrupted Read"))?;

@@ -167,6 +167,84 @@ async fn checkpoint_redescribe_cannot_retry_a_third_failure_even_after_more_prog
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn recovering_a_block_ahead_of_sql_is_not_new_read_progress() {
+    use std::io::Write;
+    let h = Harness::open("redescribe-recovered", WAIT, SIZE * 4).await;
+    let mut request = h.request("root").await;
+    request.incremental = Some(IncrementalDiscovery::Checkpoint(b"before".to_vec()));
+    let key = &request.key;
+    let context = |n: u32| format!("{}:{n}", key.request_id().unwrap()).into_bytes();
+    h.runtime.submit(request.clone()).await.unwrap();
+    let first = h
+        .runtime
+        .start(key, h.plugin.clone(), context(1))
+        .await
+        .unwrap();
+    let jobs = h.runtime.jobs();
+    let block = CHUNK_SIZE as u64;
+    let file = tokio::time::timeout(WAIT, async {
+        loop {
+            let files = jobs.targets(key, "", 8).await.unwrap();
+            if let Some(file) = files
+                .into_iter()
+                .find(|t| t.source.id == "a" && t.staged_bytes == block)
+            {
+                break file;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    assert!(
+        tokio::time::timeout(WAIT, first.pause_and_wait())
+            .await
+            .unwrap()
+            .is_err()
+    );
+    let file = jobs.target(key, &file.key).await.unwrap();
+    assert_eq!((file.staged_bytes, file.high_water_bytes), (block, block));
+    // Reproduce a crash after writing a second valid block but before flushing SQL.
+    let path = h.root.path().join("staging").join(file.stage_name.unwrap());
+    let second = bytes(block, CHUNK_SIZE);
+    let append = |path, data: &[u8]| {
+        let mut file = std::fs::OpenOptions::new().append(true).open(path).unwrap();
+        file.write_all(data).unwrap();
+        file.sync_data().unwrap();
+    };
+    append(path.clone(), &second);
+    append(
+        path.with_extension("chunks"),
+        blake3::hash(&second).as_bytes(),
+    );
+    let resumed = h
+        .runtime
+        .start(key, h.plugin.clone(), context(2))
+        .await
+        .unwrap();
+    let result = tokio::time::timeout(WAIT, resumed.wait()).await.unwrap();
+    let events = std::fs::read_to_string(&h.marker).unwrap();
+    let file = jobs.target(key, &file.key).await.unwrap();
+    h.close(true).await;
+    assert_eq!(
+        trace(&events, "a"),
+        [
+            "describe 0",
+            "read 0 0",
+            "describe 1",
+            &format!("read 1 {}", 2 * block),
+            "describe 2"
+        ]
+    );
+    assert_eq!(
+        provider_error(&result.unwrap_err()).code,
+        ErrorCode::DeadlineExceeded
+    );
+    assert_eq!(file.high_water_bytes, 2 * block);
+    assert!(file.publication.is_none());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_corrupt_prefix_never_authorizes_a_final_read_from_zero() {
     let failure = assert_stopped(
         "redescribe-corrupt",
