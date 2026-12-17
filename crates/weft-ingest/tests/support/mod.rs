@@ -364,6 +364,7 @@ impl Plugin for Fixture {
             ))?;
         }
         let (ids, next) = match (request.target.as_str(), request.cursor.as_slice()) {
+            ("root", []) if mode == "publication-claim" => (vec!["a"], Vec::new()),
             ("root", []) if mode == "sibling-wait" => (vec!["a", "b"], Vec::new()),
             ("root", []) if mode == "mixed-sizes" => {
                 (vec!["a", "unannounced", "b", "c", "d"], Vec::new())
@@ -624,6 +625,12 @@ impl Plugin for Fixture {
                     data: bytes(offset, length), ..Default::default() };
                 offset += length as u64;
                 sequence += 1;
+                if mode == "publication-claim" && sequence == 2 && !request.context.is_empty() {
+                    wait_for_checkpoint(&marker.with_extension("leader")).await;
+                    if request.context == b"reject" {
+                        Err(ConnectError::permission_denied("leader failure"))?;
+                    }
+                }
                 if mode.starts_with("listing-wait") && sequence == 2 && request.target.id=="a" {
                     wait_for_checkpoint(&marker.with_extension("reading")).await;
                 }

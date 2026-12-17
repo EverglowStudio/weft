@@ -945,3 +945,144 @@ async fn listing_wait(cleanup_failure: bool) {
         }
     }
 }
+
+#[tokio::test]
+async fn publication_claim_rechecks_ready_without_blocking_another_scope() {
+    concurrent_publication(false).await;
+}
+
+#[tokio::test]
+async fn publication_claim_hands_off_a_failed_read_to_only_one_waiter() {
+    concurrent_publication(true).await;
+}
+
+async fn concurrent_publication(reject: bool) {
+    use tokio::{io::AsyncWriteExt, net::UnixListener};
+    use weft_ingest::{IncrementalDiscovery, jobs::PublicationEffect};
+    let h = Harness::open("publication-claim", WAIT, SIZE * 8).await;
+    let mut request = h.request("root").await;
+    request.incremental = Some(IncrementalDiscovery::Initial);
+    let listener = UnixListener::bind(h.marker.with_extension("leader")).unwrap();
+    h.runtime.submit(request.clone()).await.unwrap();
+    let ctx = if reject {
+        b"reject".to_vec()
+    } else {
+        b"hold".to_vec()
+    };
+    let leader = h
+        .runtime
+        .start(&request.key, h.plugin.clone(), ctx)
+        .await
+        .unwrap();
+    let (mut gate, _) = tokio::time::timeout(WAIT, listener.accept())
+        .await
+        .unwrap()
+        .unwrap();
+    let live = observe(&mut leader.progress(), |s| {
+        s.active_targets
+            .iter()
+            .any(|a| a.received_bytes == MAX_CHUNK_BYTES as u64)
+    })
+    .await;
+    let key = &live.active_targets[0].target_key;
+    let mut followers = Vec::new();
+    for _ in 0..2 {
+        let mut peer = request.clone();
+        peer.key.command_id = uuid::Uuid::now_v7().to_string();
+        h.runtime.submit(peer.clone()).await.unwrap();
+        let run = h
+            .runtime
+            .start(&peer.key, h.plugin.clone(), vec![])
+            .await
+            .unwrap();
+        observe(&mut run.progress(), |s| {
+            s.active_targets.iter().any(|a| &a.target_key == key)
+        })
+        .await;
+        followers.push((peer.key, run));
+    }
+    // This independent scope must transfer its own bytes while the first
+    // publisher is still blocked on the wire, even for the same source ID.
+    let mut separate = request.clone();
+    separate.key.command_id = uuid::Uuid::now_v7().to_string();
+    separate.publication_scope = separate.key.command_id.clone();
+    h.runtime.submit(separate.clone()).await.unwrap();
+    let independent = h
+        .runtime
+        .start(&separate.key, h.plugin.clone(), vec![])
+        .await
+        .unwrap();
+    let done = tokio::time::timeout(WAIT, independent.wait())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(done.published_bytes, SIZE);
+    let jobs = h.runtime.jobs();
+    let other = jobs
+        .target(&separate.key, key)
+        .await
+        .unwrap()
+        .publication
+        .unwrap();
+    gate.write_u8(1).await.unwrap();
+    let result = tokio::time::timeout(WAIT, leader.wait()).await.unwrap();
+    let mut receipts = Vec::new();
+    let mut transferred = 0;
+    for (id, run) in followers {
+        let done = tokio::time::timeout(WAIT, run.wait())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(done.state, JobState::Completed);
+        receipts.push(jobs.target(&id, key).await.unwrap().publication.unwrap());
+        transferred += jobs
+            .query_with_transfer(&id)
+            .await
+            .unwrap()
+            .1
+            .bytes_done_total;
+    }
+    if reject {
+        assert!(result.unwrap_err().is_provider_failure());
+        assert!(
+            jobs.target(&request.key, key)
+                .await
+                .unwrap()
+                .publication
+                .is_none()
+        );
+    } else {
+        result.unwrap();
+        receipts.push(
+            jobs.target(&request.key, key)
+                .await
+                .unwrap()
+                .publication
+                .unwrap(),
+        );
+    }
+    assert_eq!(
+        receipts
+            .iter()
+            .filter(|p| p.effect == PublicationEffect::Created)
+            .count(),
+        1
+    );
+    assert!(
+        receipts
+            .iter()
+            .all(|p| p.object == receipts[0].object && p.effect != PublicationEffect::Updated)
+    );
+    assert_ne!(other.object.item_id, receipts[0].object.item_id);
+    assert_eq!(transferred, if reject { SIZE } else { 0 });
+    let file = receipts[0].object.file.as_ref().unwrap();
+    assert_eq!(
+        tokio::fs::read(h.files.ready_path(&file.hash).await.unwrap())
+            .await
+            .unwrap(),
+        bytes(0, SIZE as usize)
+    );
+    drop(leader);
+    drop(independent);
+    h.close(reject).await;
+}
