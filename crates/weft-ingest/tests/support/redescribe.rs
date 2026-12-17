@@ -1,6 +1,9 @@
 use super::*;
 use weft_core::files::CHUNK_SIZE;
 
+// Each harness owns a fresh plugin process. No ordering is assumed between files.
+static DESCRIBES: [AtomicUsize; 2] = [const { AtomicUsize::new(0) }; 2];
+
 impl Fixture {
     pub(super) fn redescribe_discover(
         &self,
@@ -17,9 +20,13 @@ impl Fixture {
                 Some(incremental_discovery::Start::Checkpoint(value)) if value == b"before"
             ));
             targets.push(target("a"));
+            if self.mode == "redescribe-two" {
+                targets.push(target("b"));
+            }
             candidate_checkpoint = b"after".to_vec();
         } else if !entry.directory {
-            let n = self.resolutions.fetch_add(1, Ordering::SeqCst) + 1;
+            let index = usize::from(entry.id == "b");
+            let n = DESCRIBES[index].fetch_add(1, Ordering::SeqCst) + 1;
             self.mark(&format!("{} describe {n}", entry.id));
             if n == 2 {
                 return Err(ConnectError::deadline_exceeded("retry Describe timed out"));
@@ -52,8 +59,9 @@ impl Fixture {
         ));
         assert_eq!(request.target.version, "v1");
         assert_eq!(request.length, Some(SIZE - request.offset));
+        let seed = u64::from(request.target.id == "b");
         let end = if generation == 1 {
-            CHUNK_SIZE as u64 + TAIL
+            (seed + 1) * CHUNK_SIZE as u64 + TAIL
         } else {
             SIZE
         };
@@ -64,7 +72,7 @@ impl Fixture {
                 let count = (end - offset).min(MAX_CHUNK_BYTES as u64) as usize;
                 yield ReadFrame {
                     invocation: Some(call.invocation.clone()).into(),
-                    sequence, offset, data: bytes(offset, count), ..Default::default()
+                    sequence, offset, data: bytes(seed + offset, count), ..Default::default()
                 };
                 offset += count as u64;
                 sequence += 1;
