@@ -639,9 +639,10 @@ impl Plugin for Fixture {
                 }
                 if mode == "sibling-wait" && sequence == 2 {
                     wait_for_checkpoint(&marker.with_extension(request.target.id.as_str())).await;
-                    if request.target.id == "b" {
+                    if request.target.id == "b" || request.context == b"both" {
+                        let seconds = if request.target.id == "b" { "97" } else { "900" };
                         let mut error = ConnectError::resource_exhausted("provider limit");
-                        error.trailers_mut().insert("retry-after", "97".parse().unwrap());
+                        error.trailers_mut().insert("retry-after", seconds.parse().unwrap());
                         Err(error)?;
                     }
                 }

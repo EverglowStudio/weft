@@ -739,6 +739,15 @@ async fn queued_stage_event_allows_synchronous_runtime_queries_without_deadlock(
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn retry_after_drains_the_started_sibling_before_failing_the_job() {
+    sibling_wait(false).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn retry_after_from_both_live_readers_does_not_fail_shutdown() {
+    sibling_wait(true).await;
+}
+
+async fn sibling_wait(both: bool) {
     use tokio::{io::AsyncWriteExt, net::UnixListener};
     use weft_plugin_host::Error as HostError;
     let h = Harness::open("sibling-wait", WAIT, SIZE * 4).await;
@@ -746,9 +755,10 @@ async fn retry_after_drains_the_started_sibling_before_failing_the_job() {
     let b = UnixListener::bind(h.marker.with_extension("b")).unwrap();
     let request = h.request("root").await;
     h.runtime.submit(request.clone()).await.unwrap();
+    let context = if both { b"both".to_vec() } else { Vec::new() };
     let run = h
         .runtime
-        .start(&request.key, h.plugin.clone(), Vec::new())
+        .start(&request.key, h.plugin.clone(), context)
         .await
         .unwrap();
     let mut progress = run.progress();
@@ -768,7 +778,7 @@ async fn retry_after_drains_the_started_sibling_before_failing_the_job() {
     })
     .await;
 
-    // Both reads delivered bytes. The healthy one may finish only after the
+    // Both reads delivered bytes. The remaining one may finish only after the
     // refused file has left its slot, including its SDK and disk cleanup.
     second.write_u8(1).await.unwrap();
     let survivor = observe(&mut progress, |s| s.active_targets.len() < 2).await;
@@ -793,24 +803,42 @@ async fn retry_after_drains_the_started_sibling_before_failing_the_job() {
         .unwrap();
     drop(progress);
     drop(run);
+    let shutdown = h.runtime.close_for_shutdown().await;
     h.close(true).await;
     assert_eq!(
         (job.state, job.published_files, job.published_bytes),
-        (JobState::Failed, 1, SIZE)
+        (
+            JobState::Failed,
+            u64::from(!both),
+            if both { 0 } else { SIZE }
+        )
     );
     assert_eq!(survivor.active_targets.len(), 1);
     released.unwrap();
     let file = |id: &str| files.iter().find(|f| f.source.id == id).unwrap();
     assert_eq!(survivor.active_targets[0].target_key, file("a").key);
-    assert!(file("a").item_id.is_some());
+    assert_eq!(file("a").item_id.is_some(), !both);
     assert!(file("b").item_id.is_none());
+    assert!(error.is_provider_failure(), "{error:?}");
+    shutdown.unwrap();
     let mut cause = &error;
     while let weft_ingest::Error::Cleanup { cause: primary, .. } = cause {
         cause = primary;
     }
-    assert!(
-        matches!(cause,weft_ingest::Error::Provider(HostError::Rpc(rpc)) if rpc.trailers()["retry-after"]=="97")
-    );
+    let weft_ingest::Error::Provider(HostError::Rpc(rpc)) = cause else {
+        panic!("missing provider refusal");
+    };
+    let values: Vec<_> = rpc
+        .trailers()
+        .get_all("retry-after")
+        .iter()
+        .map(|v| v.to_str().unwrap())
+        .collect();
+    if both {
+        assert_eq!(values, ["97", "900"]);
+    } else {
+        assert_eq!(values, ["97"]);
+    }
 }
 
 #[tokio::test]
