@@ -23,12 +23,13 @@ type PendingFile = (TargetSnapshot, Option<Target>);
 type SealedFile = (TargetSnapshot, Option<OwnedSemaphorePermit>);
 
 enum FileAttempt {
-    First,
+    First(Option<u64>),
     Retry {
         // A transient Describe failure can otherwise strand an interrupted
         // incremental transfer before the retry ever reaches its Read.
-        before_read: Option<u64>,
+        first_read_high: Option<u64>,
         describe_failed: bool,
+        retry_read_high: Option<u64>,
     },
     // SQL can rule out a retry, but only the verified log can authorize its Read.
     Final {
@@ -211,7 +212,7 @@ impl Pipeline<'_> {
             let progress = self.progress.for_target(&directory.key);
             if directory.item_id.is_none()
                 && let Some(target) = self
-                    .prepare_target(directory.clone(), None, &mut FileAttempt::First)
+                    .prepare_target(directory.clone(), None, &mut FileAttempt::First(None))
                     .await?
             {
                 self.commit_targets(std::slice::from_ref(&target)).await?;
@@ -445,9 +446,8 @@ impl Pipeline<'_> {
             request.incremental,
             Some(crate::IncrementalDiscovery::Backfill { .. })
         );
-        let mut file_attempt = FileAttempt::First;
+        let mut file_attempt = FileAttempt::First(None);
         let (error, kind) = loop {
-            let previous_high = target.high_water_bytes;
             let error = match self
                 .prepare_target(target, description.take(), &mut file_attempt)
                 .await
@@ -470,42 +470,42 @@ impl Pipeline<'_> {
             if self.stop_admission.is_cancelled() {
                 break (error, kind);
             }
-            let floor = match file_attempt {
-                FileAttempt::First => None,
+            let (first, floor) = match file_attempt {
+                FileAttempt::First(high) => (true, high),
                 FileAttempt::Retry {
-                    before_read: Some(high),
+                    first_read_high: Some(high),
                     describe_failed: true,
-                } if error.is_provider_failure() => Some(high),
-                FileAttempt::Retry { .. } if backfill && error.is_provider_failure() => {
-                    Some(previous_high)
-                }
+                    ..
+                } if error.is_provider_failure() => (false, Some(high)),
+                FileAttempt::Retry {
+                    retry_read_high: Some(high),
+                    ..
+                } if backfill && error.is_provider_failure() => (false, Some(high)),
                 _ => break (error, kind),
             };
             target = sql(self.inner.jobs.target(&request.key, &key)).await?;
-            let advanced = |high: u64| {
+            let advanced = floor.filter(|high| {
                 target.stage_name.is_some()
-                    && target.staged_bytes / CHUNK_SIZE as u64 > high / CHUNK_SIZE as u64
-            };
-            file_attempt = if let Some(previous_high) = floor {
-                if !advanced(previous_high) {
-                    break (error, kind);
+                    && target.staged_bytes / CHUNK_SIZE as u64 > *high / CHUNK_SIZE as u64
+            });
+            file_attempt = if first {
+                FileAttempt::Retry {
+                    first_read_high: advanced
+                        .filter(|_| request.incremental.is_some() && error.is_provider_failure()),
+                    describe_failed: false,
+                    retry_read_high: None,
                 }
+            } else if let Some(previous_high) = advanced {
                 FileAttempt::Final {
                     previous_high,
                     failure: error,
                 }
             } else {
-                let interrupted = request.incremental.is_some()
-                    && error.is_provider_failure()
-                    && advanced(previous_high);
-                FileAttempt::Retry {
-                    before_read: interrupted.then_some(previous_high),
-                    describe_failed: false,
-                }
+                break (error, kind);
             };
             let progress = self.progress.for_target(&key);
             let backoff = progress.stage(ProgressPhase::Queued, "file_retry");
-            let delay = std::time::Duration::from_millis(if floor.is_some() { 400 } else { 200 });
+            let delay = std::time::Duration::from_millis(if first { 200 } else { 400 });
             let wake = tokio::select! {
                 biased;
                 _ = self.writer_stop.cancelled() => Err(Error::Cancelled),
@@ -992,6 +992,18 @@ async fn prepare_file(
                     context: pipeline.context.to_vec(),
                     ..Default::default()
                 };
+                // Recovery can validate old blocks beyond the last SQL flush.
+                // Only bytes beyond the reconciled frontier count for this Read.
+                match file_attempt {
+                    FileAttempt::First(high)
+                    | FileAttempt::Retry {
+                        retry_read_high: high,
+                        ..
+                    } => {
+                        *high = Some(target.high_water_bytes);
+                    }
+                    FileAttempt::Final { .. } => {}
+                }
                 let mut stream = match progress
                     .stage(ProgressPhase::Transfer, "read_admission")
                     .observe(pipeline.plugin.read_when_ready(

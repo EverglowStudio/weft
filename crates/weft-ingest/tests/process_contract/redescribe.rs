@@ -225,7 +225,7 @@ async fn recovering_a_block_ahead_of_sql_is_not_new_read_progress() {
     let result = tokio::time::timeout(WAIT, resumed.wait()).await.unwrap();
     let events = std::fs::read_to_string(&h.marker).unwrap();
     let file = jobs.target(key, &file.key).await.unwrap();
-    h.close(true).await;
+    h.close(result.is_err()).await;
     assert_eq!(
         trace(&events, "a"),
         [
