@@ -106,7 +106,8 @@ pub(crate) async fn run(
     let flushed = checkpoint_task.await?;
     let work = match (discovered, downloaded) {
         (Err(discovery), Err(download)) if discovery.interrupted() => Err(download),
-        (Err(discovery), download) => Err(with_cleanup(discovery, download.err())),
+        (Err(discovery), Err(download)) => Err(join_data_errors(discovery, download)),
+        (Err(discovery), Ok(_)) => Err(discovery),
         (_, result) => result,
     };
     let target_failure = match (work, flushed) {
@@ -398,7 +399,7 @@ impl Pipeline<'_> {
                             self.stop_after_failure(&error);
                             failure = Some(match failure.take() {
                                 None => error,
-                                Some(previous) => with_cleanup(previous, Some(error)),
+                                Some(previous) => join_data_errors(previous, error),
                             });
                         }
                     }
@@ -1273,6 +1274,12 @@ fn with_read_cleanup(
         }
         (error, cleanup, _) => with_cleanup(error, cleanup),
     }
+}
+
+fn join_data_errors(primary: Error, sibling: Error) -> Error {
+    primary
+        .concurrent_wait(&sibling)
+        .unwrap_or_else(|| with_cleanup(primary, Some(sibling)))
 }
 
 fn with_cleanup(error: Error, cleanup: Option<Error>) -> Error {

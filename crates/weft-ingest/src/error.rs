@@ -149,16 +149,47 @@ impl Error {
     /// The terminal RPC may also be returned by its own stream join. A second,
     /// independent cleanup or protocol failure still demands cancellation.
     pub(crate) fn provider_wait(&self) -> bool {
+        self.wait_rpc().is_some()
+    }
+
+    fn wait_rpc(&self) -> Option<&weft_plugin_sdk::ConnectError> {
         use weft_plugin_host::Error as Host;
         if !self.is_provider_failure() {
-            return false;
+            return None;
         }
         let cause = match self {
             Self::Cleanup { cause, .. } => cause.as_ref(),
             other => other,
         };
-        matches!(cause, Self::Provider(Host::Rpc(rpc) | Host::RemoteTimeout(rpc))
-            if provider_requests_wait(rpc))
+        match cause {
+            Self::Provider(Host::Rpc(rpc) | Host::RemoteTimeout(rpc))
+                if provider_requests_wait(rpc) =>
+            {
+                Some(rpc)
+            }
+            _ => None,
+        }
+    }
+
+    /// Both data calls have drained independently. Preserve the primary refusal
+    /// and all wait fields for the scheduler, which owns the clock for HTTP dates.
+    /// A real observation, cleanup or protocol fault must still fail shutdown.
+    pub(crate) fn concurrent_wait(&self, sibling: &Self) -> Option<Self> {
+        let mut primary = self.wait_rpc()?.clone();
+        let other = sibling.wait_rpc()?;
+        for value in other.response_headers().get_all("retry-after") {
+            primary
+                .response_headers_mut()
+                .try_append("retry-after", value.clone())
+                .ok()?;
+        }
+        for value in other.trailers().get_all("retry-after") {
+            primary
+                .trailers_mut()
+                .try_append("retry-after", value.clone())
+                .ok()?;
+        }
+        Some(Self::Provider(primary.into()))
     }
 
     /// Called only after a single file's RPC and disk writer have drained.
