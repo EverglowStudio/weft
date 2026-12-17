@@ -1,10 +1,11 @@
 use super::*;
 use crate::DataCallPolicy;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use tokio::sync::mpsc;
 
 struct Policy {
     blocked: AtomicBool,
+    sent: AtomicUsize,
     failures: mpsc::UnboundedSender<ConnectError>,
 }
 
@@ -14,6 +15,7 @@ impl Policy {
         (
             Arc::new(Self {
                 blocked: AtomicBool::new(false),
+                sent: AtomicUsize::new(0),
                 failures,
             }),
             receiver,
@@ -27,6 +29,10 @@ impl DataCallPolicy for Policy {
             return Err(ConnectError::resource_exhausted("local cooldown"));
         }
         Ok(())
+    }
+
+    fn dispatched(&self) {
+        self.sent.fetch_add(1, Ordering::Relaxed);
     }
 
     fn failed(&self, error: &ConnectError) {
@@ -50,7 +56,7 @@ async fn read_failure_blocks_queued_data_before_cleanup_releases_the_slot() {
 
     let next = Attempt::new("hold", 1).unwrap();
     let child = next.child(&"b".repeat(64)).unwrap();
-    next.clone().bind_data_policy(policy).unwrap();
+    next.clone().bind_data_policy(policy.clone()).unwrap();
     assert!(matches!(
         child.bind_data_policy(Policy::new().0),
         Err(Error::Invalid(_))
@@ -98,6 +104,7 @@ async fn read_failure_blocks_queued_data_before_cleanup_releases_the_slot() {
         matches!(plugin.read(&replacement.child(&"c".repeat(64)).unwrap(), read_request(), WAIT),
         Err(Error::Rpc(e)) if e.code == sdk::ErrorCode::ResourceExhausted)
     );
+    assert_eq!(policy.sent.load(Ordering::Relaxed), 1);
     assert!(matches!(
         failures.try_recv(),
         Err(mpsc::error::TryRecvError::Empty)
@@ -124,7 +131,7 @@ async fn discovery_deadline_still_allows_release_and_action() {
     let (policy, mut failures) = Policy::new();
     let attempt = Attempt::new("retained", 1).unwrap();
     attempt.bind_account_ref(Some(SCOPE)).unwrap();
-    attempt.bind_data_policy(policy).unwrap();
+    attempt.bind_data_policy(policy.clone()).unwrap();
     let target = plugin
         .describe(
             &attempt,
@@ -178,6 +185,7 @@ async fn discovery_deadline_still_allows_release_and_action() {
         )
         .await
         .unwrap();
+    assert_eq!(policy.sent.load(Ordering::Relaxed), 2);
     assert!(matches!(
         failures.try_recv(),
         Err(mpsc::error::TryRecvError::Empty)

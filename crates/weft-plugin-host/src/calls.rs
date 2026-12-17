@@ -749,6 +749,9 @@ impl PluginHandle {
                 lease_tx.send_replace(Some(invocation));
                 let policy = data_attempt.admit_data()?;
                 let rpc_error = |error| data_error(policy, error);
+                if let Some(policy) = policy {
+                    policy.dispatched();
+                }
                 let mut stream = client
                     .discover_stream_with_options(request, options)
                     .await
@@ -842,6 +845,9 @@ impl PluginHandle {
                 // Publish the ACK lease only at dispatch. From here even a
                 // failed RPC may have consumed the original description.
                 lease_tx.send_replace(Some(invocation.clone()));
+                if let Some(policy) = policy {
+                    policy.dispatched();
+                }
                 let mut stream = client
                     .read_with_options(request, options)
                     .await

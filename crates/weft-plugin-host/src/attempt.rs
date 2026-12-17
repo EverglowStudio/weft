@@ -4,11 +4,15 @@ use weft_plugin_sdk::{
     CancellationToken, ConnectError, Invocation, ProgressFrame, check_invocation,
 };
 
-/// Host-owned policy for Describe, Discover and Read. Both hooks run synchronously
+/// Host-owned policy for Describe, Discover and Read. Hooks run synchronously
 /// outside host locks and must not block.
 pub trait DataCallPolicy: Send + Sync {
     /// Read-only check before queueing and again immediately before the data RPC.
     fn admit(&self) -> Result<(), ConnectError>;
+
+    /// Called once after the final admission check, immediately before dispatch.
+    /// Queued attempts and failed session opens never consume a data call.
+    fn dispatched(&self) {}
 
     /// Record a direct RPC failure before observation and cleanup are folded in.
     fn failed(&self, error: &ConnectError);
