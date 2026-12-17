@@ -5,7 +5,7 @@ use crate::jobs::{DiscoveryPage, JobClaim, JobError, MAX_PAGE, SourceTarget, Tar
 use crate::{Error, Result, disk::Verified, progress::ProgressState, runtime::Inner};
 use futures::stream::{FuturesUnordered, StreamExt};
 use std::sync::Arc;
-use tokio::sync::mpsc;
+use tokio::sync::{OwnedSemaphorePermit, mpsc};
 use weft_core::diagnostics::file_io::{self, Counter, Phase, WaitReason};
 use weft_core::files::OwnedFile;
 use weft_plugin_host::{Attempt, PluginHandle};
@@ -18,6 +18,9 @@ use weft_storage::items::{ItemError, ItemFile};
 // Only an opt-in file root arrives with its own Describe result. Never persist
 // the wire target or carry it across a retry.
 type PendingFile = (TargetSnapshot, Option<Target>);
+// The transfer claim travels with the seal until Ready and the publication
+// receipt commit together. Dropping an unsuccessful batch wakes its waiters.
+type SealedFile = (TargetSnapshot, Option<OwnedSemaphorePermit>);
 
 pub(crate) async fn run(
     inner: &Arc<Inner>,
@@ -319,8 +322,10 @@ impl Pipeline<'_> {
         let (send, mut sealed) = mpsc::channel(MAX_PAGE as usize);
         let publish = async move {
             let mut batch = Vec::new();
-            while let Some(first) = sealed.recv().await {
+            let mut claims = Vec::new();
+            while let Some((first, claim)) = sealed.recv().await {
                 batch.push(first);
+                claims.push(claim);
                 // Coalesce continuous arrivals up to MAX_PAGE while keeping idle latency <= 5 ms.
                 let max_deadline =
                     tokio::time::Instant::now() + std::time::Duration::from_millis(50);
@@ -329,7 +334,10 @@ impl Pipeline<'_> {
                         tokio::time::Instant::now() + std::time::Duration::from_millis(5);
                     let deadline = idle_deadline.min(max_deadline);
                     match tokio::time::timeout_at(deadline, sealed.recv()).await {
-                        Ok(Some(next)) => batch.push(next),
+                        Ok(Some((next, claim))) => {
+                            batch.push(next);
+                            claims.push(claim);
+                        }
                         _ => break,
                     }
                 }
@@ -337,6 +345,7 @@ impl Pipeline<'_> {
                     self.cancel();
                     return Err(error);
                 }
+                claims.clear();
                 batch.clear();
             }
             Ok(())
@@ -352,7 +361,7 @@ impl Pipeline<'_> {
     async fn prepare_files(
         &self,
         mut files: mpsc::Receiver<PendingFile>,
-        sealed: mpsc::Sender<TargetSnapshot>,
+        sealed: mpsc::Sender<SealedFile>,
     ) -> Result<Option<Error>> {
         let mut active = FuturesUnordered::new();
         let mut open = true;
@@ -395,16 +404,33 @@ impl Pipeline<'_> {
     async fn download_file(
         &self,
         (mut target, mut description): PendingFile,
-        sealed: &mpsc::Sender<TargetSnapshot>,
+        sealed: &mpsc::Sender<SealedFile>,
     ) -> Result<Option<Error>> {
         use crate::error::FileFailure;
         let key = target.key.clone();
         let _active_target = self.progress.begin_active_target(&key);
+        let request = &self.claim.snapshot().request;
+        // Incremental roots must be directories. No listing lease or SQL
+        // transaction is held by this file while another command publishes it.
+        let claim = if request.incremental.is_some() {
+            let slot = self.inner.publication_slot(request, &key);
+            tokio::select! {
+                biased;
+                _ = self.writer_stop.cancelled() => return Err(Error::Cancelled),
+                _ = self.stop_admission.cancelled() => return Ok(None),
+                result = slot.acquire_owned() => Some(result.expect("publication slots never close")),
+            }
+        } else {
+            None
+        };
         let mut retried = false;
         loop {
             match self.prepare_target(target, description.take()).await {
                 Ok(Some(prepared)) => {
-                    sealed.send(prepared).await.map_err(|_| Error::Cancelled)?;
+                    sealed
+                        .send((prepared, claim))
+                        .await
+                        .map_err(|_| Error::Cancelled)?;
                     return Ok(None);
                 }
                 Ok(None) => return Ok(None),

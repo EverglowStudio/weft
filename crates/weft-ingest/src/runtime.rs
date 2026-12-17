@@ -273,6 +273,7 @@ pub(crate) struct Inner {
 #[derive(Default)]
 struct Admission {
     plugin_slots: HashMap<(String, Option<String>), Weak<Semaphore>>,
+    publication_slots: HashMap<(String, String, String), Weak<Semaphore>>,
     active: HashMap<JobKey, Active>,
     submissions: Vec<Completion>,
     pending_submissions: Option<SubmissionBatch>,
@@ -1138,6 +1139,26 @@ impl Drop for IngestRuntime {
 }
 
 impl Inner {
+    /// Coordinate local writers of one ledger object, including files whose
+    /// version can only be resolved by Describe. This grants no reuse rights:
+    /// every waiter rechecks its own owner, version and Ready proof.
+    pub(crate) fn publication_slot(&self, request: &SubmitJob, target: &str) -> Arc<Semaphore> {
+        let key = (
+            request.key.namespace.clone(),
+            request.publication_scope.clone(),
+            target.to_owned(),
+        );
+        let mut admission = self.admission.lock().expect("ingest admission");
+        let slots = &mut admission.publication_slots;
+        slots.retain(|_, slot| slot.strong_count() != 0);
+        let entry = slots.entry(key).or_default();
+        entry.upgrade().unwrap_or_else(|| {
+            let permit = Arc::new(Semaphore::new(1));
+            *entry = Arc::downgrade(&permit);
+            permit
+        })
+    }
+
     async fn submit_pending(&self) -> Result<SubmissionRecords> {
         // Drain the requests already admitted together. No timer delays a lone submit.
         let requests = self
