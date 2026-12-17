@@ -22,11 +22,19 @@ type PendingFile = (TargetSnapshot, Option<Target>);
 // receipt commit together. Dropping an unsuccessful batch wakes its waiters.
 type SealedFile = (TargetSnapshot, Option<OwnedSemaphorePermit>);
 
-// One final backfill continuation is allowed only beyond the previous try.
-// SQL can rule out a retry, but only the verified log can authorize its Read.
-struct Continuation {
-    previous_high: u64,
-    failure: Error,
+enum FileAttempt {
+    First,
+    Retry {
+        // A transient Describe failure can otherwise strand an interrupted
+        // incremental transfer before the retry ever reaches its Read.
+        before_read: Option<u64>,
+        describe_failed: bool,
+    },
+    // SQL can rule out a retry, but only the verified log can authorize its Read.
+    Final {
+        previous_high: u64,
+        failure: Error,
+    },
 }
 
 pub(crate) async fn run(
@@ -202,7 +210,9 @@ impl Pipeline<'_> {
             self.attempt.ensure_current()?;
             let progress = self.progress.for_target(&directory.key);
             if directory.item_id.is_none()
-                && let Some(target) = self.prepare_target(directory.clone(), None, None).await?
+                && let Some(target) = self
+                    .prepare_target(directory.clone(), None, &mut FileAttempt::First)
+                    .await?
             {
                 self.commit_targets(std::slice::from_ref(&target)).await?;
             }
@@ -435,12 +445,11 @@ impl Pipeline<'_> {
             request.incremental,
             Some(crate::IncrementalDiscovery::Backfill { .. })
         );
-        let mut retried = false;
-        let mut continuation = None;
+        let mut file_attempt = FileAttempt::First;
         let (error, kind) = loop {
             let previous_high = target.high_water_bytes;
             let error = match self
-                .prepare_target(target, description.take(), continuation.as_ref())
+                .prepare_target(target, description.take(), &mut file_attempt)
                 .await
             {
                 Ok(Some(prepared)) => {
@@ -458,27 +467,45 @@ impl Pipeline<'_> {
                 FileFailure::Record(kind) => break (error, kind),
                 FileFailure::Retry(kind) => kind,
             };
-            if continuation.is_some()
-                || self.stop_admission.is_cancelled()
-                || (retried && (!backfill || !error.is_provider_failure()))
-            {
+            if self.stop_admission.is_cancelled() {
                 break (error, kind);
             }
+            let floor = match file_attempt {
+                FileAttempt::First => None,
+                FileAttempt::Retry {
+                    before_read: Some(high),
+                    describe_failed: true,
+                } if error.is_provider_failure() => Some(high),
+                FileAttempt::Retry { .. } if backfill && error.is_provider_failure() => {
+                    Some(previous_high)
+                }
+                _ => break (error, kind),
+            };
             target = sql(self.inner.jobs.target(&request.key, &key)).await?;
-            if retried {
-                if target.stage_name.is_none()
-                    || target.staged_bytes / CHUNK_SIZE as u64 <= previous_high / CHUNK_SIZE as u64
-                {
+            let advanced = |high: u64| {
+                target.stage_name.is_some()
+                    && target.staged_bytes / CHUNK_SIZE as u64 > high / CHUNK_SIZE as u64
+            };
+            file_attempt = if let Some(previous_high) = floor {
+                if !advanced(previous_high) {
                     break (error, kind);
                 }
-                continuation = Some(Continuation {
+                FileAttempt::Final {
                     previous_high,
                     failure: error,
-                });
-            }
+                }
+            } else {
+                let interrupted = request.incremental.is_some()
+                    && error.is_provider_failure()
+                    && advanced(previous_high);
+                FileAttempt::Retry {
+                    before_read: interrupted.then_some(previous_high),
+                    describe_failed: false,
+                }
+            };
             let progress = self.progress.for_target(&key);
             let backoff = progress.stage(ProgressPhase::Queued, "file_retry");
-            let delay = std::time::Duration::from_millis(if retried { 400 } else { 200 });
+            let delay = std::time::Duration::from_millis(if floor.is_some() { 400 } else { 200 });
             let wake = tokio::select! {
                 biased;
                 _ = self.writer_stop.cancelled() => Err(Error::Cancelled),
@@ -491,7 +518,6 @@ impl Pipeline<'_> {
             backoff.result(&wake);
             wake?;
             progress.reset_active_target();
-            retried = true;
         };
         self.attempt.ensure_current()?;
         let failure = crate::JobFailure {
@@ -510,7 +536,7 @@ impl Pipeline<'_> {
         &self,
         mut target: TargetSnapshot,
         mut description: Option<Target>,
-        continuation: Option<&Continuation>,
+        file_attempt: &mut FileAttempt,
     ) -> Result<Option<TargetSnapshot>> {
         let Self {
             inner,
@@ -549,7 +575,7 @@ impl Pipeline<'_> {
                     progress,
                     &target,
                     &mut description,
-                    continuation,
+                    file_attempt,
                 )
                 .await;
             }
@@ -764,7 +790,7 @@ async fn prepare_file(
     progress: &ProgressState,
     previous: &TargetSnapshot,
     description: &mut Option<Target>,
-    continuation: Option<&Continuation>,
+    file_attempt: &mut FileAttempt,
 ) -> Result<Option<TargetSnapshot>> {
     let inner = pipeline.inner;
     let claim = pipeline.claim;
@@ -860,7 +886,14 @@ async fn prepare_file(
             }
             let resolved = match description {
                 Some(wire) => wire,
-                None => description.insert(describe().await?),
+                None => description.insert(describe().await.inspect_err(|_| {
+                    if let FileAttempt::Retry {
+                        describe_failed, ..
+                    } = file_attempt
+                    {
+                        *describe_failed = true;
+                    }
+                })?),
             };
             let mut pinned = source(resolved);
             pinned.size = pinned.size.or(previous.source.size);
@@ -883,10 +916,13 @@ async fn prepare_file(
                 None
             };
             let read_start = recovered.as_ref().map_or(0, |prefix| prefix.bytes);
-            if let Some(retry) = continuation
-                && (read_start <= retry.previous_high || pipeline.stop_admission.is_cancelled())
+            if let FileAttempt::Final {
+                previous_high,
+                failure,
+            } = file_attempt
+                && (read_start <= *previous_high || pipeline.stop_admission.is_cancelled())
             {
-                return Err(retry.failure.clone());
+                return Err(failure.clone());
             }
             let target = sql(inner.jobs.resolve_for_transfer(
                 claim,
