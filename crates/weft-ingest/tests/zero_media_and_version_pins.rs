@@ -47,6 +47,7 @@ struct ProviderState {
     opt_in: bool,
     unversioned: bool,
     refuse_release: bool,
+    next_read_error: Option<ConnectError>,
     pending: Option<(Invocation, Target, Vec<u8>)>,
     released: Vec<u64>,
 }
@@ -163,6 +164,9 @@ impl Plugin for MockProvider {
             let mut state = self.state.lock().unwrap();
             if state.opt_in {
                 state.consume(&call, &request.target, &request.context);
+            }
+            if let Some(error) = state.next_read_error.take() {
+                return Err(error);
             }
             state
                 .nodes
@@ -417,6 +421,69 @@ async fn release_fixture() -> (RuntimeHarness, SubmitJob, SubmitJob) {
         Some(IncrementalDiscovery::Initial),
     );
     (h, single, listing)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn retry_after_reaches_the_job_without_a_second_file_read() {
+    for (mut rpc, wait) in [
+        (ConnectError::unavailable("temporary refusal"), "97"),
+        (
+            ConnectError::deadline_exceeded("remote deadline"),
+            "Thu, 01 Jan 2099 00:00:00 GMT",
+        ),
+    ] {
+        let (h, single, _) = release_fixture().await;
+        let code = rpc.code;
+        let fields = match code {
+            ErrorCode::Unavailable => rpc.response_headers_mut(),
+            _ => rpc.trailers_mut(),
+        };
+        fields.insert("retry-after", wait.parse().unwrap());
+        h.state.lock().unwrap().next_read_error = Some(rpc);
+
+        let error = h.run_job_result(&single).await.unwrap_err();
+        assert!(error.is_provider_failure());
+        let retained = std::iter::successors(std::error::Error::source(&error), |&e| e.source())
+            .find_map(|e| {
+                e.downcast_ref::<ConnectError>()
+                    .or_else(|| e.downcast_ref::<Arc<ConnectError>>().map(AsRef::as_ref))
+            })
+            .expect("the scheduler must be able to inspect the original Connect error");
+        assert_eq!(retained.code, code);
+        let fields = match code {
+            ErrorCode::Unavailable => retained.response_headers(),
+            _ => retained.trailers(),
+        };
+        assert_eq!(fields["retry-after"], wait);
+        assert_eq!(h.read_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(h.describe_calls.load(Ordering::SeqCst), 1);
+        let jobs = h.runtime.jobs();
+        let failed = jobs.query(&single.key).await.unwrap().into_full().unwrap();
+        assert_eq!(
+            (failed.state, failed.published_files),
+            (JobState::Failed, 0)
+        );
+        assert!(!failed.failure.unwrap().detail.contains(wait));
+        let key = failed.root_target.unwrap();
+        let target = jobs.target(&single.key, &key).await.unwrap();
+        assert!(target.failure.is_none() && target.publication.is_none());
+
+        // Only a new claim may take the next description and publish the file.
+        let resumed = h.run_job(&single).await;
+        assert_eq!((resumed.attempt, resumed.published_files), (2, 1));
+        assert_eq!(h.read_calls.load(Ordering::SeqCst), 2);
+        h.close_with_failed(true).await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn retry_after_in_provider_text_still_allows_the_file_retry() {
+    let (h, single, _) = release_fixture().await;
+    h.state.lock().unwrap().next_read_error = Some(ConnectError::unavailable("retry-after: 97"));
+    let done = h.run_job(&single).await;
+    assert_eq!((done.attempt, done.published_files), (1, 1));
+    assert_eq!(h.read_calls.load(Ordering::SeqCst), 2);
+    h.close().await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

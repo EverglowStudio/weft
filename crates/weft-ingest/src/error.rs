@@ -69,14 +69,26 @@ pub fn target_failure_kind(code: weft_plugin_sdk::ErrorCode) -> Option<FailureKi
     }
 }
 
+fn provider_requests_wait(rpc: &weft_plugin_sdk::ConnectError) -> bool {
+    // Only an empty field or explicit zero seconds permits a local retry.
+    // Leave HTTP dates and oversized delays to the scheduler and its clock.
+    [rpc.response_headers(), rpc.trailers()]
+        .into_iter()
+        .flat_map(|fields| fields.get_all("retry-after"))
+        .filter_map(|field| field.to_str().ok())
+        .any(|value| value.trim().bytes().any(|byte| byte != b'0'))
+}
+
 /// Determine whether the provider call failed independently of the account,
 /// transport and plugin instance. Both local and paired workers use this boundary.
+/// A server wait belongs to the job. Keep its original RPC for the scheduler.
 pub fn provider_file_failure(
     error: &weft_plugin_host::Error,
 ) -> Option<(weft_plugin_sdk::ErrorCode, FailureKind)> {
     use weft_plugin_host::Error as Host;
     use weft_plugin_sdk::{ErrorCode, is_target_permission_denied};
     let code = match error {
+        Host::Rpc(rpc) | Host::RemoteTimeout(rpc) if provider_requests_wait(rpc) => return None,
         Host::RemoteTimeout(_) | Host::Timeout => ErrorCode::DeadlineExceeded,
         Host::Rpc(rpc) if !error.requires_quarantine() => {
             if rpc.code == ErrorCode::PermissionDenied && !is_target_permission_denied(rpc) {
@@ -319,6 +331,46 @@ impl Error {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn retry_after_survives_terminal_replay_and_independent_cleanup() {
+        use weft_plugin_host::Error as Host;
+        use weft_plugin_sdk::ConnectError;
+
+        for mut rpc in [
+            ConnectError::unavailable("temporary refusal"),
+            ConnectError::deadline_exceeded("remote deadline"),
+        ] {
+            rpc.response_headers_mut()
+                .insert("retry-after", "000".parse().unwrap());
+            let ordinary = Error::Provider(Host::from(rpc.clone()));
+            assert!(matches!(ordinary.file_failure(), FileFailure::Retry(_)));
+            rpc.trailers_mut()
+                .append("retry-after", "0".parse().unwrap());
+            rpc.trailers_mut()
+                .append("retry-after", "18446744073709551616".parse().unwrap());
+            let host = Host::from(rpc);
+            assert_eq!(provider_file_failure(&host), None);
+            let wait = Error::Provider(host);
+            let replay = Error::combine(wait.clone(), wait.clone());
+            assert!(replay.is_provider_failure());
+            assert!(matches!(replay.file_failure(), FileFailure::Abort));
+
+            let denied = Error::Provider(Host::from(ConnectError::unauthenticated("denied")));
+            let combined = Error::combine(denied, wait.clone());
+            assert_eq!(combined.failure().kind, FailureKind::Authentication);
+            assert!(matches!(combined.file_failure(), FileFailure::Abort));
+
+            for error in [
+                Error::combine(ordinary.clone(), wait.clone()),
+                Error::combine(wait.clone(), ordinary),
+                Error::combine(wait, Error::Provider(Host::Timeout)),
+            ] {
+                assert!(!error.is_provider_failure());
+                assert!(matches!(error.file_failure(), FileFailure::Abort));
+            }
+        }
+    }
 
     #[test]
     fn exit_recovery_requires_loss_of_the_call_and_all_cleanup_branches() {
