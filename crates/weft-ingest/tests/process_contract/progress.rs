@@ -999,6 +999,34 @@ async fn concurrent_publication(reject: bool) {
             s.active_targets.iter().any(|a| &a.target_key == key)
         })
         .await;
+        // A waiting command can be paused and recovered while the owner
+        // keeps its claim. Neither the writer nor its SDK call is cancelled.
+        let run = if followers.is_empty() {
+            let paused = tokio::time::timeout(WAIT, run.pause_and_wait())
+                .await
+                .unwrap();
+            assert!(matches!(paused, Err(weft_ingest::Error::Cancelled)));
+            let (state, transfer) = h
+                .runtime
+                .jobs()
+                .query_with_transfer(&peer.key)
+                .await
+                .unwrap();
+            assert_eq!(state.state(), JobState::Paused);
+            assert_eq!((transfer.bytes_done_total, transfer.bytes_retried), (0, 0));
+            let resumed = h
+                .runtime
+                .start(&peer.key, h.plugin.clone(), Vec::new())
+                .await
+                .unwrap();
+            observe(&mut resumed.progress(), |s| {
+                s.active_targets.iter().any(|a| &a.target_key == key)
+            })
+            .await;
+            resumed
+        } else {
+            run
+        };
         followers.push((peer.key, run));
     }
     // This independent scope must transfer its own bytes while the first
