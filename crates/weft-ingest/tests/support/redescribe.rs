@@ -28,8 +28,21 @@ impl Fixture {
             let index = usize::from(entry.id == "b");
             let n = DESCRIBES[index].fetch_add(1, Ordering::SeqCst) + 1;
             self.mark(&format!("{} describe {n}", entry.id));
-            if n == 2 {
-                return Err(ConnectError::deadline_exceeded("retry Describe timed out"));
+            match (n, self.mode.as_str()) {
+                (2, "redescribe-wait") => {
+                    let mut error = ConnectError::deadline_exceeded("wait for provider");
+                    error
+                        .trailers_mut()
+                        .insert("retry-after", "97".parse().unwrap());
+                    return Err(error);
+                }
+                (2, "redescribe-hard") => return Err(ConnectError::not_found("file removed")),
+                (2, _) => return Err(ConnectError::deadline_exceeded("retry Describe timed out")),
+                (3, "redescribe-exhausted") => {
+                    return Err(ConnectError::unavailable("still offline"));
+                }
+                (3, "redescribe-changed") => entry.version = "v2".into(),
+                _ => {}
             }
             // Only a fresh Describe can supply this private Read metadata.
             entry.metadata = vec![n as u8];
@@ -60,10 +73,11 @@ impl Fixture {
         assert_eq!(request.target.version, "v1");
         assert_eq!(request.length, Some(SIZE - request.offset));
         let seed = u64::from(request.target.id == "b");
-        let end = if generation == 1 {
-            (seed + 1) * CHUNK_SIZE as u64 + TAIL
-        } else {
-            SIZE
+        let end = match (generation, self.mode.as_str()) {
+            (1, "redescribe-short") => TAIL,
+            (1, _) => (seed + 1) * CHUNK_SIZE as u64 + TAIL,
+            (3, "redescribe-read-again") => 2 * CHUNK_SIZE as u64 + TAIL,
+            _ => SIZE,
         };
         Ok(Box::pin(async_stream::try_stream! {
             let mut offset = request.offset;
@@ -77,7 +91,7 @@ impl Fixture {
                 offset += count as u64;
                 sequence += 1;
             }
-            if generation == 1 {
+            if end < SIZE {
                 Err(ConnectError::unavailable("interrupted Read"))?;
             }
             yield ReadFrame {
