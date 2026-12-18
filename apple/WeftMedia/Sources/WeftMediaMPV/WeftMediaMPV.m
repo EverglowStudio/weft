@@ -9,8 +9,15 @@
 #import <mpv/render.h>
 #import <mpv/render_gl.h>
 #import <mpv/stream_cb.h>
+#import <pthread.h>
 #import <stdatomic.h>
 #import <string.h>
+
+// ANGLE shares a single process-wide EGLDisplay for EGL_DEFAULT_DISPLAY.
+// Reference-count active WFTMPVNative renderer instances so closing one player
+// in a multi-pane session never terminates the shared EGLDisplay underneath a sibling.
+static pthread_mutex_t gWFTEGLDisplayLock = PTHREAD_MUTEX_INITIALIZER;
+static NSUInteger gWFTEGLDisplayUsers = 0;
 
 @implementation WFTMPVCancelFlag {
     atomic_bool _cancelled;
@@ -341,9 +348,15 @@ static char WFTLayerObservation;
         (PFNEGLGETPLATFORMDISPLAYEXTPROC)eglGetProcAddress("eglGetPlatformDisplayEXT");
     if (!getDisplay)
         return MPV_ERROR_UNSUPPORTED;
-    _display = getDisplay(EGL_PLATFORM_ANGLE_ANGLE, EGL_DEFAULT_DISPLAY, displayAttributes);
-    if (_display == EGL_NO_DISPLAY || !eglInitialize(_display, NULL, NULL))
+    pthread_mutex_lock(&gWFTEGLDisplayLock);
+    EGLDisplay display = getDisplay(EGL_PLATFORM_ANGLE_ANGLE, EGL_DEFAULT_DISPLAY, displayAttributes);
+    if (display == EGL_NO_DISPLAY || (gWFTEGLDisplayUsers == 0 && !eglInitialize(display, NULL, NULL))) {
+        pthread_mutex_unlock(&gWFTEGLDisplayLock);
         return MPV_ERROR_VO_INIT_FAILED;
+    }
+    gWFTEGLDisplayUsers += 1;
+    _display = display;
+    pthread_mutex_unlock(&gWFTEGLDisplayLock);
     const EGLint configAttributes[] = {
         EGL_SURFACE_TYPE,
         EGL_WINDOW_BIT,
@@ -677,11 +690,23 @@ static char WFTLayerObservation;
             } else
                 _gl = EGL_NO_CONTEXT;
         }
-        if (!eglTerminate(_display)) {
+        pthread_mutex_lock(&gWFTEGLDisplayLock);
+        BOOL shouldTerminate = NO;
+        if (gWFTEGLDisplayUsers > 0) {
+            gWFTEGLDisplayUsers -= 1;
+            shouldTerminate = (gWFTEGLDisplayUsers == 0);
+        }
+        BOOL terminated = YES;
+        if (shouldTerminate) {
+            terminated = (eglTerminate(_display) == EGL_TRUE);
+        }
+        pthread_mutex_unlock(&gWFTEGLDisplayLock);
+        if (!terminated) {
             [errors addObject:@(MPV_ERROR_VO_INIT_FAILED)];
             drained = NO;
-        } else
+        } else {
             _display = EGL_NO_DISPLAY;
+        }
         if (!eglReleaseThread()) {
             [errors addObject:@(MPV_ERROR_VO_INIT_FAILED)];
             drained = NO;
