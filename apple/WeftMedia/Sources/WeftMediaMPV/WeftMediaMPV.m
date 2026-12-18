@@ -180,6 +180,8 @@ static char WFTLayerObservation;
     atomic_int _renderFailure;
     atomic_bool _redraw;
     BOOL _contextDetached;
+    BOOL _desiredMuted;
+    double _desiredVolume;
 }
 
 - (instancetype)initWithLayer:(CAMetalLayer *)layer
@@ -191,6 +193,8 @@ static char WFTLayerObservation;
         _observation = [observation copy];
         _display = EGL_NO_DISPLAY;
         _contextDetached = YES;
+        _desiredMuted = NO;
+        _desiredVolume = 100.0;
         _gl = EGL_NO_CONTEXT;
         _surface = EGL_NO_SURFACE;
         atomic_init(&_renderGeneration, 0);
@@ -313,6 +317,14 @@ static char WFTLayerObservation;
       int status = mpv_stream_cb_add_ro(self->_mpv, "weft-media", (__bridge void *)self->_provider, WFTOpen);
       if (status >= 0)
           status = mpv_initialize(self->_mpv);
+      if (status >= 0) {
+          int muteFlag = self->_desiredMuted ? 1 : 0;
+          status = mpv_set_property(self->_mpv, "mute", MPV_FORMAT_FLAG, &muteFlag);
+          if (status >= 0) {
+              double vol = self->_desiredVolume;
+              status = mpv_set_property(self->_mpv, "volume", MPV_FORMAT_DOUBLE, &vol);
+          }
+      }
       if (status < 0) {
           completion(status);
           return;
@@ -713,6 +725,41 @@ static char WFTLayerObservation;
         }
     }
     return drained;
+}
+
+- (void)setAudioMuted:(BOOL)muted volume:(double)volume completion:(void (^)(int))completion {
+    dispatch_async(_control, ^{
+      if (self->_closing) {
+          completion(MPV_ERROR_INVALID_PARAMETER);
+          return;
+      }
+      double clamped = isfinite(volume) ? fmin(100.0, fmax(0.0, volume)) : 100.0;
+      self->_desiredMuted = muted;
+      self->_desiredVolume = clamped;
+      if (!self->_mpv) {
+          completion(0);
+          return;
+      }
+      int muteFlag = muted ? 1 : 0;
+      int status = mpv_set_property(self->_mpv, "mute", MPV_FORMAT_FLAG, &muteFlag);
+      if (status >= 0) {
+          double vol = clamped;
+          status = mpv_set_property(self->_mpv, "volume", MPV_FORMAT_DOUBLE, &vol);
+      }
+      completion(status);
+    });
+}
+
+- (void)readAudioStateWithCompletion:(void (^)(BOOL, double))completion {
+    dispatch_async(_control, ^{
+      if (!self->_mpv) {
+          completion(self->_desiredMuted, self->_desiredVolume);
+          return;
+      }
+      BOOL muted = [self flagProperty:"mute"];
+      double vol = [self doubleProperty:"volume" defaultValue:self->_desiredVolume];
+      completion(muted, vol);
+    });
 }
 
 - (void)closeWithCompletion:(void (^)(WFTMPVCloseReport *))completion {

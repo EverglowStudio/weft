@@ -74,6 +74,12 @@ enum MPVNativeCallbacks {
         { @Sendable status in continuation.resume(returning: status) }
     }
 
+    nonisolated static func audioState(
+        resuming continuation: CheckedContinuation<(muted: Bool, volume: Double), Never>
+    ) -> @Sendable (Bool, Double) -> Void {
+        { @Sendable muted, volume in continuation.resume(returning: (muted: muted, volume: volume)) }
+    }
+
     nonisolated static func close(resuming continuation: CheckedContinuation<CloseValue, Never>) -> @Sendable (WFTMPVCloseReport) -> Void {
         { @Sendable report in
             // Copy the immutable native report to values before resuming the
@@ -189,6 +195,30 @@ public final class MPVVideoBackend {
     public func waitUntilClosed() async -> VideoBackendCloseResult {
         if let closeResult { return closeResult }
         return await withCheckedContinuation { closeWaiters.append($0) }
+    }
+
+    /// Apply mute and normalized volume (`0.0...1.0`) directly to the native libmpv core
+    /// and await acknowledgement before returning (used to serialize mute-old before unmute-new).
+    @discardableResult
+    public func setAudio(muted: Bool, volume: Double) async -> Bool {
+        guard closeResult == nil, !closing else { return false }
+        let clamped = volume.isFinite ? min(1.0, max(0.0, volume)) : 1.0
+        let status: Int32 = await withCheckedContinuation { continuation in
+            native.setAudio(
+                muted: muted,
+                volume: clamped * 100.0,
+                completion: MPVNativeCallbacks.status(resuming: continuation)
+            )
+        }
+        return status >= 0
+    }
+
+    /// Read back live mute and normalized volume (`0.0...1.0`) directly from the native libmpv core.
+    public func nativeAudioState() async -> (muted: Bool, volume: Double) {
+        let state = await withCheckedContinuation { continuation in
+            native.readAudioState(completion: MPVNativeCallbacks.audioState(resuming: continuation))
+        }
+        return (muted: state.muted, volume: state.volume / 100.0)
     }
 
     private func run() async {

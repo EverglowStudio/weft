@@ -83,6 +83,12 @@ NS_ASSUME_NONNULL_BEGIN
           subtitle:(nullable NSString *)subtitle
         completion:(void (^)(int status))completion
     NS_SWIFT_NAME(apply(token:generation:sequence:playing:position:rate:audio:subtitle:completion:));
+- (void)setAudioMuted:(BOOL)muted
+               volume:(double)volume
+           completion:(void (^)(int status))completion
+    NS_SWIFT_NAME(setAudio(muted:volume:completion:));
+- (void)readAudioStateWithCompletion:(void (^)(BOOL muted, double volume))completion
+    NS_SWIFT_NAME(readAudioState(completion:));
 - (void)closeWithCompletion:(void (^)(WFTMPVCloseReport *report))completion NS_SWIFT_NAME(close(completion:));
 @end
 
