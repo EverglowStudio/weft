@@ -33,10 +33,18 @@ pub const MAX_HTTP_READERS: usize = 16;
 
 pub type FileHttpBody = UnsyncBoxBody<Bytes, FileError>;
 
+/// Live per-request revalidation hook for issued HTTP read tickets.
+/// Called on every GET/HEAD request with `(hash, bound_scope)`; returning `false`
+/// immediately revokes the ticket and responds `403 Forbidden`.
+pub type TicketAuthorizer = Arc<
+    dyn Fn(&str, Option<&str>) -> Pin<Box<dyn Future<Output = bool> + Send>> + Send + Sync,
+>;
+
 struct Capability {
     hash: String,
     // Only GET/HEAD are allowed; the capability grants no other methods or blobs.
     expires: Instant,
+    scope: Option<String>,
 }
 
 #[derive(Clone)]
@@ -45,6 +53,7 @@ pub struct FileHttp {
     tickets: Arc<Mutex<HashMap<String, Capability>>>,
     readers: Arc<Semaphore>,
     closing: Arc<AtomicBool>,
+    validator: Option<TicketAuthorizer>,
 }
 
 impl FileHttp {
@@ -55,6 +64,18 @@ impl FileHttp {
             tickets: Arc::new(Mutex::new(HashMap::new())),
             readers: Arc::new(Semaphore::new(MAX_HTTP_READERS)),
             closing: Arc::new(AtomicBool::new(false)),
+            validator: None,
+        }
+    }
+
+    /// Create a `FileHttp` that revalidates every GET/HEAD request against live authorization state.
+    pub fn with_ticket_authorizer(store: FileStore, validator: TicketAuthorizer) -> Self {
+        Self {
+            store,
+            tickets: Arc::new(Mutex::new(HashMap::new())),
+            readers: Arc::new(Semaphore::new(MAX_HTTP_READERS)),
+            closing: Arc::new(AtomicBool::new(false)),
+            validator: Some(validator),
         }
     }
 
@@ -66,6 +87,13 @@ impl FileHttp {
     pub fn revoke_hash(&self, hash: &str) {
         if let Ok(mut tickets) = self.tickets.lock() {
             tickets.retain(|_, value| value.hash != hash);
+        }
+    }
+
+    /// Immediately invalidate all issued read tickets bound to `scope`.
+    pub fn revoke_scope(&self, scope: &str) {
+        if let Ok(mut tickets) = self.tickets.lock() {
+            tickets.retain(|_, value| value.scope.as_deref() != Some(scope));
         }
     }
 
@@ -91,6 +119,17 @@ impl FileHttp {
     /// Only call from a Rust OpenRead handler after authentication and blob authorization.
     /// Tickets are not persisted and expire on restart; new tickets do not evict valid existing tickets.
     pub async fn issue_read(&self, hash: &str, ttl: Duration) -> FileResult<ReadTicket> {
+        self.issue_read_scoped(hash, ttl, None).await
+    }
+
+    /// Issue a read ticket bound to an opaque authorization `scope` (e.g. workspace ID) that is
+    /// passed to `TicketAuthorizer` on every GET/HEAD request and can be revoked via `revoke_scope`.
+    pub async fn issue_read_scoped(
+        &self,
+        hash: &str,
+        ttl: Duration,
+        scope: Option<String>,
+    ) -> FileResult<ReadTicket> {
         if self.closing.load(Ordering::Acquire) {
             return Err(FileError::Busy);
         }
@@ -136,6 +175,7 @@ impl FileHttp {
             Capability {
                 hash: manifest.hash.clone(),
                 expires: now + ttl,
+                scope,
             },
         );
         Ok(ReadTicket {
@@ -174,10 +214,18 @@ impl FileHttp {
         {
             return empty(StatusCode::FORBIDDEN);
         }
-        let expires = match self.authorize(token, hash) {
-            Some(expires) => expires,
+        let (expires, scope) = match self.authorize(token, hash) {
+            Some(found) => found,
             None => return empty(StatusCode::FORBIDDEN),
         };
+        if let Some(validator) = &self.validator
+            && !(validator)(hash, scope.as_deref()).await
+        {
+            if let Ok(mut tickets) = self.tickets.lock() {
+                tickets.remove(token);
+            }
+            return empty(StatusCode::FORBIDDEN);
+        }
         if parts.method != Method::GET && parts.method != Method::HEAD {
             let mut response = empty(StatusCode::METHOD_NOT_ALLOWED);
             response
@@ -276,12 +324,12 @@ impl FileHttp {
         response
     }
 
-    fn authorize(&self, token: &str, hash: &str) -> Option<Instant> {
+    fn authorize(&self, token: &str, hash: &str) -> Option<(Instant, Option<String>)> {
         let mut tickets = self.tickets.lock().ok()?;
         let now = Instant::now();
         tickets.retain(|_, value| value.expires > now);
         let capability = tickets.get(token)?;
-        (capability.hash == hash).then_some(capability.expires)
+        (capability.hash == hash).then(|| (capability.expires, capability.scope.clone()))
     }
 }
 

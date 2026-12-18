@@ -201,6 +201,13 @@ impl Client {
     }
     #[cfg(all(unix, not(target_arch = "wasm32")))]
     pub fn unix(path: &str) -> Result<Self, ConnectError> {
+        Self::unix_with_headers(path, Vec::new())
+    }
+    #[cfg(all(unix, not(target_arch = "wasm32")))]
+    pub fn unix_with_headers(
+        path: &str,
+        headers: Vec<(http::HeaderName, http::HeaderValue)>,
+    ) -> Result<Self, ConnectError> {
         if path.is_empty() {
             return Err(ConnectError::invalid_argument("Unix socket path is empty"));
         }
@@ -212,9 +219,13 @@ impl Client {
             )
             .shared(8)
         });
+        let mut cfg = config("http://weft.local")?;
+        for (name, value) in headers {
+            cfg = cfg.with_default_header(name, value);
+        }
         Ok(Self::new(Backend::Rpc(Arc::new(RpcBackend::new(
             Transport::Unix(transport),
-            config("http://weft.local")?,
+            cfg,
         )))))
     }
     /// The local Owner resolves pairing credentials from persistent storage; Window/Renderer passes only the pairing identifier.

@@ -254,11 +254,18 @@ pub type FileAuthorizer = Arc<
     dyn Fn(&RequestContext, &str) -> BoxFuture<'static, Result<(), ConnectError>> + Send + Sync,
 >;
 
+/// Scoped per-blob authorization hook returning an optional scope string bound onto issued read tickets.
+pub type FileScopeAuthorizer = Arc<
+    dyn Fn(&RequestContext, &str) -> BoxFuture<'static, Result<Option<String>, ConnectError>>
+        + Send
+        + Sync,
+>;
+
 #[derive(Clone)]
 pub struct FileHandler {
     store: FileStore,
     http: Option<FileHttp>,
-    authorize: Option<FileAuthorizer>,
+    authorize: Option<FileScopeAuthorizer>,
     admission: Arc<Semaphore>,
     closing: Arc<AtomicBool>,
 }
@@ -274,11 +281,15 @@ impl FileHandler {
             .map_err(|_| ConnectError::resource_exhausted("file RPC capacity exhausted"))
     }
 
-    async fn check_authorized(&self, ctx: &RequestContext, hash: &str) -> Result<(), ConnectError> {
+    async fn check_authorized(
+        &self,
+        ctx: &RequestContext,
+        hash: &str,
+    ) -> Result<Option<String>, ConnectError> {
         if let Some(authorize) = &self.authorize {
-            (authorize)(ctx, hash).await?;
+            return (authorize)(ctx, hash).await;
         }
-        Ok(())
+        Ok(None)
     }
 
     pub fn begin_close(&self) {
@@ -374,7 +385,7 @@ impl wire::FileService for FileHandler {
         ctx: RequestContext,
         request: ServiceRequest<'_, wire::OpenReadRequest>,
     ) -> ServiceResult<wire::ReadTicket> {
-        self.check_authorized(&ctx, request.hash).await?;
+        let scope = self.check_authorized(&ctx, request.hash).await?;
         let _permit = self.admit()?;
         let http = self
             .http
@@ -382,9 +393,10 @@ impl wire::FileService for FileHandler {
             .ok_or_else(|| ConnectError::unimplemented("HTTP file reading is not enabled"))?;
         // FileHttp independently retains its own bounded reader permit in the blocking worker.
         let ticket = http
-            .issue_read(
+            .issue_read_scoped(
                 request.hash,
                 Duration::from_secs(u64::from(request.ttl_seconds)),
+                scope,
             )
             .await
             .map_err(rpc_error)?;
@@ -436,6 +448,23 @@ pub fn handler_with_http_authorized(
     http: FileHttp,
     authorize: FileAuthorizer,
 ) -> FileHandler {
+    let scoped: FileScopeAuthorizer = Arc::new(move |ctx, hash| {
+        let fut = (authorize)(ctx, hash);
+        Box::pin(async move {
+            fut.await?;
+            Ok(None)
+        })
+    });
+    handler_with_http_scoped_authorized(store, http, scoped)
+}
+
+/// Construct a scope-binding authorized `FileHandler` that attaches each authorized scope onto
+/// issued HTTP read tickets so `FileHttp`'s `TicketAuthorizer` can revalidate on every read.
+pub fn handler_with_http_scoped_authorized(
+    store: FileStore,
+    http: FileHttp,
+    authorize: FileScopeAuthorizer,
+) -> FileHandler {
     FileHandler {
         store,
         http: Some(http),
@@ -459,7 +488,7 @@ pub fn service_from_handler(
 fn file_service(
     store: FileStore,
     http: Option<FileHttp>,
-    authorize: Option<FileAuthorizer>,
+    authorize: Option<FileScopeAuthorizer>,
 ) -> connectrpc::ConnectRpcService<wire::FileServiceServer<FileHandler>> {
     let handler = FileHandler {
         store,

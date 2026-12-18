@@ -96,12 +96,26 @@ pub async fn serve_unix_service(
 #[derive(Clone)]
 pub struct UnixFileAccess {
     pub http: FileHttp,
-    pub authorize: crate::files::FileAuthorizer,
+    pub authorize: crate::files::FileScopeAuthorizer,
 }
 
 #[cfg(unix)]
 impl UnixFileAccess {
     pub fn new(http: FileHttp, authorize: crate::files::FileAuthorizer) -> Self {
+        let scoped: crate::files::FileScopeAuthorizer = Arc::new(move |ctx, hash| {
+            let fut = (authorize)(ctx, hash);
+            Box::pin(async move {
+                fut.await?;
+                Ok(None)
+            })
+        });
+        Self {
+            http,
+            authorize: scoped,
+        }
+    }
+
+    pub fn scoped(http: FileHttp, authorize: crate::files::FileScopeAuthorizer) -> Self {
         Self { http, authorize }
     }
 }
@@ -119,7 +133,7 @@ pub async fn serve_unix_service_with_files(
 ) -> io::Result<()> {
     let file_http = files.as_ref().map(|access| access.http.clone());
     let file_handler = files.map(|access| {
-        crate::files::handler_with_http_authorized(
+        crate::files::handler_with_http_scoped_authorized(
             access.http.store(),
             access.http,
             access.authorize,
