@@ -8,7 +8,13 @@ use crate::{
 };
 use connectrpc::{ConnectError, RequestContext, Response, ServiceRequest, ServiceResult};
 use futures::future::BoxFuture;
-use std::{sync::Arc, time::Duration};
+use std::{
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::Duration,
+};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
 const MAX_FILE_RPCS: usize = 16;
@@ -242,19 +248,46 @@ fn validate_chunk_index(index: u64) -> FileResult<()> {
     Ok(())
 }
 
+/// Mandatory per-blob authorization hook for direct local UDS `FileService` listeners.
+/// Receives the RPC request context and requested BLAKE3 blob hash before touching CAS.
+pub type FileAuthorizer = Arc<
+    dyn Fn(&RequestContext, &str) -> BoxFuture<'static, Result<(), ConnectError>> + Send + Sync,
+>;
+
 #[derive(Clone)]
 pub struct FileHandler {
     store: FileStore,
     http: Option<FileHttp>,
+    authorize: Option<FileAuthorizer>,
     admission: Arc<Semaphore>,
+    closing: Arc<AtomicBool>,
 }
 
 impl FileHandler {
     fn admit(&self) -> Result<OwnedSemaphorePermit, ConnectError> {
+        if self.closing.load(Ordering::Acquire) {
+            return Err(ConnectError::unavailable("file service is closing"));
+        }
         self.admission
             .clone()
             .try_acquire_owned()
             .map_err(|_| ConnectError::resource_exhausted("file RPC capacity exhausted"))
+    }
+
+    async fn check_authorized(&self, ctx: &RequestContext, hash: &str) -> Result<(), ConnectError> {
+        if let Some(authorize) = &self.authorize {
+            (authorize)(ctx, hash).await?;
+        }
+        Ok(())
+    }
+
+    pub fn begin_close(&self) {
+        self.closing.store(true, Ordering::Release);
+    }
+
+    pub async fn drain(&self) {
+        self.begin_close();
+        let _all = self.admission.acquire_many(MAX_FILE_RPCS as u32).await;
     }
 }
 
@@ -262,9 +295,10 @@ impl FileHandler {
 impl wire::FileService for FileHandler {
     async fn manifest(
         &self,
-        _ctx: RequestContext,
+        ctx: RequestContext,
         request: ServiceRequest<'_, wire::ManifestRequest>,
     ) -> ServiceResult<wire::FileManifest> {
+        self.check_authorized(&ctx, request.hash).await?;
         let permit = self.admit()?;
         let store = self.store.clone();
         let hash = request.hash.to_string();
@@ -285,9 +319,10 @@ impl wire::FileService for FileHandler {
 
     async fn manifest_page(
         &self,
-        _ctx: RequestContext,
+        ctx: RequestContext,
         request: ServiceRequest<'_, wire::ManifestPageRequest>,
     ) -> ServiceResult<wire::FileManifestPage> {
+        self.check_authorized(&ctx, request.hash).await?;
         let permit = self.admit()?;
         let store = self.store.clone();
         let hash = request.hash.to_string();
@@ -313,9 +348,10 @@ impl wire::FileService for FileHandler {
 
     async fn download_chunk(
         &self,
-        _ctx: RequestContext,
+        ctx: RequestContext,
         request: ServiceRequest<'_, wire::DownloadChunkRequest>,
     ) -> ServiceResult<wire::DownloadChunkResponse> {
+        self.check_authorized(&ctx, request.hash).await?;
         let permit = self.admit()?;
         let store = self.store.clone();
         let hash = request.hash.to_string();
@@ -335,10 +371,10 @@ impl wire::FileService for FileHandler {
 
     async fn open_read(
         &self,
-        _ctx: RequestContext,
+        ctx: RequestContext,
         request: ServiceRequest<'_, wire::OpenReadRequest>,
     ) -> ServiceResult<wire::ReadTicket> {
-        // Authentication and blob authorization belong to the listener, not RequestContext.
+        self.check_authorized(&ctx, request.hash).await?;
         let _permit = self.admit()?;
         let http = self
             .http
@@ -380,7 +416,7 @@ fn rpc_error(error: FileError) -> ConnectError {
 pub fn service(
     store: FileStore,
 ) -> connectrpc::ConnectRpcService<wire::FileServiceServer<FileHandler>> {
-    file_service(store, None)
+    file_service(store, None, None)
 }
 
 /// Mount only on an authenticated and authorized listener. The HTTP data plane must use this
@@ -389,22 +425,48 @@ pub fn service_with_http(
     store: FileStore,
     http: FileHttp,
 ) -> connectrpc::ConnectRpcService<wire::FileServiceServer<FileHandler>> {
-    file_service(store, Some(http))
+    file_service(store, Some(http), None)
 }
 
-fn file_service(
+/// Construct an authorized `FileHandler` whose `manifest`, `manifest_page`, `download_chunk`, and
+/// `open_read` RPCs all enforce `authorize` before touching CAS, and whose in-flight blocking RPCs
+/// can be explicitly drained during server shutdown.
+pub fn handler_with_http_authorized(
     store: FileStore,
-    http: Option<FileHttp>,
-) -> connectrpc::ConnectRpcService<wire::FileServiceServer<FileHandler>> {
-    let handler = FileHandler {
+    http: FileHttp,
+    authorize: FileAuthorizer,
+) -> FileHandler {
+    FileHandler {
         store,
-        http,
+        http: Some(http),
+        authorize: Some(authorize),
         admission: Arc::new(Semaphore::new(MAX_FILE_RPCS)),
-    };
+        closing: Arc::new(AtomicBool::new(false)),
+    }
+}
+
+pub fn service_from_handler(
+    handler: FileHandler,
+) -> connectrpc::ConnectRpcService<wire::FileServiceServer<FileHandler>> {
     connectrpc::ConnectRpcService::new(wire::FileServiceServer::new(handler)).with_limits(
         connectrpc::Limits::default()
             .with_max_request_body_size(1024)
             .with_max_message_size(MAX_MESSAGE_SIZE)
             .with_element_memory_limit(MAX_MESSAGE_SIZE * 2),
     )
+}
+
+fn file_service(
+    store: FileStore,
+    http: Option<FileHttp>,
+    authorize: Option<FileAuthorizer>,
+) -> connectrpc::ConnectRpcService<wire::FileServiceServer<FileHandler>> {
+    let handler = FileHandler {
+        store,
+        http,
+        authorize,
+        admission: Arc::new(Semaphore::new(MAX_FILE_RPCS)),
+        closing: Arc::new(AtomicBool::new(false)),
+    };
+    service_from_handler(handler)
 }

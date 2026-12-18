@@ -14,7 +14,10 @@ use std::{
     future::Future,
     io,
     pin::Pin,
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
     task::{Context, Poll},
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
@@ -41,6 +44,7 @@ pub struct FileHttp {
     store: FileStore,
     tickets: Arc<Mutex<HashMap<String, Capability>>>,
     readers: Arc<Semaphore>,
+    closing: Arc<AtomicBool>,
 }
 
 impl FileHttp {
@@ -50,6 +54,7 @@ impl FileHttp {
             store,
             tickets: Arc::new(Mutex::new(HashMap::new())),
             readers: Arc::new(Semaphore::new(MAX_HTTP_READERS)),
+            closing: Arc::new(AtomicBool::new(false)),
         }
     }
 
@@ -57,9 +62,38 @@ impl FileHttp {
         self.store.clone()
     }
 
+    /// Immediately invalidate all issued read tickets for `hash` (for example after deletion or revocation).
+    pub fn revoke_hash(&self, hash: &str) {
+        if let Ok(mut tickets) = self.tickets.lock() {
+            tickets.retain(|_, value| value.hash != hash);
+        }
+    }
+
+    /// Stop issuing new read tickets and reject new HTTP/body reads while in-flight reads drain.
+    pub fn begin_close(&self) {
+        self.closing.store(true, Ordering::Release);
+        if let Ok(mut tickets) = self.tickets.lock() {
+            tickets.clear();
+        }
+    }
+
+    /// Wait until every in-flight blocking CAS reader and permit has finished and released its pin.
+    pub async fn drain(&self) {
+        self.begin_close();
+        let _all = self.readers.acquire_many(MAX_HTTP_READERS as u32).await;
+    }
+
+    /// Current idle reader capacity (`MAX_HTTP_READERS` once all in-flight CAS reads have drained).
+    pub fn available_readers(&self) -> usize {
+        self.readers.available_permits()
+    }
+
     /// Only call from a Rust OpenRead handler after authentication and blob authorization.
     /// Tickets are not persisted and expire on restart; new tickets do not evict valid existing tickets.
     pub async fn issue_read(&self, hash: &str, ttl: Duration) -> FileResult<ReadTicket> {
+        if self.closing.load(Ordering::Acquire) {
+            return Err(FileError::Busy);
+        }
         validate_hash(hash)?;
         if ttl.is_zero() || ttl > MAX_READ_TTL {
             return Err(FileError::Invalid("read ticket TTL must be in (0, 300s]"));
@@ -115,6 +149,9 @@ impl FileHttp {
 
     /// B need not be collected or decoded; GET/HEAD request bodies are not read into memory.
     pub async fn handle<B>(&self, request: Request<B>) -> Response<FileHttpBody> {
+        if self.closing.load(Ordering::Acquire) {
+            return empty(StatusCode::SERVICE_UNAVAILABLE);
+        }
         let (parts, _) = request.into_parts();
         let Some(hash) = parts.uri.path().strip_prefix(FILE_HTTP_PREFIX) else {
             return empty(StatusCode::NOT_FOUND);
@@ -230,6 +267,7 @@ impl FileHttp {
             *response.body_mut() = FileBody {
                 reader: Some(reader),
                 pending: None,
+                closing: self.closing.clone(),
                 position: start,
                 end,
             }
@@ -391,6 +429,7 @@ type ReadTask = JoinHandle<FileResult<(PinnedReader, Bytes)>>;
 struct FileBody {
     reader: Option<PinnedReader>,
     pending: Option<ReadTask>,
+    closing: Arc<AtomicBool>,
     position: u64,
     end: u64,
 }
@@ -408,6 +447,11 @@ impl Body for FileBody {
             return Poll::Ready(None);
         }
         if this.pending.is_none() {
+            if this.closing.load(Ordering::Acquire) {
+                this.reader = None;
+                this.position = this.end;
+                return Poll::Ready(Some(Err(FileError::Busy)));
+            }
             let mut reader = this.reader.take().expect("active body owns reader");
             let (start, end) = (this.position, this.end);
             this.pending = Some(tokio::task::spawn_blocking(move || {

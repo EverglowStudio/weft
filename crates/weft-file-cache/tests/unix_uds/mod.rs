@@ -12,9 +12,9 @@ use weft_core::{
     CancellationToken,
     client::Client,
     file_http::FileHttp,
-    files::{CHUNK_SIZE, FileStore},
+    files::{CHUNK_SIZE, FileAuthorizer, FileStore},
     rpc::{self, Handler},
-    server,
+    server::{self, UnixFileAccess},
     service::Owner,
 };
 use weft_file_cache::{CacheError, Manifest, Priority, ReadPeer};
@@ -31,6 +31,7 @@ impl UnixServer {
         let _ = fs::remove_file(&socket_path);
         let listener = tokio::net::UnixListener::bind(&socket_path).unwrap();
         let file_http = FileHttp::new(store);
+        let allow_all: FileAuthorizer = Arc::new(|_ctx, _hash| Box::pin(async { Ok(()) }));
         let stop = CancellationToken::new();
         let task = tokio::spawn(server::serve_unix_service_with_files(
             listener,
@@ -38,7 +39,7 @@ impl UnixServer {
                 owner: owner.clone(),
                 allow_proxy: true,
             }),
-            Some(file_http),
+            Some(UnixFileAccess::new(file_http, allow_all)),
             stop.clone(),
         ));
         Self {

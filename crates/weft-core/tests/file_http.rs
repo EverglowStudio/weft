@@ -936,17 +936,31 @@ async fn open_read_rpc_issues_into_shared_http_and_validates_arguments() {
 mod unix_service_with_files {
     use super::*;
     use connectrpc::client::ClientTransport;
-    use std::sync::atomic::Ordering;
+    use std::sync::{Arc, atomic::Ordering};
     use weft_core::{
-        CancellationToken, ErrorCode,
+        CancellationToken, ConnectError, ErrorCode,
         client::Client,
-        file_http::FILE_HTTP_PREFIX,
-        files::{FileClient, FileError, FileRemote},
+        file_http::{FILE_HTTP_PREFIX, MAX_HTTP_READERS},
+        files::{FileAuthorizer, FileClient, FileError, FileRemote},
         proto::weft::items::v1::{ItemServiceClient, ItemSpaceKey},
         rpc::{self, Handler},
-        server,
+        server::{self, UnixFileAccess},
         service::Owner,
     };
+
+    fn allow_hashes(allowed: std::collections::HashSet<String>) -> FileAuthorizer {
+        let allowed = Arc::new(std::sync::RwLock::new(allowed));
+        Arc::new(move |_ctx, hash| {
+            let ok = allowed.read().unwrap().contains(hash);
+            Box::pin(async move {
+                if ok {
+                    Ok(())
+                } else {
+                    Err(ConnectError::permission_denied("blob not authorized"))
+                }
+            })
+        })
+    }
 
     const WAIT: Duration = Duration::from_secs(5);
 
@@ -999,6 +1013,7 @@ mod unix_service_with_files {
         let listener = tokio::net::UnixListener::bind(&socket_path).unwrap();
         let owner = Owner::open("sqlite::memory:").await.unwrap();
         let file_http = FileHttp::new(store.clone());
+        let auth = allow_hashes([manifest.hash.clone()].into_iter().collect());
         let stop = CancellationToken::new();
         let server_task = tokio::spawn(server::serve_unix_service_with_files(
             listener,
@@ -1006,7 +1021,7 @@ mod unix_service_with_files {
                 owner: owner.clone(),
                 allow_proxy: true,
             }),
-            Some(file_http),
+            Some(UnixFileAccess::new(file_http, auth)),
             stop.clone(),
         ));
 
@@ -1095,6 +1110,7 @@ mod unix_service_with_files {
         let listener = tokio::net::UnixListener::bind(&socket_path).unwrap();
         let owner = Owner::open("sqlite::memory:").await.unwrap();
         let file_http = FileHttp::new(store.clone());
+        let auth = allow_hashes([manifest.hash.clone()].into_iter().collect());
         let stop = CancellationToken::new();
         let server_task = tokio::spawn(server::serve_unix_service_with_files(
             listener,
@@ -1102,7 +1118,7 @@ mod unix_service_with_files {
                 owner: owner.clone(),
                 allow_proxy: true,
             }),
-            Some(file_http),
+            Some(UnixFileAccess::new(file_http, auth)),
             stop.clone(),
         ));
 
@@ -1217,6 +1233,7 @@ mod unix_service_with_files {
         let listener = tokio::net::UnixListener::bind(&socket_path).unwrap();
         let owner = Owner::open("sqlite::memory:").await.unwrap();
         let file_http = FileHttp::new(store.clone());
+        let auth = allow_hashes([manifest.hash.clone()].into_iter().collect());
         let stop = CancellationToken::new();
         let server_task = tokio::spawn(server::serve_unix_service_with_files(
             listener,
@@ -1224,7 +1241,7 @@ mod unix_service_with_files {
                 owner: owner.clone(),
                 allow_proxy: true,
             }),
-            Some(file_http),
+            Some(UnixFileAccess::new(file_http.clone(), auth)),
             stop.clone(),
         ));
 
@@ -1249,32 +1266,130 @@ mod unix_service_with_files {
         let response = uds_get(&client, &ticket.path, &[]).await;
         assert_eq!(response.status(), StatusCode::OK);
         let mut body = response.into_body();
-        let mut received = Vec::new();
-        // Pull at least one data frame so the HTTP/2 stream and FileReader pin are active in-flight.
         let first = body.frame().await.unwrap().unwrap().into_data().unwrap();
         assert!(!first.is_empty());
-        received.extend_from_slice(&first);
         assert_eq!(store.pin_count(&manifest.hash).unwrap(), 1);
 
-        // Initiate graceful shutdown while the file stream and watch are active; finish reading the
-        // in-flight file stream and drop the watch so connection draining completes cleanly.
+        // Initiate shutdown while the stream and watch are still held open (client does NOT
+        // voluntarily finish the stream). Forced shutdown must still drain every CAS reader pin
+        // and FileHttp reader permit before returning.
         stop.cancel();
-        while let Some(frame) = body.frame().await {
-            if let Ok(data) = frame.unwrap().into_data() {
-                received.extend_from_slice(&data);
-            }
-        }
-        assert_eq!(received, bytes);
-        drop(watch);
-        client.close().await;
-
+        let _ = bytes;
         tokio::time::timeout(WAIT, server_task)
             .await
             .unwrap()
             .unwrap()
             .unwrap();
         assert_eq!(store.pin_count(&manifest.hash).unwrap(), 0);
+        assert_eq!(file_http.available_readers(), MAX_HTTP_READERS);
         assert_eq!(owner.stats.watches.load(Ordering::Relaxed), 0);
+        drop(body);
+        drop(watch);
+        client.close().await;
+        owner.close().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn unix_service_with_files_enforces_blob_authorization_and_revocation() {
+        let (dir, store, allowed_manifest, bytes) = fixture(128);
+        let denied_path = dir.path().join("denied-source");
+        fs::write(&denied_path, b"restricted-blob-payload").unwrap();
+        let denied_manifest = store.import_file(&denied_path).unwrap();
+
+        let socket_path = dir.path().join("authz.sock");
+        let listener = tokio::net::UnixListener::bind(&socket_path).unwrap();
+        let owner = Owner::open("sqlite::memory:").await.unwrap();
+        let file_http = FileHttp::new(store.clone());
+        let allowed_set = Arc::new(std::sync::RwLock::new(
+            [allowed_manifest.hash.clone()]
+                .into_iter()
+                .collect::<std::collections::HashSet<_>>(),
+        ));
+        let auth_set = allowed_set.clone();
+        let authorizer: FileAuthorizer = Arc::new(move |_ctx, hash| {
+            let ok = auth_set.read().unwrap().contains(hash);
+            Box::pin(async move {
+                if ok {
+                    Ok(())
+                } else {
+                    Err(ConnectError::permission_denied(
+                        "blob access revoked or out of scope",
+                    ))
+                }
+            })
+        });
+        let stop = CancellationToken::new();
+        let server_task = tokio::spawn(server::serve_unix_service_with_files(
+            listener,
+            rpc::service(Handler::Owner {
+                owner: owner.clone(),
+                allow_proxy: true,
+            }),
+            Some(UnixFileAccess::new(file_http.clone(), authorizer)),
+            stop.clone(),
+        ));
+
+        let client = Client::unix(socket_path.to_str().unwrap()).unwrap();
+        let (transport, config) = client.connection().unwrap();
+        let files = FileClient::new(transport, config);
+
+        // Unauthorized blob must be rejected across every FileService RPC.
+        assert!(matches!(
+            files.manifest(&denied_manifest.hash).await,
+            Err(FileError::Remote(ref rpc)) if rpc.code == ErrorCode::PermissionDenied
+        ));
+        assert!(matches!(
+            files.manifest_page(&denied_manifest.hash, 0).await,
+            Err(FileError::Remote(ref rpc)) if rpc.code == ErrorCode::PermissionDenied
+        ));
+        assert!(matches!(
+            files.chunk(&denied_manifest.hash, 0).await,
+            Err(FileError::Remote(ref rpc)) if rpc.code == ErrorCode::PermissionDenied
+        ));
+        assert!(matches!(
+            files.open_read(&denied_manifest.hash, 60).await,
+            Err(FileError::Remote(ref rpc)) if rpc.code == ErrorCode::PermissionDenied
+        ));
+
+        // Authorized blob succeeds and issues a valid ticket.
+        let ticket = files.open_read(&allowed_manifest.hash, 60).await.unwrap();
+        let ok_resp = uds_get(&client, &ticket.path, &[("range", "bytes=0-15")]).await;
+        assert_eq!(ok_resp.status(), StatusCode::PARTIAL_CONTENT);
+        assert_eq!(
+            ok_resp
+                .into_body()
+                .collect()
+                .await
+                .unwrap()
+                .to_bytes()
+                .as_ref(),
+            &bytes[..16]
+        );
+
+        // Revoking authorization + ticket immediately invalidates both existing capability URL and new RPCs.
+        allowed_set.write().unwrap().remove(&allowed_manifest.hash);
+        file_http.revoke_hash(&allowed_manifest.hash);
+        let revoked_resp = uds_get(&client, &ticket.path, &[("range", "bytes=0-15")]).await;
+        assert_eq!(revoked_resp.status(), StatusCode::FORBIDDEN);
+        assert!(matches!(
+            files.open_read(&allowed_manifest.hash, 60).await,
+            Err(FileError::Remote(ref rpc)) if rpc.code == ErrorCode::PermissionDenied
+        ));
+        assert!(matches!(
+            files.chunk(&allowed_manifest.hash, 0).await,
+            Err(FileError::Remote(ref rpc)) if rpc.code == ErrorCode::PermissionDenied
+        ));
+
+        client.close().await;
+        stop.cancel();
+        tokio::time::timeout(WAIT, server_task)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert_eq!(store.pin_count(&allowed_manifest.hash).unwrap(), 0);
+        assert_eq!(store.pin_count(&denied_manifest.hash).unwrap(), 0);
+        assert_eq!(file_http.available_readers(), MAX_HTTP_READERS);
         owner.close().await.unwrap();
     }
 }

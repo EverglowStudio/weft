@@ -87,21 +87,61 @@ pub async fn serve_unix_service(
     service: crate::rpc::Service,
     stop: CancellationToken,
 ) -> io::Result<()> {
-    serve_unix_http2(listener, service, stop).await
+    serve_unix_http2(listener, service, stop, || {}).await
 }
 
-/// Serve local Connect RPC alongside the local daemon's verified CAS FileService and FileHttp.
+/// Authorized local CAS access mounted on a UDS listener alongside Connect RPC.
+/// Every `FileService` RPC invokes `authorize` before reading CAS or issuing a `FileHttp` ticket.
+#[cfg(unix)]
+#[derive(Clone)]
+pub struct UnixFileAccess {
+    pub http: FileHttp,
+    pub authorize: crate::files::FileAuthorizer,
+}
+
+#[cfg(unix)]
+impl UnixFileAccess {
+    pub fn new(http: FileHttp, authorize: crate::files::FileAuthorizer) -> Self {
+        Self { http, authorize }
+    }
+}
+
+/// Serve local Connect RPC alongside the local daemon's authorized CAS FileService and FileHttp.
 /// File endpoints strictly reject `x-weft-remote` and `x-weft-pair` headers so UDS never proxies
-/// remote file reads; all other paths route to `service` unchanged.
+/// remote file reads, enforce per-blob authorization on every `FileService` RPC, and drain all
+/// in-flight blocking CAS readers before shutdown returns.
 #[cfg(unix)]
 pub async fn serve_unix_service_with_files(
     listener: tokio::net::UnixListener,
     service: crate::rpc::Service,
-    files: Option<FileHttp>,
+    files: Option<UnixFileAccess>,
     stop: CancellationToken,
 ) -> io::Result<()> {
-    let service = unix_with_files(service, files);
-    serve_unix_http2(listener, service, stop).await
+    let file_http = files.as_ref().map(|access| access.http.clone());
+    let file_handler = files.map(|access| {
+        crate::files::handler_with_http_authorized(
+            access.http.store(),
+            access.http,
+            access.authorize,
+        )
+    });
+    let service = unix_with_files(service, file_http.clone(), file_handler.clone());
+    let result = serve_unix_http2(listener, service, stop, || {
+        if let Some(handler) = &file_handler {
+            handler.begin_close();
+        }
+        if let Some(http) = &file_http {
+            http.begin_close();
+        }
+    })
+    .await;
+    if let Some(handler) = &file_handler {
+        handler.drain().await;
+    }
+    if let Some(http) = &file_http {
+        http.drain().await;
+    }
+    result
 }
 
 #[cfg(unix)]
@@ -109,6 +149,7 @@ async fn serve_unix_http2<S, B>(
     listener: tokio::net::UnixListener,
     service: S,
     stop: CancellationToken,
+    on_stopping: impl FnOnce(),
 ) -> io::Result<()>
 where
     S: Service<
@@ -150,6 +191,7 @@ where
     };
     drop(listener);
     stop.cancel();
+    on_stopping();
     drain_connections(&mut connections).await;
     result
 }
@@ -158,14 +200,13 @@ where
 fn unix_with_files(
     service: crate::rpc::Service,
     files: Option<FileHttp>,
+    file_handler: Option<crate::files::FileHandler>,
 ) -> tower::util::BoxCloneService<
     http::Request<hyper::body::Incoming>,
     http::Response<FileHttpBody>,
     Infallible,
 > {
-    let file_service = files
-        .as_ref()
-        .map(|http| crate::files::service_with_http(http.store(), http.clone()));
+    let file_service = file_handler.map(crate::files::service_from_handler);
     tower::util::BoxCloneService::new(tower::service_fn(
         move |request: http::Request<hyper::body::Incoming>| {
             let mut service = service.clone();
@@ -199,16 +240,12 @@ fn unix_with_files(
                         .map(file_http::connect_body)
                     } else {
                         match file_service {
-                            // OpenRead ticket issuance and FILE_HTTP_PREFIX share the same FileHttp.
+                            // OpenRead ticket issuance and FILE_HTTP_PREFIX share the same authorized FileHttp.
                             Some(mut file_service) => file_service
                                 .call(request)
                                 .await?
                                 .map(file_http::connect_body),
-                            None => error_response(
-                                StatusCode::NOT_FOUND,
-                                br#"{"code":"unimplemented","message":"file service is not enabled"}"#,
-                            )
-                            .map(file_http::connect_body),
+                            None => service.call(request).await?.map(file_http::connect_body),
                         }
                     }
                 } else {
