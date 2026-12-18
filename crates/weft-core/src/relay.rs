@@ -140,6 +140,25 @@ impl Client {
     }
 }
 
+fn authorize_relay_target(
+    handler: &Handler,
+    ctx: &RequestContext,
+    target: Option<&pb::RelayTarget>,
+) -> Result<(), ConnectError> {
+    if !handler.is_scoped() {
+        return Ok(());
+    }
+    let target =
+        target.ok_or_else(|| ConnectError::invalid_argument("required relay field is missing"))?;
+    handler.authorize_space(
+        ctx,
+        &crate::items::ItemSpaceKey {
+            app_id: target.app_id.clone(),
+            workspace_id: target.workspace_id.clone(),
+        },
+    )
+}
+
 #[allow(refining_impl_trait)]
 impl pb::RelayService for Handler {
     async fn submit(
@@ -147,12 +166,17 @@ impl pb::RelayService for Handler {
         ctx: RequestContext,
         request: ServiceRequest<'_, pb::RelayEnvelope>,
     ) -> ServiceResult<pb::RelayReceipt> {
+        let wire = request.to_owned_message();
+        authorize_relay_target(
+            self,
+            &ctx,
+            wire.command
+                .as_option()
+                .and_then(|command| command.target.as_option()),
+        )?;
+        let request = wire.try_into()?;
         Ok(Response::new(
-            self.client(&ctx)
-                .await?
-                .relay_submit(request.to_owned_message().try_into()?)
-                .await?
-                .into(),
+            self.client(&ctx).await?.relay_submit(request).await?.into(),
         ))
     }
     async fn query(
@@ -160,12 +184,11 @@ impl pb::RelayService for Handler {
         ctx: RequestContext,
         request: ServiceRequest<'_, pb::RelayCommand>,
     ) -> ServiceResult<pb::RelayReceipt> {
+        let wire = request.to_owned_message();
+        authorize_relay_target(self, &ctx, wire.target.as_option())?;
+        let request = wire.try_into()?;
         Ok(Response::new(
-            self.client(&ctx)
-                .await?
-                .relay_query(request.to_owned_message().try_into()?)
-                .await?
-                .into(),
+            self.client(&ctx).await?.relay_query(request).await?.into(),
         ))
     }
     async fn withdraw(
@@ -173,10 +196,13 @@ impl pb::RelayService for Handler {
         ctx: RequestContext,
         request: ServiceRequest<'_, pb::RelayCommand>,
     ) -> ServiceResult<pb::RelayReceipt> {
+        let wire = request.to_owned_message();
+        authorize_relay_target(self, &ctx, wire.target.as_option())?;
+        let request = wire.try_into()?;
         Ok(Response::new(
             self.client(&ctx)
                 .await?
-                .relay_withdraw(request.to_owned_message().try_into()?)
+                .relay_withdraw(request)
                 .await?
                 .into(),
         ))
@@ -186,12 +212,11 @@ impl pb::RelayService for Handler {
         ctx: RequestContext,
         request: ServiceRequest<'_, pb::PullRelay>,
     ) -> ServiceResult<pb::RelayPage> {
+        let wire = request.to_owned_message();
+        authorize_relay_target(self, &ctx, wire.target.as_option())?;
+        let request = wire.try_into()?;
         Ok(Response::new(
-            self.client(&ctx)
-                .await?
-                .relay_pull(request.to_owned_message().try_into()?)
-                .await?
-                .into(),
+            self.client(&ctx).await?.relay_pull(request).await?.into(),
         ))
     }
     async fn acknowledge(
@@ -199,10 +224,19 @@ impl pb::RelayService for Handler {
         ctx: RequestContext,
         request: ServiceRequest<'_, pb::AcknowledgeRelay>,
     ) -> ServiceResult<pb::RelayReceipt> {
+        let wire = request.to_owned_message();
+        authorize_relay_target(
+            self,
+            &ctx,
+            wire.command
+                .as_option()
+                .and_then(|command| command.target.as_option()),
+        )?;
+        let request = wire.try_into()?;
         Ok(Response::new(
             self.client(&ctx)
                 .await?
-                .relay_acknowledge(request.to_owned_message().try_into()?)
+                .relay_acknowledge(request)
                 .await?
                 .into(),
         ))

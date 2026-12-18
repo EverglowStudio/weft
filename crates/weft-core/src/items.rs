@@ -868,6 +868,202 @@ impl Client {
     }
 }
 
+fn authorize_wire_space(
+    handler: &Handler,
+    ctx: &RequestContext,
+    space: Option<&pb::ItemSpaceKey>,
+) -> Result<(), ConnectError> {
+    if !handler.is_scoped() {
+        return Ok(());
+    }
+    let space =
+        space.ok_or_else(|| ConnectError::invalid_argument("required Item field is missing"))?;
+    handler.authorize_space(
+        ctx,
+        &ItemSpaceKey {
+            app_id: space.app_id.clone(),
+            workspace_id: space.workspace_id.clone(),
+        },
+    )
+}
+
+trait WireSpaceAuthorization {
+    fn authorize_wire(&self, handler: &Handler, ctx: &RequestContext) -> Result<(), ConnectError>;
+}
+
+macro_rules! impl_wire_space {
+    ($($ty:ty),* $(,)?) => {
+        $(
+            impl WireSpaceAuthorization for $ty {
+                fn authorize_wire(
+                    &self,
+                    handler: &Handler,
+                    ctx: &RequestContext,
+                ) -> Result<(), ConnectError> {
+                    authorize_wire_space(handler, ctx, self.space.as_option())
+                }
+            }
+        )*
+    };
+}
+
+macro_rules! impl_wire_key_space {
+    ($($ty:ty),* $(,)?) => {
+        $(
+            impl WireSpaceAuthorization for $ty {
+                fn authorize_wire(
+                    &self,
+                    handler: &Handler,
+                    ctx: &RequestContext,
+                ) -> Result<(), ConnectError> {
+                    if !handler.is_scoped() {
+                        return Ok(());
+                    }
+                    let key = self.key.as_option().ok_or_else(|| {
+                        ConnectError::invalid_argument("required Item field is missing")
+                    })?;
+                    authorize_wire_space(handler, ctx, key.space.as_option())
+                }
+            }
+        )*
+    };
+}
+
+impl WireSpaceAuthorization for pb::ItemSpaceKey {
+    fn authorize_wire(&self, handler: &Handler, ctx: &RequestContext) -> Result<(), ConnectError> {
+        if !handler.is_scoped() {
+            return Ok(());
+        }
+        handler.authorize_space(
+            ctx,
+            &ItemSpaceKey {
+                app_id: self.app_id.clone(),
+                workspace_id: self.workspace_id.clone(),
+            },
+        )
+    }
+}
+
+impl WireSpaceAuthorization for pb::SelectFileRequest {
+    fn authorize_wire(&self, handler: &Handler, ctx: &RequestContext) -> Result<(), ConnectError> {
+        if !handler.is_scoped() {
+            return Ok(());
+        }
+        let key = self
+            .key
+            .as_option()
+            .ok_or_else(|| ConnectError::invalid_argument("file Item key is required"))?;
+        authorize_wire_space(handler, ctx, key.space.as_option())
+    }
+}
+
+impl WireSpaceAuthorization for pb::BodyImportRequest {
+    fn authorize_wire(&self, handler: &Handler, ctx: &RequestContext) -> Result<(), ConnectError> {
+        if !handler.is_scoped() {
+            return Ok(());
+        }
+        let key = self
+            .key
+            .as_option()
+            .ok_or_else(|| ConnectError::invalid_argument("required Item field is missing"))?;
+        authorize_wire_space(handler, ctx, key.space.as_option())?;
+        for entry in &self.entries {
+            let entry_key = entry
+                .key
+                .as_option()
+                .ok_or_else(|| ConnectError::invalid_argument("required Item field is missing"))?;
+            authorize_wire_space(handler, ctx, entry_key.space.as_option())?;
+        }
+        Ok(())
+    }
+}
+
+impl WireSpaceAuthorization for pb::ReceiveManifestRequest {
+    fn authorize_wire(&self, handler: &Handler, ctx: &RequestContext) -> Result<(), ConnectError> {
+        if !handler.is_scoped() {
+            return Ok(());
+        }
+        authorize_wire_space(handler, ctx, self.space.as_option())?;
+        if let Some(manifest) = self.manifest.as_option() {
+            authorize_wire_space(handler, ctx, manifest.space.as_option())?;
+        }
+        Ok(())
+    }
+}
+
+impl WireSpaceAuthorization for pb::PairRequest {
+    fn authorize_wire(&self, handler: &Handler, ctx: &RequestContext) -> Result<(), ConnectError> {
+        if !handler.is_scoped() {
+            return Ok(());
+        }
+        let scope = self
+            .scope
+            .as_option()
+            .ok_or_else(|| ConnectError::invalid_argument("pairing scope is required"))?;
+        authorize_wire_space(handler, ctx, Some(scope))
+    }
+}
+
+impl WireSpaceAuthorization for pb::PeerRequest {
+    fn authorize_wire(&self, handler: &Handler, ctx: &RequestContext) -> Result<(), ConnectError> {
+        if !handler.is_scoped() {
+            return Ok(());
+        }
+        let scope = self
+            .scope
+            .as_option()
+            .ok_or_else(|| ConnectError::invalid_argument("pairing scope is required"))?;
+        authorize_wire_space(handler, ctx, Some(scope))
+    }
+}
+
+impl_wire_key_space!(
+    pb::BodyMutateRequest,
+    pb::BodyEditRequest,
+    pb::BodyPageRequest,
+    pb::BodySelectRequest,
+);
+
+impl_wire_space!(
+    pb::ItemKey,
+    pb::BodyKey,
+    pb::BodyStatesRequest,
+    pb::BodyChangesRequest,
+    pb::BodyListRequest,
+    pb::ApplyRequest,
+    pb::ReplayIntentRequest,
+    pb::ListRequest,
+    pb::QueryRequest,
+    pb::QueryPageRequest,
+    pb::SourceChildrenRequest,
+    pb::SourceChildrenExplainRequest,
+    pb::FirstRelatedRequest,
+    pb::SelectionGroupLookupRequest,
+    pb::SelectionDateGroupsRequest,
+    pb::SelectionGroupsRequest,
+    pb::SelectionMembersRequest,
+    pb::SelectionCountRequest,
+    pb::SelectionAssertionsRequest,
+    pb::SelectionAssertionCountRequest,
+    pb::AssertionGroupsRequest,
+    pb::AssertionGroupLookupRequest,
+    pb::AssertionDateGroupsRequest,
+    pb::SelectionExplainRequest,
+    pb::PropertiesRequest,
+    pb::DateGroupsRequest,
+    pb::DateMembersRequest,
+    pb::DateCountRequest,
+    pb::DateExplainRequest,
+    pb::SchemaIssuesRequest,
+    pb::ChildrenWindowRequest,
+    pb::PageRequest,
+    pb::ManifestRequest,
+    pb::FragmentRequest,
+    pb::ReceiveFragmentRequest,
+    pb::PendingRequest,
+    pb::RecoverRequest,
+);
+
 macro_rules! handler_method {
     ($name:ident, $request:ty, $response:ty, $client:ident) => {
         async fn $name(
@@ -875,7 +1071,9 @@ macro_rules! handler_method {
             ctx: RequestContext,
             request: ServiceRequest<'_, $request>,
         ) -> ServiceResult<$response> {
-            let request = request.to_owned_message().try_into()?;
+            let wire = request.to_owned_message();
+            wire.authorize_wire(self, &ctx)?;
+            let request = wire.try_into()?;
             Ok(Response::new(
                 self.client(&ctx)
                     .await?
@@ -888,19 +1086,7 @@ macro_rules! handler_method {
 }
 #[allow(refining_impl_trait)]
 impl pb::ItemService for Handler {
-    async fn file_state(
-        &self,
-        ctx: RequestContext,
-        request: ServiceRequest<'_, pb::ItemKey>,
-    ) -> ServiceResult<pb::LocalFileState> {
-        Ok(Response::new(
-            self.client(&ctx)
-                .await?
-                .item_file_state(request.to_owned_message().try_into()?)
-                .await?
-                .try_into()?,
-        ))
-    }
+    handler_method!(file_state, pb::ItemKey, pb::LocalFileState, item_file_state);
     async fn select_file(
         &self,
         ctx: RequestContext,
@@ -908,6 +1094,7 @@ impl pb::ItemService for Handler {
     ) -> ServiceResult<pb::LocalFileState> {
         self.require_local(&ctx)?;
         let request = request.to_owned_message();
+        request.authorize_wire(self, &ctx)?;
         let key = request
             .key
             .into_option()
@@ -930,10 +1117,10 @@ impl pb::ItemService for Handler {
         ctx: RequestContext,
         request: ServiceRequest<'_, pb::ItemKey>,
     ) -> ServiceResult<ServiceStream<pb::LocalFileState>> {
-        let mut states = self
-            .client(&ctx)
-            .await?
-            .item_watch_file(request.to_owned_message().try_into()?);
+        let wire = request.to_owned_message();
+        wire.authorize_wire(self, &ctx)?;
+        let key = wire.try_into()?;
+        let mut states = self.client(&ctx).await?.item_watch_file(key);
         Ok(Response::new(Box::pin(
             async_stream::try_stream! { while let Some(value) = states.next().await { yield pb::LocalFileState::try_from(value?)?; } },
         )
@@ -989,10 +1176,13 @@ impl pb::ItemService for Handler {
         request: ServiceRequest<'_, pb::BodySelectRequest>,
     ) -> ServiceResult<pb::BodyState> {
         self.require_local(&ctx)?;
+        let wire = request.to_owned_message();
+        wire.authorize_wire(self, &ctx)?;
+        let request = wire.try_into()?;
         Ok(Response::new(
             self.client(&ctx)
                 .await?
-                .item_body_select(request.to_owned_message().try_into()?)
+                .item_body_select(request)
                 .await?
                 .try_into()?,
         ))
@@ -1003,10 +1193,13 @@ impl pb::ItemService for Handler {
         request: ServiceRequest<'_, pb::BodyKey>,
     ) -> ServiceResult<pb::BodySnapshot> {
         self.require_local(&ctx)?;
+        let wire = request.to_owned_message();
+        wire.authorize_wire(self, &ctx)?;
+        let request = wire.try_into()?;
         Ok(Response::new(
             self.client(&ctx)
                 .await?
-                .item_body_rebuild(request.to_owned_message().try_into()?)
+                .item_body_rebuild(request)
                 .await?
                 .try_into()?,
         ))
@@ -1016,10 +1209,10 @@ impl pb::ItemService for Handler {
         ctx: RequestContext,
         request: ServiceRequest<'_, pb::BodyKey>,
     ) -> ServiceResult<ServiceStream<pb::BodySnapshot>> {
-        let mut states = self
-            .client(&ctx)
-            .await?
-            .item_body_watch(request.to_owned_message().try_into()?);
+        let wire = request.to_owned_message();
+        wire.authorize_wire(self, &ctx)?;
+        let key = wire.try_into()?;
+        let mut states = self.client(&ctx).await?.item_body_watch(key);
         Ok(Response::new(Box::pin(async_stream::try_stream! {
             while let Some(value) = states.next().await { yield pb::BodySnapshot::try_from(value?)?; }
         }) as ServiceStream<pb::BodySnapshot>))
@@ -1030,6 +1223,7 @@ impl pb::ItemService for Handler {
         request: ServiceRequest<'_, pb::ApplyRequest>,
     ) -> ServiceResult<pb::MutationResult> {
         let request = request.to_owned_message();
+        request.authorize_wire(self, &ctx)?;
         let client = self.client(&ctx).await?;
         let result = if request.intent.is_set() {
             client
@@ -1221,10 +1415,10 @@ impl pb::ItemService for Handler {
         ctx: RequestContext,
         request: ServiceRequest<'_, pb::ItemSpaceKey>,
     ) -> ServiceResult<ServiceStream<pb::SpaceState>> {
-        let mut states = self
-            .client(&ctx)
-            .await?
-            .item_watch(request.to_owned_message().try_into()?);
+        let wire = request.to_owned_message();
+        wire.authorize_wire(self, &ctx)?;
+        let key = wire.try_into()?;
+        let mut states = self.client(&ctx).await?.item_watch(key);
         Ok(Response::new(Box::pin(async_stream::try_stream! {
             while let Some(value) = states.next().await { yield pb::SpaceState::try_from(value?)?; }
         }) as ServiceStream<pb::SpaceState>))
@@ -1235,11 +1429,10 @@ impl pb::ItemService for Handler {
         request: ServiceRequest<'_, pb::PairRequest>,
     ) -> ServiceResult<pb::PeerStatus> {
         self.require_local(&ctx)?;
+        let request = request.to_owned_message();
+        request.authorize_wire(self, &ctx)?;
         Ok(Response::new(
-            self.client(&ctx)
-                .await?
-                .item_pair(request.to_owned_message())
-                .await?,
+            self.client(&ctx).await?.item_pair(request).await?,
         ))
     }
     async fn watch_peer(
@@ -1248,10 +1441,10 @@ impl pb::ItemService for Handler {
         request: ServiceRequest<'_, pb::PeerRequest>,
     ) -> ServiceResult<ServiceStream<pb::PeerStatus>> {
         self.require_local(&ctx)?;
+        let request = request.to_owned_message();
+        request.authorize_wire(self, &ctx)?;
         Ok(Response::new(
-            self.client(&ctx)
-                .await?
-                .item_watch_peer(request.to_owned_message()),
+            self.client(&ctx).await?.item_watch_peer(request),
         ))
     }
 }
