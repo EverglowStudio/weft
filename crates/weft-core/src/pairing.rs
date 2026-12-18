@@ -86,12 +86,13 @@ pub(crate) fn client(record: &PairingRecord) -> Result<Client, ConnectError> {
     }
 }
 impl Owner {
-    pub(crate) async fn paired_client(
+    /// Resolve an enabled non-route pairing record for local control boundaries (e.g. UDS daemon clients).
+    pub async fn paired_record(
         &self,
         app: &str,
         workspace: &str,
         id: &str,
-    ) -> Result<Client, ConnectError> {
+    ) -> Result<PairingRecord, ConnectError> {
         let index = map_key(app, workspace, id)?;
         if self.route_pairings.contains(&index) {
             return Err(ConnectError::failed_precondition(
@@ -104,6 +105,16 @@ impl Owner {
         if !record.enabled {
             return Err(ConnectError::failed_precondition("pairing is disabled"));
         }
+        Ok(record)
+    }
+
+    pub(crate) async fn paired_client(
+        &self,
+        app: &str,
+        workspace: &str,
+        id: &str,
+    ) -> Result<Client, ConnectError> {
+        let record = self.paired_record(app, workspace, id).await?;
         client(&record)
     }
 

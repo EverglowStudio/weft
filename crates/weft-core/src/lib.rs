@@ -32,6 +32,7 @@ pub mod transport;
 #[cfg(all(target_arch = "wasm32", target_feature = "atomics"))]
 compile_error!("weft requires non-atomics single-realm WASM");
 
+pub use weft_storage::pairings::{PairingRecord, PairingRoute};
 #[cfg(not(target_arch = "wasm32"))]
 use weft_storage::random_secret_hex;
 
