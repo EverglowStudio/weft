@@ -361,12 +361,6 @@ impl Tracker {
             .unwrap_or((0, None))
     }
 
-    fn clear_receipt(&mut self, key: &str) {
-        if self.target_receipts.remove(key).is_some() {
-            self.target_receipt_order.retain(|k| k != key);
-        }
-    }
-
     fn record_stage_start(&mut self, key: StageTimerKey, now: Instant) {
         if !self.stage_starts.contains_key(&key) {
             while self.stage_start_order.len() >= MAX_TRACKED_TARGETS {
@@ -550,10 +544,11 @@ impl ProgressState {
         if tracker.active_targets.contains_key(key)
             || tracker.active_targets.len() < self.shared.max_active_targets
         {
-            tracker.active_targets.insert(
-                key.to_owned(),
-                ActiveTargetEntry::new(key.to_owned(), Instant::now()),
-            );
+            let (received_bytes, received_total) = tracker.receipt(Some(key));
+            let mut entry = ActiveTargetEntry::new(key.to_owned(), Instant::now());
+            entry.received_bytes = received_bytes;
+            entry.received_total = received_total;
+            tracker.active_targets.insert(key.to_owned(), entry);
         }
         self.shared.latest.send_modify(|s| {
             tracker.sync_active_targets(s);
@@ -587,24 +582,35 @@ impl ProgressState {
         });
     }
 
-    /// Reset this target's active entry on a per-file retry without disturbing siblings.
+    /// Reset this target's active stage and leases on a per-file retry without disturbing siblings
+    /// or dropping the target's confirmed writer high-water receipt.
     pub fn reset_active_target(&self) {
         let Some(key) = self.target.as_deref() else {
             return;
         };
         let mut tracker = self.shared.tracker.lock().expect("ingest progress tracker");
         tracker.retire_target_leases(key);
-        tracker.clear_receipt(key);
-        if let Some(entry) = tracker.active_targets.get_mut(key) {
+        let (receipt_bytes, receipt_total) = tracker.receipt(Some(key));
+        let (high_water, total) = if let Some(entry) = tracker.active_targets.get_mut(key) {
+            let high_water = entry.received_bytes.max(receipt_bytes);
+            let total = entry.received_total.or(receipt_total);
             *entry = ActiveTargetEntry::new(key.to_owned(), Instant::now());
+            entry.received_bytes = high_water;
+            entry.received_total = total;
+            (high_water, total)
+        } else {
+            (receipt_bytes, receipt_total)
+        };
+        if high_water > 0 || total.is_some() {
+            tracker.record_receipt(key, high_water, total);
         }
         self.shared.latest.send_modify(|s| {
             tracker.sync_active_targets(s);
             if s.target_key.as_deref() == Some(key) {
                 s.stage = None;
                 s.provider = None;
-                s.received_bytes = 0;
-                s.received_total = None;
+                s.received_bytes = high_water;
+                s.received_total = total;
             }
             s.sequence = s.sequence.saturating_add(1);
         });
@@ -837,16 +843,35 @@ impl ProgressState {
     pub fn transfer(&self, start: u64, completed: u64, total: Option<u64>, high_water: u64) {
         let mut tracker = self.shared.tracker.lock().expect("ingest progress tracker");
         self.shared.latest.send_modify(|s| {
-            let fresh = completed.saturating_sub(start.max(high_water));
-            s.bytes_done_total += fresh;
-            s.bytes_retried += completed - start - fresh;
+            let (prior_high_water, prior_total) = match self.target.as_deref() {
+                Some(key) => {
+                    let (receipt_bytes, receipt_total) = tracker.receipt(Some(key));
+                    let entry = tracker.active_targets.get(key);
+                    let entry_bytes = entry.map_or(0, |e| e.received_bytes);
+                    let entry_total = entry.and_then(|e| e.received_total);
+                    (
+                        receipt_bytes.max(entry_bytes),
+                        entry_total.or(receipt_total),
+                    )
+                }
+                None => (s.received_bytes, s.received_total),
+            };
+            let effective_high_water = high_water.max(prior_high_water);
+            let span = completed.saturating_sub(start);
+            let fresh = completed.saturating_sub(start.max(effective_high_water));
+            let retried = span.saturating_sub(fresh);
+            s.bytes_done_total = s.bytes_done_total.saturating_add(fresh);
+            s.bytes_retried = s.bytes_retried.saturating_add(retried);
+
+            let effective_completed = completed.max(effective_high_water);
+            let effective_total = total.or(prior_total);
 
             if let Some(key) = self.target.as_deref() {
-                tracker.record_receipt(key, completed, total);
+                tracker.record_receipt(key, effective_completed, effective_total);
                 // Only `begin_active_target` registers slots in `active_targets`.
                 if let Some(entry) = tracker.active_targets.get_mut(key) {
-                    entry.received_bytes = completed;
-                    entry.received_total = total;
+                    entry.received_bytes = effective_completed;
+                    entry.received_total = effective_total;
                     // Keep the provider's current processing stage through its whole
                     // invocation. Writer admission is a separate receipt, not another
                     // source download. It never flips the display on each data chunk.
@@ -863,7 +888,7 @@ impl ProgressState {
                                 if Some(stage) != provider_stage
                                     && stage.phase == ProgressPhase::Transfer
                                     && stage.unit == ProgressUnit::Bytes
-                                    && stage.total == total =>
+                                    && stage.total == effective_total =>
                             {
                                 stage.stage_instance
                             }
@@ -875,7 +900,7 @@ impl ProgressState {
                             entry.stage_started = Instant::now();
                             entry.completed_duration_ms = None;
                         }
-                        let total_kind = if total.is_some() {
+                        let total_kind = if effective_total.is_some() {
                             ProgressTotalKind::Exact
                         } else {
                             ProgressTotalKind::Unknown
@@ -884,15 +909,15 @@ impl ProgressState {
                         entry.unit = ProgressUnit::Bytes;
                         entry.total_kind = total_kind;
                         entry.stage_state = ProgressStageState::Running;
-                        entry.completed = completed;
-                        entry.total = total;
+                        entry.completed = effective_completed;
+                        entry.total = effective_total;
                         entry.provider_stage = None;
                         entry.stage = Some(Progress {
                             stage_instance,
                             phase: ProgressPhase::Transfer.into(),
                             unit: ProgressUnit::Bytes.into(),
-                            completed,
-                            total,
+                            completed: effective_completed,
+                            total: effective_total,
                             total_kind: total_kind.into(),
                             stage_state: ProgressStageState::Running.into(),
                             ..Default::default()
@@ -906,10 +931,10 @@ impl ProgressState {
                         s.stage = None;
                         s.provider = None;
                     }
-                    apply_root_transfer(s, completed, total);
+                    apply_root_transfer(s, effective_completed, effective_total);
                 }
             } else {
-                apply_root_transfer(s, completed, total);
+                apply_root_transfer(s, effective_completed, effective_total);
             }
             recompute_totals(s);
             s.sequence = s.sequence.saturating_add(1);
@@ -1969,5 +1994,405 @@ mod tests {
         assert_eq!(events[3]["stage_state"], "2");
         assert_eq!(events[3]["duration_ms"], "25");
         assert_eq!(progress.latest().active_targets[0].duration_ms, 25);
+    }
+
+    fn test_job_snapshot(key: JobKey, state: JobState, attempt: u64) -> JobSnapshot {
+        JobSnapshot {
+            request: crate::SubmitJob {
+                key,
+                publication_scope: "scope".into(),
+                target_node: "node".into(),
+                plugin_id: "plugin".into(),
+                artifact: "artifact".into(),
+                space: weft_storage::items::ItemSpaceKey {
+                    app_id: "app".into(),
+                    workspace_id: "ws".into(),
+                },
+                parent_item_id: None,
+                source: "source".into(),
+                incremental: None,
+                expected_root: None,
+                name: "job".into(),
+                max_file_bytes: 1024 * 1024 * 1024,
+            },
+            request_digest: "digest".into(),
+            state,
+            paused_by_user: false,
+            attempt,
+            worker_id: Some("worker".into()),
+            lease_until_ms: None,
+            revision: 1,
+            root_target: Some("root".into()),
+            candidate_checkpoint: None,
+            confirmed_skips: 0,
+            skip_counts: Default::default(),
+            targets: 1,
+            placements: 0,
+            published_files: 0,
+            published_bytes: 0,
+            failure: None,
+        }
+    }
+
+    #[test]
+    fn d05_retry_regression_40_to_30_to_50_mib_preserves_high_water_and_counts_retried() {
+        const MIB: u64 = 1024 * 1024;
+        const TOTAL: u64 = 100 * MIB;
+
+        // 1) In-process per-file retry: confirmed 40 MiB -> reset_active_target -> recover 30 MiB
+        //    -> stream 30..35 -> 35..45 -> 45..50 MiB while a sibling target stays undisturbed.
+        let job = JobKey {
+            namespace: "progress-contract".into(),
+            command_id: "d05-in-process-retry".into(),
+        };
+        let progress = ProgressState::with_capacity(job.clone(), "node".into(), true, 4);
+        let initial_job = test_job_snapshot(job.clone(), JobState::Running, 1);
+        progress.claimed(
+            &initial_job,
+            &JobTransfer {
+                known_bytes: TOTAL + 20 * MIB,
+                files_known: 2,
+                ..Default::default()
+            },
+        );
+        let _guard_a = progress.begin_active_target("target-a");
+        let _guard_b = progress.begin_active_target("target-b");
+        let target_a = progress.for_target("target-a");
+        let target_b = progress.for_target("target-b");
+
+        // Sibling target B confirms 12 MiB and must never be disturbed by A's retry.
+        target_b.transfer(0, 12 * MIB, Some(20 * MIB), 0);
+
+        // Target A confirms 40 MiB across two chunks.
+        target_a.transfer(0, 20 * MIB, Some(TOTAL), 0);
+        target_a.transfer(20 * MIB, 40 * MIB, Some(TOTAL), 0);
+        let confirmed = progress.latest();
+        let stage_before_retry = confirmed.stage.as_ref().unwrap().stage_instance;
+        assert_eq!(confirmed.bytes_done_total, 52 * MIB);
+        assert_eq!(confirmed.bytes_retried, 0);
+        assert_eq!(confirmed.received_bytes, 40 * MIB);
+        let entry_a = confirmed
+            .active_targets
+            .iter()
+            .find(|t| t.target_key == "target-a")
+            .unwrap();
+        assert_eq!(entry_a.received_bytes, 40 * MIB);
+        assert_eq!(entry_a.completed, 40 * MIB);
+
+        // Per-file retry resets stage/provider/leases without dropping A's 40 MiB high-water
+        // or touching sibling B.
+        target_a.reset_active_target();
+        let after_reset = progress.latest();
+        assert_eq!(after_reset.bytes_done_total, 52 * MIB);
+        assert_eq!(after_reset.bytes_retried, 0);
+        assert_eq!(after_reset.received_bytes, 40 * MIB);
+        assert!(after_reset.stage.is_none());
+        let entry_a = after_reset
+            .active_targets
+            .iter()
+            .find(|t| t.target_key == "target-a")
+            .unwrap();
+        assert_eq!(entry_a.received_bytes, 40 * MIB);
+        assert_eq!(entry_a.received_total, Some(TOTAL));
+        let entry_b = after_reset
+            .active_targets
+            .iter()
+            .find(|t| t.target_key == "target-b")
+            .unwrap();
+        assert_eq!(entry_b.received_bytes, 12 * MIB);
+        assert_eq!(entry_b.completed, 12 * MIB);
+
+        // Recovery settles at 30 MiB on disk while confirmed high-water is 40 MiB.
+        target_a.transfer(30 * MIB, 30 * MIB, Some(TOTAL), 40 * MIB);
+        let recovered = progress.latest();
+        let stage_after_retry = recovered.stage.as_ref().unwrap().stage_instance;
+        assert!(stage_after_retry > stage_before_retry);
+        assert_eq!(recovered.bytes_done_total, 52 * MIB);
+        assert_eq!(recovered.bytes_retried, 0);
+        assert_eq!(recovered.received_bytes, 40 * MIB);
+        assert_eq!(recovered.stage.as_ref().unwrap().completed, 40 * MIB);
+        let entry_a = recovered
+            .active_targets
+            .iter()
+            .find(|t| t.target_key == "target-a")
+            .unwrap();
+        assert_eq!(entry_a.received_bytes, 40 * MIB);
+        assert_eq!(entry_a.completed, 40 * MIB);
+
+        // Partial retry 30 -> 35 MiB: effective completed remains 40 MiB, retried += 5 MiB.
+        target_a.transfer(30 * MIB, 35 * MIB, Some(TOTAL), 40 * MIB);
+        let partial = progress.latest();
+        assert_eq!(
+            partial.stage.as_ref().unwrap().stage_instance,
+            stage_after_retry
+        );
+        assert_eq!(partial.bytes_done_total, 52 * MIB);
+        assert_eq!(partial.bytes_retried, 5 * MIB);
+        assert_eq!(partial.received_bytes, 40 * MIB);
+        assert_eq!(partial.stage.as_ref().unwrap().completed, 40 * MIB);
+        let entry_a = partial
+            .active_targets
+            .iter()
+            .find(|t| t.target_key == "target-a")
+            .unwrap();
+        assert_eq!(entry_a.received_bytes, 40 * MIB);
+        assert_eq!(entry_a.completed, 40 * MIB);
+
+        // Straddling high-water 35 -> 45 MiB: +5 MiB retried (35..40) and +5 MiB fresh (40..45).
+        target_a.transfer(35 * MIB, 45 * MIB, Some(TOTAL), 40 * MIB);
+        let crossed = progress.latest();
+        assert_eq!(crossed.bytes_done_total, 57 * MIB);
+        assert_eq!(crossed.bytes_retried, 10 * MIB);
+        assert_eq!(crossed.received_bytes, 45 * MIB);
+        assert_eq!(crossed.stage.as_ref().unwrap().completed, 45 * MIB);
+
+        // Advancing beyond high-water 45 -> 50 MiB: +5 MiB fresh, 0 retried.
+        target_a.transfer(45 * MIB, 50 * MIB, Some(TOTAL), 40 * MIB);
+        let final_snap = progress.latest();
+        assert_eq!(final_snap.bytes_done_total, 62 * MIB);
+        assert_eq!(final_snap.bytes_retried, 10 * MIB);
+        assert_eq!(final_snap.received_bytes, 50 * MIB);
+        assert_eq!(final_snap.stage.as_ref().unwrap().completed, 50 * MIB);
+        let entry_a = final_snap
+            .active_targets
+            .iter()
+            .find(|t| t.target_key == "target-a")
+            .unwrap();
+        assert_eq!(entry_a.received_bytes, 50 * MIB);
+        assert_eq!(entry_a.completed, 50 * MIB);
+
+        // Inverted / malformed range (completed < start) must neither panic nor shrink counters.
+        target_a.transfer(50 * MIB, 30 * MIB, Some(TOTAL), 40 * MIB);
+        let after_inverted = progress.latest();
+        assert_eq!(after_inverted.bytes_done_total, 62 * MIB);
+        assert_eq!(after_inverted.bytes_retried, 10 * MIB);
+        assert_eq!(after_inverted.received_bytes, 50 * MIB);
+        assert_eq!(after_inverted.stage.as_ref().unwrap().completed, 50 * MIB);
+
+        // 2) Cross-restart / attempt 2 recovery: SQL restored 40 MiB, disk regressed to 30 MiB,
+        //    single-step transfer 30 -> 50 MiB must yield effective 50 MiB and +10 MiB retried.
+        let restarted = ProgressState::with_capacity(job.clone(), "node".into(), true, 2);
+        let attempt2 = test_job_snapshot(job, JobState::Running, 2);
+        restarted.claimed(
+            &attempt2,
+            &JobTransfer {
+                bytes_done_total: 40 * MIB,
+                bytes_retried: 0,
+                known_bytes: TOTAL,
+                files_known: 1,
+                ..Default::default()
+            },
+        );
+        let _guard = restarted.begin_active_target("target-a");
+        let target = restarted.for_target("target-a");
+        target.transfer(30 * MIB, 30 * MIB, Some(TOTAL), 40 * MIB);
+        let resumed = restarted.latest();
+        assert!(resumed.restored);
+        assert_eq!(resumed.bytes_done_total, 40 * MIB);
+        assert_eq!(resumed.bytes_retried, 0);
+        assert_eq!(resumed.received_bytes, 40 * MIB);
+        assert_eq!(resumed.active_targets[0].received_bytes, 40 * MIB);
+        assert_eq!(resumed.active_targets[0].completed, 40 * MIB);
+
+        target.transfer(30 * MIB, 50 * MIB, Some(TOTAL), 40 * MIB);
+        let after = restarted.latest();
+        assert_eq!(after.bytes_done_total, 50 * MIB);
+        assert_eq!(after.bytes_retried, 10 * MIB);
+        assert_eq!(after.received_bytes, 50 * MIB);
+        assert_eq!(after.active_targets[0].received_bytes, 50 * MIB);
+        assert_eq!(after.active_targets[0].completed, 50 * MIB);
+        assert_eq!(after.percent, Some(50));
+    }
+
+    #[test]
+    fn out_of_order_stale_attempt_and_retired_lease_updates_are_ignored() {
+        let job = JobKey {
+            namespace: "progress-contract".into(),
+            command_id: "stale-and-ooo".into(),
+        };
+        let request_id = job.request_id().unwrap();
+        let progress = ProgressState::with_capacity(job, "node".into(), true, 2);
+        progress.update_snapshot(|s| s.attempt = Some(2));
+        let _guard = progress.begin_active_target("target-a");
+        let target_a = progress.for_target("target-a");
+
+        let make_attempt_update =
+            |attempt: u64, req_id: &str, lease_id: u64, sequence: u64, completed: u64| {
+                ProgressUpdate {
+                    invocation: Some(Invocation {
+                        request_id: req_id.to_owned(),
+                        attempt,
+                        lease_id,
+                        instance_id: "instance".into(),
+                        ..Default::default()
+                    }),
+                    sequence,
+                    progress: Some(Progress {
+                        stage_instance: 1,
+                        phase: ProgressPhase::SourceDownload.into(),
+                        unit: ProgressUnit::Bytes.into(),
+                        completed,
+                        total: Some(1000),
+                        total_kind: ProgressTotalKind::Exact.into(),
+                        stage_state: ProgressStageState::Running.into(),
+                        ..Default::default()
+                    }),
+                    availability: ProgressAvailability::Available,
+                    finished: false,
+                }
+            };
+
+        // Valid attempt 2 frame at sequence 5 establishes live state.
+        target_a.provider(make_attempt_update(2, &request_id, 10, 5, 500));
+        let baseline = progress.latest();
+        assert_eq!(baseline.active_targets[0].completed, 500);
+
+        // Stale attempt 1, wrong request_id, missing invocation, duplicate sequence 5, and
+        // out-of-order sequence 3 must ALL be dropped without advancing snapshot.sequence.
+        target_a.provider(make_attempt_update(1, &request_id, 10, 99, 10));
+        target_a.provider(make_attempt_update(2, "other-request", 10, 6, 600));
+        target_a.provider(ProgressUpdate {
+            invocation: None,
+            sequence: 6,
+            progress: None,
+            availability: ProgressAvailability::Available,
+            finished: false,
+        });
+        target_a.provider(make_attempt_update(2, &request_id, 10, 5, 100));
+        target_a.provider(make_attempt_update(2, &request_id, 10, 3, 200));
+        let unchanged = progress.latest();
+        assert_eq!(unchanged.sequence, baseline.sequence);
+        assert_eq!(unchanged.active_targets[0].completed, 500);
+
+        // Resetting the active target retires lease 10; later frames on lease 10 are rejected,
+        // while a new lease 11 on attempt 2 is accepted cleanly.
+        target_a.reset_active_target();
+        let after_reset = progress.latest();
+        target_a.provider(make_attempt_update(2, &request_id, 10, 6, 600));
+        assert_eq!(progress.latest().sequence, after_reset.sequence);
+
+        target_a.provider(make_attempt_update(2, &request_id, 11, 1, 700));
+        let recovered = progress.latest();
+        assert!(recovered.sequence > after_reset.sequence);
+        assert_eq!(recovered.active_targets[0].completed, 700);
+    }
+
+    #[test]
+    fn stage_transitions_and_target_completion_preserve_monotonic_sequence_and_percent_cap() {
+        let job = JobKey {
+            namespace: "progress-contract".into(),
+            command_id: "stage-transitions-complete".into(),
+        };
+        let request_id = job.request_id().unwrap();
+        let progress = ProgressState::with_capacity(job.clone(), "node".into(), true, 4);
+        let running_job = test_job_snapshot(job.clone(), JobState::Running, 1);
+        progress.claimed(
+            &running_job,
+            &JobTransfer {
+                known_bytes: 200,
+                files_known: 2,
+                ..Default::default()
+            },
+        );
+        let mut last_seq = progress.latest().sequence;
+        let mut assert_seq_grew = |snap: &ProgressSnapshot| {
+            assert!(
+                snap.sequence > last_seq,
+                "sequence did not grow: {} <= {last_seq}",
+                snap.sequence
+            );
+            last_seq = snap.sequence;
+        };
+
+        // Discover summary stage does not enter active_targets.
+        progress
+            .for_target("root")
+            .phase(ProgressPhase::Discover, ProgressStageState::Finished);
+        let snap = progress.latest();
+        assert_seq_grew(&snap);
+        assert!(snap.active_targets.is_empty());
+        assert_eq!(
+            snap.discover_stage
+                .as_ref()
+                .map(|s| (s.phase, s.stage_state)),
+            Some((ProgressPhase::Discover, ProgressStageState::Finished))
+        );
+
+        let guard_a = progress.begin_active_target("target-a");
+        assert_seq_grew(&progress.latest());
+        let guard_b = progress.begin_active_target("target-b");
+        assert_seq_grew(&progress.latest());
+        let target_a = progress.for_target("target-a");
+        let target_b = progress.for_target("target-b");
+
+        // Verify -> SourceDownload -> Transfer -> Seal -> Publish transitions on target A.
+        target_a.phase(ProgressPhase::Verify, ProgressStageState::Running);
+        let s1 = progress.latest();
+        assert_seq_grew(&s1);
+        let verify_inst = s1.stage.as_ref().unwrap().stage_instance;
+
+        target_a.provider(make_update(
+            &request_id,
+            1,
+            1,
+            ProgressPhase::SourceDownload,
+            100,
+            Some(100),
+            true,
+        ));
+        let s2 = progress.latest();
+        assert_seq_grew(&s2);
+
+        target_a.transfer(0, 100, Some(100), 0);
+        let s3 = progress.latest();
+        assert_seq_grew(&s3);
+        let transfer_inst = s3.stage.as_ref().unwrap().stage_instance;
+        assert!(transfer_inst > verify_inst);
+        assert_eq!(s3.percent, Some(50));
+
+        target_a.phase(ProgressPhase::Seal, ProgressStageState::Finished);
+        let s4 = progress.latest();
+        assert_seq_grew(&s4);
+        assert!(s4.stage.as_ref().unwrap().stage_instance > transfer_inst);
+
+        target_a.phase(ProgressPhase::Publish, ProgressStageState::Finished);
+        let s5 = progress.latest();
+        assert_seq_grew(&s5);
+        assert_eq!(
+            s5.publish_stage.as_ref().map(|s| s.stage_state),
+            Some(ProgressStageState::Finished)
+        );
+
+        // Completing target A removes it from active_targets, increments targets_done, and
+        // refocuses the snapshot onto still-active target B.
+        target_b.transfer(0, 100, Some(100), 0);
+        assert_seq_grew(&progress.latest());
+        target_a.target_done();
+        drop(guard_a);
+        let s6 = progress.latest();
+        assert_seq_grew(&s6);
+        assert_eq!(s6.targets_done, 1);
+        assert_eq!(s6.active_targets.len(), 1);
+        assert_eq!(s6.active_targets[0].target_key, "target-b");
+        // Even with 200/200 bytes transferred, percent MUST stay capped at 99% until terminal Completed.
+        assert_eq!(s6.bytes_done_total, 200);
+        assert_eq!(s6.percent, Some(99));
+
+        target_b.target_done();
+        drop(guard_b);
+        let before_finish = progress.latest();
+        assert_seq_grew(&before_finish);
+        assert_eq!(before_finish.targets_done, 2);
+        assert!(before_finish.active_targets.is_empty());
+        assert_eq!(before_finish.percent, Some(99));
+
+        let completed_record =
+            JobRecord::Full(Box::new(test_job_snapshot(job, JobState::Completed, 1)));
+        progress.finish(Ok(&completed_record));
+        let done = progress.latest();
+        assert_seq_grew(&done);
+        assert!(matches!(done.outcome, ProgressOutcome::Succeeded));
+        assert_eq!(done.durable_state, Some(JobState::Completed));
+        assert_eq!(done.percent, Some(100));
     }
 }

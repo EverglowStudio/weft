@@ -1,13 +1,17 @@
+#[cfg(unix)]
+use crate::file_http::{self, FILE_HTTP_PREFIX, FileHttp, FileHttpBody};
 use crate::{rpc::Handler, service::Owner};
 use bytes::Bytes;
 use connectrpc::ConnectRpcBody;
+#[cfg(unix)]
+use http::{HeaderValue, StatusCode, header};
 use http_body_util::Full;
 use hyper_util::{
     rt::{TokioExecutor, TokioIo},
     service::TowerToHyperService,
 };
 use rust_runtime::CancellationToken;
-use std::{io, sync::Arc, time::Duration};
+use std::{convert::Infallible, io, sync::Arc, time::Duration};
 use tokio::task::JoinSet;
 use tower::Service;
 
@@ -83,6 +87,41 @@ pub async fn serve_unix_service(
     service: crate::rpc::Service,
     stop: CancellationToken,
 ) -> io::Result<()> {
+    serve_unix_http2(listener, service, stop).await
+}
+
+/// Serve local Connect RPC alongside the local daemon's verified CAS FileService and FileHttp.
+/// File endpoints strictly reject `x-weft-remote` and `x-weft-pair` headers so UDS never proxies
+/// remote file reads; all other paths route to `service` unchanged.
+#[cfg(unix)]
+pub async fn serve_unix_service_with_files(
+    listener: tokio::net::UnixListener,
+    service: crate::rpc::Service,
+    files: Option<FileHttp>,
+    stop: CancellationToken,
+) -> io::Result<()> {
+    let service = unix_with_files(service, files);
+    serve_unix_http2(listener, service, stop).await
+}
+
+#[cfg(unix)]
+async fn serve_unix_http2<S, B>(
+    listener: tokio::net::UnixListener,
+    service: S,
+    stop: CancellationToken,
+) -> io::Result<()>
+where
+    S: Service<
+            http::Request<hyper::body::Incoming>,
+            Response = http::Response<B>,
+            Error = Infallible,
+        > + Clone
+        + Send
+        + 'static,
+    S::Future: Send + 'static,
+    B: http_body::Body<Data = Bytes> + Send + 'static,
+    B::Error: Into<Box<dyn std::error::Error + Send + Sync>>,
+{
     let mut connections = JoinSet::new();
     let result = loop {
         tokio::select! {
@@ -113,6 +152,89 @@ pub async fn serve_unix_service(
     stop.cancel();
     drain_connections(&mut connections).await;
     result
+}
+
+#[cfg(unix)]
+fn unix_with_files(
+    service: crate::rpc::Service,
+    files: Option<FileHttp>,
+) -> tower::util::BoxCloneService<
+    http::Request<hyper::body::Incoming>,
+    http::Response<FileHttpBody>,
+    Infallible,
+> {
+    let file_service = files
+        .as_ref()
+        .map(|http| crate::files::service_with_http(http.store(), http.clone()));
+    tower::util::BoxCloneService::new(tower::service_fn(
+        move |request: http::Request<hyper::body::Incoming>| {
+            let mut service = service.clone();
+            let files = files.clone();
+            let file_service = file_service.clone();
+            async move {
+                let path = request.uri().path();
+                let response = if path.starts_with(FILE_HTTP_PREFIX) {
+                    if has_proxy_header(request.headers()) {
+                        error_response(
+                            StatusCode::FORBIDDEN,
+                            br#"{"code":"permission_denied","message":"remote routing requires a local endpoint"}"#,
+                        )
+                        .map(file_http::connect_body)
+                    } else {
+                        match files {
+                            Some(file_http) => file_http.handle(request).await,
+                            None => error_response(
+                                StatusCode::NOT_FOUND,
+                                br#"{"code":"unimplemented","message":"file service is not enabled"}"#,
+                            )
+                            .map(file_http::connect_body),
+                        }
+                    }
+                } else if path.starts_with("/weft.files.v1.FileService/") {
+                    if has_proxy_header(request.headers()) {
+                        error_response(
+                            StatusCode::FORBIDDEN,
+                            br#"{"code":"permission_denied","message":"remote routing requires a local endpoint"}"#,
+                        )
+                        .map(file_http::connect_body)
+                    } else {
+                        match file_service {
+                            // OpenRead ticket issuance and FILE_HTTP_PREFIX share the same FileHttp.
+                            Some(mut file_service) => file_service
+                                .call(request)
+                                .await?
+                                .map(file_http::connect_body),
+                            None => error_response(
+                                StatusCode::NOT_FOUND,
+                                br#"{"code":"unimplemented","message":"file service is not enabled"}"#,
+                            )
+                            .map(file_http::connect_body),
+                        }
+                    }
+                } else {
+                    service.call(request).await?.map(file_http::connect_body)
+                };
+                Ok::<_, Infallible>(response)
+            }
+        },
+    ))
+}
+
+#[cfg(unix)]
+fn has_proxy_header(headers: &http::HeaderMap) -> bool {
+    headers.contains_key("x-weft-remote") || headers.contains_key("x-weft-pair")
+}
+
+#[cfg(unix)]
+fn error_response(status: StatusCode, body: &'static [u8]) -> http::Response<ConnectRpcBody> {
+    let mut response =
+        http::Response::new(ConnectRpcBody::Full(Full::new(Bytes::from_static(body))));
+    *response.status_mut() = status;
+    response.headers_mut().insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("application/json"),
+    );
+    response
 }
 async fn drain_connections(connections: &mut JoinSet<()>) {
     // Stop accepting new requests and let in-flight calls finish; allow long-lived watches up to two seconds, then cancel and join tasks.

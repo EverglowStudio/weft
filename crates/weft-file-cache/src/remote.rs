@@ -295,12 +295,31 @@ impl Remote {
         let (transport, config) = peer
             .client()
             .connection()
-            .ok_or(CacheError::Invalid("remote HTTP client required"))?;
-        if !matches!(transport, Transport::Http(_))
+            .ok_or(CacheError::Invalid("remote HTTP or Unix client required"))?;
+        let supported_transport = match &transport {
+            Transport::Http(_) => true,
+            #[cfg(unix)]
+            Transport::Unix(_) => true,
+            _ => false,
+        };
+        let authority_non_empty = config
+            .base_uri()
+            .authority()
+            .is_some_and(|authority| !authority.as_str().is_empty());
+        if !supported_transport
             || !matches!(config.base_uri().scheme_str(), Some("http" | "https"))
-            || config.base_uri().authority().is_none()
+            || !authority_non_empty
         {
-            return Err(CacheError::Invalid("remote HTTP origin required"));
+            return Err(CacheError::Invalid("remote HTTP or Unix origin required"));
+        }
+        #[cfg(unix)]
+        if matches!(transport, Transport::Unix(_)) {
+            let headers = config.default_headers();
+            if headers.contains_key("x-weft-pair") || headers.contains_key("x-weft-remote") {
+                return Err(CacheError::Invalid(
+                    "Unix file cache reads must target the local daemon directly",
+                ));
+            }
         }
         Ok(Arc::new(Self {
             manifest,

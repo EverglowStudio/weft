@@ -2,6 +2,8 @@
 
 mod scoped_read_peer;
 mod support;
+#[cfg(unix)]
+mod unix_uds;
 
 use futures::poll;
 use std::{

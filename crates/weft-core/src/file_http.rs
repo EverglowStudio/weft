@@ -53,6 +53,10 @@ impl FileHttp {
         }
     }
 
+    pub(crate) fn store(&self) -> FileStore {
+        self.store.clone()
+    }
+
     /// Only call from a Rust OpenRead handler after authentication and blob authorization.
     /// Tickets are not persisted and expire on restart; new tickets do not evict valid existing tickets.
     pub async fn issue_read(&self, hash: &str, ttl: Duration) -> FileResult<ReadTicket> {

@@ -931,3 +931,350 @@ async fn open_read_rpc_issues_into_shared_http_and_validates_arguments() {
         assert_eq!(value["code"], "invalid_argument");
     }
 }
+
+#[cfg(unix)]
+mod unix_service_with_files {
+    use super::*;
+    use connectrpc::client::ClientTransport;
+    use std::sync::atomic::Ordering;
+    use weft_core::{
+        CancellationToken, ErrorCode,
+        client::Client,
+        file_http::FILE_HTTP_PREFIX,
+        files::{FileClient, FileError, FileRemote},
+        proto::weft::items::v1::{ItemServiceClient, ItemSpaceKey},
+        rpc::{self, Handler},
+        server,
+        service::Owner,
+    };
+
+    const WAIT: Duration = Duration::from_secs(5);
+
+    fn space_key() -> ItemSpaceKey {
+        ItemSpaceKey {
+            app_id: "platform".into(),
+            workspace_id: "uds-file-http".into(),
+            ..Default::default()
+        }
+    }
+
+    fn stored_space() -> weft_core::items::ItemSpaceKey {
+        weft_core::items::ItemSpaceKey {
+            app_id: "platform".into(),
+            workspace_id: "uds-file-http".into(),
+        }
+    }
+
+    async fn uds_get(
+        client: &Client,
+        path_and_query: &str,
+        headers: &[(&str, &str)],
+    ) -> http::Response<weft_core::transport::Body> {
+        let (transport, config) = client.connection().unwrap();
+        let uri = format!("http://weft.local{path_and_query}");
+        let mut builder = Request::builder().method(Method::GET).uri(uri);
+        for (name, value) in config.default_headers() {
+            builder = builder.header(name, value);
+        }
+        for (name, value) in headers {
+            builder = builder.header(*name, *value);
+        }
+        let request = builder
+            .body(
+                Empty::<Bytes>::new()
+                    .map_err(|never| match never {})
+                    .boxed(),
+            )
+            .unwrap();
+        tokio::time::timeout(WAIT, transport.send(request))
+            .await
+            .unwrap()
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn unix_service_with_files_serves_item_rpc_open_read_and_range_get() {
+        let (dir, store, manifest, bytes) = fixture(CHUNK_SIZE + 37);
+        let socket_path = dir.path().join("p.sock");
+        let listener = tokio::net::UnixListener::bind(&socket_path).unwrap();
+        let owner = Owner::open("sqlite::memory:").await.unwrap();
+        let file_http = FileHttp::new(store.clone());
+        let stop = CancellationToken::new();
+        let server_task = tokio::spawn(server::serve_unix_service_with_files(
+            listener,
+            rpc::service(Handler::Owner {
+                owner: owner.clone(),
+                allow_proxy: true,
+            }),
+            Some(file_http),
+            stop.clone(),
+        ));
+
+        let client = Client::unix(socket_path.to_str().unwrap()).unwrap();
+        let (transport, config) = client.connection().unwrap();
+
+        // Connect ItemService RPC works alongside FileService and FILE_HTTP_PREFIX.
+        let items = ItemServiceClient::new(transport.clone(), config.clone());
+        let state = items.state(space_key()).await.unwrap().into_owned();
+        assert_eq!(
+            state.peer_id,
+            owner.item_state(stored_space()).await.unwrap().peer_id
+        );
+
+        // Connect FileService RPC (Manifest, ManifestPage, OpenRead) shares FileHttp.
+        let files = FileClient::new(transport, config);
+        assert_eq!(files.manifest(&manifest.hash).await.unwrap(), manifest);
+        let page = files.manifest_page(&manifest.hash, 0).await.unwrap();
+        page.validate(&manifest, 0).unwrap();
+        assert_eq!(page.chunk_hashes.len(), 2);
+
+        let ticket = files.open_read(&manifest.hash, 60).await.unwrap();
+        assert_eq!(ticket.hash, manifest.hash);
+        assert_eq!(ticket.size, manifest.size);
+        assert_eq!(ticket.etag, format!("\"{}\"", manifest.hash));
+        assert!(ticket.path.starts_with(FILE_HTTP_PREFIX));
+
+        // Range GET with valid ticket and If-Match succeeds with verified slice bytes.
+        let start = CHUNK_SIZE - 5;
+        let end = CHUNK_SIZE + 12;
+        let response = uds_get(
+            &client,
+            &ticket.path,
+            &[
+                ("range", &format!("bytes={start}-{end}")),
+                ("if-match", &ticket.etag),
+            ],
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::PARTIAL_CONTENT);
+        assert_eq!(response.headers()[header::ETAG], ticket.etag);
+        assert_eq!(
+            response.headers()[header::CONTENT_RANGE],
+            format!("bytes {start}-{end}/{}", manifest.size)
+        );
+        assert_eq!(
+            response.headers()[header::CONTENT_LENGTH],
+            (end - start + 1).to_string()
+        );
+        let body = response.into_body().collect().await.unwrap().to_bytes();
+        assert_eq!(body.as_ref(), &bytes[start..=end]);
+
+        // Mismatched If-Match returns 412 Precondition Failed.
+        let mismatch = uds_get(
+            &client,
+            &ticket.path,
+            &[("range", "bytes=0-3"), ("if-match", "\"different\"")],
+        )
+        .await;
+        assert_eq!(mismatch.status(), StatusCode::PRECONDITION_FAILED);
+        assert!(
+            mismatch
+                .into_body()
+                .collect()
+                .await
+                .unwrap()
+                .to_bytes()
+                .is_empty()
+        );
+
+        client.close().await;
+        stop.cancel();
+        tokio::time::timeout(WAIT, server_task)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert_eq!(store.pin_count(&manifest.hash).unwrap(), 0);
+        owner.close().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn unix_service_with_files_rejects_proxy_headers_and_handles_disabled_files() {
+        let (dir, store, manifest, _) = fixture(64);
+        let socket_path = dir.path().join("enabled.sock");
+        let listener = tokio::net::UnixListener::bind(&socket_path).unwrap();
+        let owner = Owner::open("sqlite::memory:").await.unwrap();
+        let file_http = FileHttp::new(store.clone());
+        let stop = CancellationToken::new();
+        let server_task = tokio::spawn(server::serve_unix_service_with_files(
+            listener,
+            rpc::service(Handler::Owner {
+                owner: owner.clone(),
+                allow_proxy: true,
+            }),
+            Some(file_http),
+            stop.clone(),
+        ));
+
+        let client = Client::unix(socket_path.to_str().unwrap()).unwrap();
+        let (transport, config) = client.connection().unwrap();
+        let files = FileClient::new(transport, config);
+        let ticket = files.open_read(&manifest.hash, 60).await.unwrap();
+
+        // Both x-weft-pair and x-weft-remote must be strictly rejected with 403 on FILE_HTTP_PREFIX.
+        for (name, value) in [
+            ("x-weft-pair", "trove/local/nas"),
+            ("x-weft-remote", "http://127.0.0.1:1"),
+        ] {
+            let response = uds_get(&client, &ticket.path, &[(name, value)]).await;
+            assert_eq!(response.status(), StatusCode::FORBIDDEN, "{name}");
+            let data = response.into_body().collect().await.unwrap().to_bytes();
+            let parsed: buffa::serde_json::Value = buffa::serde_json::from_slice(&data).unwrap();
+            assert_eq!(parsed["code"], "permission_denied", "{name}");
+        }
+
+        // FileService RPCs carrying proxy headers must also be rejected with PermissionDenied.
+        let paired = client.via_pair("trove", "local", "nas").await.unwrap();
+        let proxied = client.via_remote("http://127.0.0.1:1").unwrap();
+        for routed in [paired, proxied] {
+            let (transport, config) = routed.connection().unwrap();
+            let err = FileClient::new(transport, config)
+                .open_read(&manifest.hash, 60)
+                .await
+                .err()
+                .expect("proxy-routed OpenRead must be rejected");
+            assert!(
+                matches!(err, FileError::Remote(ref rpc) if rpc.code == ErrorCode::PermissionDenied),
+                "{err:?}"
+            );
+            routed.close().await;
+        }
+
+        client.close().await;
+        stop.cancel();
+        tokio::time::timeout(WAIT, server_task)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+
+        // When files is None, FILE_HTTP_PREFIX rejects proxy headers with 403 and otherwise returns 404 unimplemented.
+        let disabled_path = dir.path().join("disabled.sock");
+        let disabled_listener = tokio::net::UnixListener::bind(&disabled_path).unwrap();
+        let disabled_stop = CancellationToken::new();
+        let disabled_task = tokio::spawn(server::serve_unix_service_with_files(
+            disabled_listener,
+            rpc::service(Handler::Owner {
+                owner: owner.clone(),
+                allow_proxy: true,
+            }),
+            None,
+            disabled_stop.clone(),
+        ));
+
+        let disabled_client = Client::unix(disabled_path.to_str().unwrap()).unwrap();
+        let (transport, config) = disabled_client.connection().unwrap();
+        let items = ItemServiceClient::new(transport.clone(), config.clone());
+        assert_eq!(
+            items.state(space_key()).await.unwrap().into_owned().peer_id,
+            owner.item_state(stored_space()).await.unwrap().peer_id
+        );
+
+        let unimplemented = uds_get(&disabled_client, &ticket.path, &[]).await;
+        assert_eq!(unimplemented.status(), StatusCode::NOT_FOUND);
+        let data = unimplemented
+            .into_body()
+            .collect()
+            .await
+            .unwrap()
+            .to_bytes();
+        let parsed: buffa::serde_json::Value = buffa::serde_json::from_slice(&data).unwrap();
+        assert_eq!(parsed["code"], "unimplemented");
+
+        let denied = uds_get(
+            &disabled_client,
+            &ticket.path,
+            &[("x-weft-pair", "trove/local/nas")],
+        )
+        .await;
+        assert_eq!(denied.status(), StatusCode::FORBIDDEN);
+
+        let rpc_err = FileClient::new(transport, config)
+            .open_read(&manifest.hash, 60)
+            .await
+            .err()
+            .expect("OpenRead must fail when file service is disabled");
+        assert!(
+            matches!(rpc_err, FileError::Remote(ref rpc) if rpc.code == ErrorCode::Unimplemented),
+            "{rpc_err:?}"
+        );
+
+        disabled_client.close().await;
+        disabled_stop.cancel();
+        tokio::time::timeout(WAIT, disabled_task)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert_eq!(store.pin_count(&manifest.hash).unwrap(), 0);
+        owner.close().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn unix_service_with_files_drains_inflight_streams_on_stop() {
+        let (dir, store, manifest, bytes) = fixture(CHUNK_SIZE * 2 + 11);
+        let socket_path = dir.path().join("drain.sock");
+        let listener = tokio::net::UnixListener::bind(&socket_path).unwrap();
+        let owner = Owner::open("sqlite::memory:").await.unwrap();
+        let file_http = FileHttp::new(store.clone());
+        let stop = CancellationToken::new();
+        let server_task = tokio::spawn(server::serve_unix_service_with_files(
+            listener,
+            rpc::service(Handler::Owner {
+                owner: owner.clone(),
+                allow_proxy: true,
+            }),
+            Some(file_http),
+            stop.clone(),
+        ));
+
+        let client = Client::unix(socket_path.to_str().unwrap()).unwrap();
+        let (transport, config) = client.connection().unwrap();
+        let items = ItemServiceClient::new(transport.clone(), config.clone());
+        let mut watch = items.watch(space_key()).await.unwrap();
+        assert_eq!(
+            watch
+                .message()
+                .await
+                .unwrap()
+                .unwrap()
+                .to_owned_message()
+                .head,
+            0
+        );
+        assert_eq!(owner.stats.watches.load(Ordering::Relaxed), 1);
+
+        let files = FileClient::new(transport, config);
+        let ticket = files.open_read(&manifest.hash, 60).await.unwrap();
+        let response = uds_get(&client, &ticket.path, &[]).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let mut body = response.into_body();
+        let mut received = Vec::new();
+        // Pull at least one data frame so the HTTP/2 stream and FileReader pin are active in-flight.
+        let first = body.frame().await.unwrap().unwrap().into_data().unwrap();
+        assert!(!first.is_empty());
+        received.extend_from_slice(&first);
+        assert_eq!(store.pin_count(&manifest.hash).unwrap(), 1);
+
+        // Initiate graceful shutdown while the file stream and watch are active; finish reading the
+        // in-flight file stream and drop the watch so connection draining completes cleanly.
+        stop.cancel();
+        while let Some(frame) = body.frame().await {
+            if let Ok(data) = frame.unwrap().into_data() {
+                received.extend_from_slice(&data);
+            }
+        }
+        assert_eq!(received, bytes);
+        drop(watch);
+        client.close().await;
+
+        tokio::time::timeout(WAIT, server_task)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert_eq!(store.pin_count(&manifest.hash).unwrap(), 0);
+        assert_eq!(owner.stats.watches.load(Ordering::Relaxed), 0);
+        owner.close().await.unwrap();
+    }
+}
