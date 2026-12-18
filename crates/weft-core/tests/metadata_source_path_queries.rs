@@ -43,6 +43,7 @@ async fn source_path_direct_protobuf_json_page_lookup_stale_and_close() {
     let task = tokio::spawn(lan::serve_ssh_loopback(
         listener,
         owner.clone(),
+        Arc::new(|_, _| Ok(())),
         stop.clone(),
         AccessConfig::new(TOKEN).unwrap(),
     ));

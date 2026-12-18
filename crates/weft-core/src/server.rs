@@ -18,14 +18,12 @@ use tower::Service;
 pub async fn serve_tcp(
     listener: tokio::net::TcpListener,
     owner: Arc<Owner>,
+    authorize: crate::rpc::ItemSpaceAuthorizer,
     stop: CancellationToken,
 ) -> io::Result<()> {
     serve_tcp_service(
         listener,
-        crate::rpc::service(Handler::Owner {
-            owner,
-            allow_proxy: false,
-        }),
+        crate::rpc::service(Handler::scoped_owner(owner, false, authorize)),
         stop,
     )
     .await

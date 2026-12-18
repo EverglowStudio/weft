@@ -142,6 +142,7 @@ async fn missing_remote_body_preserves_the_mount_and_the_open_reader() {
     let remote = tokio::spawn(serve_ssh_loopback(
         listener,
         owner.clone(),
+        std::sync::Arc::new(|_, _| Ok(())),
         remote_stop.clone(),
         access,
     ));
@@ -296,6 +297,7 @@ async fn transient_remote_outage_preserves_the_mount_and_the_open_reader() {
     let remote = tokio::spawn(serve_ssh_loopback(
         listener,
         owner.clone(),
+        std::sync::Arc::new(|_, _| Ok(())),
         remote_stop.clone(),
         access,
     ));
@@ -423,6 +425,7 @@ async fn transient_remote_outage_preserves_the_mount_and_the_open_reader() {
     let restarted = tokio::spawn(serve_ssh_loopback(
         restarted_listener,
         owner.clone(),
+        std::sync::Arc::new(|_, _| Ok(())),
         restarted_stop.clone(),
         restarted_access,
     ));
@@ -478,6 +481,7 @@ async fn failed_write_open_during_remote_outage_preserves_bridge_reads_and_write
     let remote = tokio::spawn(serve_ssh_loopback(
         listener,
         owner.clone(),
+        std::sync::Arc::new(|_, _| Ok(())),
         remote_stop.clone(),
         access,
     ));
@@ -615,6 +619,7 @@ async fn failed_write_open_during_remote_outage_preserves_bridge_reads_and_write
     let restarted = tokio::spawn(serve_ssh_loopback(
         restarted_listener,
         owner.clone(),
+        std::sync::Arc::new(|_, _| Ok(())),
         restarted_stop.clone(),
         restarted_access,
     ));

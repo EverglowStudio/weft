@@ -313,6 +313,7 @@ async fn remote_edits_stale_a_pin_then_resume_after_the_protected_retry() {
     let server = tokio::spawn(lan::serve_ssh_loopback(
         listener,
         remote.clone(),
+        std::sync::Arc::new(|_, _| Ok(())),
         stop.clone(),
         AccessConfig::new(&token).unwrap(),
     ));

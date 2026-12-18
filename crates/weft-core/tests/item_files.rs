@@ -269,10 +269,11 @@ impl Source {
         });
         let router = wire::FileServiceExt::register(
             files.clone(),
-            rpc::router(Handler::Owner {
-                owner: owner.clone(),
-                allow_proxy: false,
-            }),
+            rpc::router(Handler::scoped_owner(
+                owner.clone(),
+                false,
+                Arc::new(|_, _| Ok(())),
+            )),
         );
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("http://{}", listener.local_addr().unwrap());

@@ -178,6 +178,7 @@ async fn serve(
         task: tokio::spawn(lan::serve_ssh_loopback(
             listener,
             owner.clone(),
+            std::sync::Arc::new(|_, _| Ok(())),
             stop,
             access,
         )),

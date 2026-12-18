@@ -4,7 +4,14 @@
 use connectrpc::client::{ClientConfig, HttpClient};
 use futures::StreamExt;
 use serde_json::json;
-use std::{collections::BTreeMap, sync::Arc, time::Duration};
+use std::{
+    collections::BTreeMap,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::Duration,
+};
 use tokio::net::TcpListener;
 use weft_core::{
     CancellationToken, ConnectError, ErrorCode,
@@ -1582,5 +1589,485 @@ async fn dynamic_authorizer_stacked_authorizers_empty_scope_and_scoped_client_fa
     empty_cfg.close().await;
     stacked.close().await;
     dynamic.close().await;
+    owner.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn unscoped_remote_owner_fails_closed_on_item_and_relay_rpcs() {
+    let owner = Owner::open("sqlite::memory:").await.unwrap();
+    let ws_a = seed_space(&owner, space("app-alpha", "ws-a"), "A").await;
+    let direct = Client::direct(owner.clone());
+    let state_before = direct.item_state(ws_a.key.clone()).await.unwrap();
+
+    // Raw unscoped remote `Handler::Owner { allow_proxy: false }` must fail closed.
+    let remote = ServerNode::start(Handler::Owner {
+        owner: owner.clone(),
+        allow_proxy: false,
+    })
+    .await;
+    let client = remote.client();
+    let item_rpc = remote.item_rpc(&[]);
+
+    assert_denied(
+        client.item_state(ws_a.key.clone()).await,
+        "unscoped remote state",
+    );
+    assert_denied(
+        client
+            .item_get(GetItem {
+                space: ws_a.key.clone(),
+                item_id: ws_a.child_id.clone(),
+            })
+            .await,
+        "unscoped remote get",
+    );
+    assert_denied(
+        client
+            .item_apply(ApplyItems {
+                space: ws_a.key.clone(),
+                command_id: "unscoped-remote-write".into(),
+                expected_version: None,
+                mutations: vec![ItemMutation::SetTitle {
+                    item: ItemRef::Id(ws_a.child_id.clone()),
+                    title: "Should Not Apply".into(),
+                }],
+            })
+            .await,
+        "unscoped remote apply",
+    );
+    assert_denied(
+        client
+            .item_query(QueryItems {
+                space: ws_a.key.clone(),
+                query: all_items_query(),
+                after: String::new(),
+                limit: 16,
+            })
+            .await,
+        "unscoped remote query",
+    );
+    assert_stream_denied!(
+        item_rpc.watch(wire_space(&ws_a.key)).await,
+        "unscoped remote watch"
+    );
+    assert_denied(
+        client
+            .item_body_get(ItemBodyKey {
+                space: ws_a.key.clone(),
+                item_id: ws_a.text_id.clone(),
+            })
+            .await,
+        "unscoped remote body_get",
+    );
+    assert_stream_denied!(
+        item_rpc
+            .body_watch(wire_body_key(&ws_a.key, &ws_a.text_id))
+            .await,
+        "unscoped remote body_watch"
+    );
+    assert_denied(
+        client
+            .relay_query(ws_a.relay_envelope.command.clone())
+            .await,
+        "unscoped remote relay_query",
+    );
+    assert_denied(
+        client
+            .relay_pull(PullRelay {
+                target: ws_a.relay_target.clone(),
+                after: 0,
+                limit: 16,
+            })
+            .await,
+        "unscoped remote relay_pull",
+    );
+    assert_eq!(
+        direct.item_state(ws_a.key.clone()).await.unwrap(),
+        state_before
+    );
+
+    // Explicit local owner continues to serve local requests without a space authorizer.
+    let local = ServerNode::start(Handler::local_owner(owner.clone())).await;
+    assert_eq!(
+        local.client().item_state(ws_a.key.clone()).await.unwrap(),
+        state_before
+    );
+
+    client.close().await;
+    direct.close().await;
+    local.close().await;
+    remote.close().await;
+    owner.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn scoped_client_handler_enforces_preconfigured_pair_and_remote_headers() {
+    const PAIR_TOKEN: &str = "workspace-pair-token-0123456789abcdef";
+
+    // Remote backing stores for Workspace A and Workspace B.
+    let remote_owner = Owner::open("sqlite::memory:").await.unwrap();
+    let ws_a = seed_space(&remote_owner, space("app-alpha", "ws-a"), "A").await;
+    let ws_b = seed_space(&remote_owner, space("app-alpha", "ws-b"), "B").await;
+    let remote_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let remote_url = format!("http://{}", remote_listener.local_addr().unwrap());
+    let remote_stop = CancellationToken::new();
+    let remote_task = tokio::spawn(weft_core::lan::serve_ssh_loopback(
+        remote_listener,
+        remote_owner.clone(),
+        Arc::new(|_, _| Ok(())),
+        remote_stop.clone(),
+        weft_core::lan::AccessConfig::new(PAIR_TOKEN).unwrap(),
+    ));
+
+    // Local daemon holding pairings for both Workspace A and Workspace B.
+    let local_owner = Owner::open("sqlite::memory:").await.unwrap();
+    for (pair_id, target_space) in [("peer-a", &ws_a.key), ("peer-b", &ws_b.key)] {
+        local_owner
+            .item_pair(pb::PairRequest {
+                pairing_id: pair_id.into(),
+                scope: Some(wire_space(target_space)).into(),
+                base_url: remote_url.clone(),
+                bearer_token: PAIR_TOKEN.into(),
+                ssh_loopback: true,
+                enabled: true,
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+    }
+    let upstream = ServerNode::start(Handler::local_owner(local_owner.clone())).await;
+    let upstream_client = upstream.client();
+
+    let allow_ws_a = || -> rpc::ItemSpaceAuthorizer {
+        Arc::new(|_ctx, key| {
+            if key.app_id == "app-alpha" && key.workspace_id == "ws-a" {
+                Ok(())
+            } else {
+                Err(ConnectError::permission_denied("workspace A only"))
+            }
+        })
+    };
+
+    // 1. Preconfigured `x-weft-pair` for Workspace B wrapped in a Workspace-A-scoped Handler::Client
+    //    must reject requests even when the RPC body specifies Workspace A.
+    let pair_b_client = upstream_client
+        .via_pair("app-alpha", "ws-b", "peer-b")
+        .await
+        .unwrap();
+    let bridge_b =
+        ServerNode::start(Handler::Client(pair_b_client).with_space_authorizer(allow_ws_a())).await;
+    assert_denied(
+        bridge_b.item_rpc(&[]).state(wire_space(&ws_a.key)).await,
+        "preconfigured pair B rejects request for A",
+    );
+    assert_denied(
+        bridge_b
+            .item_rpc(&[("x-weft-pair", "app-alpha/ws-a/peer-a")])
+            .state(wire_space(&ws_a.key))
+            .await,
+        "preconfigured pair B rejects even with incoming pair A header",
+    );
+
+    // 2. Preconfigured `x-weft-pair` for Workspace A wrapped in a Workspace-A-scoped Handler::Client
+    //    succeeds for Workspace A, rejects Workspace B, and rejects conflicting incoming `x-weft-pair`.
+    let pair_a_client = upstream_client
+        .via_pair("app-alpha", "ws-a", "peer-a")
+        .await
+        .unwrap();
+    let bridge_a =
+        ServerNode::start(Handler::Client(pair_a_client).with_space_authorizer(allow_ws_a())).await;
+    assert_eq!(
+        bridge_a
+            .client()
+            .item_get(GetItem {
+                space: ws_a.key.clone(),
+                item_id: ws_a.child_id.clone(),
+            })
+            .await
+            .unwrap()
+            .summary
+            .title,
+        "Child A v2"
+    );
+    assert_denied(
+        bridge_a.item_rpc(&[]).state(wire_space(&ws_b.key)).await,
+        "preconfigured pair A rejects workspace B body",
+    );
+    assert_denied(
+        bridge_a
+            .item_rpc(&[("x-weft-pair", "app-alpha/ws-a/peer-a")])
+            .state(wire_space(&ws_a.key))
+            .await,
+        "preconfigured pair A rejects duplicate incoming x-weft-pair",
+    );
+
+    // 3. Preconfigured `x-weft-remote` on a scoped Handler::Client must fail closed.
+    let remote_routed_client = upstream_client.via_remote(&upstream.url).unwrap();
+    let bridge_remote = ServerNode::start(
+        Handler::Client(remote_routed_client).with_space_authorizer(allow_ws_a()),
+    )
+    .await;
+    assert_denied(
+        bridge_remote
+            .item_rpc(&[])
+            .state(wire_space(&ws_a.key))
+            .await,
+        "preconfigured x-weft-remote rejected on scoped client",
+    );
+
+    // 4. Incoming `x-weft-remote` on a scoped local Owner must fail closed.
+    let scoped_local = ServerNode::start(Handler::for_workspace(
+        local_owner.clone(),
+        true,
+        "app-alpha",
+        "ws-a",
+    ))
+    .await;
+    assert_denied(
+        scoped_local
+            .item_rpc(&[("x-weft-remote", &upstream.url)])
+            .state(wire_space(&ws_a.key))
+            .await,
+        "incoming x-weft-remote rejected on scoped local owner",
+    );
+
+    // 5. Malformed preconfigured `x-weft-pair` header on a UDS Client fails closed.
+    #[cfg(unix)]
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let sock = dir.path().join("bad-pair.sock");
+        let bad_pair_client = Client::unix_with_headers(
+            sock.to_str().unwrap(),
+            vec![(
+                http::HeaderName::from_static("x-weft-pair"),
+                http::HeaderValue::from_static("not-a-valid-pair"),
+            )],
+        )
+        .unwrap();
+        let bridge_bad =
+            ServerNode::start(Handler::Client(bad_pair_client).with_space_authorizer(allow_ws_a()))
+                .await;
+        assert_denied(
+            bridge_bad.item_rpc(&[]).state(wire_space(&ws_a.key)).await,
+            "malformed preconfigured x-weft-pair fails closed",
+        );
+        bridge_bad.close().await;
+    }
+
+    scoped_local.close().await;
+    bridge_remote.close().await;
+    bridge_a.close().await;
+    bridge_b.close().await;
+    upstream_client.close().await;
+    upstream.close().await;
+    local_owner.close().await.unwrap();
+    remote_stop.cancel();
+    tokio::time::timeout(WAIT, remote_task)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    remote_owner.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn streaming_rpcs_terminate_immediately_on_mid_stream_grant_revocation() {
+    const PAIR_TOKEN: &str = "stream-revoke-token-0123456789abcdef";
+
+    let owner = Owner::open("sqlite::memory:").await.unwrap();
+    let ws_a = seed_space(&owner, space("app-alpha", "ws-a"), "A").await;
+    let direct = Client::direct(owner.clone());
+
+    let granted = Arc::new(AtomicBool::new(true));
+    let gate = granted.clone();
+    let server = ServerNode::start(Handler::scoped_owner(
+        owner.clone(),
+        true,
+        Arc::new(move |_ctx, key| {
+            if key.app_id == "app-alpha"
+                && key.workspace_id == "ws-a"
+                && gate.load(Ordering::SeqCst)
+            {
+                Ok(())
+            } else {
+                Err(ConnectError::permission_denied("grant revoked"))
+            }
+        }),
+    ))
+    .await;
+    let item_rpc = server.item_rpc(&[]);
+
+    // 1. `Watch`: receives initial state, then grant is revoked before next mutation.
+    let mut watch_stream = item_rpc.watch(wire_space(&ws_a.key)).await.unwrap();
+    let initial_state = tokio::time::timeout(WAIT, watch_stream.message())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap()
+        .to_owned_message();
+    let head_before = initial_state.head;
+    granted.store(false, Ordering::SeqCst);
+    direct
+        .item_apply(ApplyItems {
+            space: ws_a.key.clone(),
+            command_id: "post-revoke-watch-mutation".into(),
+            expected_version: None,
+            mutations: vec![ItemMutation::SetTitle {
+                item: ItemRef::Id(ws_a.child_id.clone()),
+                title: "Post-Revocation Title".into(),
+            }],
+        })
+        .await
+        .unwrap();
+    let err = match tokio::time::timeout(WAIT, watch_stream.message())
+        .await
+        .unwrap()
+    {
+        Err(err) => err,
+        Ok(Some(msg)) => panic!(
+            "watch delivered post-revocation update head={} (was {head_before})",
+            msg.to_owned_message().head
+        ),
+        Ok(None) => panic!("watch ended cleanly instead of PermissionDenied"),
+    };
+    assert_eq!(err.code, ErrorCode::PermissionDenied);
+
+    // 2. `BodyWatch`: receives initial body snapshot, then grant is revoked before next body edit.
+    granted.store(true, Ordering::SeqCst);
+    let mut body_stream = item_rpc
+        .body_watch(wire_body_key(&ws_a.key, &ws_a.text_id))
+        .await
+        .unwrap();
+    let initial_body = tokio::time::timeout(WAIT, body_stream.message())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap()
+        .to_owned_message();
+    assert_eq!(initial_body.text.as_deref(), Some("body content A"));
+    granted.store(false, Ordering::SeqCst);
+    direct
+        .item_body_edit(EditItemBody {
+            key: ItemBodyKey {
+                space: ws_a.key.clone(),
+                item_id: ws_a.text_id.clone(),
+            },
+            command_id: "post-revoke-body-edit".into(),
+            expected_version: None,
+            text: "post-revocation secret body".into(),
+        })
+        .await
+        .unwrap();
+    let err = match tokio::time::timeout(WAIT, body_stream.message())
+        .await
+        .unwrap()
+    {
+        Err(err) => err,
+        Ok(Some(msg)) => panic!(
+            "body_watch delivered post-revocation body: {:?}",
+            msg.to_owned_message().text
+        ),
+        Ok(None) => panic!("body_watch ended cleanly instead of PermissionDenied"),
+    };
+    assert_eq!(err.code, ErrorCode::PermissionDenied);
+
+    // 3. `WatchFile`: receives initial file state, then grant is revoked before selection change.
+    granted.store(true, Ordering::SeqCst);
+    owner
+        .item_pair(pb::PairRequest {
+            pairing_id: "file-peer".into(),
+            scope: Some(wire_space(&ws_a.key)).into(),
+            base_url: "http://127.0.0.1:9".into(),
+            bearer_token: PAIR_TOKEN.into(),
+            ssh_loopback: true,
+            enabled: true,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    let mut file_stream = item_rpc
+        .watch_file(wire_item_key(&ws_a.key, &ws_a.file_id))
+        .await
+        .unwrap();
+    let initial_file = tokio::time::timeout(WAIT, file_stream.message())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap()
+        .to_owned_message();
+    assert!(!initial_file.selected);
+    granted.store(false, Ordering::SeqCst);
+    direct
+        .item_select_file(SelectItemFile {
+            key: GetItem {
+                space: ws_a.key.clone(),
+                item_id: ws_a.file_id.clone(),
+            },
+            source_pairing_id: Some("file-peer".into()),
+            selected: true,
+        })
+        .await
+        .unwrap();
+    let err = match tokio::time::timeout(WAIT, file_stream.message())
+        .await
+        .unwrap()
+    {
+        Err(err) => err,
+        Ok(Some(msg)) => panic!(
+            "watch_file delivered post-revocation state selected={}",
+            msg.to_owned_message().selected
+        ),
+        Ok(None) => panic!("watch_file ended cleanly instead of PermissionDenied"),
+    };
+    assert_eq!(err.code, ErrorCode::PermissionDenied);
+
+    // 4. `WatchPeer`: receives initial peer status from the active pairing, then grant is revoked
+    //    before the next peer status update.
+    granted.store(true, Ordering::SeqCst);
+    let mut peer_stream = item_rpc
+        .watch_peer(pb::PeerRequest {
+            pairing_id: "file-peer".into(),
+            scope: Some(wire_space(&ws_a.key)).into(),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    let initial_peer = tokio::time::timeout(WAIT, peer_stream.message())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap()
+        .to_owned_message();
+    assert_eq!(initial_peer.pairing_id, "file-peer");
+    granted.store(false, Ordering::SeqCst);
+    // Disabling replaces and closes the active session, publishing a `Closed` status transition
+    // on the watched channel which must be blocked with PermissionDenied.
+    owner
+        .item_pair(pb::PairRequest {
+            pairing_id: "file-peer".into(),
+            scope: Some(wire_space(&ws_a.key)).into(),
+            base_url: "http://127.0.0.1:9".into(),
+            bearer_token: PAIR_TOKEN.into(),
+            ssh_loopback: true,
+            enabled: false,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    let err = match tokio::time::timeout(WAIT, peer_stream.message())
+        .await
+        .unwrap()
+    {
+        Err(err) => err,
+        Ok(Some(msg)) => panic!(
+            "watch_peer delivered post-revocation status phase={}",
+            msg.to_owned_message().phase
+        ),
+        Ok(None) => panic!("watch_peer ended cleanly instead of PermissionDenied"),
+    };
+    assert_eq!(err.code, ErrorCode::PermissionDenied);
+
+    direct.close().await;
+    server.close().await;
     owner.close().await.unwrap();
 }

@@ -300,6 +300,7 @@ impl Node {
         let task = tokio::spawn(lan::serve_ssh_loopback(
             listener,
             owner.clone(),
+            Arc::new(|_, _| Ok(())),
             stop.clone(),
             access,
         ));

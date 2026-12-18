@@ -83,6 +83,7 @@ impl Node {
         let task = tokio::spawn(lan::serve_lan(
             listener,
             owner.clone(),
+            Arc::new(|_, _| Ok(())),
             stop.clone(),
             config,
         ));
@@ -232,6 +233,7 @@ async fn file_routes_share_tls_auth_and_item_owner() {
     let task = tokio::spawn(lan::serve_lan(
         listener,
         owner.clone(),
+        Arc::new(|_, _| Ok(())),
         stop.clone(),
         config,
     ));

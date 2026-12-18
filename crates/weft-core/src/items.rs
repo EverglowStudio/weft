@@ -873,7 +873,7 @@ fn authorize_wire_space(
     ctx: &RequestContext,
     space: Option<&pb::ItemSpaceKey>,
 ) -> Result<(), ConnectError> {
-    if !handler.is_scoped() {
+    if !handler.enforces_space() {
         return Ok(());
     }
     let space =
@@ -916,7 +916,7 @@ macro_rules! impl_wire_key_space {
                     handler: &Handler,
                     ctx: &RequestContext,
                 ) -> Result<(), ConnectError> {
-                    if !handler.is_scoped() {
+                    if !handler.enforces_space() {
                         return Ok(());
                     }
                     let key = self.key.as_option().ok_or_else(|| {
@@ -931,7 +931,7 @@ macro_rules! impl_wire_key_space {
 
 impl WireSpaceAuthorization for pb::ItemSpaceKey {
     fn authorize_wire(&self, handler: &Handler, ctx: &RequestContext) -> Result<(), ConnectError> {
-        if !handler.is_scoped() {
+        if !handler.enforces_space() {
             return Ok(());
         }
         handler.authorize_space(
@@ -946,7 +946,7 @@ impl WireSpaceAuthorization for pb::ItemSpaceKey {
 
 impl WireSpaceAuthorization for pb::SelectFileRequest {
     fn authorize_wire(&self, handler: &Handler, ctx: &RequestContext) -> Result<(), ConnectError> {
-        if !handler.is_scoped() {
+        if !handler.enforces_space() {
             return Ok(());
         }
         let key = self
@@ -959,7 +959,7 @@ impl WireSpaceAuthorization for pb::SelectFileRequest {
 
 impl WireSpaceAuthorization for pb::BodyImportRequest {
     fn authorize_wire(&self, handler: &Handler, ctx: &RequestContext) -> Result<(), ConnectError> {
-        if !handler.is_scoped() {
+        if !handler.enforces_space() {
             return Ok(());
         }
         let key = self
@@ -980,7 +980,7 @@ impl WireSpaceAuthorization for pb::BodyImportRequest {
 
 impl WireSpaceAuthorization for pb::ReceiveManifestRequest {
     fn authorize_wire(&self, handler: &Handler, ctx: &RequestContext) -> Result<(), ConnectError> {
-        if !handler.is_scoped() {
+        if !handler.enforces_space() {
             return Ok(());
         }
         authorize_wire_space(handler, ctx, self.space.as_option())?;
@@ -993,7 +993,7 @@ impl WireSpaceAuthorization for pb::ReceiveManifestRequest {
 
 impl WireSpaceAuthorization for pb::PairRequest {
     fn authorize_wire(&self, handler: &Handler, ctx: &RequestContext) -> Result<(), ConnectError> {
-        if !handler.is_scoped() {
+        if !handler.enforces_space() {
             return Ok(());
         }
         let scope = self
@@ -1006,7 +1006,7 @@ impl WireSpaceAuthorization for pb::PairRequest {
 
 impl WireSpaceAuthorization for pb::PeerRequest {
     fn authorize_wire(&self, handler: &Handler, ctx: &RequestContext) -> Result<(), ConnectError> {
-        if !handler.is_scoped() {
+        if !handler.enforces_space() {
             return Ok(());
         }
         let scope = self
@@ -1119,11 +1119,16 @@ impl pb::ItemService for Handler {
     ) -> ServiceResult<ServiceStream<pb::LocalFileState>> {
         let wire = request.to_owned_message();
         wire.authorize_wire(self, &ctx)?;
-        let key = wire.try_into()?;
+        let key: GetItem = wire.try_into()?;
+        let space = key.space.clone();
         let mut states = self.client(&ctx).await?.item_watch_file(key);
-        Ok(Response::new(Box::pin(
-            async_stream::try_stream! { while let Some(value) = states.next().await { yield pb::LocalFileState::try_from(value?)?; } },
-        )
+        let handler = self.clone();
+        Ok(Response::new(Box::pin(async_stream::try_stream! {
+            while let Some(value) = states.next().await {
+                handler.authorize_stream_item(&ctx, &space)?;
+                yield pb::LocalFileState::try_from(value?)?;
+            }
+        })
             as ServiceStream<pb::LocalFileState>))
     }
     handler_method!(
@@ -1211,10 +1216,15 @@ impl pb::ItemService for Handler {
     ) -> ServiceResult<ServiceStream<pb::BodySnapshot>> {
         let wire = request.to_owned_message();
         wire.authorize_wire(self, &ctx)?;
-        let key = wire.try_into()?;
+        let key: ItemBodyKey = wire.try_into()?;
+        let space = key.space.clone();
         let mut states = self.client(&ctx).await?.item_body_watch(key);
+        let handler = self.clone();
         Ok(Response::new(Box::pin(async_stream::try_stream! {
-            while let Some(value) = states.next().await { yield pb::BodySnapshot::try_from(value?)?; }
+            while let Some(value) = states.next().await {
+                handler.authorize_stream_item(&ctx, &space)?;
+                yield pb::BodySnapshot::try_from(value?)?;
+            }
         }) as ServiceStream<pb::BodySnapshot>))
     }
     async fn apply(
@@ -1417,10 +1427,15 @@ impl pb::ItemService for Handler {
     ) -> ServiceResult<ServiceStream<pb::SpaceState>> {
         let wire = request.to_owned_message();
         wire.authorize_wire(self, &ctx)?;
-        let key = wire.try_into()?;
+        let key: ItemSpaceKey = wire.try_into()?;
+        let space = key.clone();
         let mut states = self.client(&ctx).await?.item_watch(key);
+        let handler = self.clone();
         Ok(Response::new(Box::pin(async_stream::try_stream! {
-            while let Some(value) = states.next().await { yield pb::SpaceState::try_from(value?)?; }
+            while let Some(value) = states.next().await {
+                handler.authorize_stream_item(&ctx, &space)?;
+                yield pb::SpaceState::try_from(value?)?;
+            }
         }) as ServiceStream<pb::SpaceState>))
     }
     async fn pair(
@@ -1443,8 +1458,19 @@ impl pb::ItemService for Handler {
         self.require_local(&ctx)?;
         let request = request.to_owned_message();
         request.authorize_wire(self, &ctx)?;
-        Ok(Response::new(
-            self.client(&ctx).await?.item_watch_peer(request),
-        ))
+        let space = request.scope.as_option().map(|scope| ItemSpaceKey {
+            app_id: scope.app_id.clone(),
+            workspace_id: scope.workspace_id.clone(),
+        });
+        let mut states = self.client(&ctx).await?.item_watch_peer(request);
+        let handler = self.clone();
+        Ok(Response::new(Box::pin(async_stream::try_stream! {
+            while let Some(value) = states.next().await {
+                if let Some(space) = &space {
+                    handler.authorize_stream_item(&ctx, space)?;
+                }
+                yield value?;
+            }
+        }) as ServiceStream<pb::PeerStatus>))
     }
 }

@@ -279,10 +279,7 @@ impl Node {
         let owner = fixture_store::owner(database).await.unwrap();
         let private_requests = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let count = private_requests.clone();
-        let handler = Handler::Owner {
-            owner: owner.clone(),
-            allow_proxy: false,
-        };
+        let handler = Handler::scoped_owner(owner.clone(), false, Arc::new(|_, _| Ok(())));
         let router = rpc::router(handler);
         let router = if private {
             PrivateService::register(
@@ -1033,10 +1030,7 @@ impl TlsNode {
         let cert_pem = cert.pem();
         let key_pem = signing_key.serialize_pem();
         let owner = fixture_store::owner(database).await.unwrap();
-        let handler = Handler::Owner {
-            owner: owner.clone(),
-            allow_proxy: false,
-        };
+        let handler = Handler::scoped_owner(owner.clone(), false, Arc::new(|_, _| Ok(())));
         let router = PrivateService::register(
             owner.clone(),
             Arc::new(move |ctx| {

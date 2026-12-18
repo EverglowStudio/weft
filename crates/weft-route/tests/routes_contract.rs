@@ -223,6 +223,125 @@ async fn network_endpoint_cannot_issue_or_inspect_local_routes() {
     server.await.unwrap().unwrap();
 }
 
+#[cfg(unix)]
+#[tokio::test]
+async fn scoped_local_owner_cannot_control_host_wide_routes() {
+    let dir = tempfile::tempdir().unwrap();
+    let socket = dir.path().join("scoped-routes.sock");
+    let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+    let owner = fixture_store::owner("sqlite::memory:").await.unwrap();
+    let runtime = weft_route::attach_routes(&owner, None, Default::default())
+        .await
+        .unwrap();
+    let before = weft_route::route_catalog(&owner).await.unwrap();
+    let stop = CancellationToken::new();
+    let handler = weft_core::rpc::Handler::for_workspace(owner.clone(), true, "app-alpha", "ws-a");
+    let scoped_service = weft_core::rpc::configured_service(weft_route::register(
+        handler.clone(),
+        weft_core::rpc::router(handler),
+    ));
+    let server = tokio::spawn(weft_core::server::serve_unix_service(
+        listener,
+        scoped_service,
+        stop.clone(),
+    ));
+    let transport =
+        Http2Connection::lazy_unix(&socket, "http://weft.local".parse().unwrap()).shared(8);
+    let client = pb::RouteServiceClient::new(
+        transport,
+        ClientConfig::new("http://weft.local".parse().unwrap()),
+    );
+
+    assert_eq!(
+        client
+            .list(pb::RouteListRequest::default())
+            .await
+            .unwrap_err()
+            .code,
+        ErrorCode::PermissionDenied
+    );
+    match client
+        .acquire(pb::AcquireRouteRequest {
+            plugin_id: "fixture".into(),
+            request_id: "req-1".into(),
+            attempt: 1,
+            selection: "direct".into(),
+            ..Default::default()
+        })
+        .await
+    {
+        Err(error) => assert_eq!(error.code, ErrorCode::PermissionDenied),
+        Ok(mut stream) => {
+            let error = stream
+                .message()
+                .await
+                .expect_err("scoped acquire stream must fail closed");
+            assert_eq!(error.code, ErrorCode::PermissionDenied);
+        }
+    }
+    assert_eq!(
+        client
+            .release(pb::RouteLeaseKey {
+                lease_id: "lease-1".into(),
+                ..Default::default()
+            })
+            .await
+            .unwrap_err()
+            .code,
+        ErrorCode::PermissionDenied
+    );
+    assert_eq!(
+        client
+            .refresh(pb::RefreshRouteRequest {
+                subscription_id: "fixture".into(),
+                https_url: "https://example.invalid/feed".into(),
+                first_mixed_port: 18001,
+                ..Default::default()
+            })
+            .await
+            .unwrap_err()
+            .code,
+        ErrorCode::PermissionDenied
+    );
+    assert_eq!(
+        client
+            .set_enabled(pb::SetRouteEnabledRequest {
+                node_id: "direct".into(),
+                enabled: false,
+                ..Default::default()
+            })
+            .await
+            .unwrap_err()
+            .code,
+        ErrorCode::PermissionDenied
+    );
+    assert_eq!(
+        client
+            .put_pool(pb::RoutePool {
+                id: "pool-1".into(),
+                node_ids: vec![],
+                selected_node: String::new(),
+                ..Default::default()
+            })
+            .await
+            .unwrap_err()
+            .code,
+        ErrorCode::PermissionDenied
+    );
+
+    assert!(weft_route::route_catalog(&owner).await.unwrap() == before);
+    assert_eq!(runtime.attempt_watermark(), 0);
+    assert_eq!(runtime.status().borrow().active_leases, 0);
+
+    owner.close().await.unwrap();
+    stop.cancel();
+    tokio::time::timeout(Duration::from_secs(5), server)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+}
+
 fn service(owner: std::sync::Arc<Owner>, allow_proxy: bool) -> weft_core::rpc::Service {
     let handler = weft_core::rpc::Handler::Owner { owner, allow_proxy };
     weft_core::rpc::configured_service(weft_route::register(

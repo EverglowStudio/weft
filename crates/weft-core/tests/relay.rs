@@ -25,6 +25,7 @@ impl Node {
         let task = tokio::spawn(weft_core::server::serve_tcp(
             listener,
             owner.clone(),
+            Arc::new(|_, _| Ok(())),
             stop.clone(),
         ));
         let client = Client::http(&url).unwrap();

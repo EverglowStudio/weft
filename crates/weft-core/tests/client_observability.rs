@@ -202,6 +202,7 @@ async fn http_close_records_info_without_remote_ack_or_sensitive_fields() {
     let server = tokio::spawn(weft_core::server::serve_tcp(
         listener,
         owner.clone(),
+        Arc::new(|_, _| Ok(())),
         stop.clone(),
     ));
     let client = Client::authenticated_loopback(&url, token).unwrap();

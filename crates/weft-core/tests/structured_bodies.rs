@@ -87,6 +87,7 @@ async fn structured_http_json_watch_protobuf_replication_and_restart() {
     let server = tokio::spawn(lan::serve_ssh_loopback(
         listener,
         owner.clone(),
+        Arc::new(|_, _| Ok(())),
         stop.clone(),
         AccessConfig::new(TOKEN).unwrap(),
     ));
@@ -340,10 +341,11 @@ async fn escaped_eight_mib_projection_crosses_old_limit_over_port_and_frames_rem
 #[tokio::test]
 async fn codec_specific_body_wire_limits_are_enforced_and_organization_stays_six_mib() {
     let owner = Owner::open("sqlite::memory:").await.unwrap();
-    let service = rpc::service(rpc::Handler::Owner {
-        owner: owner.clone(),
-        allow_proxy: false,
-    });
+    let service = rpc::service(rpc::Handler::scoped_owner(
+        owner.clone(),
+        false,
+        Arc::new(|_, _| Ok(())),
+    ));
     for (method, content_type, limit) in [
         ("BodyEdit", "application/proto", MAX_ITEM_BODY_PROTO_MESSAGE),
         ("BodyEdit", "application/json", MAX_ITEM_BODY_JSON_MESSAGE),

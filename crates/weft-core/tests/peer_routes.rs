@@ -128,10 +128,11 @@ impl Node {
         });
         let router = PeerServiceExt::register(
             handler,
-            rpc::router(rpc::Handler::Owner {
-                owner: self.owner.clone(),
-                allow_proxy: false,
-            }),
+            rpc::router(rpc::Handler::scoped_owner(
+                self.owner.clone(),
+                false,
+                Arc::new(|_, _| Ok(())),
+            )),
         );
         let service = rpc::configured_service(router);
         let stop = self.stop.clone();

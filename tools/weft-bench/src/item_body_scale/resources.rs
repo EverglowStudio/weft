@@ -41,6 +41,7 @@ impl Resources {
         let task = tokio::spawn(lan::serve_ssh_loopback(
             listener,
             owner,
+            Arc::new(|_, _| Ok(())),
             stop.clone(),
             access,
         ));

@@ -199,19 +199,18 @@ fn invalid(message: &'static str) -> ConnectError {
 }
 
 /// The caller owns the Owner lifecycle and may also start UDS with the same Owner.
+/// Remote listeners require an explicit `ItemSpaceAuthorizer` to enforce space isolation.
 /// On shutdown, cancel incomplete handshakes and allow up to two seconds to join in-flight connections.
 pub async fn serve_lan(
     listener: TcpListener,
     owner: Arc<Owner>,
+    authorize: crate::rpc::ItemSpaceAuthorizer,
     stop: CancellationToken,
     config: LanConfig,
 ) -> io::Result<()> {
     serve_lan_service(
         listener,
-        crate::rpc::service(Handler::Owner {
-            owner,
-            allow_proxy: false,
-        }),
+        crate::rpc::service(Handler::scoped_owner(owner, false, authorize)),
         stop,
         config,
     )
@@ -220,15 +219,13 @@ pub async fn serve_lan(
 pub async fn serve_ssh_loopback(
     listener: TcpListener,
     owner: Arc<Owner>,
+    authorize: crate::rpc::ItemSpaceAuthorizer,
     stop: CancellationToken,
     access: AccessConfig,
 ) -> io::Result<()> {
     serve_ssh_loopback_service(
         listener,
-        crate::rpc::service(Handler::Owner {
-            owner,
-            allow_proxy: false,
-        }),
+        crate::rpc::service(Handler::scoped_owner(owner, false, authorize)),
         stop,
         access,
     )

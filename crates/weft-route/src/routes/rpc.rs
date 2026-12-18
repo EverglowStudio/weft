@@ -8,10 +8,15 @@ use weft_core::{ConnectError, rpc::Handler, service::Owner};
 
 fn local(handler: &Handler, context: &RequestContext) -> Result<Arc<Owner>, ConnectError> {
     handler.require_local(context)?;
-    handler
-        .owner()
-        .cloned()
-        .ok_or_else(|| ConnectError::unimplemented("route control requires the owning native host"))
+    match handler {
+        Handler::Owner { owner, .. } => Ok(owner.clone()),
+        Handler::Scoped { .. } => Err(ConnectError::permission_denied(
+            "route control requires an unscoped local endpoint",
+        )),
+        Handler::Client(_) => Err(ConnectError::unimplemented(
+            "route control requires the owning native host",
+        )),
+    }
 }
 
 fn wire(lease: &super::RouteLease) -> RouteLease {

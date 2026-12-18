@@ -1320,6 +1320,7 @@ async fn remote_http_and_port_proxy_open_without_selecting_and_reject_explicit_s
     let serving = tokio::spawn(lan::serve_ssh_loopback(
         listener,
         owner.clone(),
+        std::sync::Arc::new(|_, _| Ok(())),
         stop.clone(),
         AccessConfig::new(TOKEN).unwrap(),
     ));

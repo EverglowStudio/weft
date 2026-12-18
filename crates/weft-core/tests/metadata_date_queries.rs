@@ -37,6 +37,7 @@ async fn dates_direct_protobuf_json_and_stale_generation() {
     let task = tokio::spawn(lan::serve_ssh_loopback(
         listener,
         owner.clone(),
+        Arc::new(|_, _| Ok(())),
         stop.clone(),
         AccessConfig::new(TOKEN).unwrap(),
     ));

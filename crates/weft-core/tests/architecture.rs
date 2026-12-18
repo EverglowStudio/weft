@@ -273,7 +273,7 @@ async fn native_http_and_unix_use_same_dispatcher() {
     let owner2 = owner.clone();
     let stop2 = stop.clone();
     let server = tokio::spawn(async move {
-        weft_core::server::serve_tcp(tcp, owner2, stop2)
+        weft_core::server::serve_tcp(tcp, owner2, Arc::new(|_, _| Ok(())), stop2)
             .await
             .unwrap();
     });
@@ -343,7 +343,7 @@ async fn port_owner_routes_remote_generated_http_client() {
     let remote2 = remote.clone();
     let stop2 = stop.clone();
     let server = tokio::spawn(async move {
-        weft_core::server::serve_tcp(tcp, remote2, stop2)
+        weft_core::server::serve_tcp(tcp, remote2, Arc::new(|_, _| Ok(())), stop2)
             .await
             .unwrap();
     });

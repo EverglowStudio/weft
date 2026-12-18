@@ -145,7 +145,7 @@ fn authorize_relay_target(
     ctx: &RequestContext,
     target: Option<&pb::RelayTarget>,
 ) -> Result<(), ConnectError> {
-    if !handler.is_scoped() {
+    if !handler.enforces_space() {
         return Ok(());
     }
     let target =

@@ -57,6 +57,13 @@ impl Client {
         }
     }
 
+    pub(crate) fn default_headers(&self) -> Option<&http::HeaderMap> {
+        match &self.backend {
+            Backend::Rpc(rpc) => Some(rpc.config.default_headers()),
+            Backend::Direct(_) => None,
+        }
+    }
+
     /// Sessions borrowing this client must close with it and must not resubscribe to retired connections.
     pub fn lifetime(&self) -> CancellationToken {
         self.stop.clone()

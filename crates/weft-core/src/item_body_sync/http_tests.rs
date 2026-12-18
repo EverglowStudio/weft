@@ -64,9 +64,11 @@ impl Node {
                         let cancelled = cancel.clone();
                         connections.spawn(async move {
                             let handler = hyper::service::service_fn(move |request: http::Request<hyper::body::Incoming>| {
-                                let mut service = rpc::service(rpc::Handler::Owner {
-                                    owner: routed.lock().unwrap().clone(), allow_proxy: false,
-                                });
+                                let mut service = rpc::service(rpc::Handler::scoped_owner(
+                                    routed.lock().unwrap().clone(),
+                                    false,
+                                    Arc::new(|_, _| Ok(())),
+                                ));
                                 let trace = metrics.clone();
                                 async move {
                                     let method = request.uri().path().rsplit('/').next().unwrap().to_owned();
