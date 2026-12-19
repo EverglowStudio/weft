@@ -34,7 +34,7 @@ pub enum Error {
     #[error("ingest worker stopped unexpectedly")]
     Worker(#[source] Arc<tokio::task::JoinError>),
     #[error("ingest storage operation failed")]
-    Storage(weft_storage::StoreError),
+    Storage(#[source] weft_storage::StoreError),
     #[error("ingest context preparation failed")]
     ContextPreparation(#[source] Arc<weft_core::ConnectError>),
     #[error("ingest completion notification failed")]
