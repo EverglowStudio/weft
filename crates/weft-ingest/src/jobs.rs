@@ -42,3 +42,4 @@ impl JobStore {
 }
 pub use store::{ClaimInspection, JobStore, validate_lease};
 pub use types::*;
+pub type Claim = JobClaim;

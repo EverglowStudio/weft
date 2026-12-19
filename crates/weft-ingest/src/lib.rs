@@ -16,6 +16,7 @@ mod error;
 mod pipeline;
 mod progress;
 mod runtime;
+mod sha256;
 
 pub use error::{Error, Result, provider_file_failure, target_failure_kind};
 pub use jobs::{

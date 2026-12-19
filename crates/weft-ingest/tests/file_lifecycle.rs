@@ -37,7 +37,7 @@ async fn begin(connection: &DatabaseConnection) -> DatabaseTransaction {
         .unwrap()
 }
 
-async fn metadata(connection: &impl ConnectionTrait) -> (i32, i32, String) {
+async fn metadata(connection: &impl ConnectionTrait) -> (i32, i32, String, i64, String) {
     let row = connection
         .query_one(
             Query::select()
@@ -45,6 +45,8 @@ async fn metadata(connection: &impl ConnectionTrait) -> (i32, i32, String) {
                     Alias::new("id"),
                     Alias::new("schema_version"),
                     Alias::new("owner_id"),
+                    Alias::new("writer_epoch"),
+                    Alias::new("writer_holder_id"),
                 ])
                 .from(Alias::new("weft_metadata"))
                 .and_where(Expr::col(Alias::new("id")).eq(1)),
@@ -56,6 +58,8 @@ async fn metadata(connection: &impl ConnectionTrait) -> (i32, i32, String) {
         row.try_get("", "id").unwrap(),
         row.try_get("", "schema_version").unwrap(),
         row.try_get("", "owner_id").unwrap(),
+        row.try_get("", "writer_epoch").unwrap(),
+        row.try_get("", "writer_holder_id").unwrap(),
     )
 }
 
@@ -219,11 +223,15 @@ async fn missing_metadata_begin_fails_and_returns_connection(url: &str) {
                     Alias::new("id"),
                     Alias::new("schema_version"),
                     Alias::new("owner_id"),
+                    Alias::new("writer_epoch"),
+                    Alias::new("writer_holder_id"),
                 ])
                 .values_panic([
                     original.0.into(),
                     original.1.into(),
                     original.2.clone().into(),
+                    original.3.into(),
+                    original.4.clone().into(),
                 ]),
         ),
     )

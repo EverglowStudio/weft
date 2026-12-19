@@ -57,7 +57,13 @@ pub async fn resume_offline_job_compactions(
     let mut jobs = Vec::new();
     for row in rows.into_iter().take(limit as usize) {
         let key = records::record(row)?.key().clone();
-        super::compact::compact(connection, &key, Some(&checked.node_id)).await?;
+        super::compact::compact(
+            connection,
+            &key,
+            Some(&checked.node_id),
+            &weft_storage::WriterFence::Unfenced,
+        )
+        .await?;
         through = Some(key.clone());
         jobs.push(key);
     }

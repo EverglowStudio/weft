@@ -7,6 +7,8 @@ use weft_storage::items::ItemError;
 pub enum Error {
     #[error("ingest runtime is closing")]
     Closed,
+    #[error("ingest writer epoch is fenced")]
+    Fenced,
     #[error("provider process exited after a recoverable read checkpoint")]
     ProviderLost,
     #[error("ingest attempt was interrupted")]
@@ -20,9 +22,9 @@ pub enum Error {
     #[error("ingest source or verified content changed")]
     SourceChanged,
     #[error(transparent)]
-    Job(#[from] JobError),
+    Job(JobError),
     #[error(transparent)]
-    Item(#[from] ItemError),
+    Item(ItemError),
     #[error("provider operation failed")]
     Provider(#[from] weft_plugin_host::Error),
     #[error("ingest filesystem operation failed")]
@@ -32,7 +34,7 @@ pub enum Error {
     #[error("ingest worker stopped unexpectedly")]
     Worker(#[source] Arc<tokio::task::JoinError>),
     #[error("ingest storage operation failed")]
-    Storage(#[from] weft_storage::StoreError),
+    Storage(weft_storage::StoreError),
     #[error("ingest context preparation failed")]
     ContextPreparation(#[source] Arc<weft_core::ConnectError>),
     #[error("ingest completion notification failed")]
@@ -101,6 +103,30 @@ pub fn provider_file_failure(
     target_failure_kind(code).map(|kind| (code, kind))
 }
 
+impl From<JobError> for Error {
+    fn from(value: JobError) -> Self {
+        match value {
+            JobError::Fenced => Self::Fenced,
+            other => Self::Job(other),
+        }
+    }
+}
+impl From<ItemError> for Error {
+    fn from(value: ItemError) -> Self {
+        match value {
+            ItemError::Fenced => Self::Fenced,
+            other => Self::Item(other),
+        }
+    }
+}
+impl From<weft_storage::StoreError> for Error {
+    fn from(value: weft_storage::StoreError) -> Self {
+        match value {
+            weft_storage::StoreError::Fenced => Self::Fenced,
+            other => Self::Storage(other),
+        }
+    }
+}
 impl From<std::io::Error> for Error {
     fn from(value: std::io::Error) -> Self {
         Self::Io(Arc::new(value))
@@ -108,7 +134,10 @@ impl From<std::io::Error> for Error {
 }
 impl From<ManagedFileError> for Error {
     fn from(value: ManagedFileError) -> Self {
-        Self::Cas(Arc::new(value))
+        match value {
+            ManagedFileError::File(FileError::Fenced) => Self::Fenced,
+            other => Self::Cas(Arc::new(other)),
+        }
     }
 }
 impl From<tokio::task::JoinError> for Error {
@@ -248,13 +277,14 @@ impl Error {
             Self::Cancelled
                 | Self::ProviderLost
                 | Self::Closed
-                | Self::Job(JobError::LeaseLost)
+                | Self::Fenced
+                | Self::Job(JobError::LeaseLost | JobError::Fenced)
                 | Self::Provider(
                     weft_plugin_host::Error::Cancelled | weft_plugin_host::Error::StaleAttempt
                 )
         ) || matches!(self, Self::DownloadAdmission(error) if error.code == weft_core::ErrorCode::ResourceExhausted)
             || matches!(self, Self::ContextPreparation(error) if error.code == weft_core::ErrorCode::Canceled)
-            || matches!(self, Self::Cas(error) if matches!(error.as_ref(), ManagedFileError::File(FileError::Cancelled)))
+            || matches!(self, Self::Cas(error) if matches!(error.as_ref(), ManagedFileError::File(FileError::Cancelled | FileError::Fenced)))
     }
 
     pub(crate) fn combine(cause: Self, cleanup: Self) -> Self {

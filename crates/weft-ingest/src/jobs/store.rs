@@ -11,11 +11,14 @@ use sea_orm::{
         Alias, Expr, ExprTrait, Func, IntoIden, LockBehavior, LockType, OnConflict, Query, TableRef,
     },
 };
-use std::sync::{
-    Arc,
-    atomic::{AtomicU32, Ordering},
+use std::{
+    collections::BTreeSet,
+    sync::{
+        Arc, RwLock,
+        atomic::{AtomicU32, Ordering},
+    },
 };
-use weft_storage::Store;
+use weft_storage::{Store, WriterFence};
 
 use job::{Column as C, Entity as E};
 
@@ -26,6 +29,7 @@ use job::{Column as C, Entity as E};
 pub struct JobStore {
     pub(super) connection: DatabaseConnection,
     budget: Arc<AtomicU32>,
+    writer_fence: Arc<RwLock<WriterFence>>,
 }
 
 /// The database transaction stays reference-fenced from inspection until a ready worker
@@ -46,7 +50,15 @@ impl JobStore {
         Self {
             connection: store.connection().clone(),
             budget: Arc::new(AtomicU32::new(budget.max_jobs())),
+            writer_fence: store.writer_fence_handle(),
         }
+    }
+
+    pub fn writer_fence(&self) -> WriterFence {
+        self.writer_fence
+            .read()
+            .expect("job store writer fence lock")
+            .clone()
     }
 
     pub fn job_budget(&self) -> JobBudget {
@@ -64,19 +76,44 @@ impl JobStore {
     }
 
     pub async fn begin(&self) -> JobResult<DatabaseTransaction> {
-        begin(&self.connection).await
+        let fence = self.writer_fence();
+        begin_fenced(&self.connection, &fence).await
     }
 
     /// An ordinary job may add or remove references independently of other jobs.
     /// PostgreSQL's shared row lock conflicts with the collector's exclusive fence.
     /// Take it before the job, publication scope and Item space row locks.
     pub(super) async fn begin_reference_write(&self) -> JobResult<DatabaseTransaction> {
-        if self.connection.get_database_backend() != DbBackend::Postgres {
-            return self.begin().await;
+        let fence = self.writer_fence();
+        if matches!(fence, WriterFence::ReadOnly) {
+            return Err(JobError::Fenced);
         }
-        let tx = begin_metadata(&self.connection).await?;
-        if let Err(error) = weft_storage::file_lifecycle::lock_metadata_shared(&tx).await {
+        if self.connection.get_database_backend() != DbBackend::Postgres {
+            return begin_fenced(&self.connection, &fence).await;
+        }
+        let tx = begin_metadata_raw(&self.connection).await?;
+        if let Err(error) =
+            weft_storage::file_lifecycle::lock_metadata_shared_fenced(&tx, &fence).await
+        {
             return finish(tx, Err(lock_error(error))).await;
+        }
+        Ok(tx)
+    }
+
+    /// Metadata-only write transaction fenced by the store's `WriterFence`.
+    /// Rejects `ReadOnly` immediately before opening a transaction, and verifies
+    /// `Active` epochs against `weft_metadata` (`FOR SHARE` on PostgreSQL).
+    pub(super) async fn begin_metadata(&self) -> JobResult<DatabaseTransaction> {
+        let fence = self.writer_fence();
+        if matches!(fence, WriterFence::ReadOnly) {
+            return Err(JobError::Fenced);
+        }
+        let tx = begin_metadata_raw(&self.connection).await?;
+        if matches!(fence, WriterFence::Active { .. })
+            && let Err(error) =
+                weft_storage::file_lifecycle::lock_metadata_shared_fenced(&tx, &fence).await
+        {
+            return finish_quiet(tx, Err(lock_error(error))).await;
         }
         Ok(tx)
     }
@@ -301,15 +338,97 @@ impl JobStore {
     /// Retire claims from a previous process after exclusively opening its persisted
     /// staging identity. Other staging directories, workers and nodes retain their leases.
     pub async fn recover_worker(&self, node: &str, worker: &str) -> JobResult<()> {
+        self.recover_worker_excluding(node, worker, &BTreeSet::new())
+            .await
+    }
+
+    pub(crate) async fn recover_worker_excluding(
+        &self,
+        node: &str,
+        worker: &str,
+        skip_commands: &BTreeSet<String>,
+    ) -> JobResult<()> {
         validate_text(node, 256)?;
         super::types::validate_uuid(worker)?;
-        clear_claim("paused")
-            .filter(C::State.eq("running"))
-            .filter(C::TargetNode.eq(node))
-            .filter(C::WorkerId.eq(worker))
-            .exec(&self.connection)
-            .await?;
-        Ok(())
+        let tx = self.begin_metadata().await?;
+        let result = async {
+            let mut update = clear_claim("paused")
+                .filter(C::State.eq("running"))
+                .filter(C::TargetNode.eq(node))
+                .filter(C::WorkerId.eq(worker));
+            if !skip_commands.is_empty() {
+                update = update.filter(C::CommandId.is_not_in(skip_commands.iter().cloned()));
+            }
+            update.exec(&tx).await?;
+            Ok(())
+        }
+        .await;
+        finish_quiet(tx, result).await
+    }
+
+    /// Adopt a running job's lease onto a replacement worker during a rolling
+    /// cutover without incrementing `attempt` or discarding target stage progress
+    /// (`stage_name`, `staged_bytes`, `high_water_bytes`, `checkpoint`).
+    pub async fn adopt_lease_for_handoff(
+        &self,
+        key: &JobKey,
+        new_worker_id: &str,
+        lease_ms: u64,
+    ) -> JobResult<JobClaim> {
+        key.validate()?;
+        validate_text(new_worker_id, 256)?;
+        let lease_ms = u32::try_from(lease_ms)
+            .map_err(|_| JobError::Invalid("invalid lease duration"))?;
+        validate_lease(lease_ms)?;
+        let token = weft_storage::random_secret_hex()
+            .map_err(|_| JobError::Invalid("claim randomness unavailable"))?;
+        let tx = self.begin_metadata().await?;
+        let result = async {
+            let backend = tx.get_database_backend();
+            let mut select = E::find().filter(job_key(key));
+            if backend == DbBackend::Postgres {
+                select = select.lock_exclusive();
+            }
+            let current = select.one(&tx).await?.ok_or(JobError::NotFound)?;
+            if !matches!(current.details.as_str(), "full" | super::compact::RETAINED) {
+                return Err(JobError::Invalid("job details are compacting or compacted"));
+            }
+            if current.state != "running" || current.paused_by_user {
+                return Err(JobError::LeaseLost);
+            }
+            if current.attempt < 1 || current.lease_started_ms.is_none() {
+                return Err(JobError::Schema);
+            }
+            if current.revision >= i64::MAX {
+                return Err(JobError::Capacity);
+            }
+            let updated = E::update_many()
+                .col_expr(C::ClaimToken, Expr::val(token.clone()))
+                .col_expr(C::WorkerId, Expr::val(new_worker_id))
+                .col_expr(
+                    C::LeaseUntilMs,
+                    now_ms(backend).add(i64::from(lease_ms)),
+                )
+                .col_expr(C::Revision, Expr::col(C::Revision).add(1))
+                .filter(job_key(key))
+                .filter(C::State.eq("running"))
+                .filter(C::Revision.eq(current.revision))
+                .exec_with_returning(&tx)
+                .await?
+                .into_iter()
+                .next()
+                .ok_or(JobError::LeaseLost)?;
+            let transfer = super::records::transfer(&updated)?;
+            let snapshot = super::records::record(updated)?.into_full()?;
+            Ok(JobClaim {
+                snapshot,
+                transfer,
+                token,
+                exclusion: None,
+            })
+        }
+        .await;
+        finish(tx, result).await
     }
 
     /// Explicitly acquire or resume one job, using the database clock and a
@@ -424,7 +543,7 @@ impl JobStore {
 
     pub async fn heartbeat(&self, claim: &JobClaim, lease_ms: u32) -> JobResult<JobSnapshot> {
         validate_lease(lease_ms)?;
-        let tx = begin_metadata(&self.connection).await?;
+        let tx = self.begin_metadata().await?;
         let result = async {
             self.guard_in_transaction(&tx, claim).await?;
             let row = E::update_many()
@@ -446,7 +565,7 @@ impl JobStore {
 
     /// Rehydrate and validate a remote bearer proof against database-owned job details.
     pub async fn bind_lease(&self, proof: &JobLeaseProof) -> JobResult<JobClaim> {
-        let tx = begin_metadata(&self.connection).await?;
+        let tx = self.begin_metadata().await?;
         let result = self.bind_lease_in(&tx, proof).await;
         finish_quiet(tx, result).await
     }
@@ -749,10 +868,18 @@ impl JobStore {
     }
 }
 
-pub(super) async fn begin(connection: &DatabaseConnection) -> JobResult<DatabaseTransaction> {
-    let tx = begin_metadata(connection).await?;
+pub(super) async fn begin_fenced(
+    connection: &DatabaseConnection,
+    fence: &WriterFence,
+) -> JobResult<DatabaseTransaction> {
+    if matches!(fence, WriterFence::ReadOnly) {
+        return Err(JobError::Fenced);
+    }
+    let tx = begin_metadata_raw(connection).await?;
     // The database-wide fence precedes quota, claim and publication-scope locks.
-    if let Err(error) = weft_storage::file_lifecycle::lock_file_lifecycle_raw(&tx).await {
+    if let Err(error) =
+        weft_storage::file_lifecycle::lock_file_lifecycle_raw_fenced(&tx, fence).await
+    {
         let primary = lock_error(error);
         // Reuse the existing typed primary + rollback cleanup path.
         return finish(tx, Err(primary)).await;
@@ -760,9 +887,7 @@ pub(super) async fn begin(connection: &DatabaseConnection) -> JobResult<Database
     Ok(tx)
 }
 
-pub(super) async fn begin_metadata(
-    connection: &DatabaseConnection,
-) -> JobResult<DatabaseTransaction> {
+async fn begin_metadata_raw(connection: &DatabaseConnection) -> JobResult<DatabaseTransaction> {
     let backend = connection.get_database_backend();
     Ok(connection
         .begin_with_options(sea_orm::TransactionOptions {
@@ -922,6 +1047,7 @@ pub(super) async fn read_full(
 fn lock_error(error: weft_storage::file_lifecycle::LockError) -> JobError {
     match error {
         weft_storage::file_lifecycle::LockError::MetadataRowCount => JobError::Schema,
+        weft_storage::file_lifecycle::LockError::Fenced => JobError::Fenced,
         weft_storage::file_lifecycle::LockError::Database(error) => error.into(),
     }
 }

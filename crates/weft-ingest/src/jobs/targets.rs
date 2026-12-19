@@ -1,6 +1,6 @@
 use super::{
     entities::{job, placement, target},
-    store::{begin_metadata, changed, finish, finish_quiet, job_key, target_key},
+    store::{changed, finish, finish_quiet, job_key, target_key},
     types::{decode, encode, validate_name},
     *,
 };
@@ -226,7 +226,7 @@ impl JobStore {
         {
             return Err(JobError::Invalid("invalid target failure"));
         }
-        let tx = begin_metadata(&self.connection).await?;
+        let tx = self.begin_metadata().await?;
         let result = async {
             self.guard_in_transaction(&tx, claim).await?;
             let key = &claim.snapshot().request.key;
@@ -649,7 +649,7 @@ impl JobStore {
         let tx = if stage.is_some() {
             self.begin_reference_write().await?
         } else {
-            super::store::begin_metadata(&self.connection).await?
+            self.begin_metadata().await?
         };
         let result = async {
             self.guard_in_transaction(&tx, claim).await?;
@@ -769,7 +769,7 @@ impl JobStore {
     /// Register new, empty scratch. A prepared intent is immutable.
     pub async fn start_staging(&self, claim: &JobClaim, key: &str, name: &str) -> JobResult<()> {
         validate_stage(name)?;
-        let tx = super::store::begin_metadata(&self.connection).await?;
+        let tx = self.begin_metadata().await?;
         let result = async {
             self.guard_in_transaction(&tx, claim).await?;
             let changed_row = E::update_many()
@@ -818,7 +818,7 @@ impl JobStore {
         updates: &[TransferCheckpoint],
         renew_ms: Option<u32>,
     ) -> JobResult<()> {
-        let tx = begin_metadata(&self.connection).await?;
+        let tx = self.begin_metadata().await?;
         let result = async {
             self.guard_in_transaction(&tx, claim).await?;
             self.progress_locked(&tx, claim, updates, renew_ms).await
@@ -844,7 +844,7 @@ impl JobStore {
             let key = &write.claim.snapshot.request.key;
             (&key.namespace, &key.command_id)
         });
-        let tx = begin_metadata(&self.connection).await?;
+        let tx = self.begin_metadata().await?;
         let result = async {
             let mut outcomes = vec![None; batch.len()];
             for (index, write) in order {

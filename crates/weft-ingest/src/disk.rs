@@ -3,7 +3,7 @@ use crate::{Error, Result};
 pub(crate) use prefix::Recovered;
 use prefix::{ChunkLog, Streamed};
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     fs::{self, File, OpenOptions},
     io::{self, Write},
     path::{Path, PathBuf},
@@ -43,7 +43,17 @@ pub(crate) struct Verified {
 }
 
 impl Staging {
+    #[cfg(test)]
     pub async fn open(root: PathBuf, limit: u64, files: Arc<ManagedFiles>) -> Result<Arc<Self>> {
+        Self::open_with_protected(root, limit, files, BTreeSet::new()).await
+    }
+
+    pub async fn open_with_protected(
+        root: PathBuf,
+        limit: u64,
+        files: Arc<ManagedFiles>,
+        protected_stage_names: BTreeSet<String>,
+    ) -> Result<Arc<Self>> {
         tokio::task::spawn_blocking(move || {
             fs::create_dir_all(&root)?;
             let root = fs::canonicalize(root)?;
@@ -97,14 +107,32 @@ impl Staging {
                 if entry.file_name() == "writer.lock" || entry.file_name() == "owner-id" {
                     continue;
                 }
+                if entry.file_name() == "transfers" {
+                    let meta = fs::symlink_metadata(entry.path())?;
+                    if !meta.is_dir() || meta.file_type().is_symlink() {
+                        return Err(Error::Invalid("staging transfers entry is not a directory"));
+                    }
+                    continue;
+                }
                 let name = entry
                     .file_name()
                     .into_string()
                     .map_err(|_| Error::Invalid("unknown staging entry"))?;
                 let raw = name.strip_suffix(".chunks").map(|id| format!("{id}.part"));
                 let stage = raw.as_ref().unwrap_or(&name);
-                validate_name(stage)?;
-                regular_or_missing(&entry.path())?;
+                let is_protected = protected_stage_names.contains(&name)
+                    || protected_stage_names.contains(stage);
+                if is_protected {
+                    regular_or_missing(&entry.path())?;
+                    if validate_name(stage).is_err() {
+                        // Protected detached stage files outside `<uuid>.part` are
+                        // preserved untouched without entering the sweepable catalog.
+                        continue;
+                    }
+                } else {
+                    validate_name(stage)?;
+                    regular_or_missing(&entry.path())?;
+                }
                 let reserved = reservations.entry(stage.to_owned()).or_insert(0);
                 if raw.is_none() {
                     *reserved = entry.metadata()?.len();

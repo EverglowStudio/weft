@@ -1,7 +1,7 @@
 use super::{
     entities::{job, placement, quota, target},
     records,
-    store::{begin, finish, job_key, lock_job, placement_key, target_key},
+    store::{begin_fenced, finish, job_key, lock_job, placement_key, target_key},
     *,
 };
 use sea_orm::{
@@ -105,7 +105,8 @@ impl JobStore {
     /// SQL-only compaction. A runtime owner must first join its worker and remove
     /// scratch files; a persisted Compacting command can resume without a provider.
     pub async fn compact_completed(&self, key: &JobKey) -> JobResult<CompletedJobReceipt> {
-        compact(&self.connection, key, None).await
+        let fence = self.writer_fence();
+        compact(&self.connection, key, None, &fence).await
     }
 }
 
@@ -143,10 +144,11 @@ pub(super) async fn compact(
     connection: &DatabaseConnection,
     key: &JobKey,
     recovery_node: Option<&str>,
+    fence: &weft_storage::WriterFence,
 ) -> JobResult<CompletedJobReceipt> {
     key.validate()?;
     loop {
-        let tx = begin(connection).await?;
+        let tx = begin_fenced(connection, fence).await?;
         let result = async {
             lock_job(&tx, key).await?;
             let row = job::Entity::find_by_id((key.namespace.clone(), key.command_id.clone()))
@@ -215,7 +217,7 @@ pub(super) async fn compact(
         }
         .await;
         if let Some(receipt) = finish(tx, result).await? {
-            let tx = begin(connection).await?;
+            let tx = begin_fenced(connection, fence).await?;
             let result = async {
                 quota::Entity::update_many()
                     .col_expr(quota::Column::Accepted, Expr::col(quota::Column::Accepted))

@@ -540,12 +540,14 @@ pub enum JobError {
     NotFound,
     #[error("job claim is expired, cancelled, or superseded")]
     LeaseLost,
+    #[error("job writer epoch is fenced")]
+    Fenced,
     #[error("job schema or durable intent is inconsistent")]
     Schema,
     #[error("pinned provider identity, version, or size changed")]
     SourceChanged,
     #[error(transparent)]
-    Item(#[from] ItemError),
+    Item(ItemError),
     #[error("{primary}; job cleanup also failed: {cleanup}")]
     Cleanup {
         #[source]
@@ -554,6 +556,15 @@ pub enum JobError {
     },
     #[error("job database operation failed")]
     Database(#[from] weft_storage::DatabaseError),
+}
+
+impl From<ItemError> for JobError {
+    fn from(error: ItemError) -> Self {
+        match error {
+            ItemError::Fenced => Self::Fenced,
+            other => Self::Item(other),
+        }
+    }
 }
 
 impl From<sea_orm::DbErr> for JobError {

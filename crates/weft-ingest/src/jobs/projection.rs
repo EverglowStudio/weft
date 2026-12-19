@@ -4,7 +4,7 @@ use super::{
         target::{Column as C, Entity as E},
     },
     records,
-    store::{begin_metadata, changed, finish, job_key, lock_job, target_key},
+    store::{changed, finish, job_key, lock_job, target_key},
     *,
 };
 use sea_orm::{
@@ -95,7 +95,7 @@ impl JobStore {
         if !types::valid_digest(target) {
             return Err(JobError::Invalid("invalid projection target"));
         }
-        let tx = begin_metadata(&self.connection).await?;
+        let tx = self.begin_metadata().await?;
         let result = async {
             lock_job(&tx, key).await?;
             match Self::query_connection(&tx, key).await? {

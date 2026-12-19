@@ -616,9 +616,10 @@ impl Pipeline<'_> {
             progress.confirmed_exclusion(checked_at);
         }
         if let Some(name) = &target.stage_name {
+            let staging = self.inner.staging()?;
             progress
                 .stage(ProgressPhase::Cleanup, "cleanup")
-                .observe(self.inner.staging.remove(name))
+                .observe(staging.remove(name))
                 .await?;
         }
         progress.target_done();
@@ -692,11 +693,12 @@ impl Pipeline<'_> {
             }
             progress.phase(ProgressPhase::Publish, ProgressStageState::Finished);
             if let Some(name) = &target.stage_name {
+                let staging = self.inner.staging()?;
                 progress
                     .visible_stage(ProgressPhase::Cleanup, "cleanup")
                     .observe(
                         file_io::phase(Phase::Cleanup, WaitReason::BlockingIo)
-                            .observe(self.inner.staging.remove(name)),
+                            .observe(staging.remove(name)),
                     )
                     .await?;
             }
@@ -830,11 +832,12 @@ async fn prepare_file(
             }
             let remove_previous = async {
                 if let Some(name) = &previous.stage_name {
+                    let staging = inner.staging()?;
                     progress
                         .visible_stage(ProgressPhase::Cleanup, "cleanup")
                         .observe(
                             file_io::phase(Phase::Cleanup, WaitReason::BlockingIo)
-                                .observe(inner.staging.remove(name)),
+                                .observe(staging.remove(name)),
                         )
                         .await?;
                 }
@@ -901,16 +904,13 @@ async fn prepare_file(
                 .stage_name
                 .clone()
                 .unwrap_or_else(|| format!("{}.part", uuid::Uuid::now_v7()));
+            let staging = inner.staging()?;
             let recovered = if previous.stage_name.is_some() {
                 previous.source.check_resolution(&pinned)?;
                 let limit = claim.snapshot().request.max_file_bytes;
                 progress
                     .stage(ProgressPhase::Verify, "recover")
-                    .observe(
-                        inner
-                            .staging
-                            .recover(&name, &pinned, limit, writer_stop.clone()),
-                    )
+                    .observe(staging.recover(&name, &pinned, limit, writer_stop.clone()))
                     .await?
             } else {
                 None
@@ -947,8 +947,7 @@ async fn prepare_file(
                 progress.resolved_size(size);
             }
             let stage_write = progress.stage(ProgressPhase::Transfer, "stage_write");
-            let writer = inner
-                .staging
+            let writer = staging
                 .writer(
                     &name,
                     &target.source,
@@ -1128,7 +1127,7 @@ async fn prepare_file(
                     if discard {
                         let cleanup = progress
                             .stage(ProgressPhase::Cleanup, "discard")
-                            .observe(inner.staging.discard_untrusted_read(&name, read_start))
+                            .observe(staging.discard_untrusted_read(&name, read_start))
                             .await;
                         error = with_cleanup(error, cleanup.err());
                     }
@@ -1250,7 +1249,7 @@ async fn seal(
                     .await?
             } else {
                 let path = inner
-                    .staging
+                    .staging()?
                     .path(target.stage_name.as_deref().ok_or(JobError::Schema)?)?;
                 inner
                     .files

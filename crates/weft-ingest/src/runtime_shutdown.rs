@@ -291,7 +291,7 @@ async fn failed_stage_release_after_denial_is_a_shutdown_error() {
         .start_staging(&job, &target, &name)
         .await
         .unwrap();
-    let path = runtime.inner.staging.path(&name).unwrap();
+    let path = runtime.inner.staging().unwrap().path(&name).unwrap();
     std::fs::create_dir(&path).unwrap();
     let handle = finish_attempt(&runtime, job, denied());
     assert!(handle.wait().await.unwrap_err().is_provider_failure());
