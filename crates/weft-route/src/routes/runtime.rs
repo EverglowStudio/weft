@@ -482,12 +482,11 @@ impl Actor {
         }
         let state = self
             .owner()?
-            .storage_write(|store| {
+            .storage_changed(|store| {
                 Box::pin(async move {
-                    store
-                        .route_reserve_generation()
-                        .await
-                        .map_err(|error| super::connect_error(error.into()))
+                    let result = store.route_reserve_generation().await;
+                    let changed = result.is_ok();
+                    Ok((result, changed))
                 })
             })
             .await
@@ -497,7 +496,7 @@ impl Actor {
                 } else {
                     RouteError::Storage
                 }
-            })?;
+            })??;
         self.state = Some(state.clone());
         self.publish();
         self.close_engines().await?;
@@ -518,12 +517,11 @@ impl Actor {
         }
         let state = self
             .owner()?
-            .storage_write(move |store| {
+            .storage_changed(move |store| {
                 Box::pin(async move {
-                    store
-                        .route_activate_catalog(&state)
-                        .await
-                        .map_err(|error| super::connect_error(error.into()))
+                    let result = store.route_activate_catalog(&state).await;
+                    let changed = result.is_ok();
+                    Ok((result, changed))
                 })
             })
             .await
@@ -533,7 +531,7 @@ impl Actor {
                 } else {
                     RouteError::Storage
                 }
-            })?;
+            })??;
         self.state = Some(state);
         self.publish();
         Ok(())
@@ -776,19 +774,20 @@ impl Actor {
                     // Check inside the owner operation so an already staged proxy
                     // configuration cannot be overwritten by a stale direct host.
                     if direct_only {
-                        let current = store
-                            .route_catalog()
-                            .await
-                            .map_err(|error| super::connect_error(error.into()))?;
+                        let current = match store.route_catalog().await {
+                            Ok(current) => current,
+                            Err(error) => return Ok((Err(RouteError::from(error)), false)),
+                        };
                         if requires_engine(&current) {
                             return Ok((Err(RouteError::Unavailable), false));
                         }
                     }
-                    store
+                    let result = store
                         .route_stage_catalog(copy)
                         .await
-                        .map_err(|error| super::connect_error(error.into()))?;
-                    Ok((Ok(()), true))
+                        .map_err(RouteError::from);
+                    let changed = result.is_ok();
+                    Ok((result, changed))
                 })
             })
             .await
@@ -1038,12 +1037,11 @@ impl Actor {
     async fn reserve_generation(&mut self) -> Result<u64, RouteError> {
         let state = self
             .owner()?
-            .storage_write(|store| {
+            .storage_changed(|store| {
                 Box::pin(async move {
-                    store
-                        .route_reserve_generation()
-                        .await
-                        .map_err(|error| super::connect_error(error.into()))
+                    let result = store.route_reserve_generation().await;
+                    let changed = result.is_ok();
+                    Ok((result, changed))
                 })
             })
             .await
@@ -1053,7 +1051,7 @@ impl Actor {
                 } else {
                     RouteError::Storage
                 }
-            })?;
+            })??;
         let current = self.state.as_ref().ok_or(RouteError::Storage)?;
         if state.active != current.active || state.candidate != current.candidate {
             return Err(RouteError::Storage);

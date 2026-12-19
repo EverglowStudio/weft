@@ -1,14 +1,17 @@
-use super::{MIHOMO_VERSION, RouteCatalog, RouteError, config};
+use super::{
+    MIHOMO_VERSION, RouteCatalog, RouteError,
+    config::{self, ControllerEndpoint},
+};
 use reqwest::{Method, StatusCode};
 use serde::Deserialize;
 use serde_json::{Value, json};
-use std::{net::SocketAddr, time::Duration};
+use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 const MAX_CONTROL_BYTES: usize = 1024 * 1024;
 
 pub(super) struct Controller {
-    address: SocketAddr,
+    base_url: String,
     secret: String,
     client: reqwest::Client,
 }
@@ -39,23 +42,49 @@ struct Metadata {
 }
 
 impl Controller {
-    pub(super) fn new(address: SocketAddr, secret: String) -> Result<Self, RouteError> {
-        if !address.ip().is_loopback() || address.port() == 0 {
-            return Err(RouteError::Invalid);
+    pub(super) fn from_endpoint(
+        endpoint: &ControllerEndpoint,
+        secret: String,
+    ) -> Result<Self, RouteError> {
+        match endpoint {
+            ControllerEndpoint::Tcp(address) => {
+                if !address.ip().is_loopback() || address.port() == 0 {
+                    return Err(RouteError::Invalid);
+                }
+                Ok(Self {
+                    base_url: format!("http://{address}"),
+                    secret,
+                    client: reqwest::Client::builder()
+                        .no_proxy()
+                        // Only loopback HTTP is used; platform certificate roots are unnecessary.
+                        .tls_certs_only([])
+                        .retry(reqwest::retry::never())
+                        .redirect(reqwest::redirect::Policy::none())
+                        .timeout(Duration::from_secs(2))
+                        .build()
+                        .map_err(|_| RouteError::Controller)?,
+                })
+            }
+            #[cfg(unix)]
+            ControllerEndpoint::Unix(path) => {
+                if std::os::unix::net::SocketAddr::from_pathname(path).is_err() {
+                    return Err(RouteError::Invalid);
+                }
+                Ok(Self {
+                    base_url: "http://localhost".to_owned(),
+                    secret,
+                    client: reqwest::Client::builder()
+                        .no_proxy()
+                        .unix_socket(path.as_path())
+                        .tls_certs_only([])
+                        .retry(reqwest::retry::never())
+                        .redirect(reqwest::redirect::Policy::none())
+                        .timeout(Duration::from_secs(2))
+                        .build()
+                        .map_err(|_| RouteError::Controller)?,
+                })
+            }
         }
-        Ok(Self {
-            address,
-            secret,
-            client: reqwest::Client::builder()
-                .no_proxy()
-                // Only loopback HTTP is used; platform certificate roots are unnecessary.
-                .tls_certs_only([])
-                .retry(reqwest::retry::never())
-                .redirect(reqwest::redirect::Policy::none())
-                .timeout(Duration::from_secs(2))
-                .build()
-                .map_err(|_| RouteError::Controller)?,
-        })
     }
 
     async fn request(
@@ -66,7 +95,7 @@ impl Controller {
     ) -> Result<Option<Value>, RouteError> {
         let mut request = self
             .client
-            .request(method, format!("http://{}{path}", self.address))
+            .request(method, format!("{}{path}", self.base_url))
             .bearer_auth(&self.secret);
         if let Some(body) = body {
             request = request.json(&body);

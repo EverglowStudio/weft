@@ -1,4 +1,8 @@
-use super::{CancellationToken, RouteCatalog, RouteError, config, controller::Controller};
+use super::{
+    CancellationToken, RouteCatalog, RouteError,
+    config::{self, ControllerEndpoint},
+    controller::Controller,
+};
 use sha2::{Digest, Sha256};
 use std::{
     io::{BufRead, BufReader, Read, Write},
@@ -76,6 +80,7 @@ pub(super) enum EngineSource {
     },
 }
 
+#[cfg(not(unix))]
 fn allocate_ephemeral_controller(catalog: &RouteCatalog) -> Result<SocketAddr, RouteError> {
     use std::net::{Ipv4Addr, TcpListener};
     let mut collided = Vec::new();
@@ -97,20 +102,79 @@ fn allocate_ephemeral_controller(catalog: &RouteCatalog) -> Result<SocketAddr, R
     Err(RouteError::Engine)
 }
 
+#[cfg(unix)]
+fn short_unique_hex() -> String {
+    let bytes = *uuid::Uuid::now_v7().as_bytes();
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(12);
+    for byte in &bytes[10..16] {
+        out.push(HEX[(byte >> 4) as usize] as char);
+        out.push(HEX[(byte & 0x0f) as usize] as char);
+    }
+    out
+}
+
+#[cfg(unix)]
+fn prepare_unix_controller(
+    generation_dir: &Path,
+) -> Result<(PathBuf, Option<PathBuf>), RouteError> {
+    use std::os::unix::{fs::DirBuilderExt, net::SocketAddr as UnixSocketAddr};
+    let primary = generation_dir.join("controller.sock");
+    if UnixSocketAddr::from_pathname(&primary).is_ok() {
+        return Ok((primary, None));
+    }
+    let compact = generation_dir.join("c.sock");
+    if UnixSocketAddr::from_pathname(&compact).is_ok() {
+        return Ok((compact, None));
+    }
+    // If the configured generation root is deeply nested beyond OS sun_path limits,
+    // place the private controller socket in a dedicated 0700 temp directory.
+    let tmp = Path::new("/tmp");
+    let base = if tmp.is_dir() {
+        tmp.to_path_buf()
+    } else {
+        std::env::temp_dir()
+    };
+    let extra_dir = base.join(format!("wrc-{}", short_unique_hex()));
+    std::fs::DirBuilder::new()
+        .mode(0o700)
+        .create(&extra_dir)
+        .map_err(|_| RouteError::Engine)?;
+    let socket_path = extra_dir.join("controller.sock");
+    if UnixSocketAddr::from_pathname(&socket_path).is_err() {
+        let _ = std::fs::remove_dir_all(&extra_dir);
+        return Err(RouteError::Engine);
+    }
+    Ok((socket_path, Some(extra_dir)))
+}
+
 fn validation_only_controller(
     configured: SocketAddr,
     catalog: &RouteCatalog,
-) -> Result<SocketAddr, RouteError> {
+) -> Result<ControllerEndpoint, RouteError> {
     if !configured.ip().is_loopback() {
         return Err(RouteError::Invalid);
     }
     if configured.port() != 0 {
-        return Ok(configured);
+        return Ok(ControllerEndpoint::Tcp(configured));
     }
-    let port = (1024u16..=u16::MAX)
-        .find(|&port| !catalog.nodes.iter().any(|node| node.mixed_port == port))
-        .ok_or(RouteError::Invalid)?;
-    Ok(SocketAddr::new(configured.ip(), port))
+    #[cfg(unix)]
+    {
+        let _ = catalog;
+        Ok(ControllerEndpoint::Unix(PathBuf::from(
+            "/tmp/weft-validation.sock",
+        )))
+    }
+    #[cfg(not(unix))]
+    {
+        let port = (1024u16..=u16::MAX)
+            .find(|&port| !catalog.nodes.iter().any(|node| node.mixed_port == port))
+            .ok_or(RouteError::Invalid)?;
+        Ok(ControllerEndpoint::Tcp(SocketAddr::new(
+            configured.ip(),
+            port,
+        )))
+    }
 }
 
 impl EngineSource {
@@ -158,7 +222,7 @@ impl EngineSource {
 
     pub(super) fn validate_catalog(&self, catalog: &RouteCatalog) -> Result<(), RouteError> {
         let controller = validation_only_controller(self.controller_addr(), catalog)?;
-        config::generate(catalog, controller, "validation-only").map(|_| ())
+        config::generate(catalog, &controller, "validation-only").map(|_| ())
     }
 
     pub(super) async fn verify_standby_artifact(&self) -> Result<(), RouteError> {
@@ -199,9 +263,10 @@ impl EngineSource {
         }
     }
 
-    /// Spawn a temporary catalog-validation engine on a fresh ephemeral loopback
-    /// controller port so validation never collides with an active host's fixed
-    /// controller port.
+    /// Spawn a temporary catalog-validation engine using a private `0700` Unix
+    /// domain socket controller (`external-controller-unix`) so validation never
+    /// collides with an active host's fixed controller port and never exposes
+    /// the controller bearer secret to a TCP port-claim race.
     pub(super) async fn start_validation(
         &self,
         catalog: &RouteCatalog,
@@ -210,14 +275,21 @@ impl EngineSource {
         if !self.controller_addr().ip().is_loopback() {
             return Err(RouteError::Invalid);
         }
-        let controller_address = allocate_ephemeral_controller(catalog)?;
-        let mut source = self.clone();
-        match &mut source {
-            Self::Mihomo(options) => options.controller = controller_address,
-            #[cfg(test)]
-            Self::Fixture { controller, .. } => *controller = controller_address,
+        #[cfg(unix)]
+        {
+            self.start_inner(catalog, stop, true).await
         }
-        source.start(catalog, stop).await
+        #[cfg(not(unix))]
+        {
+            let controller_address = allocate_ephemeral_controller(catalog)?;
+            let mut source = self.clone();
+            match &mut source {
+                Self::Mihomo(options) => options.controller = controller_address,
+                #[cfg(test)]
+                Self::Fixture { controller, .. } => *controller = controller_address,
+            }
+            source.start_inner(catalog, stop, false).await
+        }
     }
 
     pub(super) async fn start(
@@ -229,18 +301,40 @@ impl EngineSource {
             return Err(RouteError::Cancelled);
         }
         let configured = self.controller_addr();
-        if configured.ip().is_loopback() && configured.port() == 0 {
-            let controller_address = allocate_ephemeral_controller(catalog)?;
-            let mut source = self.clone();
-            match &mut source {
-                Self::Mihomo(options) => options.controller = controller_address,
-                #[cfg(test)]
-                Self::Fixture { controller, .. } => *controller = controller_address,
+        if !configured.ip().is_loopback() {
+            return Err(RouteError::Invalid);
+        }
+        if configured.port() == 0 {
+            #[cfg(unix)]
+            {
+                return self.start_inner(catalog, stop, true).await;
             }
-            return Box::pin(source.start(catalog, stop)).await;
+            #[cfg(not(unix))]
+            {
+                let controller_address = allocate_ephemeral_controller(catalog)?;
+                let mut source = self.clone();
+                match &mut source {
+                    Self::Mihomo(options) => options.controller = controller_address,
+                    #[cfg(test)]
+                    Self::Fixture { controller, .. } => *controller = controller_address,
+                }
+                return source.start_inner(catalog, stop, false).await;
+            }
+        }
+        self.start_inner(catalog, stop, false).await
+    }
+
+    async fn start_inner(
+        &self,
+        catalog: &RouteCatalog,
+        stop: &CancellationToken,
+        use_private_unix: bool,
+    ) -> Result<Engine, RouteError> {
+        if stop.is_cancelled() {
+            return Err(RouteError::Cancelled);
         }
         match self {
-            Self::Mihomo(config) => Engine::start(config, catalog, stop).await,
+            Self::Mihomo(config) => Engine::start(config, catalog, stop, use_private_unix).await,
             #[cfg(test)]
             Self::Fixture {
                 executable,
@@ -249,17 +343,74 @@ impl EngineSource {
                 mode,
             } => {
                 let secret = weft_storage::random_secret_hex().map_err(|_| RouteError::Engine)?;
-                let directory = directory.join(format!("fixture-{}", uuid::Uuid::now_v7()));
-                let bytes = config::generate(catalog, *controller, &secret)?;
-                std::fs::create_dir(&directory).map_err(|_| RouteError::Engine)?;
-                std::fs::write(directory.join("config.yaml"), bytes)
-                    .map_err(|_| RouteError::Engine)?;
-                std::fs::write(directory.join("fixture-mode"), mode)
-                    .map_err(|_| RouteError::Engine)?;
+                #[cfg(unix)]
+                let dir_name = if use_private_unix {
+                    format!("val-{}", short_unique_hex())
+                } else {
+                    format!("fixture-{}", uuid::Uuid::now_v7())
+                };
+                #[cfg(not(unix))]
+                let dir_name = format!("fixture-{}", uuid::Uuid::now_v7());
+                let directory = directory.join(dir_name);
+                #[cfg(unix)]
+                let (endpoint, extra_socket_dir) = if use_private_unix {
+                    let (sock, extra) = prepare_unix_controller(&directory)?;
+                    (ControllerEndpoint::Unix(sock), extra)
+                } else {
+                    (ControllerEndpoint::Tcp(*controller), None)
+                };
+                #[cfg(not(unix))]
+                let (endpoint, extra_socket_dir) = {
+                    let _ = use_private_unix;
+                    (ControllerEndpoint::Tcp(*controller), None)
+                };
+                let bytes = match config::generate(catalog, &endpoint, &secret) {
+                    Ok(bytes) => bytes,
+                    Err(error) => {
+                        if let Some(extra) = extra_socket_dir {
+                            let _ = tokio::fs::remove_dir_all(&extra).await;
+                        }
+                        return Err(error);
+                    }
+                };
+                let created = (|| {
+                    #[cfg(unix)]
+                    {
+                        use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
+                        std::fs::DirBuilder::new()
+                            .mode(0o700)
+                            .create(&directory)
+                            .map_err(|_| RouteError::Engine)?;
+                        let mut file = std::fs::OpenOptions::new()
+                            .write(true)
+                            .create_new(true)
+                            .mode(0o600)
+                            .open(directory.join("config.yaml"))
+                            .map_err(|_| RouteError::Engine)?;
+                        file.write_all(&bytes).map_err(|_| RouteError::Engine)?;
+                    }
+                    #[cfg(not(unix))]
+                    {
+                        std::fs::create_dir(&directory).map_err(|_| RouteError::Engine)?;
+                        std::fs::write(directory.join("config.yaml"), &bytes)
+                            .map_err(|_| RouteError::Engine)?;
+                    }
+                    std::fs::write(directory.join("fixture-mode"), mode)
+                        .map_err(|_| RouteError::Engine)?;
+                    Ok::<(), RouteError>(())
+                })();
+                if let Err(error) = created {
+                    let _ = tokio::fs::remove_dir_all(&directory).await;
+                    if let Some(extra) = extra_socket_dir {
+                        let _ = tokio::fs::remove_dir_all(&extra).await;
+                    }
+                    return Err(error);
+                }
                 let result = Engine::launch(
                     executable,
                     directory.clone(),
-                    *controller,
+                    extra_socket_dir.clone(),
+                    &endpoint,
                     secret,
                     catalog,
                     stop,
@@ -267,6 +418,9 @@ impl EngineSource {
                 .await;
                 if result.is_err() {
                     let _ = tokio::fs::remove_dir_all(&directory).await;
+                    if let Some(extra) = extra_socket_dir {
+                        let _ = tokio::fs::remove_dir_all(&extra).await;
+                    }
                 }
                 result
             }
@@ -278,6 +432,7 @@ pub(super) struct Engine {
     pub(super) controller: Controller,
     child: Child,
     directory: PathBuf,
+    extra_socket_dir: Option<PathBuf>,
 }
 
 impl Engine {
@@ -285,6 +440,7 @@ impl Engine {
         options: &RouteEngineConfig,
         catalog: &RouteCatalog,
         stop: &CancellationToken,
+        use_private_unix: bool,
     ) -> Result<Self, RouteError> {
         if stop.is_cancelled() {
             return Err(RouteError::Cancelled);
@@ -293,14 +449,40 @@ impl Engine {
             return Err(RouteError::Artifact);
         }
         let secret = weft_storage::random_secret_hex().map_err(|_| RouteError::Engine)?;
-        let bytes = config::generate(catalog, options.controller, &secret)?;
-        let directory = options
-            .directory
-            .join(format!("generation-{}", uuid::Uuid::now_v7()));
+        #[cfg(unix)]
+        let dir_name = if use_private_unix {
+            format!("val-{}", short_unique_hex())
+        } else {
+            format!("generation-{}", uuid::Uuid::now_v7())
+        };
+        #[cfg(not(unix))]
+        let dir_name = format!("generation-{}", uuid::Uuid::now_v7());
+        let directory = options.directory.join(dir_name);
+        #[cfg(unix)]
+        let (endpoint, extra_socket_dir) = if use_private_unix {
+            let (sock, extra) = prepare_unix_controller(&directory)?;
+            (ControllerEndpoint::Unix(sock), extra)
+        } else {
+            (ControllerEndpoint::Tcp(options.controller), None)
+        };
+        #[cfg(not(unix))]
+        let (endpoint, extra_socket_dir) = {
+            let _ = use_private_unix;
+            (ControllerEndpoint::Tcp(options.controller), None)
+        };
+        let bytes = match config::generate(catalog, &endpoint, &secret) {
+            Ok(bytes) => bytes,
+            Err(error) => {
+                if let Some(extra) = extra_socket_dir {
+                    let _ = tokio::fs::remove_dir_all(&extra).await;
+                }
+                return Err(error);
+            }
+        };
         let artifact = options.artifact.clone();
         let stopped = stop.clone();
         let target = directory.clone();
-        let executable = tokio::task::spawn_blocking(move || {
+        let executable = match tokio::task::spawn_blocking(move || {
             let verified = &artifact.0;
             check_current_archive(&verified.path, &verified.compressed)?;
             if stopped.is_cancelled() {
@@ -309,11 +491,22 @@ impl Engine {
             write_private_generation(&target, &bytes, &verified.executable)
         })
         .await
-        .map_err(|_| RouteError::Artifact)??;
+        .map_err(|_| RouteError::Artifact)
+        .and_then(|res| res)
+        {
+            Ok(executable) => executable,
+            Err(error) => {
+                if let Some(extra) = extra_socket_dir {
+                    let _ = tokio::fs::remove_dir_all(&extra).await;
+                }
+                return Err(error);
+            }
+        };
         let result = Self::launch(
             &executable,
             directory.clone(),
-            options.controller,
+            extra_socket_dir.clone(),
+            &endpoint,
             secret,
             catalog,
             stop,
@@ -321,6 +514,9 @@ impl Engine {
         .await;
         if result.is_err() {
             let _ = tokio::fs::remove_dir_all(&directory).await;
+            if let Some(extra) = extra_socket_dir {
+                let _ = tokio::fs::remove_dir_all(&extra).await;
+            }
         }
         result
     }
@@ -328,7 +524,8 @@ impl Engine {
     async fn launch(
         executable: &Path,
         directory: PathBuf,
-        address: SocketAddr,
+        extra_socket_dir: Option<PathBuf>,
+        endpoint: &ControllerEndpoint,
         secret: String,
         catalog: &RouteCatalog,
         stop: &CancellationToken,
@@ -356,7 +553,7 @@ impl Engine {
         if stop.is_cancelled() {
             return Err(RouteError::Cancelled);
         }
-        let controller = Controller::new(address, secret)?;
+        let controller = Controller::from_endpoint(endpoint, secret)?;
         let child = command(executable, &directory)
             .spawn()
             .map_err(|_| RouteError::Engine)?;
@@ -364,6 +561,7 @@ impl Engine {
             controller,
             child,
             directory,
+            extra_socket_dir,
         };
         let ready = async {
             loop {
@@ -399,10 +597,26 @@ impl Engine {
 
     pub(super) async fn close(&mut self) -> Result<(), RouteError> {
         terminate(&mut self.child).await?;
-        match tokio::fs::remove_dir_all(&self.directory).await {
+        let mut result = match tokio::fs::remove_dir_all(&self.directory).await {
             Ok(()) => Ok(()),
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
             Err(_) => Err(RouteError::Shutdown),
+        };
+        if let Some(extra) = self.extra_socket_dir.take() {
+            match tokio::fs::remove_dir_all(&extra).await {
+                Ok(()) => {}
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(_) => result = Err(RouteError::Shutdown),
+            }
+        }
+        result
+    }
+}
+
+impl Drop for Engine {
+    fn drop(&mut self) {
+        if let Some(extra) = self.extra_socket_dir.take() {
+            let _ = std::fs::remove_dir_all(extra);
         }
     }
 }

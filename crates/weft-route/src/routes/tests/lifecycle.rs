@@ -368,16 +368,27 @@ async fn standby_rejects_tampered_mihomo_archive_without_db_writes() {
 }
 
 #[tokio::test]
-async fn validation_binds_ephemeral_controller_port_and_avoids_fixed_port_collision() {
+async fn validation_uses_private_unix_controller_socket_and_never_touches_tcp_listener() {
     let directory = tempfile::tempdir().unwrap();
     let executable = directory.path().join("fixture-engine.py");
     std::fs::write(&executable, include_str!("fixture_engine.py")).unwrap();
     std::fs::set_permissions(&executable, std::fs::Permissions::from_mode(0o700)).unwrap();
+    std::fs::write(directory.path().join("record-controller-config"), b"").unwrap();
 
-    // Occupy the configured fixed controller port for the entire duration of validation,
-    // simulating an active host's fixed controller port.
-    let occupied_controller = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    // Occupy the configured fixed controller TCP port for the entire duration of validation,
+    // simulating an active host or competing local listener. Assert zero TCP connections ever
+    // reach it (no bearer secret can ever be sent to an unowned TCP listener).
+    let occupied_controller = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+        .await
+        .unwrap();
     let fixed_controller = occupied_controller.local_addr().unwrap();
+    let tcp_hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let tcp_hits_task = tcp_hits.clone();
+    let tcp_watch = tokio::spawn(async move {
+        if occupied_controller.accept().await.is_ok() {
+            tcp_hits_task.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }
+    });
 
     let inlet = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
     let catalog = parsed(inlet.local_addr().unwrap().port());
@@ -406,7 +417,8 @@ async fn validation_binds_ephemeral_controller_port_and_avoids_fixed_port_collis
     ));
 
     // With fixed_controller held open by `occupied_controller`, standby + activate
-    // must validate on an ephemeral loopback port without EADDRINUSE.
+    // validates over a private 0700 Unix domain socket (`external-controller-unix`)
+    // without binding or sending bearer secrets over TCP.
     let source = EngineSource::Fixture {
         executable,
         directory: directory.path().to_path_buf(),
@@ -423,7 +435,178 @@ async fn validation_binds_ephemeral_controller_port_and_avoids_fixed_port_collis
     let runtime = standby.activate().await.unwrap();
     assert!(route_catalog(&owner).await.unwrap().active == catalog);
 
-    drop(occupied_controller);
+    // Inspect the recorded controller config from validation.
+    let log = std::fs::read_to_string(directory.path().join("controller-configs.jsonl")).unwrap();
+    let entries: Vec<serde_json::Value> = log
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    assert_eq!(entries.len(), 1);
+    assert!(
+        entries[0]["external-controller"].is_null(),
+        "validation must not configure a TCP external-controller"
+    );
+    let unix_socket = entries[0]["external-controller-unix"]
+        .as_str()
+        .expect("validation must use external-controller-unix");
+    assert!(unix_socket.ends_with(".sock"));
+    assert_eq!(entries[0]["dir_mode"].as_u64(), Some(0o700));
+    assert_eq!(entries[0]["config_mode"].as_u64(), Some(0o600));
+    assert_eq!(entries[0]["unix_parent_mode"].as_u64(), Some(0o700));
+    assert_eq!(entries[0]["has_secret"].as_bool(), Some(true));
+    assert_eq!(tcp_hits.load(std::sync::atomic::Ordering::SeqCst), 0);
+
+    tcp_watch.abort();
     runtime.close().await.unwrap();
     owner.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn standby_activation_and_route_mutations_fail_closed_when_store_is_fenced() {
+    use weft_storage::WriterFence;
+
+    let directory = tempfile::tempdir().unwrap();
+    let url = database_url(directory.path());
+    let observer = fixture_store::open(&url).await.unwrap();
+
+    // Case 1: StandbyRoutes::activate() fails cleanly with Aborted (StaleAttempt)
+    // when Owner's underlying Store is ReadOnly, without bumping generation.
+    {
+        let owner = Owner::open_existing(&url).await.unwrap();
+        owner
+            .storage(|store| {
+                Box::pin(async move {
+                    store.set_writer_fence(WriterFence::ReadOnly);
+                    Ok(())
+                })
+            })
+            .await
+            .unwrap();
+        let standby = attach_routes_standby(&owner, None, Default::default())
+            .await
+            .unwrap();
+        assert_eq!(standby.catalog().generation, 0);
+        let err = standby.activate().await.err().expect("ReadOnly activate must fail");
+        assert_eq!(err.code, weft_core::ErrorCode::Aborted);
+        assert_eq!(observer.route_catalog().await.unwrap().generation, 0);
+        assert!(owner.close().await.is_err());
+    }
+
+    // Case 2: StandbyRoutes::activate() fails cleanly when Owner's Active writer
+    // epoch has been superseded by a successor host.
+    {
+        let owner = Owner::open_existing(&url).await.unwrap();
+        let old_epoch = owner
+            .storage(|store| {
+                Box::pin(async move {
+                    store
+                        .promote_writer_epoch(None, "stale-standby")
+                        .await
+                        .map_err(Owner::storage_error)
+                })
+            })
+            .await
+            .unwrap();
+        let standby = attach_routes_standby(&owner, None, Default::default())
+            .await
+            .unwrap();
+        let new_epoch = observer
+            .promote_writer_epoch(Some(old_epoch), "successor-host")
+            .await
+            .unwrap();
+        assert!(new_epoch > old_epoch);
+
+        let err = standby
+            .activate()
+            .await
+            .err()
+            .expect("superseded-epoch activate must fail");
+        assert_eq!(err.code, weft_core::ErrorCode::Aborted);
+        assert_eq!(observer.route_catalog().await.unwrap().generation, 0);
+        assert!(owner.close().await.is_err());
+    }
+
+    // Case 3: An active RouteRuntime whose Store epoch is superseded cannot mutate
+    // catalog, enablement, or attempt tables.
+    {
+        let owner = Owner::open_existing(&url).await.unwrap();
+        let active_epoch = owner
+            .storage(|store| {
+                Box::pin(async move {
+                    store
+                        .promote_writer_epoch(None, "host-blue")
+                        .await
+                        .map_err(Owner::storage_error)
+                })
+            })
+            .await
+            .unwrap();
+        let runtime = attach_routes(&owner, None, Default::default())
+            .await
+            .unwrap();
+        let permit = runtime
+            .acquire(
+                request("provider", "before-fence", 1, RouteSelection::Direct),
+                CancellationToken::new(),
+            )
+            .await
+            .unwrap();
+        permit.release().await.unwrap();
+
+        let before = observer.route_catalog().await.unwrap();
+        assert!(before.generation >= 1);
+
+        // Supersede host-blue's writer epoch from another host.
+        observer
+            .promote_writer_epoch(Some(active_epoch), "host-green")
+            .await
+            .unwrap();
+
+        assert_eq!(
+            runtime.stage_catalog(RouteCatalog::default()).await,
+            Err(RouteError::StaleAttempt)
+        );
+        assert!(matches!(
+            runtime
+                .acquire(
+                    request("provider", "after-fence", 1, RouteSelection::Direct),
+                    CancellationToken::new(),
+                )
+                .await,
+            Err(RouteError::StaleAttempt)
+        ));
+        assert_eq!(
+            runtime
+                .retire_attempt("provider".into(), "before-fence".into(), 1)
+                .await,
+            Err(RouteError::StaleAttempt)
+        );
+        let watermark = runtime.attempt_watermark();
+        assert_eq!(
+            runtime.prune_attempts_except(vec![], watermark).await,
+            Err(RouteError::StaleAttempt)
+        );
+        assert_eq!(
+            runtime.set_enabled("direct".into(), false).await,
+            Err(RouteError::StaleAttempt)
+        );
+
+        // Confirm zero DB mutations occurred after fencing.
+        let after = observer.route_catalog().await.unwrap();
+        assert!(after == before);
+        assert!(after.active.direct_enabled);
+        assert!(after.candidate.is_none());
+        // Original attempt fence is still intact (neither retired nor pruned).
+        assert_eq!(
+            observer
+                .route_claim_attempt("provider", "before-fence", 1)
+                .await,
+            Err(crate::storage::RouteStoreError::StaleAttempt)
+        );
+
+        runtime.close().await.unwrap();
+        owner.close().await.unwrap();
+    }
+
+    observer.close().await.unwrap();
 }

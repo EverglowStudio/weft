@@ -61,11 +61,12 @@ fn request(
 
 #[test]
 fn generated_config_discards_subscription_policy_and_keeps_reject_as_default() {
+    use config::ControllerEndpoint;
     let catalog = parsed(18001);
     let config: serde_json::Value = serde_json::from_slice(
         &config::generate(
             &catalog,
-            "127.0.0.1:18000".parse().unwrap(),
+            &ControllerEndpoint::Tcp("127.0.0.1:18000".parse().unwrap()),
             "controller-test-token",
         )
         .unwrap(),
@@ -82,8 +83,48 @@ fn generated_config_discards_subscription_policy_and_keeps_reject_as_default() {
     );
     assert_eq!(config["proxies"][0]["skip-cert-verify"], true);
     assert_eq!(config["profile"]["store-selected"], false);
-    assert!(config::generate(&catalog, "0.0.0.0:18000".parse().unwrap(), "token").is_err());
-    assert!(config::generate(&catalog, "127.0.0.1:18001".parse().unwrap(), "token").is_err());
+    assert_eq!(config["external-controller"], "127.0.0.1:18000");
+    assert!(config.get("external-controller-unix").is_none());
+    assert!(
+        config::generate(
+            &catalog,
+            &ControllerEndpoint::Tcp("0.0.0.0:18000".parse().unwrap()),
+            "token",
+        )
+        .is_err()
+    );
+    assert!(
+        config::generate(
+            &catalog,
+            &ControllerEndpoint::Tcp("127.0.0.1:18001".parse().unwrap()),
+            "token",
+        )
+        .is_err()
+    );
+
+    #[cfg(unix)]
+    {
+        let uds: serde_json::Value = serde_json::from_slice(
+            &config::generate(
+                &catalog,
+                &ControllerEndpoint::Unix(std::path::PathBuf::from("/tmp/weft-ctrl.sock")),
+                "controller-uds-token",
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(uds["external-controller-unix"], "/tmp/weft-ctrl.sock");
+        assert!(uds.get("external-controller").is_none());
+        assert_eq!(uds["secret"], "controller-uds-token");
+        assert!(
+            config::generate(
+                &catalog,
+                &ControllerEndpoint::Unix(std::path::PathBuf::new()),
+                "token",
+            )
+            .is_err()
+        );
+    }
 }
 
 #[test]

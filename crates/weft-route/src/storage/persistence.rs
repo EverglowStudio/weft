@@ -136,26 +136,20 @@ impl RouteStore for Store {
     /// The candidate is durable before a supervisor drains the current generation.
     async fn route_stage_catalog(&self, candidate: RouteCatalog) -> Result<(), RouteStoreError> {
         let json = encode(&candidate)?;
-        let mut row = db!(catalog::Entity::find_by_id(1).one(self.connection()))?
+        let transaction = begin_fenced_write(self).await?;
+        let mut row = db!(catalog::Entity::find_by_id(1).one(&transaction))?
             .ok_or(RouteStoreError::Schema)?
             .into_active_model();
         row.candidate_json = Set(Some(json));
-        db!(row.update(self.connection()))?;
+        db!(row.update(&transaction))?;
+        db!(transaction.commit())?;
         Ok(())
     }
 
     /// Reserve an identity before a supervisor starts a new process or direct epoch.
     /// Failed starts consume the identity but cannot replace either configuration.
     async fn route_reserve_generation(&self) -> Result<RouteCatalogState, RouteStoreError> {
-        // Reserve SQLite's writer before reading; other pools may write this database.
-        let transaction = db!(self
-            .connection()
-            .begin_with_options(sea_orm::TransactionOptions {
-                sqlite_transaction_mode: (self.connection().get_database_backend()
-                    == sea_orm::DbBackend::Sqlite)
-                    .then_some(sea_orm::SqliteTransactionMode::Immediate),
-                ..Default::default()
-            }))?;
+        let transaction = begin_fenced_write(self).await?;
         let row = db!(catalog::Entity::find_by_id(1).one(&transaction))?
             .ok_or(RouteStoreError::Schema)?;
         #[cfg(all(test, not(target_arch = "wasm32")))]
@@ -178,15 +172,7 @@ impl RouteStore for Store {
         &self,
         ready: &RouteCatalogState,
     ) -> Result<RouteCatalogState, RouteStoreError> {
-        // Readiness is checked under the same SQLite writer reservation as its commit.
-        let transaction = db!(self
-            .connection()
-            .begin_with_options(sea_orm::TransactionOptions {
-                sqlite_transaction_mode: (self.connection().get_database_backend()
-                    == sea_orm::DbBackend::Sqlite)
-                    .then_some(sea_orm::SqliteTransactionMode::Immediate),
-                ..Default::default()
-            }))?;
+        let transaction = begin_fenced_write(self).await?;
         let row = db!(catalog::Entity::find_by_id(1).one(&transaction))?
             .ok_or(RouteStoreError::Schema)?;
         #[cfg(all(test, not(target_arch = "wasm32")))]
@@ -216,16 +202,7 @@ impl RouteStore for Store {
         node_id: &str,
         enabled: bool,
     ) -> Result<RouteCatalogState, RouteStoreError> {
-        // Reserve SQLite's writer before reading; revocation can concurrently
-        // wake a `weft-ingest` writer on another pool for this same database file.
-        let transaction = db!(self
-            .connection()
-            .begin_with_options(sea_orm::TransactionOptions {
-                sqlite_transaction_mode: (self.connection().get_database_backend()
-                    == sea_orm::DbBackend::Sqlite)
-                    .then_some(sea_orm::SqliteTransactionMode::Immediate),
-                ..Default::default()
-            }))?;
+        let transaction = begin_fenced_write(self).await?;
         let row = db!(catalog::Entity::find_by_id(1).one(&transaction))?
             .ok_or(RouteStoreError::Schema)?;
         let mut state = decode(row.clone())?;
@@ -295,7 +272,7 @@ impl RouteStore for Store {
         if max_attempt == 0 || max_attempt > i64::MAX as u64 {
             return Err(RouteStoreError::Invalid);
         }
-        let transaction = begin_immediate(self).await?;
+        let transaction = begin_fenced_write(self).await?;
         let deleted = db!(attempt::Entity::delete_many()
             .filter(attempt::Column::PluginId.eq(plugin_id))
             .filter(attempt::Column::RequestId.eq(request_id))
@@ -309,7 +286,7 @@ impl RouteStore for Store {
         &self,
         protected: &[(String, String)],
     ) -> Result<u64, RouteStoreError> {
-        let transaction = begin_immediate(self).await?;
+        let transaction = begin_fenced_write(self).await?;
         let protected_set: HashSet<(&str, &str)> = protected
             .iter()
             .map(|(plugin, request)| (plugin.as_str(), request.as_str()))
@@ -329,18 +306,32 @@ impl RouteStore for Store {
 
 const DELETE_BATCH_SIZE: usize = 128;
 
-async fn begin_immediate(store: &Store) -> Result<DatabaseTransaction, RouteStoreError> {
-    // Take SQLite's writer reservation before reading the attempt fence. A deferred
-    // read cannot upgrade while another pool owns a `weft-ingest` write transaction.
-    db!(store
+async fn begin_fenced_write(store: &Store) -> Result<DatabaseTransaction, RouteStoreError> {
+    if matches!(store.writer_fence(), weft_storage::WriterFence::ReadOnly) {
+        return Err(RouteStoreError::StaleAttempt);
+    }
+    // Take SQLite's writer reservation before reading; on PostgreSQL use ReadCommitted
+    // and enforce `store.verify_writer_fence(&tx)` (holding a shared row lock on
+    // `weft_metadata` id = 1 for active epochs so writer_epoch cannot advance mid-tx).
+    let backend = store.connection().get_database_backend();
+    let transaction = db!(store
         .connection()
         .begin_with_options(sea_orm::TransactionOptions {
-            sqlite_transaction_mode: (store.connection().get_database_backend()
-                == sea_orm::DbBackend::Sqlite)
+            isolation_level: (backend == sea_orm::DbBackend::Postgres)
+                .then_some(sea_orm::IsolationLevel::ReadCommitted),
+            sqlite_transaction_mode: (backend == sea_orm::DbBackend::Sqlite)
                 .then_some(sea_orm::SqliteTransactionMode::Immediate),
             ..Default::default()
-        }))
-    .map_err(Into::into)
+        }))?;
+    if let Err(error) = store.verify_writer_fence(&transaction).await {
+        let _ = db!(transaction.rollback());
+        return Err(match error {
+            StoreError::Fenced => RouteStoreError::StaleAttempt,
+            StoreError::Schema => RouteStoreError::Schema,
+            _ => RouteStoreError::Database,
+        });
+    }
+    Ok(transaction)
 }
 
 async fn delete_attempt_keys(
@@ -375,7 +366,7 @@ async fn claim_attempt_inner(
     if next == 0 || next > i64::MAX as u64 {
         return Err(RouteStoreError::Invalid);
     }
-    let transaction = begin_immediate(store).await?;
+    let transaction = begin_fenced_write(store).await?;
     let key = (plugin_id.to_owned(), request_id.to_owned());
     match db!(attempt::Entity::find_by_id(key).one(&transaction))? {
         Some(row) => {

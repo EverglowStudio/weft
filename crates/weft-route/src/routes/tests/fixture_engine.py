@@ -6,6 +6,7 @@ import os
 import pathlib
 import signal
 import socket
+import socketserver
 import sys
 import threading
 import time
@@ -114,6 +115,9 @@ class Controller(http.server.BaseHTTPRequestHandler):
     def log_message(self, *_args):
         pass
 
+    def address_string(self):
+        return "local"
+
     def authenticate(self):
         if self.headers.get("Authorization") == "Bearer " + config["secret"]:
             return True
@@ -180,8 +184,39 @@ def crash_monitor():
         time.sleep(0.02)
 
 
+class ThreadingUnixHTTPServer(socketserver.ThreadingMixIn, socketserver.UnixStreamServer):
+    daemon_threads = True
+    allow_reuse_address = True
+    server_name = "localhost"
+    server_port = 0
+
+
+if (directory.parent / "record-controller-config").exists():
+    unix_path = config.get("external-controller-unix")
+    unix_parent_mode = None
+    if unix_path:
+        unix_parent_mode = os.stat(pathlib.Path(unix_path).parent).st_mode & 0o777
+    meta = {
+        "external-controller": config.get("external-controller"),
+        "external-controller-unix": unix_path,
+        "dir_mode": os.stat(directory).st_mode & 0o777,
+        "config_mode": os.stat(directory / "config.yaml").st_mode & 0o777,
+        "unix_parent_mode": unix_parent_mode,
+        "has_secret": bool(config.get("secret")),
+    }
+    with (directory.parent / "controller-configs.jsonl").open("a") as out:
+        out.write(json.dumps(meta) + "\n")
+
 for listener in config["listeners"]:
     threading.Thread(target=inbound, args=(listener,), daemon=True).start()
 threading.Thread(target=crash_monitor, daemon=True).start()
-address, port = config["external-controller"].rsplit(":", 1)
-http.server.ThreadingHTTPServer((address, int(port)), Controller).serve_forever()
+if "external-controller-unix" in config:
+    unix_path = config["external-controller-unix"]
+    try:
+        os.unlink(unix_path)
+    except FileNotFoundError:
+        pass
+    ThreadingUnixHTTPServer(unix_path, Controller).serve_forever()
+else:
+    address, port = config["external-controller"].rsplit(":", 1)
+    http.server.ThreadingHTTPServer((address, int(port)), Controller).serve_forever()

@@ -667,3 +667,156 @@ async fn attempt_reclaim_retire_and_prune_respect_fences_and_capacity() {
     );
     store.close().await.unwrap();
 }
+
+#[tokio::test]
+async fn route_persistence_enforces_writer_fence_for_read_only_and_superseded_epoch() {
+    use super::entities::attempt;
+    use sea_orm::PaginatorTrait as _;
+    use weft_storage::WriterFence;
+
+    let directory = tempfile::tempdir().unwrap();
+    let url = format!(
+        "sqlite:{}",
+        directory.path().join("fenced-routes.sqlite").display()
+    );
+    let primary = fixture_store::open(&url).await.unwrap();
+    let successor = fixture_store::open(&url).await.unwrap();
+
+    // Seed an active catalog and one attempt while unfenced.
+    primary.route_stage_catalog(catalog()).await.unwrap();
+    let ready = primary.route_reserve_generation().await.unwrap();
+    let seeded = primary.route_activate_catalog(&ready).await.unwrap();
+    primary
+        .route_claim_attempt("provider", "seeded-req", 1)
+        .await
+        .unwrap();
+
+    // ReadOnly store can still read catalog, but EVERY write method fails with StaleAttempt
+    // without mutating catalog or attempts.
+    primary.set_writer_fence(WriterFence::ReadOnly);
+    assert!(primary.route_catalog().await.unwrap() == seeded);
+    assert_eq!(
+        primary.route_stage_catalog(catalog()).await,
+        Err(RouteStoreError::StaleAttempt)
+    );
+    assert!(matches!(
+        primary.route_reserve_generation().await,
+        Err(RouteStoreError::StaleAttempt)
+    ));
+    assert!(matches!(
+        primary.route_activate_catalog(&seeded).await,
+        Err(RouteStoreError::StaleAttempt)
+    ));
+    assert!(matches!(
+        primary.route_set_enabled("direct", true).await,
+        Err(RouteStoreError::StaleAttempt)
+    ));
+    assert_eq!(
+        primary.route_claim_attempt("provider", "ro-req", 1).await,
+        Err(RouteStoreError::StaleAttempt)
+    );
+    assert_eq!(
+        primary
+            .route_claim_attempt_reclaiming("provider", "ro-req", 1, &[], 1)
+            .await,
+        Err(RouteStoreError::StaleAttempt)
+    );
+    assert_eq!(
+        primary
+            .route_retire_attempt("provider", "seeded-req", 1)
+            .await,
+        Err(RouteStoreError::StaleAttempt)
+    );
+    assert_eq!(
+        primary.route_prune_attempts_except(&[]).await,
+        Err(RouteStoreError::StaleAttempt)
+    );
+    assert!(successor.route_catalog().await.unwrap() == seeded);
+    assert_eq!(
+        attempt::Entity::find()
+            .count(successor.connection())
+            .await
+            .unwrap(),
+        1
+    );
+
+    // Promote primary to an active writer epoch; all writes succeed under the active fence.
+    let epoch = primary.promote_writer_epoch(None, "host-blue").await.unwrap();
+    let mut staged = catalog();
+    staged.nodes[0].revision = "node-r2".into();
+    primary.route_stage_catalog(staged.clone()).await.unwrap();
+    let reserved = primary.route_reserve_generation().await.unwrap();
+    let activated = primary.route_activate_catalog(&reserved).await.unwrap();
+    assert!(activated.active == staged);
+    primary
+        .route_claim_attempt("provider", "active-req", 1)
+        .await
+        .unwrap();
+
+    // Successor promotes the DB writer epoch, superseding primary's cached Active fence.
+    let next_epoch = successor
+        .promote_writer_epoch(Some(epoch), "host-green")
+        .await
+        .unwrap();
+    assert!(next_epoch > epoch);
+
+    let before_stale = successor.route_catalog().await.unwrap();
+    let before_attempts = attempt::Entity::find()
+        .count(successor.connection())
+        .await
+        .unwrap();
+    assert_eq!(before_attempts, 2);
+
+    // Every route write on the stale-epoch primary MUST fail with StaleAttempt
+    // without mutating the database.
+    let mut stale_cat = staged.clone();
+    stale_cat.nodes[0].revision = "stale-r3".into();
+    assert_eq!(
+        primary.route_stage_catalog(stale_cat).await,
+        Err(RouteStoreError::StaleAttempt)
+    );
+    assert!(matches!(
+        primary.route_reserve_generation().await,
+        Err(RouteStoreError::StaleAttempt)
+    ));
+    assert!(matches!(
+        primary.route_activate_catalog(&before_stale).await,
+        Err(RouteStoreError::StaleAttempt)
+    ));
+    assert!(matches!(
+        primary.route_set_enabled("node-1", false).await,
+        Err(RouteStoreError::StaleAttempt)
+    ));
+    assert_eq!(
+        primary.route_claim_attempt("provider", "stale-req", 1).await,
+        Err(RouteStoreError::StaleAttempt)
+    );
+    assert_eq!(
+        primary
+            .route_claim_attempt_reclaiming("provider", "stale-req", 1, &[], 1)
+            .await,
+        Err(RouteStoreError::StaleAttempt)
+    );
+    assert_eq!(
+        primary
+            .route_retire_attempt("provider", "active-req", 1)
+            .await,
+        Err(RouteStoreError::StaleAttempt)
+    );
+    assert_eq!(
+        primary.route_prune_attempts_except(&[]).await,
+        Err(RouteStoreError::StaleAttempt)
+    );
+
+    assert!(successor.route_catalog().await.unwrap() == before_stale);
+    assert_eq!(
+        attempt::Entity::find()
+            .count(successor.connection())
+            .await
+            .unwrap(),
+        before_attempts
+    );
+
+    primary.close().await.unwrap();
+    successor.close().await.unwrap();
+}
