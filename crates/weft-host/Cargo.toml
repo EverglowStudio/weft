@@ -13,12 +13,13 @@ test-support = []
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 weft-core = { path = "../weft-core" }
 weft-host-logging = { path = "../weft-host-logging" }
-tokio = { workspace = true, features = ["signal", "time"] }
+tokio = { workspace = true, features = ["signal", "time", "net"] }
 
 [target.'cfg(unix)'.dependencies]
 socket2 = "0.6"
-rustix = { version = "1", features = ["process", "event", "fs"] }
+rustix = { version = "1", features = ["process", "event", "fs", "net"] }
 url = "2"
 
 [dev-dependencies]
 futures.workspace = true
+tokio = { workspace = true, features = ["io-util", "rt-multi-thread"] }

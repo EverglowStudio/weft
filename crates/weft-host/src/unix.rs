@@ -147,13 +147,12 @@ fn remove_socket(path: &Path, identity: (u64, u64)) -> io::Result<()> {
     }
 }
 
-struct RootState {
-    sockets: BTreeMap<String, BoundSocket>,
-    _lock: FileLock,
-}
 pub struct RootLease {
     pub root: PathBuf,
-    state: Mutex<Option<RootState>>,
+    // Keep sockets before `lock` so dropping a `RootLease` unlinks bound sockets
+    // while `host.lock` is still held.
+    sockets: Mutex<Option<BTreeMap<String, BoundSocket>>>,
+    lock: Mutex<Option<FileLock>>,
 }
 impl RootLease {
     pub fn open(root: &Path, initialize: bool) -> io::Result<Self> {
@@ -165,12 +164,71 @@ impl RootLease {
         let lock = lock_file(&root.join("host.lock"), initialize)?;
         Ok(Self {
             root,
-            state: Mutex::new(Some(RootState {
-                sockets: BTreeMap::new(),
-                _lock: lock,
-            })),
+            sockets: Mutex::new(Some(BTreeMap::new())),
+            lock: Mutex::new(Some(lock)),
         })
     }
+
+    /// Open an existing private `0700` user-owned host root in standby mode without
+    /// acquiring `<root>/host.lock`.
+    pub fn open_standby(root: &Path) -> io::Result<Self> {
+        let root = std::path::absolute(root)?;
+        private_directory(&root)?;
+        Ok(Self {
+            root,
+            sockets: Mutex::new(Some(BTreeMap::new())),
+            lock: Mutex::new(None),
+        })
+    }
+
+    /// Acquire the non-blocking exclusive `<root>/host.lock` (`O_NOFOLLOW`, `0600`).
+    /// Returns `Ok(())` immediately if already held by this lease, or `AddrInUse`
+    /// if held by another process or lease handle.
+    pub fn acquire_exclusive(&self) -> io::Result<()> {
+        let sockets = self.sockets.lock().expect("root lease");
+        if sockets.is_none() {
+            return Err(invalid("root lease released"));
+        }
+        let mut guard = self.lock.lock().expect("root lease lock");
+        if guard.is_some() {
+            return Ok(());
+        }
+        private_directory(&self.root)?;
+        let lock = lock_file(&self.root.join("host.lock"), true)?;
+        *guard = Some(lock);
+        Ok(())
+    }
+
+    /// Explicitly unlock and release `<root>/host.lock` while keeping this `RootLease`
+    /// usable for rollback re-acquisition via [`Self::acquire_exclusive`].
+    pub fn release_exclusive(&self) -> io::Result<()> {
+        // `FileLock::drop` explicitly calls `unlock` before closing the descriptor.
+        self.lock.lock().expect("root lease lock").take();
+        Ok(())
+    }
+
+    /// Whether this `RootLease` currently holds the exclusive `<root>/host.lock`.
+    pub fn holds_exclusive(&self) -> bool {
+        self.lock.lock().expect("root lease lock").is_some()
+    }
+
+    /// Non-blocking probe reporting whether another process or lease currently holds
+    /// `<root>/host.lock`. Acquires and immediately unlocks if free; returns `Ok(false)`
+    /// without creating the file if `<root>/host.lock` does not exist.
+    pub fn try_probe_exclusive_held(root: &Path) -> io::Result<bool> {
+        let root = std::path::absolute(root)?;
+        private_directory(&root)?;
+        match lock_file(&root.join("host.lock"), false) {
+            Ok(lock) => {
+                drop(lock);
+                Ok(false)
+            }
+            Err(error) if error.kind() == io::ErrorKind::AddrInUse => Ok(true),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
+            Err(error) => Err(error),
+        }
+    }
+
     pub fn bind(&self, name: &str) -> io::Result<UnixListener> {
         if name.is_empty()
             || name.len() > 32
@@ -182,22 +240,298 @@ impl RootLease {
         {
             return Err(invalid("invalid socket filename"));
         }
-        let mut state = self.state.lock().expect("root lease");
-        let state = state
+        let mut sockets = self.sockets.lock().expect("root lease");
+        let sockets = sockets
             .as_mut()
             .ok_or_else(|| invalid("root lease released"))?;
-        if state.sockets.contains_key(name) {
+        if sockets.contains_key(name) {
             return Err(io::Error::new(
                 io::ErrorKind::AddrInUse,
                 "socket already bound by this host",
             ));
         }
         let (socket, listener) = BoundSocket::bind(&self.root.join(name))?;
-        state.sockets.insert(name.into(), socket);
+        sockets.insert(name.into(), socket);
         Ok(listener)
     }
+
     pub fn release(&self) {
-        self.state.lock().expect("root lease").take();
+        let mut sockets = self.sockets.lock().expect("root lease");
+        sockets.take();
+        self.lock.lock().expect("root lease lock").take();
+    }
+}
+
+/// Safe Unix domain `SCM_RIGHTS` file descriptor passing helpers.
+pub mod fd_passing {
+    use rustix::{
+        io::{FdFlags, fcntl_getfd, fcntl_setfd},
+        net::{
+            RecvAncillaryBuffer, RecvAncillaryMessage, RecvFlags, ReturnFlags, SendAncillaryBuffer,
+            SendAncillaryMessage, SendFlags, recvmsg, sendmsg,
+        },
+    };
+    use std::{
+        io::{self, IoSlice, IoSliceMut},
+        mem::MaybeUninit,
+        os::unix::{
+            io::{AsFd, BorrowedFd, OwnedFd, RawFd},
+            net::UnixStream as StdUnixStream,
+        },
+    };
+    use tokio::net::UnixStream as TokioUnixStream;
+
+    /// Upper bound on file descriptors passed in a single `SCM_RIGHTS` message
+    /// (matches Linux `SCM_MAX_FD`).
+    pub const MAX_FDS_PER_MESSAGE: usize = 253;
+
+    fn send_flags() -> SendFlags {
+        #[cfg(not(target_vendor = "apple"))]
+        {
+            SendFlags::NOSIGNAL
+        }
+        #[cfg(target_vendor = "apple")]
+        {
+            SendFlags::empty()
+        }
+    }
+
+    fn recv_flags() -> RecvFlags {
+        #[cfg(any(
+            target_os = "linux",
+            target_os = "freebsd",
+            target_os = "netbsd",
+            target_os = "openbsd"
+        ))]
+        {
+            RecvFlags::CMSG_CLOEXEC
+        }
+        #[cfg(not(any(
+            target_os = "linux",
+            target_os = "freebsd",
+            target_os = "netbsd",
+            target_os = "openbsd"
+        )))]
+        {
+            RecvFlags::empty()
+        }
+    }
+
+    fn validate_send_args(payload: &[u8], fds: &[RawFd]) -> io::Result<()> {
+        if payload.is_empty() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "SCM_RIGHTS message requires a non-empty payload",
+            ));
+        }
+        if fds.len() > MAX_FDS_PER_MESSAGE {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "too many file descriptors for a single SCM_RIGHTS message",
+            ));
+        }
+        if fds.iter().any(|&fd| fd < 0) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "negative file descriptor",
+            ));
+        }
+        Ok(())
+    }
+
+    fn validate_recv_args(max_payload: usize, max_fds: usize) -> io::Result<()> {
+        if max_payload == 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "max_payload must be greater than zero",
+            ));
+        }
+        if max_fds > MAX_FDS_PER_MESSAGE {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "max_fds exceeds single-message SCM_RIGHTS limit",
+            ));
+        }
+        Ok(())
+    }
+
+    fn sendmsg_once(socket: BorrowedFd<'_>, payload: &[u8], fds: &[RawFd]) -> io::Result<usize> {
+        let borrowed: Vec<BorrowedFd<'_>> = fds
+            .iter()
+            .map(|&raw| {
+                if raw < 0 {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        "negative file descriptor",
+                    ));
+                }
+                // SAFETY: `raw >= 0` satisfies `BorrowedFd`'s non-`-1` layout niche.
+                // `sendmsg` with `SCM_RIGHTS` only duplicates open descriptors in the
+                // kernel (or returns `EBADF`) and never closes them; these borrows do
+                // not escape this function call.
+                Ok(unsafe { BorrowedFd::borrow_raw(raw) })
+            })
+            .collect::<io::Result<Vec<_>>>()?;
+
+        let iov = [IoSlice::new(payload)];
+        let flags = send_flags();
+        let mut cmsg_space = if borrowed.is_empty() {
+            Vec::new()
+        } else {
+            vec![MaybeUninit::<u8>::uninit(); rustix::cmsg_space!(ScmRights(borrowed.len()))]
+        };
+        let mut control = if borrowed.is_empty() {
+            SendAncillaryBuffer::default()
+        } else {
+            SendAncillaryBuffer::new(&mut cmsg_space)
+        };
+        if !borrowed.is_empty() && !control.push(SendAncillaryMessage::ScmRights(&borrowed)) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "control message buffer too small for file descriptors",
+            ));
+        }
+        loop {
+            match sendmsg(socket, &iov, &mut control, flags) {
+                Ok(written) => return Ok(written),
+                Err(rustix::io::Errno::INTR) => continue,
+                Err(error) => return Err(io::Error::from(error)),
+            }
+        }
+    }
+
+    fn recvmsg_once(
+        socket: BorrowedFd<'_>,
+        max_payload: usize,
+        max_fds: usize,
+    ) -> io::Result<(Vec<u8>, Vec<OwnedFd>)> {
+        validate_recv_args(max_payload, max_fds)?;
+        let mut payload = vec![0u8; max_payload];
+        let mut iov = [IoSliceMut::new(&mut payload)];
+        // Always supply a non-null control buffer (even when `max_fds == 0`) so
+        // BSD/macOS kernels report unexpected or truncated `SCM_RIGHTS` instead
+        // of silently discarding ancillary data when `msg_control == NULL`.
+        let mut cmsg_space =
+            vec![MaybeUninit::<u8>::uninit(); rustix::cmsg_space!(ScmRights(max_fds.max(1)))];
+        let mut control = RecvAncillaryBuffer::new(&mut cmsg_space);
+        let flags = recv_flags();
+        let message = loop {
+            match recvmsg(socket, &mut iov, &mut control, flags) {
+                Ok(message) => break message,
+                Err(rustix::io::Errno::INTR) => continue,
+                Err(error) => return Err(io::Error::from(error)),
+            }
+        };
+        // Always drain received descriptors into OwnedFd values so they close
+        // deterministically if this message is rejected (e.g. MSG_CTRUNC).
+        let mut received = Vec::new();
+        for cmsg in control.drain() {
+            if let RecvAncillaryMessage::ScmRights(fds) = cmsg {
+                received.extend(fds);
+            }
+        }
+        if message.flags.contains(ReturnFlags::CTRUNC) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "ancillary control message was truncated",
+            ));
+        }
+        if received.len() > max_fds {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "received more file descriptors than allowed",
+            ));
+        }
+        for fd in &received {
+            let current = fcntl_getfd(fd).map_err(io::Error::from)?;
+            if !current.contains(FdFlags::CLOEXEC) {
+                fcntl_setfd(fd, current | FdFlags::CLOEXEC).map_err(io::Error::from)?;
+            }
+        }
+        payload.truncate(message.bytes);
+        Ok((payload, received))
+    }
+
+    /// Send `payload` together with `fds` via `SCM_RIGHTS` over a Unix stream socket.
+    pub fn send_fds(stream: &StdUnixStream, payload: &[u8], fds: &[RawFd]) -> io::Result<()> {
+        validate_send_args(payload, fds)?;
+        let mut offset = 0;
+        let mut fds_sent = false;
+        while offset < payload.len() {
+            let batch: &[RawFd] = if fds_sent { &[] } else { fds };
+            let written = sendmsg_once(stream.as_fd(), &payload[offset..], batch)?;
+            if written == 0 {
+                return Err(io::Error::new(
+                    io::ErrorKind::WriteZero,
+                    "unix stream closed while sending file descriptors",
+                ));
+            }
+            offset += written;
+            fds_sent = true;
+        }
+        Ok(())
+    }
+
+    /// Receive up to `max_payload` bytes and up to `max_fds` file descriptors via `SCM_RIGHTS`.
+    /// Every returned descriptor has `FD_CLOEXEC` set.
+    pub fn recv_fds(
+        stream: &StdUnixStream,
+        max_payload: usize,
+        max_fds: usize,
+    ) -> io::Result<(Vec<u8>, Vec<OwnedFd>)> {
+        recvmsg_once(stream.as_fd(), max_payload, max_fds)
+    }
+
+    /// Async convenience wrapper around `SCM_RIGHTS` sending for a Tokio Unix stream.
+    pub async fn send_fds_async(
+        stream: &TokioUnixStream,
+        payload: &[u8],
+        fds: &[RawFd],
+    ) -> io::Result<()> {
+        validate_send_args(payload, fds)?;
+        let mut offset = 0;
+        let mut fds_sent = false;
+        while offset < payload.len() {
+            stream.writable().await?;
+            let batch: &[RawFd] = if fds_sent { &[] } else { fds };
+            match stream.try_io(tokio::io::Interest::WRITABLE, || {
+                sendmsg_once(stream.as_fd(), &payload[offset..], batch)
+            }) {
+                Ok(0) => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::WriteZero,
+                        "unix stream closed while sending file descriptors",
+                    ));
+                }
+                Ok(written) => {
+                    offset += written;
+                    fds_sent = true;
+                }
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => continue,
+                Err(error) => return Err(error),
+            }
+        }
+        Ok(())
+    }
+
+    /// Async convenience wrapper around `SCM_RIGHTS` receiving for a Tokio Unix stream.
+    /// Every returned descriptor has `FD_CLOEXEC` set.
+    pub async fn recv_fds_async(
+        stream: &TokioUnixStream,
+        max_payload: usize,
+        max_fds: usize,
+    ) -> io::Result<(Vec<u8>, Vec<OwnedFd>)> {
+        validate_recv_args(max_payload, max_fds)?;
+        loop {
+            stream.readable().await?;
+            match stream.try_io(tokio::io::Interest::READABLE, || {
+                recvmsg_once(stream.as_fd(), max_payload, max_fds)
+            }) {
+                Ok(result) => return Ok(result),
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => continue,
+                Err(error) => return Err(error),
+            }
+        }
     }
 }
 
@@ -401,5 +735,235 @@ mod tests {
         });
 
         assert!(spawns.load(Ordering::Acquire) > 0);
+    }
+
+    #[test]
+    fn root_lease_standby_promotion_rollback_and_probe() {
+        let parent = TempRoot::new();
+        let root = parent.0.join("host");
+        fs::DirBuilder::new().mode(0o700).create(&root).unwrap();
+
+        // Probe must report free without creating host.lock.
+        assert!(!RootLease::try_probe_exclusive_held(&root).unwrap());
+        assert!(!root.join("host.lock").exists());
+
+        // Non-private directory is rejected by open_standby.
+        let insecure = parent.0.join("insecure");
+        fs::DirBuilder::new().mode(0o755).create(&insecure).unwrap();
+        assert_eq!(
+            RootLease::open_standby(&insecure).err().unwrap().kind(),
+            io::ErrorKind::InvalidInput
+        );
+
+        let host_a = RootLease::open_standby(&root).unwrap();
+        let host_b = RootLease::open_standby(&root).unwrap();
+        assert!(!host_a.holds_exclusive());
+        assert!(!host_b.holds_exclusive());
+
+        // Host A acquires exclusive ownership; repeated acquisition is idempotent.
+        host_a.acquire_exclusive().unwrap();
+        assert!(host_a.holds_exclusive());
+        host_a.acquire_exclusive().unwrap();
+        assert!(RootLease::try_probe_exclusive_held(&root).unwrap());
+
+        // Host B cannot acquire while Host A holds host.lock.
+        assert_eq!(
+            host_b.acquire_exclusive().unwrap_err().kind(),
+            io::ErrorKind::AddrInUse
+        );
+        assert!(!host_b.holds_exclusive());
+
+        // Host A releases exclusive lock; Host B promotes cleanly.
+        host_a.release_exclusive().unwrap();
+        assert!(!host_a.holds_exclusive());
+        assert!(!RootLease::try_probe_exclusive_held(&root).unwrap());
+
+        host_b.acquire_exclusive().unwrap();
+        assert!(host_b.holds_exclusive());
+        assert!(RootLease::try_probe_exclusive_held(&root).unwrap());
+        assert_eq!(
+            host_a.acquire_exclusive().unwrap_err().kind(),
+            io::ErrorKind::AddrInUse
+        );
+
+        // Rollback: Host B releases and Host A re-acquires without reopening RootLease.
+        host_b.release_exclusive().unwrap();
+        assert!(!host_b.holds_exclusive());
+        host_a.acquire_exclusive().unwrap();
+        assert!(host_a.holds_exclusive());
+        assert!(RootLease::try_probe_exclusive_held(&root).unwrap());
+
+        host_a.release();
+        assert!(!host_a.holds_exclusive());
+        assert!(!RootLease::try_probe_exclusive_held(&root).unwrap());
+        assert_eq!(
+            host_a.acquire_exclusive().unwrap_err().kind(),
+            io::ErrorKind::InvalidInput
+        );
+    }
+
+    #[test]
+    fn fd_passing_transfers_real_tcp_and_unix_listeners_sync() {
+        use std::{
+            io::{Read, Write},
+            net::{Ipv4Addr, TcpListener as StdTcpListener, TcpStream as StdTcpStream},
+            os::unix::{
+                io::AsRawFd,
+                net::{UnixListener as StdUnixListener, UnixStream as StdUnixStream},
+            },
+        };
+
+        let root = TempRoot::new();
+        let unix_path = root.0.join("handed.sock");
+        let tcp_listener = StdTcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let tcp_addr = tcp_listener.local_addr().unwrap();
+        let unix_listener = StdUnixListener::bind(&unix_path).unwrap();
+
+        let (tx, rx) = StdUnixStream::pair().unwrap();
+        let payload = br#"{"listeners":["tcp","unix"]}"#;
+        fd_passing::send_fds(
+            &tx,
+            payload,
+            &[tcp_listener.as_raw_fd(), unix_listener.as_raw_fd()],
+        )
+        .unwrap();
+
+        // Drop the sender's copies before accepting on the receiver's descriptors.
+        drop(tcp_listener);
+        drop(unix_listener);
+
+        let (received_payload, mut fds) = fd_passing::recv_fds(&rx, 1024, 4).unwrap();
+        assert_eq!(received_payload, payload);
+        assert_eq!(fds.len(), 2);
+        for fd in &fds {
+            let flags = rustix::io::fcntl_getfd(fd).unwrap();
+            assert!(flags.contains(rustix::io::FdFlags::CLOEXEC));
+        }
+
+        let handed_unix: StdUnixListener = fds.pop().unwrap().into();
+        let handed_tcp: StdTcpListener = fds.pop().unwrap().into();
+
+        // Accept a real TCP client on the transferred descriptor.
+        let tcp_client = std::thread::spawn(move || {
+            let mut stream = StdTcpStream::connect(tcp_addr).unwrap();
+            stream.write_all(b"tcp-ping").unwrap();
+            let mut reply = [0u8; 8];
+            stream.read_exact(&mut reply).unwrap();
+            assert_eq!(&reply, b"tcp-pong");
+        });
+        let (mut accepted_tcp, _) = handed_tcp.accept().unwrap();
+        let mut req = [0u8; 8];
+        accepted_tcp.read_exact(&mut req).unwrap();
+        assert_eq!(&req, b"tcp-ping");
+        accepted_tcp.write_all(b"tcp-pong").unwrap();
+        tcp_client.join().unwrap();
+
+        // Accept a real Unix client on the transferred descriptor.
+        let unix_path_clone = unix_path.clone();
+        let unix_client = std::thread::spawn(move || {
+            let mut stream = StdUnixStream::connect(&unix_path_clone).unwrap();
+            stream.write_all(b"unix-hi").unwrap();
+            let mut reply = [0u8; 7];
+            stream.read_exact(&mut reply).unwrap();
+            assert_eq!(&reply, b"unix-ok");
+        });
+        let (mut accepted_unix, _) = handed_unix.accept().unwrap();
+        let mut ureq = [0u8; 7];
+        accepted_unix.read_exact(&mut ureq).unwrap();
+        assert_eq!(&ureq, b"unix-hi");
+        accepted_unix.write_all(b"unix-ok").unwrap();
+        unix_client.join().unwrap();
+    }
+
+    #[tokio::test]
+    async fn fd_passing_transfers_real_tcp_and_unix_listeners_async() {
+        use std::{
+            net::{Ipv4Addr, TcpListener as StdTcpListener},
+            os::unix::{io::AsRawFd, net::UnixListener as StdUnixListener},
+        };
+        use tokio::{
+            io::{AsyncReadExt, AsyncWriteExt},
+            net::{TcpListener, TcpStream, UnixStream},
+        };
+
+        let root = TempRoot::new();
+        let unix_path = root.0.join("handed-async.sock");
+        let tcp_listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let tcp_addr = tcp_listener.local_addr().unwrap();
+        let unix_listener = UnixListener::bind(&unix_path).unwrap();
+
+        let (tx, rx) = UnixStream::pair().unwrap();
+        let payload = b"handoff-v1";
+        let fds = [tcp_listener.as_raw_fd(), unix_listener.as_raw_fd()];
+
+        let (send_res, recv_res) = tokio::join!(
+            fd_passing::send_fds_async(&tx, payload, &fds),
+            fd_passing::recv_fds_async(&rx, 256, 4),
+        );
+        send_res.unwrap();
+        let (received_payload, mut received_fds) = recv_res.unwrap();
+        assert_eq!(received_payload, payload);
+        assert_eq!(received_fds.len(), 2);
+        for fd in &received_fds {
+            let flags = rustix::io::fcntl_getfd(fd).unwrap();
+            assert!(flags.contains(rustix::io::FdFlags::CLOEXEC));
+        }
+
+        // Drop original listeners before converting and serving on received descriptors.
+        drop(tcp_listener);
+        drop(unix_listener);
+
+        let std_unix: StdUnixListener = received_fds.pop().unwrap().into();
+        std_unix.set_nonblocking(true).unwrap();
+        let handed_unix = UnixListener::from_std(std_unix).unwrap();
+
+        let std_tcp: StdTcpListener = received_fds.pop().unwrap().into();
+        std_tcp.set_nonblocking(true).unwrap();
+        let handed_tcp = TcpListener::from_std(std_tcp).unwrap();
+
+        let (client_tcp, server_tcp) =
+            tokio::join!(TcpStream::connect(tcp_addr), handed_tcp.accept());
+        let mut client_tcp = client_tcp.unwrap();
+        let (mut server_tcp, _) = server_tcp.unwrap();
+        client_tcp.write_all(b"hello-tcp").await.unwrap();
+        let mut buf = [0u8; 9];
+        server_tcp.read_exact(&mut buf).await.unwrap();
+        assert_eq!(&buf, b"hello-tcp");
+
+        let (client_unix, server_unix) =
+            tokio::join!(UnixStream::connect(&unix_path), handed_unix.accept());
+        let mut client_unix = client_unix.unwrap();
+        let (mut server_unix, _) = server_unix.unwrap();
+        client_unix.write_all(b"hello-uds").await.unwrap();
+        server_unix.read_exact(&mut buf).await.unwrap();
+        assert_eq!(&buf, b"hello-uds");
+    }
+
+    #[test]
+    fn fd_passing_rejects_invalid_arguments_and_truncated_cmsg() {
+        use std::{
+            net::{Ipv4Addr, TcpListener as StdTcpListener},
+            os::unix::{io::AsRawFd, net::UnixStream as StdUnixStream},
+        };
+
+        let (tx, rx) = StdUnixStream::pair().unwrap();
+        assert_eq!(
+            fd_passing::send_fds(&tx, b"", &[]).unwrap_err().kind(),
+            io::ErrorKind::InvalidInput
+        );
+        assert_eq!(
+            fd_passing::send_fds(&tx, b"x", &[-1]).unwrap_err().kind(),
+            io::ErrorKind::InvalidInput
+        );
+        assert_eq!(
+            fd_passing::recv_fds(&rx, 0, 1).unwrap_err().kind(),
+            io::ErrorKind::InvalidInput
+        );
+
+        let l1 = StdTcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let l2 = StdTcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        fd_passing::send_fds(&tx, b"two", &[l1.as_raw_fd(), l2.as_raw_fd()]).unwrap();
+        let err = fd_passing::recv_fds(&rx, 16, 0).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
     }
 }

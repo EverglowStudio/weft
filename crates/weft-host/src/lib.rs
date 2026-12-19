@@ -11,7 +11,7 @@ use std::{
 use weft_host_logging::{InitError, InstallCleanup, Logging};
 
 #[cfg(unix)]
-mod unix;
+pub mod unix;
 #[cfg(unix)]
 pub use unix::*;
 
@@ -72,7 +72,26 @@ pub async fn install_logging(
     directory: impl AsRef<Path>,
     filter: &str,
 ) -> Result<Logging, InitError> {
-    let logging = Logging::open(directory, filter)?;
+    install_opened_logging(Logging::open(directory, filter)?).await
+}
+
+/// Slot-scoped variant of [`install_logging`] using explicit lock and file names.
+pub async fn install_logging_named(
+    directory: impl AsRef<Path>,
+    filter: &str,
+    lock_name: &str,
+    file_prefix: &str,
+) -> Result<Logging, InitError> {
+    install_opened_logging(Logging::open_named(
+        directory,
+        filter,
+        lock_name,
+        file_prefix,
+    )?)
+    .await
+}
+
+async fn install_opened_logging(logging: Logging) -> Result<Logging, InitError> {
     if let Err(install) = logging.install_global() {
         return Err(match logging.close().await {
             Ok(_) => install,
