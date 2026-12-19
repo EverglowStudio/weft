@@ -1018,3 +1018,239 @@ async fn retirement_counts_handles_pending_delivery_and_cleanup_after_stream_dro
     assert!(plugin.is_exclusively_held());
     host.close().await.unwrap();
 }
+
+#[tokio::test]
+async fn shared_capacity_ledger_coordinates_two_hosts_and_external_workers() {
+    let dir = tempfile::tempdir().unwrap();
+    let gate = dir.path().join("gate");
+    let _listener = UnixListener::bind(&gate).unwrap();
+    let ledger_dir = dir.path().join("budget");
+
+    let ledger_a = SharedCapacityLedger::open(&ledger_dir, 4).unwrap();
+    let ledger_b = SharedCapacityLedger::open(&ledger_dir, 4).unwrap();
+    let ledger_ext = SharedCapacityLedger::open(&ledger_dir, 4).unwrap();
+
+    let host_a = Arc::new(Host::with_shared_capacity(
+        ProviderCapacity::default(),
+        ledger_a.clone(),
+        "host-blue".into(),
+    ));
+    let host_b = Arc::new(Host::with_shared_capacity(
+        ProviderCapacity::default(),
+        ledger_b.clone(),
+        "host-green".into(),
+    ));
+
+    // Host A spawns 1 resident plugin (1/4).
+    let plugin_a = host_a
+        .register_version(registration("p", "blue-v1", &gate))
+        .await
+        .unwrap();
+    assert_eq!(
+        ledger_a.snapshot().unwrap(),
+        ProcessCapacity {
+            limit: 4,
+            resident: 1,
+            starting: 0,
+            exiting: 0,
+            reserved: 0,
+            executor_replicas: 0,
+        }
+    );
+
+    // Host B reserves 2 slots (3/4) and consumes 1 for an executor replica.
+    let mut reserve_b = host_b.reserve_processes(2).unwrap();
+    assert_eq!(host_a.process_capacity().reserved, 2);
+    let plugin_b = reserve_b
+        .register_executor("exec-1", registration("p", "green-v1", &gate))
+        .await
+        .unwrap();
+    assert_eq!(
+        ledger_b.snapshot().unwrap(),
+        ProcessCapacity {
+            limit: 4,
+            resident: 2,
+            starting: 0,
+            exiting: 0,
+            reserved: 1,
+            executor_replicas: 0,
+        }
+    );
+    assert_eq!(host_b.process_capacity().executor_replicas, 1);
+
+    // Detached external transfer worker takes the final slot (4/4).
+    let worker_guard = ledger_ext
+        .reserve_external("transfer-worker-1", std::process::id(), 1)
+        .unwrap();
+    assert_eq!(
+        ledger_a.snapshot().unwrap(),
+        ProcessCapacity {
+            limit: 4,
+            resident: 2,
+            starting: 0,
+            exiting: 0,
+            reserved: 2,
+            executor_replicas: 0,
+        }
+    );
+
+    // At 4/4, every new admission fails with Error::Capacity while existing holders remain intact.
+    assert!(matches!(host_a.reserve_processes(1), Err(Error::Capacity)));
+    assert!(matches!(host_b.reserve_processes(1), Err(Error::Capacity)));
+    assert!(matches!(
+        host_a
+            .register_version(registration("other", "v2", &gate))
+            .await,
+        Err(Error::Capacity)
+    ));
+    assert!(matches!(
+        host_b
+            .register_executor("exec-2", registration("other", "v2", &gate))
+            .await,
+        Err(Error::Capacity)
+    ));
+    assert!(matches!(
+        ledger_ext.reserve_external("transfer-worker-2", std::process::id(), 1),
+        Err(Error::Capacity)
+    ));
+
+    // Existing live plugins remain healthy and unaffected by rejected admissions.
+    check_read(read(&plugin_a, "blue-ok"), "blue-v1").await;
+    check_read(read(&plugin_b, "green-ok"), "green-v1").await;
+    assert_eq!(
+        ledger_a.snapshot().unwrap(),
+        ProcessCapacity {
+            limit: 4,
+            resident: 2,
+            starting: 0,
+            exiting: 0,
+            reserved: 2,
+            executor_replicas: 0,
+        }
+    );
+
+    // Host B uses its remaining pre-reserved slot (still 4/4, reserved -> resident).
+    let plugin_b2 = reserve_b
+        .register_version(registration("p", "green-v2", &gate))
+        .await
+        .unwrap();
+    drop(reserve_b);
+    assert_eq!(
+        ledger_b.snapshot().unwrap(),
+        ProcessCapacity {
+            limit: 4,
+            resident: 3,
+            starting: 0,
+            exiting: 0,
+            reserved: 1,
+            executor_replicas: 0,
+        }
+    );
+
+    // Closing Host A reaps its plugin and cleanly removes its holder entry (3/4 -> 1 free).
+    host_a.close().await.unwrap();
+    assert!(plugin_a.is_stopped());
+    assert_eq!(
+        ledger_b.snapshot().unwrap(),
+        ProcessCapacity {
+            limit: 4,
+            resident: 2,
+            starting: 0,
+            exiting: 0,
+            reserved: 1,
+            executor_replicas: 0,
+        }
+    );
+
+    // Host B can now claim the slot freed by Host A.
+    let plugin_b3 = host_b
+        .register_version(registration("other", "green-v3", &gate))
+        .await
+        .unwrap();
+    check_read(read(&plugin_b2, "b2-ok"), "green-v2").await;
+    check_read(read(&plugin_b3, "b3-ok"), "green-v3").await;
+    assert!(matches!(host_b.reserve_processes(1), Err(Error::Capacity)));
+
+    // Dropping the external worker guard frees its slot.
+    drop(worker_guard);
+    assert_eq!(
+        ledger_b.snapshot().unwrap(),
+        ProcessCapacity {
+            limit: 4,
+            resident: 3,
+            starting: 0,
+            exiting: 0,
+            reserved: 0,
+            executor_replicas: 0,
+        }
+    );
+    let _freed = host_b.reserve_processes(1).unwrap();
+    drop(_freed);
+
+    host_b.close().await.unwrap();
+    assert_eq!(
+        ledger_b.snapshot().unwrap(),
+        ProcessCapacity {
+            limit: 4,
+            resident: 0,
+            starting: 0,
+            exiting: 0,
+            reserved: 0,
+            executor_replicas: 0,
+        }
+    );
+}
+
+#[tokio::test]
+async fn shared_capacity_reclaims_slots_from_crashed_external_child_process() {
+    let dir = tempfile::tempdir().unwrap();
+    let gate = dir.path().join("gate");
+    let _listener = UnixListener::bind(&gate).unwrap();
+    let ledger = SharedCapacityLedger::open(dir.path().join("budget"), 2).unwrap();
+    let host = Arc::new(Host::with_shared_capacity(
+        ProviderCapacity::default(),
+        ledger.clone(),
+        "host-green".into(),
+    ));
+
+    // Spawn a real child held open by stdin, reserve 2/2 slots under its PID,
+    // and forget the guard to simulate an abrupt process crash.
+    let mut child = Command::new("/bin/sh")
+        .args(["-c", "read gate; exit 0"])
+        .stdin(Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+    let child_pid = child.id().unwrap();
+    let child_gate = child.stdin.take().unwrap();
+    let leaked_guard = ledger
+        .reserve_external("crashed-worker", child_pid, 2)
+        .unwrap();
+    std::mem::forget(leaked_guard);
+
+    // While the child is alive, Host cannot acquire any slot.
+    assert!(matches!(host.reserve_processes(1), Err(Error::Capacity)));
+
+    // Release and reap the child so its PID is genuinely dead (ESRCH).
+    drop(child_gate);
+    assert!(child.wait().await.unwrap().success());
+
+    // Host immediately reclaims the dead child's slots and spawns a real plugin.
+    let plugin = host
+        .register_version(registration("p", "recovered", &gate))
+        .await
+        .unwrap();
+    check_read(read(&plugin, "after-reclaim"), "recovered").await;
+    assert_eq!(
+        ledger.snapshot().unwrap(),
+        ProcessCapacity {
+            limit: 2,
+            resident: 1,
+            starting: 0,
+            exiting: 0,
+            reserved: 0,
+            executor_replicas: 0,
+        }
+    );
+    host.close().await.unwrap();
+}

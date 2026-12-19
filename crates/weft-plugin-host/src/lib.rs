@@ -11,8 +11,9 @@ mod slots;
 pub use attempt::{Attempt, DataCallPolicy};
 pub use calls::{DiscoveryStream, FrameStream, ReadStream};
 pub use process::{
-    CONTROL_TIMEOUT, Endpoint, Executable, ExitReport, Host, ObservedCacheStats, PluginHandle,
-    ProcessCapacity, ProcessReservation, Registration,
+    CONTROL_TIMEOUT, Endpoint, Executable, ExitReport, ExternalSlotGuard, HolderCounts, Host,
+    MAX_REGISTERED, ObservedCacheStats, PluginHandle, ProcessCapacity, ProcessReservation,
+    Registration, SharedCapacityLedger,
 };
 pub use progress::{ProgressAvailability, ProgressReceiver, ProgressSink, ProgressUpdate};
 pub use slots::FileSlotStatus;
