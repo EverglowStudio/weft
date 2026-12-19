@@ -714,6 +714,111 @@ async fn signed_file_http_tickets_work_across_hosts_and_reject_tampering_or_expi
 }
 
 #[tokio::test]
+async fn signed_file_http_rejects_in_memory_revocation() {
+    let dir = tempfile::tempdir().unwrap();
+    let src = dir.path().join("blob.bin");
+    fs::write(&src, b"signed-revocation-test-payload").unwrap();
+    let store = FileStore::open(dir.path().join("cas")).unwrap();
+    let manifest = store.import_file(&src).unwrap();
+
+    // Unscoped stateless signed FileHttp rejects revoke_hash and revoke_scope explicitly.
+    let signed_unscoped = FileHttp::with_signing_key(store.clone(), [0x5au8; 32]);
+    let unscoped_ticket = signed_unscoped
+        .issue_read(&manifest.hash, Duration::from_secs(60))
+        .await
+        .unwrap();
+    assert!(matches!(
+        signed_unscoped.revoke_hash(&manifest.hash),
+        Err(FileError::Invalid(
+            "stateless signed read tickets require durable revocation epoch"
+        ))
+    ));
+    assert!(matches!(
+        signed_unscoped.revoke_scope("ws-a"),
+        Err(FileError::Invalid(
+            "stateless signed read tickets require durable revocation epoch"
+        ))
+    ));
+    assert_eq!(
+        http_request(&signed_unscoped, &unscoped_ticket.path, Method::GET, &[])
+            .await
+            .status(),
+        StatusCode::OK
+    );
+
+    // Scoped stateless signed FileHttp also rejects revoke_hash and revoke_scope explicitly.
+    let scope_resolver: weft_core::file_http::TicketScopeResolver =
+        Arc::new(|_hash| Box::pin(async { Some("ws-a".to_string()) }));
+    let signed_scoped =
+        FileHttp::with_signing_key_and_scope_resolver(store.clone(), [0x6bu8; 32], scope_resolver);
+    let scoped_ticket = signed_scoped
+        .issue_read_scoped(
+            &manifest.hash,
+            Duration::from_secs(60),
+            Some("ws-a".to_string()),
+        )
+        .await
+        .unwrap();
+    assert!(matches!(
+        signed_scoped.revoke_hash(&manifest.hash),
+        Err(FileError::Invalid(
+            "stateless signed read tickets require durable revocation epoch"
+        ))
+    ));
+    assert!(matches!(
+        signed_scoped.revoke_scope("ws-a"),
+        Err(FileError::Invalid(
+            "stateless signed read tickets require durable revocation epoch"
+        ))
+    ));
+    assert_eq!(
+        http_request(&signed_scoped, &scoped_ticket.path, Method::GET, &[])
+            .await
+            .status(),
+        StatusCode::OK
+    );
+
+    // Unsigned in-memory FileHttp continues to support revoke_hash and revoke_scope cleanly.
+    let in_memory = FileHttp::new(store);
+    let ticket_a = in_memory
+        .issue_read_scoped(
+            &manifest.hash,
+            Duration::from_secs(60),
+            Some("scope-a".to_string()),
+        )
+        .await
+        .unwrap();
+    let ticket_b = in_memory
+        .issue_read_scoped(
+            &manifest.hash,
+            Duration::from_secs(60),
+            Some("scope-b".to_string()),
+        )
+        .await
+        .unwrap();
+    in_memory.revoke_scope("scope-a").unwrap();
+    assert_eq!(
+        http_request(&in_memory, &ticket_a.path, Method::GET, &[])
+            .await
+            .status(),
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        http_request(&in_memory, &ticket_b.path, Method::GET, &[])
+            .await
+            .status(),
+        StatusCode::OK
+    );
+    in_memory.revoke_hash(&manifest.hash).unwrap();
+    assert_eq!(
+        http_request(&in_memory, &ticket_b.path, Method::GET, &[])
+            .await
+            .status(),
+        StatusCode::FORBIDDEN
+    );
+}
+
+#[tokio::test]
 async fn peer_service_with_generation_and_graceful_servers() {
     let dir = tempfile::tempdir().unwrap();
     let url = format!("sqlite:{}", dir.path().join("peer.db").display());

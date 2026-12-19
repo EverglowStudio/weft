@@ -134,17 +134,39 @@ impl FileHttp {
     }
 
     /// Immediately invalidate all issued read tickets for `hash` (for example after deletion or revocation).
-    pub fn revoke_hash(&self, hash: &str) {
-        if let Ok(mut tickets) = self.tickets.lock() {
-            tickets.retain(|_, value| value.hash != hash);
+    ///
+    /// Returns `Err(FileError::Invalid(_))` for stateless signed ticket issuers, which require a
+    /// durable revocation epoch rather than in-memory ticket eviction.
+    pub fn revoke_hash(&self, hash: &str) -> FileResult<()> {
+        if self.signing_key.is_some() {
+            return Err(FileError::Invalid(
+                "stateless signed read tickets require durable revocation epoch",
+            ));
         }
+        let mut tickets = self
+            .tickets
+            .lock()
+            .map_err(|_| FileError::Invalid("ticket registry unavailable"))?;
+        tickets.retain(|_, value| value.hash != hash);
+        Ok(())
     }
 
     /// Immediately invalidate all issued read tickets bound to `scope`.
-    pub fn revoke_scope(&self, scope: &str) {
-        if let Ok(mut tickets) = self.tickets.lock() {
-            tickets.retain(|_, value| value.scope.as_deref() != Some(scope));
+    ///
+    /// Returns `Err(FileError::Invalid(_))` for stateless signed ticket issuers, which require a
+    /// durable revocation epoch rather than in-memory ticket eviction.
+    pub fn revoke_scope(&self, scope: &str) -> FileResult<()> {
+        if self.signing_key.is_some() {
+            return Err(FileError::Invalid(
+                "stateless signed read tickets require durable revocation epoch",
+            ));
         }
+        let mut tickets = self
+            .tickets
+            .lock()
+            .map_err(|_| FileError::Invalid("ticket registry unavailable"))?;
+        tickets.retain(|_, value| value.scope.as_deref() != Some(scope));
+        Ok(())
     }
 
     /// Stop issuing new read tickets and reject new HTTP/body reads while in-flight reads drain.

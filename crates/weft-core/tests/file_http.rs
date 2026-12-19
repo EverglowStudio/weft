@@ -1368,7 +1368,9 @@ mod unix_service_with_files {
 
         // Revoking authorization + ticket immediately invalidates both existing capability URL and new RPCs.
         allowed_set.write().unwrap().remove(&allowed_manifest.hash);
-        file_http.revoke_hash(&allowed_manifest.hash);
+        file_http
+            .revoke_hash(&allowed_manifest.hash)
+            .expect("in-memory ticket revocation");
         let revoked_resp = uds_get(&client, &ticket.path, &[("range", "bytes=0-15")]).await;
         assert_eq!(revoked_resp.status(), StatusCode::FORBIDDEN);
         assert!(matches!(
