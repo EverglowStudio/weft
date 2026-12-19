@@ -433,6 +433,7 @@ pub(super) struct Engine {
     child: Child,
     directory: PathBuf,
     extra_socket_dir: Option<PathBuf>,
+    detached: bool,
 }
 
 impl Engine {
@@ -535,10 +536,9 @@ impl Engine {
         if stop.is_cancelled() {
             return Err(RouteError::Cancelled);
         }
-        let mut check = command(executable, &directory)
-            .arg("-t")
-            .spawn()
-            .map_err(|_| RouteError::Engine)?;
+        let mut check_command = command(executable, &directory);
+        check_command.arg("-t").kill_on_drop(true);
+        let mut check = check_command.spawn().map_err(|_| RouteError::Engine)?;
         let checked = tokio::select! { biased;
             _ = stop.cancelled() => Err(RouteError::Cancelled),
             result = tokio::time::timeout(Duration::from_secs(10), check.wait()) => match result {
@@ -562,6 +562,7 @@ impl Engine {
             child,
             directory,
             extra_socket_dir,
+            detached: false,
         };
         let ready = async {
             loop {
@@ -595,6 +596,23 @@ impl Engine {
             .map_err(|_| RouteError::Engine)
     }
 
+    /// Detach the running proxy engine for rolling host handoff without
+    /// terminating the child process or removing its directories.
+    pub(super) fn detach(mut self) -> (Option<u32>, Option<u32>, PathBuf, Option<PathBuf>) {
+        self.detached = true;
+        let pid = self.child.id();
+        #[cfg(unix)]
+        let pgid = pid;
+        #[cfg(not(unix))]
+        let pgid = None;
+        (
+            pid,
+            pgid,
+            self.directory.clone(),
+            self.extra_socket_dir.clone(),
+        )
+    }
+
     pub(super) async fn close(&mut self) -> Result<(), RouteError> {
         terminate(&mut self.child).await?;
         let mut result = match tokio::fs::remove_dir_all(&self.directory).await {
@@ -615,6 +633,10 @@ impl Engine {
 
 impl Drop for Engine {
     fn drop(&mut self) {
+        if self.detached {
+            return;
+        }
+        let _ = self.child.start_kill();
         if let Some(extra) = self.extra_socket_dir.take() {
             let _ = std::fs::remove_dir_all(extra);
         }
@@ -632,8 +654,193 @@ fn command(executable: &Path, directory: &Path) -> Command {
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
-        .kill_on_drop(true);
+        .kill_on_drop(false);
+    #[cfg(unix)]
+    {
+        // Isolate the proxy engine in its own process group so stopping the
+        // host's process group during rolling handoff never kills a detached engine.
+        command.process_group(0);
+    }
     command
+}
+
+#[cfg(unix)]
+const DETACHED_TERM_WAIT: Duration = Duration::from_secs(2);
+#[cfg(unix)]
+const DETACHED_KILL_WAIT: Duration = Duration::from_secs(2);
+#[cfg(unix)]
+const DETACHED_POLL_INTERVAL: Duration = Duration::from_millis(10);
+
+#[cfg(unix)]
+fn validated_detached_targets(
+    engine_pid: Option<u32>,
+    engine_pgid: Option<u32>,
+) -> (Option<i32>, Option<i32>) {
+    let self_pid = nix::unistd::getpid().as_raw();
+    let self_pgid = nix::unistd::getpgrp().as_raw();
+    let pid = engine_pid
+        .and_then(|raw| i32::try_from(raw).ok())
+        .filter(|&pid| pid > 1 && pid != self_pid);
+    let pgid = engine_pgid
+        .and_then(|raw| i32::try_from(raw).ok())
+        .filter(|&pgid| pgid > 1 && pgid != self_pid && pgid != self_pgid);
+    (pid, pgid)
+}
+
+#[cfg(unix)]
+fn is_detached_target_alive(pid: Option<i32>, pgid: Option<i32>) -> bool {
+    use nix::{
+        errno::Errno,
+        sys::{
+            signal::{kill, killpg},
+            wait::{WaitPidFlag, WaitStatus, waitpid},
+        },
+        unistd::Pid,
+    };
+
+    let mut pid_alive = false;
+    if let Some(raw_pid) = pid {
+        let target = Pid::from_raw(raw_pid);
+        loop {
+            match waitpid(target, Some(WaitPidFlag::WNOHANG)) {
+                Ok(WaitStatus::Exited(_, _) | WaitStatus::Signaled(_, _, _)) => {
+                    // Reaped our own direct child process.
+                    break;
+                }
+                Ok(_) => {
+                    pid_alive = true;
+                    break;
+                }
+                Err(Errno::EINTR) => continue,
+                Err(_) => {
+                    // Not our unreaped child (reparented or already reaped): probe via signal 0.
+                    // Treat EPERM as non-signalable so cleanup never stalls on a recycled PID.
+                    pid_alive = kill(target, None).is_ok();
+                    break;
+                }
+            }
+        }
+    }
+    if pid_alive {
+        return true;
+    }
+    if let Some(raw_pgid) = pgid {
+        return killpg(Pid::from_raw(raw_pgid), None).is_ok();
+    }
+    false
+}
+
+#[cfg(unix)]
+fn signal_detached_target(pid: Option<i32>, pgid: Option<i32>, signal: nix::sys::signal::Signal) {
+    use nix::{
+        sys::signal::{kill, killpg},
+        unistd::Pid,
+    };
+    let pgid_sent = pgid.is_some_and(|raw_pgid| killpg(Pid::from_raw(raw_pgid), signal).is_ok());
+    if let Some(raw_pid) = pid
+        && (!pgid_sent || pgid != Some(raw_pid))
+    {
+        let _ = kill(Pid::from_raw(raw_pid), signal);
+    }
+}
+
+/// Safely terminate a detached proxy engine process and remove its directories.
+/// Idempotent if the process has already exited or the directories are already absent.
+pub(super) async fn cleanup_detached(
+    engine_pid: Option<u32>,
+    engine_pgid: Option<u32>,
+    directory: Option<&Path>,
+    extra_socket_dir: Option<&Path>,
+) {
+    #[cfg(unix)]
+    {
+        use nix::sys::signal::Signal;
+
+        let (pid, pgid) = validated_detached_targets(engine_pid, engine_pgid);
+        if (pid.is_some() || pgid.is_some()) && is_detached_target_alive(pid, pgid) {
+            signal_detached_target(pid, pgid, Signal::SIGTERM);
+            let term_deadline = tokio::time::Instant::now() + DETACHED_TERM_WAIT;
+            while is_detached_target_alive(pid, pgid) {
+                let now = tokio::time::Instant::now();
+                if now >= term_deadline {
+                    break;
+                }
+                tokio::time::sleep(DETACHED_POLL_INTERVAL.min(term_deadline - now)).await;
+            }
+            if is_detached_target_alive(pid, pgid) {
+                signal_detached_target(pid, pgid, Signal::SIGKILL);
+                let kill_deadline = tokio::time::Instant::now() + DETACHED_KILL_WAIT;
+                while is_detached_target_alive(pid, pgid) {
+                    let now = tokio::time::Instant::now();
+                    if now >= kill_deadline {
+                        break;
+                    }
+                    tokio::time::sleep(DETACHED_POLL_INTERVAL.min(kill_deadline - now)).await;
+                }
+            }
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = (engine_pid, engine_pgid);
+
+    for dir in [directory, extra_socket_dir].into_iter().flatten() {
+        if !dir.as_os_str().is_empty() {
+            match tokio::fs::remove_dir_all(dir).await {
+                Ok(()) => {}
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(_) => {}
+            }
+        }
+    }
+}
+
+/// Blocking counterpart to [`cleanup_detached`] for synchronous teardown paths.
+pub(super) fn cleanup_detached_blocking(
+    engine_pid: Option<u32>,
+    engine_pgid: Option<u32>,
+    directory: Option<&Path>,
+    extra_socket_dir: Option<&Path>,
+) {
+    #[cfg(unix)]
+    {
+        use nix::sys::signal::Signal;
+
+        let (pid, pgid) = validated_detached_targets(engine_pid, engine_pgid);
+        if (pid.is_some() || pgid.is_some()) && is_detached_target_alive(pid, pgid) {
+            signal_detached_target(pid, pgid, Signal::SIGTERM);
+            let term_deadline = std::time::Instant::now() + DETACHED_TERM_WAIT;
+            while is_detached_target_alive(pid, pgid) {
+                let now = std::time::Instant::now();
+                if now >= term_deadline {
+                    break;
+                }
+                std::thread::sleep(DETACHED_POLL_INTERVAL.min(term_deadline - now));
+            }
+            if is_detached_target_alive(pid, pgid) {
+                signal_detached_target(pid, pgid, Signal::SIGKILL);
+                let kill_deadline = std::time::Instant::now() + DETACHED_KILL_WAIT;
+                while is_detached_target_alive(pid, pgid) {
+                    let now = std::time::Instant::now();
+                    if now >= kill_deadline {
+                        break;
+                    }
+                    std::thread::sleep(DETACHED_POLL_INTERVAL.min(kill_deadline - now));
+                }
+            }
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = (engine_pid, engine_pgid);
+
+    for dir in [directory, extra_socket_dir].into_iter().flatten() {
+        if !dir.as_os_str().is_empty() {
+            match std::fs::remove_dir_all(dir) {
+                Ok(()) => {}
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(_) => {}
+            }
+        }
+    }
 }
 
 /// Always reap an owned child. Cancellation of the caller never drops the supervisor's close task.

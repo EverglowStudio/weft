@@ -4,8 +4,10 @@ use super::{
     engine::{Engine, EngineSource},
 };
 use crate::storage::{MAX_ROUTE_REQUESTS, RouteStore, RouteStoreError, validate_route_id};
+use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeMap, HashMap, HashSet, VecDeque},
+    path::PathBuf,
     sync::{
         Arc, Weak,
         atomic::{AtomicU64, Ordering},
@@ -42,6 +44,42 @@ pub struct RouteStatus {
     pub failure: Option<RouteError>,
 }
 
+/// Route lease detached from a host's [`RouteRuntime`] so active proxy
+/// connections survive host handoff/exit and are cleaned up once the transfer
+/// settles.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DetachedRouteLease {
+    pub lease: RouteLease,
+    pub engine_pid: Option<u32>,
+    pub engine_pgid: Option<u32>,
+    pub directory: Option<PathBuf>,
+    pub extra_socket_dir: Option<PathBuf>,
+}
+
+impl DetachedRouteLease {
+    /// Safely terminate the detached proxy engine (if any) and remove its
+    /// private generation directories. Idempotent if already exited or removed.
+    pub async fn cleanup(&self) {
+        super::engine::cleanup_detached(
+            self.engine_pid,
+            self.engine_pgid,
+            self.directory.as_deref(),
+            self.extra_socket_dir.as_deref(),
+        )
+        .await;
+    }
+
+    /// Blocking counterpart to [`Self::cleanup`] for synchronous teardown paths.
+    pub fn cleanup_blocking(&self) {
+        super::engine::cleanup_detached_blocking(
+            self.engine_pid,
+            self.engine_pgid,
+            self.directory.as_deref(),
+            self.extra_socket_dir.as_deref(),
+        );
+    }
+}
+
 /// Dropping a permit revokes its clients. Explicit proxy release also reaps its
 /// dedicated engine, including outbound handshakes absent from the controller tracker.
 pub struct RoutePermit {
@@ -67,6 +105,24 @@ impl RoutePermit {
     /// replayed after completion.
     pub async fn release_and_retire(self) -> Result<(), RouteError> {
         self.release_inner(true).await
+    }
+    /// Detach the active lease from the host runtime for rolling handoff without
+    /// cancelling the lease or terminating its proxy engine. The caller becomes
+    /// responsible for invoking [`DetachedRouteLease::cleanup`] once the
+    /// transferred work settles.
+    pub async fn detach_for_handoff(mut self) -> Result<DetachedRouteLease, RouteError> {
+        let tx = self.release.as_ref().ok_or(RouteError::Unavailable)?.clone();
+        let (reply, receive) = oneshot::channel();
+        tx.send(Command::DetachForHandoff {
+            id: self.lease.lease_id.clone(),
+            reply,
+        })
+        .await
+        .map_err(|_| RouteError::Unavailable)?;
+        // Command is queued for the actor; disarm Drop so it neither cancels the
+        // lease nor races with a Release command.
+        self.release = None;
+        receive.await.map_err(|_| RouteError::Unavailable)?
     }
     async fn release_inner(mut self, retire: bool) -> Result<(), RouteError> {
         self.cancellation.cancel();
@@ -130,6 +186,10 @@ enum Command {
         id: String,
         retire: Option<(String, String, u64)>,
         reply: Option<oneshot::Sender<Result<(), RouteError>>>,
+    },
+    DetachForHandoff {
+        id: String,
+        reply: oneshot::Sender<Result<DetachedRouteLease, RouteError>>,
     },
     RetireAttempt {
         plugin_id: String,
@@ -659,6 +719,30 @@ impl Actor {
                     result?;
                 }
             }
+            Command::DetachForHandoff { id, reply } => {
+                let already_cancelled = self.active.get(&id).is_some_and(|active| {
+                    active.cancellation.is_cancelled() || active.caller.is_cancelled()
+                });
+                if reply.is_closed() || already_cancelled {
+                    let result = self.release(&id).await;
+                    let fatal = matches!(result, Err(RouteError::Shutdown | RouteError::Storage));
+                    if let Err(error) = &result {
+                        self.record_failure(error.clone());
+                    }
+                    if fatal {
+                        self.fail_closed().await;
+                    }
+                    let _ = reply.send(Err(RouteError::Unavailable));
+                    if fatal {
+                        result?;
+                    }
+                    return Ok(());
+                }
+                let result = self.detach_for_handoff(&id);
+                if let Err(Ok(detached)) = reply.send(result) {
+                    detached.cleanup().await;
+                }
+            }
             Command::RetireAttempt {
                 plugin_id,
                 request_id,
@@ -1041,6 +1125,28 @@ impl Actor {
             self.finished.pop_front();
         }
         self.finished.push_back((id.to_owned(), result));
+    }
+
+    fn detach_for_handoff(&mut self, id: &str) -> Result<DetachedRouteLease, RouteError> {
+        let active = self.active.remove(id).ok_or(RouteError::Unavailable)?;
+        if let Some(engine) = self.engines.remove(id) {
+            let (engine_pid, engine_pgid, directory, extra_socket_dir) = engine.detach();
+            Ok(DetachedRouteLease {
+                lease: active.lease,
+                engine_pid,
+                engine_pgid,
+                directory: Some(directory),
+                extra_socket_dir,
+            })
+        } else {
+            Ok(DetachedRouteLease {
+                lease: active.lease,
+                engine_pid: None,
+                engine_pgid: None,
+                directory: None,
+                extra_socket_dir: None,
+            })
+        }
     }
 
     async fn release(&mut self, id: &str) -> Result<(), RouteError> {

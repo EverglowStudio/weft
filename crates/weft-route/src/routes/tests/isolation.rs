@@ -284,3 +284,211 @@ async fn three_providers_hold_four_proxy_processes_each_without_an_idle_validati
             .all(|lease| lease.cancellation().is_cancelled())
     );
 }
+
+#[tokio::test]
+async fn detached_handoff_lease_survives_runtime_close_and_cleans_up_once() {
+    let (directory, owner, runtime, node) = fixture("normal").await;
+    let permit = runtime
+        .acquire(
+            request(
+                "provider-handoff",
+                "transfer-1",
+                1,
+                RouteSelection::Node(node.clone()),
+            ),
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    let sibling = runtime
+        .acquire(
+            request("provider-sibling", "transfer-2", 1, RouteSelection::Node(node)),
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+
+    assert!(matches!(
+        permit.lease().endpoint,
+        RouteEndpoint::Mixed { .. }
+    ));
+    let generation_dir = lease_directory(directory.path(), &permit);
+    let sibling_dir = lease_directory(directory.path(), &sibling);
+    let engine_pid = pid(&generation_dir);
+    let sibling_pid = pid(&sibling_dir);
+    assert_ne!(engine_pid, sibling_pid);
+
+    // Use an independent transport token, matching a detached worker connection.
+    let client = RouteClient::new(permit.lease().clone(), CancellationToken::new()).unwrap();
+    let mut socket = client.connect_tcp("handoff.invalid", 443).await.unwrap();
+    echo(&mut socket, b"before detach").await;
+
+    let permit_cancel = permit.cancellation();
+    let expected_lease = permit.lease().clone();
+    let detached = permit.detach_for_handoff().await.unwrap();
+
+    assert!(
+        !permit_cancel.is_cancelled(),
+        "detach_for_handoff must not cancel active.cancellation"
+    );
+    assert_eq!(detached.lease, expected_lease);
+    assert_eq!(detached.engine_pid, Some(engine_pid as u32));
+    assert_eq!(detached.engine_pgid, Some(engine_pid as u32));
+    assert_eq!(detached.directory.as_deref(), Some(generation_dir.as_path()));
+    assert_eq!(
+        nix::unistd::getpgid(Some(nix::unistd::Pid::from_raw(engine_pid))),
+        Ok(nix::unistd::Pid::from_raw(engine_pid))
+    );
+    assert_ne!(engine_pid, nix::unistd::getpgrp().as_raw());
+
+    let encoded = serde_json::to_string(&detached).unwrap();
+    let decoded: DetachedRouteLease = serde_json::from_str(&encoded).unwrap();
+    assert_eq!(decoded, detached);
+
+    echo(&mut socket, b"after detach before close").await;
+
+    runtime.close().await.unwrap();
+    owner.close().await.unwrap();
+
+    // Non-detached sibling engine is still reaped normally on runtime close.
+    assert_reaped(sibling_pid);
+    assert!(!sibling_dir.exists());
+
+    // Detached proxy engine and its TCP connection survive runtime close intact.
+    assert_eq!(
+        nix::sys::signal::kill(nix::unistd::Pid::from_raw(engine_pid), None),
+        Ok(())
+    );
+    assert!(generation_dir.exists());
+    echo(&mut socket, b"after runtime close").await;
+
+    // Settlement cleanup terminates the proxy engine cleanly and removes its directory.
+    tokio::time::timeout(Duration::from_secs(5), decoded.cleanup())
+        .await
+        .unwrap();
+    assert_reaped(engine_pid);
+    assert!(!generation_dir.exists());
+
+    let mut byte = [0];
+    assert_eq!(
+        tokio::time::timeout(Duration::from_secs(2), socket.read(&mut byte))
+            .await
+            .unwrap()
+            .unwrap(),
+        0
+    );
+
+    // Cleanup must be idempotent when invoked again after exit/removal.
+    decoded.cleanup().await;
+}
+
+#[tokio::test]
+async fn detached_handoff_cleanup_handles_sigkill_fallback_direct_lease_and_unsafe_pids() {
+    // 1. Proxy engine ignoring SIGTERM is still terminated via SIGKILL fallback.
+    {
+        let (directory, owner, runtime, node) = fixture("ignore-term").await;
+        let permit = runtime
+            .acquire(
+                request(
+                    "provider-ignore-term",
+                    "transfer-kill",
+                    1,
+                    RouteSelection::Node(node),
+                ),
+                CancellationToken::new(),
+            )
+            .await
+            .unwrap();
+        let generation_dir = lease_directory(directory.path(), &permit);
+        let engine_pid = pid(&generation_dir);
+        let client = RouteClient::new(permit.lease().clone(), CancellationToken::new()).unwrap();
+        let mut socket = client.connect_tcp("handoff-kill.invalid", 443).await.unwrap();
+        echo(&mut socket, b"ignore-term before close").await;
+
+        let detached = permit.detach_for_handoff().await.unwrap();
+        runtime.close().await.unwrap();
+        owner.close().await.unwrap();
+
+        assert_eq!(
+            nix::sys::signal::kill(nix::unistd::Pid::from_raw(engine_pid), None),
+            Ok(())
+        );
+        echo(&mut socket, b"ignore-term after close").await;
+
+        tokio::time::timeout(Duration::from_secs(8), detached.cleanup())
+            .await
+            .unwrap();
+        assert_reaped(engine_pid);
+        assert!(!generation_dir.exists());
+        let mut byte = [0];
+        assert_eq!(
+            tokio::time::timeout(Duration::from_secs(2), socket.read(&mut byte))
+                .await
+                .unwrap()
+                .unwrap(),
+            0
+        );
+    }
+
+    // 2. Direct leases detach with no engine PID or directories.
+    let direct_lease = {
+        let owner = fixture_store::owner("sqlite::memory:").await.unwrap();
+        let runtime = crate::routes::attach_routes(&owner, None, Default::default())
+            .await
+            .unwrap();
+        let permit = runtime
+            .acquire(
+                request("provider-direct", "direct-1", 1, RouteSelection::Direct),
+                CancellationToken::new(),
+            )
+            .await
+            .unwrap();
+        let expected_lease = permit.lease().clone();
+        let detached = permit.detach_for_handoff().await.unwrap();
+        assert_eq!(detached.lease, expected_lease);
+        assert_eq!(detached.engine_pid, None);
+        assert_eq!(detached.engine_pgid, None);
+        assert_eq!(detached.directory, None);
+        assert_eq!(detached.extra_socket_dir, None);
+        runtime.close().await.unwrap();
+        owner.close().await.unwrap();
+        detached.cleanup().await;
+        expected_lease
+    };
+
+    // 3. Unsafe PIDs/PGIDs (0, 1, self, self PGID, out-of-range) are ignored while
+    //    directories and extra_socket_dir are still cleaned up safely.
+    let temp = tempfile::tempdir().unwrap();
+    let dir_a = temp.path().join("gen-a");
+    let extra_a = temp.path().join("extra-a");
+    let extra_b = temp.path().join("extra-b");
+    std::fs::create_dir(&dir_a).unwrap();
+    std::fs::create_dir(&extra_a).unwrap();
+    std::fs::create_dir(&extra_b).unwrap();
+
+    let self_pid = std::process::id();
+    let self_pgid = u32::try_from(nix::unistd::getpgrp().as_raw()).unwrap();
+
+    let unsafe_async = DetachedRouteLease {
+        lease: direct_lease.clone(),
+        engine_pid: Some(self_pid),
+        engine_pgid: Some(self_pgid),
+        directory: Some(dir_a.clone()),
+        extra_socket_dir: Some(extra_a.clone()),
+    };
+    unsafe_async.cleanup().await;
+    assert!(!dir_a.exists());
+    assert!(!extra_a.exists());
+
+    for (engine_pid, engine_pgid) in [(Some(0), Some(1)), (Some(1), Some(u32::MAX))] {
+        let unsafe_sync = DetachedRouteLease {
+            lease: direct_lease.clone(),
+            engine_pid,
+            engine_pgid,
+            directory: None,
+            extra_socket_dir: Some(extra_b.clone()),
+        };
+        unsafe_sync.cleanup_blocking();
+    }
+    assert!(!extra_b.exists());
+}
