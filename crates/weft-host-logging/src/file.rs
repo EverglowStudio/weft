@@ -51,15 +51,12 @@ pub(crate) struct FileSink {
     _lock: FileLock,
 }
 
-fn is_valid_sink_name(name: &str) -> bool {
-    !name.is_empty()
-        && name.len() <= MAX_SINK_NAME_BYTES
-        && name != "."
-        && name != ".."
-        && !name.contains("..")
-        && name
+fn is_valid_file_prefix(prefix: &str) -> bool {
+    !prefix.is_empty()
+        && prefix.len() <= MAX_SINK_NAME_BYTES
+        && prefix
             .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
 }
 
 pub(crate) fn validate_sink_names(
@@ -67,29 +64,24 @@ pub(crate) fn validate_sink_names(
     lock_name: &str,
     file_prefix: &str,
 ) -> Result<(), OutputError> {
-    if !is_valid_sink_name(lock_name) {
-        return Err(OutputError::new(
-            "validate lock name",
-            directory,
-            io::Error::new(io::ErrorKind::InvalidInput, "invalid log lock filename"),
-        ));
-    }
-    if !is_valid_sink_name(file_prefix) {
+    if !is_valid_file_prefix(file_prefix) {
         return Err(OutputError::new(
             "validate file prefix",
             directory,
-            io::Error::new(io::ErrorKind::InvalidInput, "invalid log file prefix"),
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "invalid log file prefix: use 1..=64 ASCII alphanumeric, '-' or '_' bytes without '.'",
+            ),
         ));
     }
-    if lock_name == log_filename(file_prefix, 0)
-        || (1..=HISTORY_FILES).any(|index| lock_name == log_filename(file_prefix, index))
-    {
+    let expected_lock = format!("{file_prefix}.lock");
+    if lock_name != expected_lock {
         return Err(OutputError::new(
             "validate lock name",
             directory,
             io::Error::new(
                 io::ErrorKind::InvalidInput,
-                "log lock filename must not collide with log output files",
+                "invalid log lock filename: must equal '<file_prefix>.lock'",
             ),
         ));
     }

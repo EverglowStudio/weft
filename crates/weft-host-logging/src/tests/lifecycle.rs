@@ -318,18 +318,20 @@ async fn named_slots_coexist_in_one_directory_while_duplicate_locks_fail() {
         .expect("open green slot concurrently");
 
     assert!(matches!(
-        Logging::open_named(
-            directory.path(),
-            "info",
-            "host-blue.lock",
-            "host-blue-other",
-        ),
+        Logging::open_named(directory.path(), "info", "host-blue.lock", "host-blue"),
         Err(InitError::AlreadyOwned)
     ));
     assert!(matches!(
         Logging::open_named(directory.path(), "info", "host-green.lock", "host-green"),
         Err(InitError::AlreadyOwned)
     ));
+    // A distinct lock name targeting an existing prefix is rejected before lock open.
+    let Err(InitError::Output(mismatch)) =
+        Logging::open_named(directory.path(), "info", "other.lock", "host-blue")
+    else {
+        panic!("expected InvalidInput for mismatched lock name");
+    };
+    assert_eq!(mismatch.source.kind(), io::ErrorKind::InvalidInput);
 
     emit(&blue, 10);
     emit(&green, 20);
@@ -356,6 +358,8 @@ async fn named_slots_coexist_in_one_directory_while_duplicate_locks_fail() {
 async fn open_named_rejects_invalid_names_before_creating_directory() {
     let parent = tempfile::tempdir().expect("parent directory");
     let missing = parent.path().join("never-created");
+    let too_long_prefix = "a".repeat(65);
+    let too_long_lock = format!("{too_long_prefix}.lock");
     for (lock_name, file_prefix) in [
         ("", "host"),
         ("host.lock", ""),
@@ -369,9 +373,18 @@ async fn open_named_rejects_invalid_names_before_creating_directory() {
         ("host.lock", "a/b"),
         ("host.lock", "bad name"),
         ("host.lock", "host..blue"),
+        // Dotted prefixes collide with rotation history files like `host.1.jsonl`.
+        ("host.1.lock", "host.1"),
+        ("host.blue.lock", "host.blue"),
+        ("host.lock", "host.1"),
+        // Mismatched lock names cannot serialize writers sharing a prefix.
+        ("other.lock", "host"),
+        ("host-blue.lock", "host-green"),
+        ("host-blue.lock", "host-blue-other"),
         ("host-blue.jsonl", "host-blue"),
         ("host-blue.1.jsonl", "host-blue"),
         ("host-blue.4.jsonl", "host-blue"),
+        (too_long_lock.as_str(), too_long_prefix.as_str()),
     ] {
         let Err(InitError::Output(error)) =
             Logging::open_named(&missing, "info", lock_name, file_prefix)

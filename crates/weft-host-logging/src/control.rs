@@ -190,7 +190,9 @@ impl Logging {
 
     /// Open a slot-scoped log sink using explicit `lock_name` and `file_prefix`
     /// so multiple host generations can coexist in one log directory without lock
-    /// or file collisions.
+    /// or file collisions. `file_prefix` must be 1..=64 ASCII alphanumeric, `-`,
+    /// or `_` bytes (never containing `.`), and `lock_name` must equal
+    /// `"{file_prefix}.lock"`.
     pub fn open_named(
         directory: impl AsRef<Path>,
         filter: &str,
