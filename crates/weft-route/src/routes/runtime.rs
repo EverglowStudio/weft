@@ -510,7 +510,7 @@ impl Actor {
         if let Some(options) = &self.options
             && !catalog.nodes.is_empty()
         {
-            self.validation = Some(options.start(catalog, &self.stop).await?);
+            self.validation = Some(options.start_validation(catalog, &self.stop).await?);
             self.close_engines().await?;
         }
         if self.stop.is_cancelled() {
@@ -1403,12 +1403,86 @@ impl OwnerCloseHook for RouteRuntime {
     }
 }
 
+/// Verified standby route state that checked the artifact and catalog read-only
+/// without mutating storage or attaching active routing.
+pub struct StandbyRoutes {
+    owner: Arc<Owner>,
+    options: Option<EngineSource>,
+    capacity: ProviderCapacity,
+    catalog: RouteCatalogState,
+}
+
+impl StandbyRoutes {
+    /// Read-only route catalog snapshot observed during standby verification.
+    pub fn catalog(&self) -> &RouteCatalogState {
+        &self.catalog
+    }
+
+    /// Promote standby routes into an active [`RouteRuntime`] by running
+    /// `Actor::rebuild()` and attaching the close hook to the owner.
+    pub async fn activate(self) -> Result<Arc<RouteRuntime>, weft_core::ConnectError> {
+        attach_route_source(&self.owner, self.options, self.capacity).await
+    }
+}
+
+impl RouteRuntime {
+    /// Alias for [`attach_routes_standby`].
+    pub async fn open_standby(
+        owner: &Arc<Owner>,
+        options: Option<RouteEngineConfig>,
+        capacity: ProviderCapacity,
+    ) -> Result<StandbyRoutes, RouteError> {
+        attach_routes_standby(owner, options, capacity).await
+    }
+}
+
 pub async fn attach_routes(
     owner: &Arc<Owner>,
     options: Option<RouteEngineConfig>,
     capacity: ProviderCapacity,
 ) -> Result<Arc<RouteRuntime>, weft_core::ConnectError> {
     attach_route_source(owner, options.map(EngineSource::Mihomo), capacity).await
+}
+
+/// Verify the route artifact and catalog read-only for a standby host without
+/// writing `route_reserve_generation` or `route_activate_catalog` to storage.
+pub async fn attach_routes_standby(
+    owner: &Arc<Owner>,
+    options: Option<RouteEngineConfig>,
+    capacity: ProviderCapacity,
+) -> Result<StandbyRoutes, RouteError> {
+    attach_route_source_standby(owner, options.map(EngineSource::Mihomo), capacity).await
+}
+
+pub(super) async fn attach_route_source_standby(
+    owner: &Arc<Owner>,
+    options: Option<EngineSource>,
+    capacity: ProviderCapacity,
+) -> Result<StandbyRoutes, RouteError> {
+    owner.ensure_open().map_err(|_| RouteError::Unavailable)?;
+    if owner.close_hook::<RouteRuntime>().is_some() {
+        return Err(RouteError::Invalid);
+    }
+    let catalog = owner
+        .storage(|store| Box::pin(async move { Ok(store.route_catalog().await) }))
+        .await
+        .map_err(|_| RouteError::Storage)??;
+    if options.is_none() && requires_engine(&catalog) {
+        return Err(RouteError::Unavailable);
+    }
+    if let Some(source) = &options {
+        source.verify_standby_artifact().await?;
+        source.validate_catalog(&catalog.active)?;
+        if let Some(candidate) = &catalog.candidate {
+            source.validate_catalog(candidate)?;
+        }
+    }
+    Ok(StandbyRoutes {
+        owner: owner.clone(),
+        options,
+        capacity,
+        catalog,
+    })
 }
 
 pub(super) async fn attach_route_source(

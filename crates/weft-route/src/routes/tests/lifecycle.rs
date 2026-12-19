@@ -226,3 +226,204 @@ async fn failed_candidate_preserves_last_good_and_can_be_explicitly_restored_aft
         owner.close().await.unwrap();
     }
 }
+
+#[tokio::test]
+async fn standby_verification_makes_zero_db_writes_and_activates_only_on_promotion() {
+    use sea_orm::{SqliteTransactionMode, TransactionOptions, TransactionTrait};
+
+    let directory = tempfile::tempdir().unwrap();
+    let url = database_url(directory.path());
+    let writer = fixture_store::open(&url).await.unwrap();
+    let inlet = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    let catalog = parsed(inlet.local_addr().unwrap().port());
+    drop(inlet);
+    writer.route_stage_catalog(catalog.clone()).await.unwrap();
+
+    let owner = Owner::open_existing(&url).await.unwrap();
+    let executable = directory.path().join("fixture-engine.py");
+    std::fs::write(&executable, include_str!("fixture_engine.py")).unwrap();
+    std::fs::set_permissions(&executable, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+    // Hold a real SQLite IMMEDIATE write transaction in another pool so any DB
+    // write from standby verification would block or fail.
+    let held_write = writer
+        .connection()
+        .begin_with_options(TransactionOptions {
+            sqlite_transaction_mode: Some(SqliteTransactionMode::Immediate),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+
+    // Direct-only standby fails closed when catalog has enabled proxy nodes, without writing.
+    let no_engine = tokio::time::timeout(
+        Duration::from_secs(2),
+        attach_routes_standby(&owner, None, Default::default()),
+    )
+    .await
+    .expect("standby check must not block on held DB writer");
+    assert!(matches!(no_engine, Err(RouteError::Unavailable)));
+
+    // Standby with an engine verifies artifact + catalog strictly read-only.
+    let source = EngineSource::Fixture {
+        executable,
+        directory: directory.path().to_path_buf(),
+        controller: "127.0.0.1:0".parse().unwrap(),
+        mode: "normal".into(),
+    };
+    let standby = tokio::time::timeout(
+        Duration::from_secs(2),
+        crate::routes::runtime::attach_route_source_standby(
+            &owner,
+            Some(source),
+            Default::default(),
+        ),
+    )
+    .await
+    .expect("standby must not attempt DB writes while writer transaction is held")
+    .unwrap();
+
+    assert_eq!(standby.catalog().generation, 0);
+    assert!(standby.catalog().candidate.as_ref() == Some(&catalog));
+    assert!(routes(&owner).is_err());
+
+    // Confirm zero mutations occurred while the writer transaction is still held,
+    // then release it and double-check via the writer pool too.
+    let before_owner = route_catalog(&owner).await.unwrap();
+    assert_eq!(before_owner.generation, 0);
+    assert!(before_owner.candidate.as_ref() == Some(&catalog));
+    assert!(before_owner.active == RouteCatalog::default());
+
+    held_write.commit().await.unwrap();
+    let before = writer.route_catalog().await.unwrap();
+    assert_eq!(before.generation, 0);
+    assert!(before.candidate.as_ref() == Some(&catalog));
+    assert!(before.active == RouteCatalog::default());
+
+    // Promotion runs Actor::rebuild() and attaches active routing.
+    let runtime = standby.activate().await.unwrap();
+    assert!(routes(&owner).is_ok());
+    let after = writer.route_catalog().await.unwrap();
+    assert!(after.generation >= 1);
+    assert!(after.active == catalog);
+    assert!(after.candidate.is_none());
+
+    let permit = runtime
+        .acquire(
+            request(
+                "provider",
+                "post-promotion",
+                1,
+                RouteSelection::Node(after.active.nodes[0].id.clone()),
+            ),
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    permit.release().await.unwrap();
+    owner.close().await.unwrap();
+    writer.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn standby_rejects_tampered_mihomo_archive_without_db_writes() {
+    let directory = tempfile::tempdir().unwrap();
+    let url = database_url(directory.path());
+    let owner = fixture_store::owner(&url).await.unwrap();
+    let archive_path = directory.path().join("mihomo.gz");
+    let expected = b"verified-archive-bytes".to_vec();
+    std::fs::write(&archive_path, &expected).unwrap();
+    let artifact = MihomoArtifact::test_fixture(archive_path.clone(), expected);
+
+    // Intact archive passes standby verification with zero generation bumps.
+    let standby = RouteRuntime::open_standby(
+        &owner,
+        Some(RouteEngineConfig {
+            artifact: artifact.clone(),
+            directory: directory.path().to_path_buf(),
+            controller: "127.0.0.1:0".parse().unwrap(),
+        }),
+        Default::default(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(standby.catalog().generation, 0);
+    drop(standby);
+
+    // Tamper with the on-disk archive and confirm standby fails closed with Artifact.
+    std::fs::write(&archive_path, b"tampered-archive-bytes").unwrap();
+    let result = attach_routes_standby(
+        &owner,
+        Some(RouteEngineConfig {
+            artifact,
+            directory: directory.path().to_path_buf(),
+            controller: "127.0.0.1:0".parse().unwrap(),
+        }),
+        Default::default(),
+    )
+    .await;
+    assert!(matches!(result, Err(RouteError::Artifact)));
+    assert_eq!(route_catalog(&owner).await.unwrap().generation, 0);
+    owner.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn validation_binds_ephemeral_controller_port_and_avoids_fixed_port_collision() {
+    let directory = tempfile::tempdir().unwrap();
+    let executable = directory.path().join("fixture-engine.py");
+    std::fs::write(&executable, include_str!("fixture_engine.py")).unwrap();
+    std::fs::set_permissions(&executable, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+    // Occupy the configured fixed controller port for the entire duration of validation,
+    // simulating an active host's fixed controller port.
+    let occupied_controller = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    let fixed_controller = occupied_controller.local_addr().unwrap();
+
+    let inlet = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    let catalog = parsed(inlet.local_addr().unwrap().port());
+    drop(inlet);
+
+    let owner = fixture_store::owner(&database_url(directory.path()))
+        .await
+        .unwrap();
+    stage(&owner, catalog.clone()).await;
+
+    // Non-loopback controller must still be rejected.
+    let bad_source = EngineSource::Fixture {
+        executable: executable.clone(),
+        directory: directory.path().to_path_buf(),
+        controller: "0.0.0.0:19090".parse().unwrap(),
+        mode: "normal".into(),
+    };
+    assert!(matches!(
+        crate::routes::runtime::attach_route_source_standby(
+            &owner,
+            Some(bad_source),
+            Default::default(),
+        )
+        .await,
+        Err(RouteError::Invalid)
+    ));
+
+    // With fixed_controller held open by `occupied_controller`, standby + activate
+    // must validate on an ephemeral loopback port without EADDRINUSE.
+    let source = EngineSource::Fixture {
+        executable,
+        directory: directory.path().to_path_buf(),
+        controller: fixed_controller,
+        mode: "normal".into(),
+    };
+    let standby = crate::routes::runtime::attach_route_source_standby(
+        &owner,
+        Some(source),
+        Default::default(),
+    )
+    .await
+    .unwrap();
+    let runtime = standby.activate().await.unwrap();
+    assert!(route_catalog(&owner).await.unwrap().active == catalog);
+
+    drop(occupied_controller);
+    runtime.close().await.unwrap();
+    owner.close().await.unwrap();
+}

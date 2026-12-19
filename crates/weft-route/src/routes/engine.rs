@@ -33,6 +33,26 @@ impl MihomoArtifact {
             .await
             .map_err(|_| RouteError::Artifact)?
     }
+
+    /// Re-verify that the on-disk archive still matches the verified release bytes.
+    pub async fn verify_current(&self) -> Result<(), RouteError> {
+        let artifact = self.clone();
+        tokio::task::spawn_blocking(move || {
+            let verified = &artifact.0;
+            check_current_archive(&verified.path, &verified.compressed)
+        })
+        .await
+        .map_err(|_| RouteError::Artifact)?
+    }
+
+    #[cfg(test)]
+    pub(super) fn test_fixture(path: PathBuf, compressed: Vec<u8>) -> Self {
+        Self(Arc::new(VerifiedArchive {
+            path,
+            compressed: compressed.into_boxed_slice(),
+            executable: Vec::new().into_boxed_slice(),
+        }))
+    }
 }
 
 #[derive(Clone)]
@@ -56,7 +76,52 @@ pub(super) enum EngineSource {
     },
 }
 
+fn allocate_ephemeral_controller(catalog: &RouteCatalog) -> Result<SocketAddr, RouteError> {
+    use std::net::{Ipv4Addr, TcpListener};
+    let mut collided = Vec::new();
+    for _ in 0..16 {
+        let listener =
+            TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).map_err(|_| RouteError::Engine)?;
+        let address = listener.local_addr().map_err(|_| RouteError::Engine)?;
+        if !catalog
+            .nodes
+            .iter()
+            .any(|node| node.mixed_port == address.port())
+        {
+            drop(listener);
+            drop(collided);
+            return Ok(address);
+        }
+        collided.push(listener);
+    }
+    Err(RouteError::Engine)
+}
+
+fn validation_only_controller(
+    configured: SocketAddr,
+    catalog: &RouteCatalog,
+) -> Result<SocketAddr, RouteError> {
+    if !configured.ip().is_loopback() {
+        return Err(RouteError::Invalid);
+    }
+    if configured.port() != 0 {
+        return Ok(configured);
+    }
+    let port = (1024u16..=u16::MAX)
+        .find(|&port| !catalog.nodes.iter().any(|node| node.mixed_port == port))
+        .ok_or(RouteError::Invalid)?;
+    Ok(SocketAddr::new(configured.ip(), port))
+}
+
 impl EngineSource {
+    fn controller_addr(&self) -> SocketAddr {
+        match self {
+            Self::Mihomo(config) => config.controller,
+            #[cfg(test)]
+            Self::Fixture { controller, .. } => *controller,
+        }
+    }
+
     pub(super) async fn start_lease(
         &self,
         catalog: &RouteCatalog,
@@ -92,12 +157,67 @@ impl EngineSource {
     }
 
     pub(super) fn validate_catalog(&self, catalog: &RouteCatalog) -> Result<(), RouteError> {
-        let controller = match self {
-            Self::Mihomo(config) => config.controller,
-            #[cfg(test)]
-            Self::Fixture { controller, .. } => *controller,
-        };
+        let controller = validation_only_controller(self.controller_addr(), catalog)?;
         config::generate(catalog, controller, "validation-only").map(|_| ())
+    }
+
+    pub(super) async fn verify_standby_artifact(&self) -> Result<(), RouteError> {
+        if !self.controller_addr().ip().is_loopback() {
+            return Err(RouteError::Invalid);
+        }
+        match self {
+            Self::Mihomo(config) => {
+                config.artifact.verify_current().await?;
+                let metadata = tokio::fs::metadata(&config.directory)
+                    .await
+                    .map_err(|_| RouteError::Engine)?;
+                if !metadata.is_dir() {
+                    return Err(RouteError::Engine);
+                }
+                Ok(())
+            }
+            #[cfg(test)]
+            Self::Fixture {
+                executable,
+                directory,
+                ..
+            } => {
+                let exec_meta = tokio::fs::metadata(executable)
+                    .await
+                    .map_err(|_| RouteError::Artifact)?;
+                if !exec_meta.is_file() {
+                    return Err(RouteError::Artifact);
+                }
+                let dir_meta = tokio::fs::metadata(directory)
+                    .await
+                    .map_err(|_| RouteError::Engine)?;
+                if !dir_meta.is_dir() {
+                    return Err(RouteError::Engine);
+                }
+                Ok(())
+            }
+        }
+    }
+
+    /// Spawn a temporary catalog-validation engine on a fresh ephemeral loopback
+    /// controller port so validation never collides with an active host's fixed
+    /// controller port.
+    pub(super) async fn start_validation(
+        &self,
+        catalog: &RouteCatalog,
+        stop: &CancellationToken,
+    ) -> Result<Engine, RouteError> {
+        if !self.controller_addr().ip().is_loopback() {
+            return Err(RouteError::Invalid);
+        }
+        let controller_address = allocate_ephemeral_controller(catalog)?;
+        let mut source = self.clone();
+        match &mut source {
+            Self::Mihomo(options) => options.controller = controller_address,
+            #[cfg(test)]
+            Self::Fixture { controller, .. } => *controller = controller_address,
+        }
+        source.start(catalog, stop).await
     }
 
     pub(super) async fn start(
@@ -107,6 +227,17 @@ impl EngineSource {
     ) -> Result<Engine, RouteError> {
         if stop.is_cancelled() {
             return Err(RouteError::Cancelled);
+        }
+        let configured = self.controller_addr();
+        if configured.ip().is_loopback() && configured.port() == 0 {
+            let controller_address = allocate_ephemeral_controller(catalog)?;
+            let mut source = self.clone();
+            match &mut source {
+                Self::Mihomo(options) => options.controller = controller_address,
+                #[cfg(test)]
+                Self::Fixture { controller, .. } => *controller = controller_address,
+            }
+            return Box::pin(source.start(catalog, stop)).await;
         }
         match self {
             Self::Mihomo(config) => Engine::start(config, catalog, stop).await,
