@@ -872,3 +872,869 @@ async fn ssh_loopback_workspace_file_auth_and_empty_scope_fail_closed() {
     assert_eq!(store.pin_count(&shared_manifest.hash).unwrap(), 0);
     owner.close().await.expect("close owner");
 }
+
+#[tokio::test]
+async fn shared_cas_selected_set_file_cannot_promote_other_workspace_blob_to_ready() {
+    use futures::StreamExt;
+    use weft_core::items::LocalFileStatus;
+    use weft_storage::pairings::{PairingRecord, PairingRoute};
+
+    let dir = tempfile::tempdir().expect("tempdir");
+
+    // Remote peer serving ONLY Workspace A (does NOT hold Workspace B's secret blob).
+    let remote_store = FileStore::open(dir.path().join("remote-cas")).expect("remote CAS");
+    let remote_owner = Owner::open("sqlite::memory:").await.expect("remote owner");
+    remote_owner
+        .attach_files(remote_store.clone())
+        .expect("attach remote CAS");
+    let blob_a_bytes = b"workspace-a-legitimate-payload-bytes".to_vec();
+    let blob_a = import_blob(&dir, &remote_store, "remote-a.bin", &blob_a_bytes);
+    let space_a = space("app-cas", "ws-a");
+    let space_b = space("app-cas", "ws-b");
+    let _remote_item_a =
+        bind_ready_file(&remote_owner, &space_a, "remote-seed-a", "a", &blob_a).await;
+    let remote_ep = TlsWorkspaceEndpoint::start(
+        remote_owner.clone(),
+        remote_store.clone(),
+        "app-cas",
+        "ws-a",
+        TOKEN_A,
+    )
+    .await;
+
+    // Local node with a SHARED CAS serving BOTH Workspace A and Workspace B.
+    let shared_store = FileStore::open(dir.path().join("local-shared-cas")).expect("shared CAS");
+    let local_owner = Owner::open("sqlite::memory:").await.expect("local owner");
+    local_owner
+        .attach_files(shared_store.clone())
+        .expect("attach shared CAS");
+
+    // Workspace A legitimately has blob_a in shared CAS; Workspace B has blob_b in the SAME CAS.
+    let local_a = import_blob(&dir, &shared_store, "local-a.bin", &blob_a_bytes);
+    assert_eq!(local_a, blob_a);
+    let blob_b_bytes = b"workspace-b-secret-blob-in-shared-cas".to_vec();
+    let blob_b = import_blob(&dir, &shared_store, "local-b.bin", &blob_b_bytes);
+
+    let item_a = bind_ready_file(&local_owner, &space_a, "local-seed-a", "a", &blob_a).await;
+    let _item_b = bind_ready_file(&local_owner, &space_b, "local-seed-b", "b", &blob_b).await;
+
+    // Save an enabled pairing for Workspace A pointing at the workspace-A-scoped remote peer.
+    let pairing = PairingRecord {
+        id: "peer-a".into(),
+        app_id: space_a.app_id.clone(),
+        workspace_id: space_a.workspace_id.clone(),
+        base_url: remote_ep.base_url.clone(),
+        trusted_cert_pem: remote_ep.cert_pem.clone(),
+        bearer_token: TOKEN_A.into(),
+        route: PairingRoute::Https,
+        enabled: true,
+    };
+    local_owner
+        .storage_write(move |store| {
+            Box::pin(async move {
+                store
+                    .pairing_save(pairing)
+                    .await
+                    .map(|_| ())
+                    .map_err(|error| weft_core::ConnectError::internal(error.to_string()))
+            })
+        })
+        .await
+        .expect("save pairing");
+
+    // Select item_a so `selected = true` is persisted on (ws-a, item_a).
+    local_owner
+        .item_select_file(space_a.clone(), item_a.clone(), Some("peer-a".into()), true)
+        .await
+        .expect("select item_a");
+
+    // Positive control: same-workspace dedup (a second selected item in ws-a pointing at
+    // blob_a, which ws-a ALREADY holds alive & Ready) promotes offline to Ready.
+    let dup_a = local_owner
+        .item_apply(ApplyItems {
+            space: space_a.clone(),
+            command_id: "create-dup-a".into(),
+            expected_version: None,
+            mutations: vec![ItemMutation::Create {
+                temp_id: "dup".into(),
+                kind: ItemContentKind::File,
+                types: Vec::new(),
+                title: "dup-a".into(),
+                properties: Default::default(),
+                file: Some(ItemFile {
+                    hash: blob_a.hash.clone(),
+                    size: blob_a.size,
+                    media_type: "application/octet-stream".into(),
+                }),
+            }],
+        })
+        .await
+        .expect("create dup_a")
+        .created_items["dup"]
+        .clone();
+    local_owner
+        .item_select_file(space_a.clone(), dup_a.clone(), Some("peer-a".into()), true)
+        .await
+        .expect("select dup_a");
+    let mut dup_watch = local_owner.item_watch_file(space_a.clone(), dup_a.clone());
+    tokio::time::timeout(WAIT, async {
+        loop {
+            let state = dup_watch.next().await.expect("watch").expect("state");
+            if state.status == LocalFileStatus::Ready && state.hash == blob_a.hash {
+                break;
+            }
+        }
+    })
+    .await
+    .expect("same-workspace dedup must promote dup_a to Ready");
+    drop(dup_watch);
+
+    // Mount Workspace A and Workspace B LAN endpoints on the local node.
+    let local_ep_a = TlsWorkspaceEndpoint::start(
+        local_owner.clone(),
+        shared_store.clone(),
+        "app-cas",
+        "ws-a",
+        TOKEN_A,
+    )
+    .await;
+    let local_ep_b = TlsWorkspaceEndpoint::start(
+        local_owner.clone(),
+        shared_store.clone(),
+        "app-cas",
+        "ws-b",
+        TOKEN_B,
+    )
+    .await;
+    let (client_a, files_a, _http_a) = local_ep_a.client(TOKEN_A);
+    let (client_b, files_b, http_b) = local_ep_b.client(TOKEN_B);
+
+    // Attack: Workspace A replaces already-selected `item_a`'s hash via remote `ItemService::apply`
+    // (`SetFile`) to point at Workspace B's `blob_b` (which IS in the shared CAS on disk!).
+    client_a
+        .item_apply(ApplyItems {
+            space: space_a.clone(),
+            command_id: "set-file-to-ws-b-hash".into(),
+            expected_version: None,
+            mutations: vec![ItemMutation::SetFile {
+                item: ItemRef::Id(item_a.clone()),
+                file: ItemFile {
+                    hash: blob_b.hash.clone(),
+                    size: blob_b.size,
+                    media_type: "application/octet-stream".into(),
+                },
+            }],
+        })
+        .await
+        .expect("remote SetFile in ws-a");
+
+    // Wait for ItemFileRuntime to attempt processing (ws-a, item_a, blob_b); it MUST transition
+    // to Failed (not Ready!) because ws-a does not own blob_b and peer-a denies blob_b.
+    let mut watch_a = local_owner.item_watch_file(space_a.clone(), item_a.clone());
+    let observed = tokio::time::timeout(WAIT, async {
+        loop {
+            let state = watch_a.next().await.expect("watch").expect("state");
+            assert_ne!(
+                state.status,
+                LocalFileStatus::Ready,
+                "shared CAS must NEVER promote ws-b's blob to Ready in ws-a"
+            );
+            if state.hash == blob_b.hash && state.status == LocalFileStatus::Failed {
+                break state;
+            }
+        }
+    })
+    .await
+    .expect("ItemFileRuntime must mark unauthorized shared CAS blob Failed");
+    assert_eq!(observed.verified_bytes, 0);
+    assert!(observed.selected);
+    drop(watch_a);
+
+    // Workspace A's LAN FileService & FileHttp reads for blob_b MUST fail closed.
+    assert_all_file_rpcs_denied(
+        &files_a,
+        &blob_b.hash,
+        "ws-a after SetFile on selected item pointing to ws-b shared CAS blob",
+    )
+    .await;
+
+    // Workspace B still reads blob_b normally.
+    assert_eq!(
+        files_b.manifest(&blob_b.hash).await.expect("ws-b manifest"),
+        blob_b
+    );
+    let ticket_b = files_b
+        .open_read(&blob_b.hash, 60)
+        .await
+        .expect("ws-b open_read");
+    let (status, body) = http_request(
+        &http_b,
+        &local_ep_b.base_url,
+        Method::GET,
+        &ticket_b.path,
+        &[],
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body.as_ref(), blob_b_bytes.as_slice());
+
+    client_a.close().await;
+    client_b.close().await;
+    local_ep_a.close().await;
+    local_ep_b.close().await;
+    remote_ep.close().await;
+    local_owner.close().await.expect("close local owner");
+    remote_owner.close().await.expect("close remote owner");
+}
+
+async fn install_publication_tables(owner: &Owner) {
+    use sea_orm::{ConnectionTrait, Statement};
+    owner
+        .storage_write(|store| {
+            Box::pin(async move {
+                let conn = store.connection();
+                let backend = conn.get_database_backend();
+                conn.execute_raw(Statement::from_string(
+                    backend,
+                    "CREATE TABLE IF NOT EXISTS weft_publication_scope (
+                        namespace TEXT NOT NULL,
+                        publication_scope TEXT NOT NULL,
+                        plugin_id TEXT NOT NULL,
+                        target_node TEXT NOT NULL,
+                        app_id TEXT NOT NULL,
+                        workspace_id TEXT NOT NULL,
+                        PRIMARY KEY (namespace, publication_scope)
+                    )",
+                ))
+                .await
+                .map_err(|e| Owner::storage_error(weft_storage::StoreError::from(e)))?;
+                conn.execute_raw(Statement::from_string(
+                    backend,
+                    "CREATE TABLE IF NOT EXISTS weft_publication_object (
+                        namespace TEXT NOT NULL,
+                        publication_scope TEXT NOT NULL,
+                        target_key TEXT NOT NULL,
+                        canonical_id TEXT NOT NULL,
+                        item_id TEXT NOT NULL,
+                        revision BIGINT NOT NULL,
+                        source_version TEXT NOT NULL,
+                        kind TEXT NOT NULL,
+                        file BLOB NULL,
+                        file_hash TEXT NULL,
+                        baseline BLOB NOT NULL,
+                        PRIMARY KEY (namespace, publication_scope, target_key)
+                    )",
+                ))
+                .await
+                .map_err(|e| Owner::storage_error(weft_storage::StoreError::from(e)))?;
+                Ok(())
+            })
+        })
+        .await
+        .expect("install publication tables");
+}
+
+async fn record_derived_publication(
+    owner: &Owner,
+    space: &ItemSpaceKey,
+    scope_id: &str,
+    target_key: &str,
+    item_id: &str,
+    output_hash: &str,
+    canonical_id: &str,
+) {
+    use sea_orm::{ConnectionTrait, Statement, Value};
+    let app_id = space.app_id.clone();
+    let workspace_id = space.workspace_id.clone();
+    let scope_id = scope_id.to_owned();
+    let target_key = target_key.to_owned();
+    let item_id = item_id.to_owned();
+    let output_hash = output_hash.to_owned();
+    let canonical_id = canonical_id.to_owned();
+    owner
+        .storage_write(move |store| {
+            Box::pin(async move {
+                let conn = store.connection();
+                let backend = conn.get_database_backend();
+                conn.execute_raw(Statement::from_sql_and_values(
+                    backend,
+                    "INSERT OR IGNORE INTO weft_publication_scope
+                     (namespace, publication_scope, plugin_id, target_node, app_id, workspace_id)
+                     VALUES (?, ?, ?, ?, ?, ?)",
+                    [
+                        Value::from("weft.media-derive"),
+                        Value::from(scope_id.clone()),
+                        Value::from("weft.media-derive"),
+                        Value::from("node-1"),
+                        Value::from(app_id),
+                        Value::from(workspace_id),
+                    ],
+                ))
+                .await
+                .map_err(|e| Owner::storage_error(weft_storage::StoreError::from(e)))?;
+                conn.execute_raw(Statement::from_sql_and_values(
+                    backend,
+                    "INSERT INTO weft_publication_object
+                     (namespace, publication_scope, target_key, canonical_id, item_id, revision, source_version, kind, file, file_hash, baseline)
+                     VALUES (?, ?, ?, ?, ?, 1, 'v1', 'file', NULL, ?, X'00')",
+                    [
+                        Value::from("weft.media-derive"),
+                        Value::from(scope_id),
+                        Value::from(target_key),
+                        Value::from(canonical_id),
+                        Value::from(item_id),
+                        Value::from(output_hash),
+                    ],
+                ))
+                .await
+                .map_err(|e| Owner::storage_error(weft_storage::StoreError::from(e)))?;
+                Ok(())
+            })
+        })
+        .await
+        .expect("record derived publication");
+}
+
+#[tokio::test]
+async fn derived_lineage_revocation_and_unused_ticket_non_revival_on_direct_and_derived() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let store = FileStore::open(dir.path().join("shared-cas")).expect("open CAS");
+    let owner = Owner::open("sqlite::memory:").await.expect("open owner");
+    owner.attach_files(store.clone()).expect("attach CAS");
+    install_publication_tables(&owner).await;
+
+    let orig_bytes = b"original-high-resolution-media-payload".to_vec();
+    let orig_manifest = import_blob(&dir, &store, "orig.bin", &orig_bytes);
+    let prev_bytes = b"derived-preview-thumbnail-payload".to_vec();
+    let prev_manifest = import_blob(&dir, &store, "prev.bin", &prev_bytes);
+    let alt_bytes = b"replacement-original-media-payload".to_vec();
+    let alt_manifest = import_blob(&dir, &store, "alt.bin", &alt_bytes);
+    let bad_prev_bytes = b"malformed-lineage-preview-payload".to_vec();
+    let bad_prev_manifest = import_blob(&dir, &store, "bad-prev.bin", &bad_prev_bytes);
+    let dual_bytes = b"blob-bound-by-both-direct-and-derived".to_vec();
+    let dual_manifest = import_blob(&dir, &store, "dual.bin", &dual_bytes);
+
+    let space_a = space("app-derive", "ws-a");
+    let space_b = space("app-derive", "ws-b");
+
+    // Seed Workspace A: original, derived preview, malformed derived preview, and dual-bound blob.
+    let orig_a = bind_ready_file(&owner, &space_a, "a-orig", "orig", &orig_manifest).await;
+    let prev_a = bind_ready_file(&owner, &space_a, "a-prev", "prev", &prev_manifest).await;
+    let bad_prev_a =
+        bind_ready_file(&owner, &space_a, "a-bad-prev", "bad", &bad_prev_manifest).await;
+    let _direct_dual_a = bind_ready_file(
+        &owner,
+        &space_a,
+        "a-dual-direct",
+        "dual-direct",
+        &dual_manifest,
+    )
+    .await;
+    let derived_dual_a = bind_ready_file(
+        &owner,
+        &space_a,
+        "a-dual-derived",
+        "dual-derived",
+        &dual_manifest,
+    )
+    .await;
+
+    // Seed Workspace B with the exact same CAS blobs (original + derived preview).
+    let _orig_b = bind_ready_file(&owner, &space_b, "b-orig", "orig", &orig_manifest).await;
+    let prev_b = bind_ready_file(&owner, &space_b, "b-prev", "prev", &prev_manifest).await;
+
+    let canonical_for_orig = serde_json::json!({
+        "recipe_version": 1,
+        "source": {
+            "hash": orig_manifest.hash,
+            "size": orig_manifest.size,
+            "version": orig_manifest.hash,
+        },
+        "operation": { "kind": "thumbnail", "max_edge": 512 },
+    })
+    .to_string();
+
+    record_derived_publication(
+        &owner,
+        &space_a,
+        "scope-a",
+        "key-a-prev",
+        &prev_a,
+        &prev_manifest.hash,
+        &canonical_for_orig,
+    )
+    .await;
+    record_derived_publication(
+        &owner,
+        &space_a,
+        "scope-a",
+        "key-a-bad",
+        &bad_prev_a,
+        &bad_prev_manifest.hash,
+        "{\"not_a_valid_source\":true}",
+    )
+    .await;
+    record_derived_publication(
+        &owner,
+        &space_a,
+        "scope-a",
+        "key-a-dual",
+        &derived_dual_a,
+        &dual_manifest.hash,
+        &canonical_for_orig,
+    )
+    .await;
+    record_derived_publication(
+        &owner,
+        &space_b,
+        "scope-b",
+        "key-b-prev",
+        &prev_b,
+        &prev_manifest.hash,
+        &canonical_for_orig,
+    )
+    .await;
+
+    let ep_a =
+        TlsWorkspaceEndpoint::start(owner.clone(), store.clone(), "app-derive", "ws-a", TOKEN_A)
+            .await;
+    let ep_b =
+        TlsWorkspaceEndpoint::start(owner.clone(), store.clone(), "app-derive", "ws-b", TOKEN_B)
+            .await;
+    let (client_a, files_a, http_a) = ep_a.client(TOKEN_A);
+    let (client_b, files_b, http_b) = ep_b.client(TOKEN_B);
+
+    // -------------------------------------------------------------------------
+    // 1. Malformed derived canonical_id fails closed immediately.
+    // -------------------------------------------------------------------------
+    assert_all_file_rpcs_denied(
+        &files_a,
+        &bad_prev_manifest.hash,
+        "malformed weft.media-derive canonical_id",
+    )
+    .await;
+
+    // -------------------------------------------------------------------------
+    // 2. P0-3 Direct File: unused ticket MUST NOT revive after revoke + rebind,
+    //    while non-revoking metadata edits keep active tickets valid.
+    // -------------------------------------------------------------------------
+    let ticket_orig_1 = files_a
+        .open_read(&orig_manifest.hash, 120)
+        .await
+        .expect("ws-a open_read orig");
+    let ticket_orig_b = files_b
+        .open_read(&orig_manifest.hash, 120)
+        .await
+        .expect("ws-b open_read orig");
+    let (status, body) = http_request(
+        &http_a,
+        &ep_a.base_url,
+        Method::GET,
+        &ticket_orig_1.path,
+        &[],
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body.as_ref(), orig_bytes.as_slice());
+
+    // Non-revoking title & property edits must keep ticket_orig_1 valid!
+    owner
+        .item_apply(ApplyItems {
+            space: space_a.clone(),
+            command_id: "non-revoking-meta-edit".into(),
+            expected_version: None,
+            mutations: vec![
+                ItemMutation::SetTitle {
+                    item: ItemRef::Id(orig_a.clone()),
+                    title: "renamed-orig".into(),
+                },
+                ItemMutation::SetProperty {
+                    item: ItemRef::Id(orig_a.clone()),
+                    key: "rating".into(),
+                    value: Some(5.into()),
+                },
+            ],
+        })
+        .await
+        .expect("non-revoking edit");
+    let (status, body) = http_request(
+        &http_a,
+        &ep_a.base_url,
+        Method::GET,
+        &ticket_orig_1.path,
+        &[],
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body.as_ref(), orig_bytes.as_slice());
+
+    // Revoke orig_a via Delete -> DO NOT access ticket_orig_1 during revocation -> Restore orig_a!
+    owner
+        .item_apply(ApplyItems {
+            space: space_a.clone(),
+            command_id: "p03-delete-orig-a".into(),
+            expected_version: None,
+            mutations: vec![ItemMutation::Delete {
+                item: ItemRef::Id(orig_a.clone()),
+            }],
+        })
+        .await
+        .expect("delete orig_a");
+    owner
+        .item_apply(ApplyItems {
+            space: space_a.clone(),
+            command_id: "p03-restore-orig-a".into(),
+            expected_version: None,
+            mutations: vec![ItemMutation::Restore {
+                item: ItemRef::Id(orig_a.clone()),
+            }],
+        })
+        .await
+        .expect("restore orig_a");
+
+    // Unused old ticket_orig_1 MUST NOT revive after delete + restore!
+    let (status, _) = http_request(
+        &http_a,
+        &ep_a.base_url,
+        Method::GET,
+        &ticket_orig_1.path,
+        &[],
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    let (status, _) = http_request(
+        &http_a,
+        &ep_a.base_url,
+        Method::HEAD,
+        &ticket_orig_1.path,
+        &[],
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+
+    // Fresh ticket_orig_2 succeeds, and Workspace B's ticket_orig_b remained unaffected!
+    let ticket_orig_2 = files_a
+        .open_read(&orig_manifest.hash, 120)
+        .await
+        .expect("ws-a fresh open_read orig");
+    let (status, body) = http_request(
+        &http_a,
+        &ep_a.base_url,
+        Method::GET,
+        &ticket_orig_2.path,
+        &[],
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body.as_ref(), orig_bytes.as_slice());
+    let (status, body) = http_request(
+        &http_b,
+        &ep_b.base_url,
+        Method::GET,
+        &ticket_orig_b.path,
+        &[],
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body.as_ref(), orig_bytes.as_slice());
+
+    // Local Ready -> Failed -> Ready without touching ticket_orig_2 also prevents revival!
+    let orig_a_for_fact = orig_a.clone();
+    let space_a_for_fact = space_a.clone();
+    let orig_hash_for_fact = orig_manifest.hash.clone();
+    let orig_size_for_fact = orig_manifest.size;
+    owner
+        .storage_write(move |store| {
+            Box::pin(async move {
+                store
+                    .item_record_file_fact(
+                        &space_a_for_fact,
+                        &orig_a_for_fact,
+                        &weft_storage::items::LocalFileFact {
+                            hash: orig_hash_for_fact,
+                            size: orig_size_for_fact,
+                            status: weft_core::items::LocalFileStatus::Failed,
+                            verified_bytes: 0,
+                        },
+                        false,
+                    )
+                    .await
+                    .map(|_| ())
+                    .map_err(|_| weft_core::ConnectError::unavailable("record failed fact"))
+            })
+        })
+        .await
+        .expect("demote orig_a to Failed");
+    owner
+        .item_mark_local_ready(space_a.clone(), orig_a.clone())
+        .await
+        .expect("re-mark orig_a Ready");
+    let (status, _) = http_request(
+        &http_a,
+        &ep_a.base_url,
+        Method::GET,
+        &ticket_orig_2.path,
+        &[],
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+
+    // -------------------------------------------------------------------------
+    // 3. P0-2 + P0-3 Derived Preview: live source revocation + unused ticket non-revival!
+    // -------------------------------------------------------------------------
+    assert_eq!(
+        files_a
+            .manifest(&prev_manifest.hash)
+            .await
+            .expect("ws-a preview manifest while source alive"),
+        prev_manifest
+    );
+    let ticket_prev_1 = files_a
+        .open_read(&prev_manifest.hash, 120)
+        .await
+        .expect("ws-a open_read prev");
+    let ticket_prev_b = files_b
+        .open_read(&prev_manifest.hash, 120)
+        .await
+        .expect("ws-b open_read prev");
+    let (status, body) = http_request(
+        &http_a,
+        &ep_a.base_url,
+        Method::GET,
+        &ticket_prev_1.path,
+        &[],
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body.as_ref(), prev_bytes.as_slice());
+
+    // Non-revoking metadata edits on BOTH orig_a and prev_a keep ticket_prev_1 valid!
+    owner
+        .item_apply(ApplyItems {
+            space: space_a.clone(),
+            command_id: "non-revoking-prev-and-orig-meta".into(),
+            expected_version: None,
+            mutations: vec![
+                ItemMutation::SetTitle {
+                    item: ItemRef::Id(orig_a.clone()),
+                    title: "orig-edited-2".into(),
+                },
+                ItemMutation::SetTitle {
+                    item: ItemRef::Id(prev_a.clone()),
+                    title: "prev-edited".into(),
+                },
+            ],
+        })
+        .await
+        .expect("non-revoking edits");
+    let (status, _) = http_request(
+        &http_a,
+        &ep_a.base_url,
+        Method::HEAD,
+        &ticket_prev_1.path,
+        &[],
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+
+    // Delete source Item `orig_a` while `prev_a` remains ALIVE & READY!
+    owner
+        .item_apply(ApplyItems {
+            space: space_a.clone(),
+            command_id: "p02-delete-source-orig-a".into(),
+            expected_version: None,
+            mutations: vec![ItemMutation::Delete {
+                item: ItemRef::Id(orig_a.clone()),
+            }],
+        })
+        .await
+        .expect("delete source orig_a");
+
+    // Derived preview MUST immediately fail closed on FileService and existing FileHttp GET/HEAD!
+    assert_all_file_rpcs_denied(
+        &files_a,
+        &prev_manifest.hash,
+        "ws-a derived preview after source deleted",
+    )
+    .await;
+    let (status, _) = http_request(
+        &http_a,
+        &ep_a.base_url,
+        Method::GET,
+        &ticket_prev_1.path,
+        &[],
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    let (status, _) = http_request(
+        &http_a,
+        &ep_a.base_url,
+        Method::HEAD,
+        &ticket_prev_1.path,
+        &[],
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+
+    // Dual-bound blob (authorized by independent non-derived direct_dual_a) STILL succeeds!
+    assert_eq!(
+        files_a
+            .manifest(&dual_manifest.hash)
+            .await
+            .expect("independent non-derived item still authorizes dual_manifest"),
+        dual_manifest
+    );
+
+    // Workspace B's derived preview ticket and FileService remain 100% unaffected!
+    let (status, body) = http_request(
+        &http_b,
+        &ep_b.base_url,
+        Method::GET,
+        &ticket_prev_b.path,
+        &[],
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body.as_ref(), prev_bytes.as_slice());
+    assert_eq!(
+        files_b
+            .manifest(&prev_manifest.hash)
+            .await
+            .expect("ws-b prev manifest still succeeds"),
+        prev_manifest
+    );
+
+    // Restore source `orig_a`, issue `ticket_prev_2`, then test unused derived ticket non-revival:
+    // revoke source -> DO NOT ACCESS `ticket_prev_2` -> restore source -> `ticket_prev_2` MUST be 403!
+    owner
+        .item_apply(ApplyItems {
+            space: space_a.clone(),
+            command_id: "p02-restore-source-orig-a".into(),
+            expected_version: None,
+            mutations: vec![ItemMutation::Restore {
+                item: ItemRef::Id(orig_a.clone()),
+            }],
+        })
+        .await
+        .expect("restore source orig_a");
+    let ticket_prev_2 = files_a
+        .open_read(&prev_manifest.hash, 120)
+        .await
+        .expect("ws-a open_read prev after source restore");
+    let (status, body) = http_request(
+        &http_a,
+        &ep_a.base_url,
+        Method::GET,
+        &ticket_prev_2.path,
+        &[],
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body.as_ref(), prev_bytes.as_slice());
+
+    owner
+        .item_apply(ApplyItems {
+            space: space_a.clone(),
+            command_id: "p03-delete-source-for-unused-prev".into(),
+            expected_version: None,
+            mutations: vec![ItemMutation::Delete {
+                item: ItemRef::Id(orig_a.clone()),
+            }],
+        })
+        .await
+        .expect("delete source orig_a");
+    owner
+        .item_apply(ApplyItems {
+            space: space_a.clone(),
+            command_id: "p03-restore-source-for-unused-prev".into(),
+            expected_version: None,
+            mutations: vec![ItemMutation::Restore {
+                item: ItemRef::Id(orig_a.clone()),
+            }],
+        })
+        .await
+        .expect("restore source orig_a");
+
+    // Unused derived ticket_prev_2 MUST NOT revive!
+    let (status, _) = http_request(
+        &http_a,
+        &ep_a.base_url,
+        Method::GET,
+        &ticket_prev_2.path,
+        &[],
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    let (status, _) = http_request(
+        &http_a,
+        &ep_a.base_url,
+        Method::HEAD,
+        &ticket_prev_2.path,
+        &[],
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+
+    // Fresh derived ticket_prev_3 succeeds, then SetFile replacing source orig_a immediately revokes it!
+    let ticket_prev_3 = files_a
+        .open_read(&prev_manifest.hash, 120)
+        .await
+        .expect("ws-a open_read prev 3");
+    let (status, body) = http_request(
+        &http_a,
+        &ep_a.base_url,
+        Method::GET,
+        &ticket_prev_3.path,
+        &[],
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body.as_ref(), prev_bytes.as_slice());
+
+    owner
+        .item_apply(ApplyItems {
+            space: space_a.clone(),
+            command_id: "p02-replace-source-orig-a".into(),
+            expected_version: None,
+            mutations: vec![ItemMutation::SetFile {
+                item: ItemRef::Id(orig_a),
+                file: ItemFile {
+                    hash: alt_manifest.hash,
+                    size: alt_manifest.size,
+                    media_type: "application/octet-stream".into(),
+                },
+            }],
+        })
+        .await
+        .expect("replace source orig_a hash");
+    assert_all_file_rpcs_denied(
+        &files_a,
+        &prev_manifest.hash,
+        "ws-a derived preview after source SetFile replacement",
+    )
+    .await;
+    let (status, _) = http_request(
+        &http_a,
+        &ep_a.base_url,
+        Method::GET,
+        &ticket_prev_3.path,
+        &[],
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    let (status, _) = http_request(
+        &http_a,
+        &ep_a.base_url,
+        Method::HEAD,
+        &ticket_prev_3.path,
+        &[],
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+
+    client_a.close().await;
+    client_b.close().await;
+    ep_a.close().await;
+    ep_b.close().await;
+    owner.close().await.expect("close owner");
+}

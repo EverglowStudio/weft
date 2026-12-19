@@ -304,6 +304,12 @@ async fn states(connection: &impl ConnectionTrait) -> Result<(), StoreError> {
     .await?;
     reject(
         connection,
+        "weft_item_file_revocation",
+        col("r", "epoch").lt(1),
+    )
+    .await?;
+    reject(
+        connection,
         "weft_pairing",
         col("r", "route").is_not_in(["https", "ssh_loopback"]),
     )

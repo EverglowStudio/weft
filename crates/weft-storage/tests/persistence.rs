@@ -39,6 +39,7 @@ async fn assert_platform_tables_only(store: &Store) {
         "weft_item",
         "weft_item_edge",
         "weft_item_local_file",
+        "weft_item_file_revocation",
         "weft_item_body_state",
         "weft_item_body_update",
         "weft_item_type",

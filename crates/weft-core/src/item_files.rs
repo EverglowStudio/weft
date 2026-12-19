@@ -109,12 +109,52 @@ impl Owner {
             .map(|(_, state)| state)
     }
 
-    /// Return whether `space` currently has at least one alive `File` Item bound to `hash`
-    /// whose local file status is `Ready` with matching `verified_bytes == file_size`.
+    /// Return whether `space` currently has at least one live authorized Ready `File` Item
+    /// binding for `hash` (including live source-lineage verification for derived media outputs).
     pub async fn item_has_ready_file_hash(
         &self,
         space: ItemSpaceKey,
         hash: String,
+    ) -> Result<bool, ConnectError> {
+        Ok(self.authorize_ready_file_hash(space, hash).await?.is_some())
+    }
+
+    /// Resolve a live workspace-scoped authorization witness for `hash`, capturing the space's
+    /// projection epoch and per-hash revocation epochs across the full verified lineage.
+    pub async fn authorize_ready_file_hash(
+        &self,
+        space: ItemSpaceKey,
+        hash: String,
+    ) -> Result<Option<crate::items::FileHashAuthorization>, ConnectError> {
+        if hash.len() != 64
+            || !hash
+                .bytes()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+        {
+            return Err(ConnectError::invalid_argument(
+                "hash must be 64 lowercase hexadecimal characters",
+            ));
+        }
+        self.item_access()
+            .submit(false, move |store| {
+                Box::pin(async move {
+                    store
+                        .authorize_ready_file_hash(&space, &hash)
+                        .await
+                        .map_err(items::error)
+                })
+            })
+            .await
+    }
+
+    /// Revalidate a previously issued `FileHashAuthorization` against live storage state,
+    /// failing closed if the space epoch changed, any lineage hash experienced a revocation
+    /// epoch bump, or the hash is no longer live-authorized in `space`.
+    pub async fn verify_file_hash_authorization(
+        &self,
+        space: ItemSpaceKey,
+        hash: String,
+        expected: crate::items::FileHashAuthorization,
     ) -> Result<bool, ConnectError> {
         if hash.len() != 64
             || !hash
@@ -129,7 +169,7 @@ impl Owner {
             .submit(false, move |store| {
                 Box::pin(async move {
                     store
-                        .item_has_ready_file_hash(&space, &hash)
+                        .verify_file_hash_authorization(&space, &hash, &expected)
                         .await
                         .map_err(items::error)
                 })

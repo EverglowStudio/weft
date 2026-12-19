@@ -239,7 +239,19 @@ impl ManagedFiles {
     ) -> ManagedFileResult<ManagedTransfer> {
         validate_hash(hash)?;
         let file_use = self.acquire_use().await?;
-        self.submit_download(remote, hash, file_use)
+        self.submit_download(remote, hash, file_use, false)
+    }
+
+    /// Queue a download that always requires remote `manifest(hash)` authorization even when
+    /// `hash` already exists in the shared local CAS (e.g. imported by another workspace).
+    pub(crate) async fn download_requiring_remote_auth(
+        &self,
+        remote: Arc<dyn FileRemote>,
+        hash: &str,
+    ) -> ManagedFileResult<ManagedTransfer> {
+        validate_hash(hash)?;
+        let file_use = self.acquire_use().await?;
+        self.submit_download(remote, hash, file_use, true)
     }
 
     fn submit_download(
@@ -247,6 +259,7 @@ impl ManagedFiles {
         remote: Arc<dyn FileRemote>,
         hash: &str,
         file_use: FileUse,
+        verify_remote_before_local_hit: bool,
     ) -> ManagedFileResult<ManagedTransfer> {
         let (states, observed) = watch::channel(TransferState {
             hash: hash.to_owned(),
@@ -261,6 +274,7 @@ impl ManagedFiles {
             file_use,
             remote,
             hash: hash.to_owned(),
+            verify_remote_before_local_hit,
             stop: stop.clone(),
             states,
             reply,
@@ -677,6 +691,7 @@ struct Download {
     file_use: FileUse,
     remote: Arc<dyn FileRemote>,
     hash: String,
+    verify_remote_before_local_hit: bool,
     stop: CancellationToken,
     states: watch::Sender<TransferState>,
     reply: oneshot::Sender<FileResult<PathBuf>>,
@@ -691,13 +706,21 @@ impl Download {
             file_use,
             remote,
             hash,
+            verify_remote_before_local_hit,
             stop,
             states,
             reply,
         } = self;
         // This is the guard acquired from this runtime's store before queue admission.
         // Move it into the existing transfer worker; never reopen the lock on this async task.
-        let transfer = match Transfer::download_with_use(store, remote, &hash, file_use, true) {
+        let transfer = match Transfer::download_with_use(
+            store,
+            remote,
+            &hash,
+            file_use,
+            true,
+            verify_remote_before_local_hit,
+        ) {
             Ok(transfer) => transfer,
             Err(error) => return Self::finish(states, reply, Err(error), None),
         };

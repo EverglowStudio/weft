@@ -48,7 +48,7 @@ impl Transfer {
     pub fn download(store: FileStore, remote: Arc<dyn FileRemote>, hash: &str) -> FileResult<Self> {
         validate_hash(hash)?;
         let file_use = store.acquire_use()?;
-        Self::download_with_use(store, remote, hash, file_use, false)
+        Self::download_with_use(store, remote, hash, file_use, false, false)
     }
 
     /// The caller must supply the guard obtained from this same store. Only ManagedFiles
@@ -59,6 +59,7 @@ impl Transfer {
         hash: &str,
         file_use: FileUse,
         queue_same_object: bool,
+        verify_remote_before_local_hit: bool,
     ) -> FileResult<Self> {
         validate_hash(hash)?;
         let initial = TransferState {
@@ -89,6 +90,7 @@ impl Transfer {
                     &cancelled,
                     &progress,
                     queue_same_object,
+                    verify_remote_before_local_hit,
                 ));
                 observation.finish(match &result {
                     Ok(_) => Outcome::Succeeded,
@@ -155,13 +157,25 @@ async fn download(
     stop: &CancellationToken,
     states: &watch::Sender<TransferState>,
     queue_same_object: bool,
+    verify_remote_before_local_hit: bool,
 ) -> FileResult<PathBuf> {
     check_cancelled(stop)?;
     // The original blocking closure owns the admission guard through this entire future.
     let _writer = store.object_writer(hash, queue_same_object.then_some(stop))?;
     // Published content can recover offline, but only after checking every chunk and the root.
+    // When `verify_remote_before_local_hit` is set (workspace-scoped sync over shared CAS),
+    // prove the remote peer authorizes `(hash, size)` before reusing a pre-existing CAS object.
     if store.object_path(hash)?.try_exists()? {
         let summary = store.manifest(hash)?;
+        if verify_remote_before_local_hit {
+            let remote_manifest = remote.manifest(hash).await?;
+            remote_manifest.validate()?;
+            if remote_manifest != summary {
+                return Err(FileError::Integrity(
+                    "remote manifest differs from local object",
+                ));
+            }
+        }
         states.send_modify(|state| {
             state.total_bytes = summary.size;
             state.phase = TransferPhase::Verifying;

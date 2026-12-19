@@ -10,7 +10,7 @@ use sea_orm::{
     },
 };
 
-pub(super) const SCHEMA_VERSION: i32 = 21;
+pub(super) const SCHEMA_VERSION: i32 = 22;
 
 pub(super) const CHILDREN_KEYS: &[&str] = &[
     "space_id",
@@ -320,6 +320,7 @@ pub async fn create_schema(tx: &DatabaseTransaction) -> ItemResult<()> {
         item_table,
         edge_table,
         schema.create_table_from_entity(local_file::Entity),
+        schema.create_table_from_entity(file_revocation::Entity),
         schema.create_table_from_entity(body_state::Entity),
         schema.create_table_from_entity(body_update::Entity),
         schema.create_table_from_entity(body_clock::Entity),

@@ -53,12 +53,22 @@ pub struct LanFileAccess {
     authorize: crate::files::FileScopeAuthorizer,
 }
 
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct BoundWorkspaceTicketScope {
+    app_id: String,
+    workspace_id: String,
+    space_epoch: String,
+    lineage: Vec<(String, u64)>,
+}
+
 impl LanFileAccess {
     /// Bind LAN/loopback file serving strictly to one `(app_id, workspace_id)` space on `owner`.
     ///
     /// Both `FileService` RPCs and `FileHttp` GET/HEAD ticket reads verify live that
-    /// `owner` currently holds an alive `File` Item referencing the requested hash
-    /// whose local file state is `Ready` in that exact workspace. Empty or invalid
+    /// `owner` currently holds a live authorized Ready `File` Item lineage for the requested
+    /// hash (including source lineage for derived media outputs) and that no bound lineage
+    /// hash has experienced a revocation epoch bump since ticket issuance. Empty or invalid
     /// space components fail closed and deny every request and ticket.
     pub fn for_workspace(
         store: crate::files::FileStore,
@@ -70,56 +80,68 @@ impl LanFileAccess {
             app_id: app_id.into(),
             workspace_id: workspace_id.into(),
         };
-        let expected_scope = (valid_space_component(&space.app_id)
-            && valid_space_component(&space.workspace_id))
-        .then(|| format!("{}\0{}", space.app_id, space.workspace_id));
+        let valid_space =
+            valid_space_component(&space.app_id) && valid_space_component(&space.workspace_id);
 
         let rpc_owner = owner.clone();
         let rpc_space = space.clone();
-        let rpc_scope = expected_scope.clone();
         let authorize: crate::files::FileScopeAuthorizer = Arc::new(move |_ctx, hash| {
             let owner = rpc_owner.clone();
             let space = rpc_space.clone();
-            let scope = rpc_scope.clone();
             let hash = hash.to_owned();
             Box::pin(async move {
-                let Some(scope) = scope else {
+                if !valid_space {
                     return Err(ConnectError::permission_denied(
                         "item space is not authorized for this endpoint",
                     ));
-                };
+                }
                 if crate::files::validate_hash(&hash).is_err() {
                     return Err(ConnectError::invalid_argument(
                         "hash must be 64 lowercase hexadecimal characters",
                     ));
                 }
-                if owner.item_has_ready_file_hash(space, hash).await? {
-                    Ok(Some(scope))
-                } else {
-                    Err(ConnectError::permission_denied(
+                let Some(auth) = owner.authorize_ready_file_hash(space.clone(), hash).await? else {
+                    return Err(ConnectError::permission_denied(
                         "blob is not bound to an authorized ready file item",
-                    ))
-                }
+                    ));
+                };
+                let encoded = serde_json::to_string(&BoundWorkspaceTicketScope {
+                    app_id: space.app_id,
+                    workspace_id: space.workspace_id,
+                    space_epoch: auth.space_epoch,
+                    lineage: auth.lineage,
+                })
+                .map_err(|_| ConnectError::internal("failed to encode ticket scope"))?;
+                Ok(Some(encoded))
             })
         });
 
         let ticket_owner = owner;
         let ticket_space = space;
-        let ticket_scope = expected_scope;
         let ticket_authorizer: crate::file_http::TicketAuthorizer =
             Arc::new(move |hash, bound_scope| {
                 let owner = ticket_owner.clone();
                 let space = ticket_space.clone();
-                let scope_matches = ticket_scope
-                    .as_deref()
-                    .is_some_and(|expected| bound_scope == Some(expected));
+                let parsed = if valid_space {
+                    bound_scope
+                        .and_then(|raw| serde_json::from_str::<BoundWorkspaceTicketScope>(raw).ok())
+                } else {
+                    None
+                };
                 let hash = hash.to_owned();
                 Box::pin(async move {
-                    if !scope_matches {
+                    let Some(bound) = parsed else {
+                        return false;
+                    };
+                    if bound.app_id != space.app_id || bound.workspace_id != space.workspace_id {
                         return false;
                     }
+                    let expected = crate::items::FileHashAuthorization {
+                        space_epoch: bound.space_epoch,
+                        lineage: bound.lineage,
+                    };
                     owner
-                        .item_has_ready_file_hash(space, hash)
+                        .verify_file_hash_authorization(space, hash, expected)
                         .await
                         .unwrap_or(false)
                 })

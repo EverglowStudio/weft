@@ -192,7 +192,7 @@ async fn current_only_item_catalog(url: &str) {
     store.close().await.unwrap();
     let conn = Database::connect(url).await.unwrap();
     let layout = layouts(conn.get_database_backend());
-    assert_eq!(layout.len(), 25);
+    assert_eq!(layout.len(), 26);
     for table in QueryTable::ALL {
         assert_eq!(
             layout[table.name()].columns.contains("valid_from"),
@@ -215,15 +215,15 @@ async fn current_only_item_catalog(url: &str) {
             "{case}"
         );
     }
-    for version in [19, SCHEMA_VERSION] {
+    for version in [21, SCHEMA_VERSION] {
         let update = Query::update()
             .table(space::Entity)
             .value(space::Column::SchemaVersion, version)
             .and_where(Expr::col(space::Column::AppId).eq(&key.app_id))
             .to_owned();
         assert_eq!(conn.execute(&update).await.unwrap().rows_affected(), 1);
-        if version == 19 {
-            reject(url, &conn, "v19").await;
+        if version == 21 {
+            reject(url, &conn, "v21").await;
         }
     }
     let retired = QueryTable::ALL
@@ -304,7 +304,7 @@ async fn change_summary_layout_contract(url: &str) {
         .unwrap();
     store.close().await.unwrap();
     let conn = Database::connect(url).await.unwrap();
-    for version in [20, SCHEMA_VERSION] {
+    for version in [20, 21, SCHEMA_VERSION] {
         conn.execute(
             &Query::update()
                 .table(space::Entity)
@@ -313,7 +313,7 @@ async fn change_summary_layout_contract(url: &str) {
         )
         .await
         .unwrap();
-        if version == 20 {
+        if version != SCHEMA_VERSION {
             assert!(matches!(
                 Store::open_existing(url).await,
                 Err(StoreError::Schema)

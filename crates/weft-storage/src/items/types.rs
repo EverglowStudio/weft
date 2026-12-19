@@ -658,3 +658,15 @@ pub enum ItemBodyMutation {
         len: u32,
     },
 }
+
+/// Proof of live workspace-scoped authorization for a CAS file hash.
+///
+/// Captures the space's projection epoch and every `(hash, revocation_epoch)` entry along
+/// the verified lineage from the requested hash back to a live, non-derived Ready `File`
+/// Item in that exact workspace.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct FileHashAuthorization {
+    pub space_epoch: String,
+    pub lineage: Vec<(String, u64)>,
+}

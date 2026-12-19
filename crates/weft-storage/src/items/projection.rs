@@ -848,6 +848,18 @@ async fn project_items_batch(
                         &value.properties,
                     )
                     .await?;
+                if old_row.kind == "file"
+                    && old_row.alive
+                    && let Some(old_hash) = old_row.file_hash.as_deref()
+                {
+                    let revoked = !value.summary.alive
+                        || value.summary.kind != ItemContentKind::File
+                        || file.map(|f| f.hash.as_str()) != Some(old_hash)
+                        || file.map(|f| f.size as i64) != old_row.file_size;
+                    if revoked {
+                        super::queries::bump_file_revocation(tx, key, old_hash).await?;
+                    }
+                }
                 if let Some(file) = file
                     && let Some(local) = db!(local_file::Entity::find_by_id((
                         key.app_id.clone(),
@@ -857,11 +869,18 @@ async fn project_items_batch(
                     .one(tx))?
                     && (local.hash != file.hash || old_row.file_size != Some(file.size as i64))
                 {
+                    let prev_ready_hash = (local.status == "ready").then(|| local.hash.clone());
                     let mut active: local_file::ActiveModel = local.into();
                     active.hash = Set(file.hash.clone());
                     active.status = Set("missing".into());
                     active.verified_bytes = Set(0);
                     db!(active.update(tx))?;
+                    if let Some(prev_hash) = prev_ready_hash
+                        && !(old_row.alive
+                            && old_row.file_hash.as_deref() == Some(prev_hash.as_str()))
+                    {
+                        super::queries::bump_file_revocation(tx, key, &prev_hash).await?;
+                    }
                 }
                 ctx.record_projected_item(
                     id,
@@ -1261,6 +1280,19 @@ pub(super) async fn project_for_rebuild(
                         &value.properties,
                     )
                     .await?;
+                if let Some(old_row) = old.as_ref()
+                    && old_row.kind == "file"
+                    && old_row.alive
+                    && let Some(old_hash) = old_row.file_hash.as_deref()
+                {
+                    let revoked = !value.summary.alive
+                        || value.summary.kind != ItemContentKind::File
+                        || file.map(|f| f.hash.as_str()) != Some(old_hash)
+                        || file.map(|f| f.size as i64) != old_row.file_size;
+                    if revoked {
+                        super::queries::bump_file_revocation(tx, key, old_hash).await?;
+                    }
+                }
                 if let Some(file) = file
                     && let Some(local) = db!(local_file::Entity::find_by_id((
                         key.app_id.clone(),
@@ -1273,11 +1305,20 @@ pub(super) async fn project_for_rebuild(
                             .as_ref()
                             .is_some_and(|v| v.file_size != Some(file.size as i64)))
                 {
+                    let prev_ready_hash = (local.status == "ready").then(|| local.hash.clone());
                     let mut active: local_file::ActiveModel = local.into();
                     active.hash = sea_orm::Set(file.hash.clone());
                     active.status = sea_orm::Set("missing".into());
                     active.verified_bytes = sea_orm::Set(0);
                     db!(active.update(tx))?;
+                    if let Some(prev_hash) = prev_ready_hash
+                        && !old.as_ref().is_some_and(|old_row| {
+                            old_row.alive
+                                && old_row.file_hash.as_deref() == Some(prev_hash.as_str())
+                        })
+                    {
+                        super::queries::bump_file_revocation(tx, key, &prev_hash).await?;
+                    }
                 }
                 candidate.projected_items += 1;
             }

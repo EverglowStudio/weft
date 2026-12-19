@@ -232,7 +232,12 @@ async fn pending_observer_drop_retains_guard_until_queue_close_actually_drains()
     let remote = DiskRemote::new(cas.store.clone());
     let (files, start) = paused_queue(cas.store.clone());
     let transfer = files
-        .submit_download(remote.clone(), &cas.manifest.hash, acquired(&cas).await)
+        .submit_download(
+            remote.clone(),
+            &cas.manifest.hash,
+            acquired(&cas).await,
+            false,
+        )
         .unwrap();
     let states = transfer.states();
     assert_eq!(states.borrow().phase, TransferPhase::Pending);
@@ -253,7 +258,7 @@ async fn pending_observer_drop_retains_guard_until_queue_close_actually_drains()
     assert_eq!(remote.manifests.load(Ordering::SeqCst), 0);
     // A rejected command also releases the newly supplied guard before returning.
     assert!(matches!(
-        files.submit_download(remote, &cas.manifest.hash, acquired(&cas).await),
+        files.submit_download(remote, &cas.manifest.hash, acquired(&cas).await, false),
         Err(ManagedFileError::Closed)
     ));
     intact(&cas).await;
@@ -268,13 +273,23 @@ async fn sixteen_pending_guards_cancel_without_starting_remote_and_capacity_stay
     let mut pending = Vec::new();
     for _ in 0..MANAGED_FILE_QUEUE_CAPACITY {
         let transfer = files
-            .submit_download(remote.clone(), &cas.manifest.hash, acquired(&cas).await)
+            .submit_download(
+                remote.clone(),
+                &cas.manifest.hash,
+                acquired(&cas).await,
+                false,
+            )
             .unwrap();
         assert_eq!(transfer.states().borrow().phase, TransferPhase::Pending);
         pending.push(transfer);
     }
     assert!(matches!(
-        files.submit_download(remote.clone(), &cas.manifest.hash, acquired(&cas).await),
+        files.submit_download(
+            remote.clone(),
+            &cas.manifest.hash,
+            acquired(&cas).await,
+            false
+        ),
         Err(ManagedFileError::Capacity)
     ));
     for transfer in &pending {

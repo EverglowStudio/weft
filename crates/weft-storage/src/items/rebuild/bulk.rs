@@ -2,7 +2,7 @@
 use super::decode::{DecodedEdge, DecodedItem, DecodedItemRegistry};
 use crate::{
     items::{
-        ItemError, ItemResult,
+        ItemError, ItemResult, ItemSpaceKey,
         apply_timing::Phase,
         bulk_insert::owners::{BULK_ROWS, EDGES, ITEMS},
         entities::local_file,
@@ -263,19 +263,25 @@ impl BulkWriter {
     pub(super) async fn push_item(
         &mut self,
         tx: &DatabaseTransaction,
+        key: &ItemSpaceKey,
         item: DecodedItem,
         directory: &mut ItemDirectory,
         local_files: &mut HashMap<String, local_file::Model>,
     ) -> ItemResult<()> {
         if let Some(ref file) = item.row.file
             && let Some(local) = local_files.remove(&item.public_id)
-            && local.hash != file.hash
+            && (local.hash != file.hash
+                || (local.status == "ready" && local.verified_bytes != file.size as i64))
         {
+            let prev_ready_hash = (local.status == "ready").then(|| local.hash.clone());
             let mut active: local_file::ActiveModel = local.into();
             active.hash = Set(file.hash.clone());
             active.status = Set("missing".into());
             active.verified_bytes = Set(0);
             db!(active.update(tx))?;
+            if let Some(prev_hash) = prev_ready_hash {
+                super::super::queries::bump_file_revocation(tx, key, &prev_hash).await?;
+            }
         }
         self.pending_items.push(item);
         if self.pending_items.len() >= BULK_ROWS {

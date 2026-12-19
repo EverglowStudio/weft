@@ -568,22 +568,80 @@ impl Store {
         finish_read(tx, result).await
     }
 
-    /// Return whether `key` currently contains at least one alive `File` Item
-    /// referencing `hash` whose local file state is `Ready` with matching
-    /// `verified_bytes == file_size`.
+    /// Return whether `key` currently contains at least one live authorized Ready `File`
+    /// Item binding for `hash` (including live source-lineage verification for derived
+    /// media outputs).
     pub async fn item_has_ready_file_hash(
         &self,
         key: &ItemSpaceKey,
         hash: &str,
     ) -> ItemResult<bool> {
-        const FILE_HASH_AUTH_BATCH: u64 = 128;
+        Ok(self.authorize_ready_file_hash(key, hash).await?.is_some())
+    }
+
+    /// Resolve a live workspace-scoped authorization witness for `hash`, including
+    /// the space's projection epoch and monotonic per-hash revocation epochs across the
+    /// full verified lineage (for derived media outputs, back to a live non-derived
+    /// Ready `File` Item in the same workspace).
+    pub async fn authorize_ready_file_hash(
+        &self,
+        key: &ItemSpaceKey,
+        hash: &str,
+    ) -> ItemResult<Option<FileHashAuthorization>> {
         crdt::validate_key(key)?;
-        if hash.len() != 64
-            || !hash
-                .bytes()
-                .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
-        {
+        if !valid_file_hash(hash) {
             return Err(ItemError::InvalidMutation);
+        }
+        let tx = self.item_query_snapshot().await?;
+        let result = async {
+            let input = QuerySource::resolve(&tx, key).await?;
+            let Some(space_id) = input.resolved_space_id() else {
+                return Ok(None);
+            };
+            let has_pub = has_publication_objects(&tx).await?;
+            let Some(lineage_hashes) =
+                find_authorized_lineage(&tx, &input, space_id, key, has_pub, hash).await?
+            else {
+                return Ok(None);
+            };
+            let epochs = read_file_revocation_epochs(&tx, key, &lineage_hashes).await?;
+            let lineage = lineage_hashes
+                .into_iter()
+                .map(|h| {
+                    let epoch = epochs.get(&h).copied().unwrap_or(0);
+                    (h, epoch)
+                })
+                .collect();
+            Ok(Some(FileHashAuthorization {
+                space_epoch: input.space_epoch().to_owned(),
+                lineage,
+            }))
+        }
+        .await;
+        finish_read(tx, result).await
+    }
+
+    /// Revalidate a previously issued `FileHashAuthorization` against live storage state.
+    /// Returns `false` if the space epoch changed, any hash in `expected.lineage` experienced
+    /// a revocation epoch bump (preventing revival of unused tickets after revoke+rebind), or
+    /// `hash` no longer has a live authorized Ready `File` Item lineage in `key`.
+    pub async fn verify_file_hash_authorization(
+        &self,
+        key: &ItemSpaceKey,
+        hash: &str,
+        expected: &FileHashAuthorization,
+    ) -> ItemResult<bool> {
+        crdt::validate_key(key)?;
+        if !valid_file_hash(hash) {
+            return Err(ItemError::InvalidMutation);
+        }
+        if expected.space_epoch.is_empty()
+            || expected.lineage.is_empty()
+            || expected.lineage.len() > MAX_DERIVED_LINEAGE_DEPTH + 1
+            || expected.lineage[0].0 != hash
+            || !expected.lineage.iter().all(|(h, _)| valid_file_hash(h))
+        {
+            return Ok(false);
         }
         let tx = self.item_query_snapshot().await?;
         let result = async {
@@ -591,63 +649,23 @@ impl Store {
             let Some(space_id) = input.resolved_space_id() else {
                 return Ok(false);
             };
-            let mut cursor: Option<Vec<u8>> = None;
-            loop {
-                let mut item_query = Query::select();
-                item_query
-                    .column(Alias::new("item_id"))
-                    .column(Alias::new("file_size"))
-                    .from(input.table(QueryTable::Item))
-                    .and_where(Expr::col(Alias::new("file_hash")).eq(hash))
-                    .and_where(Expr::col(Alias::new("space_id")).eq(space_id))
-                    .and_where(Expr::col(Alias::new("alive")).eq(true))
-                    .and_where(Expr::col(Alias::new("kind")).eq("file"))
-                    .and_where(Expr::col(Alias::new("file_size")).is_not_null())
-                    .and_where(Expr::col(Alias::new("file_size")).gte(0_i64))
-                    .order_by(Alias::new("item_id"), Order::Asc)
-                    .limit(FILE_HASH_AUTH_BATCH);
-                if let Some(after) = cursor.as_ref() {
-                    item_query.and_where(Expr::col(Alias::new("item_id")).gt(after.clone()));
-                }
-                let rows = db!(tx.query_all(&item_query))?;
-                if rows.is_empty() {
-                    return Ok(false);
-                }
-                let batch_len = rows.len();
-                let mut candidates = std::collections::HashMap::with_capacity(batch_len);
-                let mut item_ids = Vec::with_capacity(batch_len);
-                let mut last_id: Option<Vec<u8>> = None;
-                for row in rows {
-                    let raw_id: Vec<u8> = row.try_get("", "item_id")?;
-                    let file_size: i64 = row.try_get("", "file_size")?;
-                    let item_id = physical_keys::uuid_string(&raw_id)?;
-                    last_id = Some(raw_id);
-                    candidates.insert(item_id.clone(), file_size);
-                    item_ids.push(item_id);
-                }
-                let local_query = Query::select()
-                    .column(Alias::new("item_id"))
-                    .column(Alias::new("verified_bytes"))
-                    .from(Alias::new("weft_item_local_file"))
-                    .and_where(Expr::col(Alias::new("app_id")).eq(&key.app_id))
-                    .and_where(Expr::col(Alias::new("workspace_id")).eq(&key.workspace_id))
-                    .and_where(Expr::col(Alias::new("hash")).eq(hash))
-                    .and_where(Expr::col(Alias::new("status")).eq("ready"))
-                    .and_where(Expr::col(Alias::new("item_id")).is_in(item_ids))
-                    .to_owned();
-                let local_rows = db!(tx.query_all(&local_query))?;
-                for row in local_rows {
-                    let item_id: String = row.try_get("", "item_id")?;
-                    let verified_bytes: i64 = row.try_get("", "verified_bytes")?;
-                    if candidates.get(&item_id) == Some(&verified_bytes) {
-                        return Ok(true);
-                    }
-                }
-                if (batch_len as u64) < FILE_HASH_AUTH_BATCH {
-                    return Ok(false);
-                }
-                cursor = last_id;
+            if input.space_epoch() != expected.space_epoch {
+                return Ok(false);
             }
+            let expected_hashes: Vec<String> =
+                expected.lineage.iter().map(|(h, _)| h.clone()).collect();
+            let epochs = read_file_revocation_epochs(&tx, key, &expected_hashes).await?;
+            for (h, bound_epoch) in &expected.lineage {
+                if epochs.get(h).copied().unwrap_or(0) != *bound_epoch {
+                    return Ok(false);
+                }
+            }
+            let has_pub = has_publication_objects(&tx).await?;
+            Ok(
+                find_authorized_lineage(&tx, &input, space_id, key, has_pub, hash)
+                    .await?
+                    .is_some(),
+            )
         }
         .await;
         finish_read(tx, result).await
@@ -938,6 +956,13 @@ impl Store {
                 .to_owned()
             )
             .exec_without_returning(tx))?;
+        if previous.status == LocalFileStatus::Ready
+            && (state.status != LocalFileStatus::Ready
+                || state.hash != previous.hash
+                || state.verified_bytes != previous.verified_bytes)
+        {
+            bump_file_revocation(tx, key, &previous.hash).await?;
+        }
         crate::notify_changed(tx).await.map_err(ItemError::from)?;
         Ok((Some(state), true))
     }
@@ -1049,6 +1074,7 @@ impl Store {
             {
                 return Err(ItemError::InvalidMutation);
             }
+            let previous = local_file_in_transaction(&tx, key, &state.item_id, &state.hash).await?;
             db!(local_file::Entity::insert(local_file::ActiveModel {
                 app_id: Set(key.app_id.clone()),
                 workspace_id: Set(key.workspace_id.clone()),
@@ -1075,6 +1101,13 @@ impl Store {
                 .to_owned()
             )
             .exec_without_returning(&tx))?;
+            if previous.status == LocalFileStatus::Ready
+                && (state.status != LocalFileStatus::Ready
+                    || state.hash != previous.hash
+                    || state.verified_bytes != previous.verified_bytes)
+            {
+                bump_file_revocation(&tx, key, &previous.hash).await?;
+            }
             crate::notify_changed(&tx).await.map_err(ItemError::from)?;
             Ok(state.clone())
         }
@@ -1187,4 +1220,329 @@ pub(super) fn item_value(row: item::Model) -> ItemResult<Item> {
         properties,
         body_ref: row.body_ref,
     })
+}
+
+const FILE_HASH_AUTH_BATCH: u64 = 128;
+const MAX_DERIVED_LINEAGE_DEPTH: usize = 8;
+const MAX_LINEAGE_STEPS: usize = 64;
+const DERIVED_NAMESPACES: [&str; 2] = ["weft.media-derive", "weft.media.derive"];
+
+fn valid_file_hash(hash: &str) -> bool {
+    hash.len() == 64
+        && hash
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+}
+
+#[derive(serde::Deserialize)]
+struct DerivedCanonicalId {
+    source: DerivedSource,
+}
+
+#[derive(serde::Deserialize)]
+struct DerivedSource {
+    hash: String,
+    size: u64,
+}
+
+fn parse_derived_source(canonical_id: &str) -> Option<(String, i64)> {
+    let parsed: DerivedCanonicalId = serde_json::from_str(canonical_id).ok()?;
+    if !valid_file_hash(&parsed.source.hash) || parsed.source.size == 0 {
+        return None;
+    }
+    let size = i64::try_from(parsed.source.size).ok()?;
+    Some((parsed.source.hash, size))
+}
+
+pub(super) async fn bump_file_revocation(
+    tx: &DatabaseTransaction,
+    key: &ItemSpaceKey,
+    hash: &str,
+) -> ItemResult<()> {
+    if !valid_file_hash(hash) {
+        return Ok(());
+    }
+    let query = Query::insert()
+        .into_table(Alias::new("weft_item_file_revocation"))
+        .columns([
+            Alias::new("app_id"),
+            Alias::new("workspace_id"),
+            Alias::new("hash"),
+            Alias::new("epoch"),
+        ])
+        .values_panic([
+            key.app_id.as_str().into(),
+            key.workspace_id.as_str().into(),
+            hash.into(),
+            1_i64.into(),
+        ])
+        .on_conflict(
+            OnConflict::columns([
+                Alias::new("app_id"),
+                Alias::new("workspace_id"),
+                Alias::new("hash"),
+            ])
+            .value(
+                Alias::new("epoch"),
+                Expr::col((Alias::new("weft_item_file_revocation"), Alias::new("epoch")))
+                    .add(1_i64),
+            )
+            .to_owned(),
+        )
+        .to_owned();
+    db!(tx.execute(&query))?;
+    Ok(())
+}
+
+async fn read_file_revocation_epochs(
+    tx: &DatabaseTransaction,
+    key: &ItemSpaceKey,
+    hashes: &[String],
+) -> ItemResult<std::collections::HashMap<String, u64>> {
+    if hashes.is_empty() {
+        return Ok(std::collections::HashMap::new());
+    }
+    let query = Query::select()
+        .column(Alias::new("hash"))
+        .column(Alias::new("epoch"))
+        .from(Alias::new("weft_item_file_revocation"))
+        .and_where(Expr::col(Alias::new("app_id")).eq(&key.app_id))
+        .and_where(Expr::col(Alias::new("workspace_id")).eq(&key.workspace_id))
+        .and_where(Expr::col(Alias::new("hash")).is_in(hashes.iter().map(String::as_str)))
+        .to_owned();
+    let rows = db!(tx.query_all(&query))?;
+    let mut epochs = std::collections::HashMap::with_capacity(rows.len());
+    for row in rows {
+        let hash: String = row.try_get("", "hash")?;
+        let epoch: i64 = row.try_get("", "epoch")?;
+        if epoch < 0 {
+            return Err(ItemError::Schema);
+        }
+        epochs.insert(hash, epoch as u64);
+    }
+    Ok(epochs)
+}
+
+async fn has_publication_objects(tx: &DatabaseTransaction) -> ItemResult<bool> {
+    let mut query = Query::select();
+    match tx.get_database_backend() {
+        sea_orm::DbBackend::Sqlite => {
+            query
+                .column(Alias::new("name"))
+                .from(Alias::new("sqlite_schema"))
+                .and_where(Expr::col(Alias::new("type")).eq("table"))
+                .and_where(Expr::col(Alias::new("name")).eq("weft_publication_object"))
+                .limit(1);
+        }
+        sea_orm::DbBackend::Postgres => {
+            query
+                .column(Alias::new("table_name"))
+                .from((Alias::new("information_schema"), Alias::new("tables")))
+                .and_where(
+                    Expr::col(Alias::new("table_schema"))
+                        .eq(sea_orm::sea_query::Func::cust(Alias::new("current_schema"))),
+                )
+                .and_where(Expr::col(Alias::new("table_name")).eq("weft_publication_object"))
+                .limit(1);
+        }
+        _ => return Err(ItemError::Schema),
+    }
+    Ok(db!(tx.query_one(&query))?.is_some())
+}
+
+async fn find_authorized_lineage(
+    tx: &DatabaseTransaction,
+    input: &QuerySource,
+    space_id: i64,
+    key: &ItemSpaceKey,
+    has_publication_table: bool,
+    root_hash: &str,
+) -> ItemResult<Option<Vec<String>>> {
+    struct LineageStep {
+        hash: String,
+        expected_size: Option<i64>,
+        lineage: Vec<String>,
+        visited_items: std::collections::HashSet<String>,
+        visited_hashes: std::collections::HashSet<String>,
+    }
+
+    let mut stack = vec![LineageStep {
+        hash: root_hash.to_owned(),
+        expected_size: None,
+        lineage: vec![root_hash.to_owned()],
+        visited_items: std::collections::HashSet::new(),
+        visited_hashes: std::collections::HashSet::from([root_hash.to_owned()]),
+    }];
+    let mut steps_explored = 0usize;
+
+    while let Some(step) = stack.pop() {
+        steps_explored += 1;
+        if steps_explored > MAX_LINEAGE_STEPS {
+            return Ok(None);
+        }
+        let mut cursor: Option<Vec<u8>> = None;
+        let mut deferred: Vec<LineageStep> = Vec::new();
+        loop {
+            let mut item_query = Query::select();
+            item_query
+                .column(Alias::new("item_id"))
+                .column(Alias::new("file_size"))
+                .from(input.table(QueryTable::Item))
+                .and_where(Expr::col(Alias::new("file_hash")).eq(&step.hash))
+                .and_where(Expr::col(Alias::new("space_id")).eq(space_id))
+                .and_where(Expr::col(Alias::new("alive")).eq(true))
+                .and_where(Expr::col(Alias::new("kind")).eq("file"))
+                .and_where(Expr::col(Alias::new("file_size")).is_not_null())
+                .and_where(Expr::col(Alias::new("file_size")).gte(0_i64))
+                .order_by(Alias::new("item_id"), Order::Asc)
+                .limit(FILE_HASH_AUTH_BATCH);
+            if let Some(size) = step.expected_size {
+                item_query.and_where(Expr::col(Alias::new("file_size")).eq(size));
+            }
+            if let Some(after) = cursor.as_ref() {
+                item_query.and_where(Expr::col(Alias::new("item_id")).gt(after.clone()));
+            }
+            let rows = db!(tx.query_all(&item_query))?;
+            if rows.is_empty() {
+                break;
+            }
+            let batch_len = rows.len();
+            let mut candidates = std::collections::HashMap::with_capacity(batch_len);
+            let mut item_ids = Vec::with_capacity(batch_len);
+            let mut last_id: Option<Vec<u8>> = None;
+            for row in rows {
+                let raw_id: Vec<u8> = row.try_get("", "item_id")?;
+                let file_size: i64 = row.try_get("", "file_size")?;
+                let item_id = physical_keys::uuid_string(&raw_id)?;
+                last_id = Some(raw_id);
+                if step.visited_items.contains(&item_id) {
+                    continue;
+                }
+                candidates.insert(item_id.clone(), file_size);
+                item_ids.push(item_id);
+            }
+            if !item_ids.is_empty() {
+                let local_query = Query::select()
+                    .column(Alias::new("item_id"))
+                    .column(Alias::new("verified_bytes"))
+                    .from(Alias::new("weft_item_local_file"))
+                    .and_where(Expr::col(Alias::new("app_id")).eq(&key.app_id))
+                    .and_where(Expr::col(Alias::new("workspace_id")).eq(&key.workspace_id))
+                    .and_where(Expr::col(Alias::new("hash")).eq(&step.hash))
+                    .and_where(Expr::col(Alias::new("status")).eq("ready"))
+                    .and_where(Expr::col(Alias::new("item_id")).is_in(item_ids))
+                    .to_owned();
+                let local_rows = db!(tx.query_all(&local_query))?;
+                let mut ready_item_ids = Vec::with_capacity(local_rows.len());
+                for row in local_rows {
+                    let item_id: String = row.try_get("", "item_id")?;
+                    let verified_bytes: i64 = row.try_get("", "verified_bytes")?;
+                    if candidates.get(&item_id) == Some(&verified_bytes) {
+                        ready_item_ids.push(item_id);
+                    }
+                }
+                if !ready_item_ids.is_empty() {
+                    if !has_publication_table {
+                        return Ok(Some(step.lineage));
+                    }
+                    let mut pub_query = Query::select();
+                    pub_query
+                        .expr_as(col("o", "item_id"), Alias::new("item_id"))
+                        .expr_as(col("o", "canonical_id"), Alias::new("canonical_id"))
+                        .expr_as(col("s", "app_id"), Alias::new("scope_app_id"))
+                        .expr_as(col("s", "workspace_id"), Alias::new("scope_workspace_id"))
+                        .from_as(Alias::new("weft_publication_object"), Alias::new("o"))
+                        .join_as(
+                            JoinType::LeftJoin,
+                            Alias::new("weft_publication_scope"),
+                            Alias::new("s"),
+                            Cond::all()
+                                .add(col("s", "namespace").eq(col("o", "namespace")))
+                                .add(
+                                    col("s", "publication_scope").eq(col("o", "publication_scope")),
+                                ),
+                        )
+                        .and_where(col("o", "item_id").is_in(ready_item_ids.clone()))
+                        .cond_where(
+                            Cond::any()
+                                .add(col("o", "namespace").is_in(DERIVED_NAMESPACES))
+                                .add(col("s", "plugin_id").is_in(DERIVED_NAMESPACES)),
+                        );
+                    let pub_rows = db!(tx.query_all(&pub_query))?;
+                    let mut derived_sources: std::collections::HashMap<
+                        String,
+                        Vec<Option<(String, i64)>>,
+                    > = std::collections::HashMap::new();
+                    for row in pub_rows {
+                        let item_id: String = row.try_get("", "item_id")?;
+                        let canonical_id: String = row.try_get("", "canonical_id")?;
+                        let scope_app: Option<String> = row.try_get("", "scope_app_id")?;
+                        let scope_ws: Option<String> = row.try_get("", "scope_workspace_id")?;
+                        match (scope_app.as_deref(), scope_ws.as_deref()) {
+                            (Some(app), Some(ws))
+                                if app == key.app_id && ws == key.workspace_id =>
+                            {
+                                derived_sources
+                                    .entry(item_id)
+                                    .or_default()
+                                    .push(parse_derived_source(&canonical_id));
+                            }
+                            (None, _) | (_, None) => {
+                                // Dangling derived publication row without scope fails closed.
+                                derived_sources.entry(item_id).or_default().push(None);
+                            }
+                            _ => {}
+                        }
+                    }
+                    // Prefer any independent non-derived Ready File Item in this workspace.
+                    for item_id in &ready_item_ids {
+                        if !derived_sources.contains_key(item_id) {
+                            return Ok(Some(step.lineage));
+                        }
+                    }
+                    if step.lineage.len() <= MAX_DERIVED_LINEAGE_DEPTH {
+                        for item_id in ready_item_ids {
+                            let Some(sources) = derived_sources.get(&item_id) else {
+                                continue;
+                            };
+                            for source in sources.iter().flatten() {
+                                let (source_hash, source_size) = source;
+                                if source_hash != &step.hash
+                                    && step.visited_hashes.contains(source_hash)
+                                {
+                                    continue;
+                                }
+                                let mut next_lineage = step.lineage.clone();
+                                if !next_lineage.contains(source_hash) {
+                                    next_lineage.push(source_hash.clone());
+                                }
+                                let mut next_visited_items = step.visited_items.clone();
+                                next_visited_items.insert(item_id.clone());
+                                let mut next_visited_hashes = step.visited_hashes.clone();
+                                next_visited_hashes.insert(source_hash.clone());
+                                deferred.push(LineageStep {
+                                    hash: source_hash.clone(),
+                                    expected_size: Some(*source_size),
+                                    lineage: next_lineage,
+                                    visited_items: next_visited_items,
+                                    visited_hashes: next_visited_hashes,
+                                });
+                            }
+                        }
+                    }
+                }
+            }
+            if (batch_len as u64) < FILE_HASH_AUTH_BATCH {
+                break;
+            }
+            cursor = last_id;
+        }
+        // Only explore derived-source candidates if no batch of this step yielded a direct item.
+        for next_step in deferred.into_iter().rev() {
+            if stack.len() < MAX_LINEAGE_STEPS {
+                stack.push(next_step);
+            }
+        }
+    }
+    Ok(None)
 }

@@ -262,41 +262,70 @@ impl Worker {
         Ok(())
     }
 
+    async fn workspace_has_authorized_hash(
+        &self,
+        space: &ItemSpaceKey,
+        hash: &str,
+    ) -> Result<bool, ConnectError> {
+        let space = space.clone();
+        let hash = hash.to_owned();
+        self.access
+            .submit(false, move |store| {
+                Box::pin(async move {
+                    store
+                        .item_has_ready_file_hash(&space, &hash)
+                        .await
+                        .map_err(items::error)
+                })
+            })
+            .await
+    }
+
     async fn process(
         &self,
         request: &GetItem,
         file: &ItemFile,
         state: &LocalFileState,
     ) -> Result<Attempt, ConnectError> {
-        // This verifies persisted Ready once after startup, and lets an existing blob satisfy a
-        // new selection without network bytes. Stable Ready entries are skipped in later sweeps.
-        let checked = checked_path(&self.files, file).await;
-        if self.closing() {
-            return Ok(Attempt::Changed);
-        }
-        match checked {
-            Ok((_, file_use)) => {
-                return Ok(
-                    if self
-                        .fact(
-                            request,
-                            file,
-                            LocalFileStatus::Ready,
-                            file.size,
-                            false,
-                            Some(file_use),
-                        )
-                        .await?
-                        .is_some()
-                    {
-                        Attempt::Ready
-                    } else {
-                        Attempt::Changed
-                    },
-                );
+        // Only reuse an existing CAS blob offline when THIS item was already persisted Ready
+        // for this exact (hash, size) (startup revalidation), OR this exact workspace already
+        // holds a live authorized Ready File Item for this hash (same-workspace dedup).
+        // Never promote an unauthorized hash solely because another workspace populated shared CAS.
+        let locally_authorized = (state.status == LocalFileStatus::Ready
+            && state.hash == file.hash
+            && state.verified_bytes == file.size)
+            || self
+                .workspace_has_authorized_hash(&request.space, &file.hash)
+                .await?;
+        if locally_authorized {
+            let checked = checked_path(&self.files, file).await;
+            if self.closing() {
+                return Ok(Attempt::Changed);
             }
-            Err(error) if fatal_file_error(&error) => return Err(error),
-            Err(_) => {}
+            match checked {
+                Ok((_, file_use)) => {
+                    return Ok(
+                        if self
+                            .fact(
+                                request,
+                                file,
+                                LocalFileStatus::Ready,
+                                file.size,
+                                false,
+                                Some(file_use),
+                            )
+                            .await?
+                            .is_some()
+                        {
+                            Attempt::Ready
+                        } else {
+                            Attempt::Changed
+                        },
+                    );
+                }
+                Err(error) if fatal_file_error(&error) => return Err(error),
+                Err(_) => {}
+            }
         }
         if self.closing() {
             return Ok(Attempt::Changed);
@@ -342,9 +371,14 @@ impl Worker {
         };
         // Retain one outer use through transfer join, final verification and the SQL fact.
         // The ManagedTransfer has its own admission guard; neither guard is cloned/unlocked.
+        // Always verify remote manifest authorization even if the hash already exists in shared
+        // CAS (for example imported by another workspace).
         let admission = async {
             let file_use = self.files.acquire_use().await?;
-            let transfer = self.files.download(remote, &file.hash).await?;
+            let transfer = self
+                .files
+                .download_requiring_remote_auth(remote, &file.hash)
+                .await?;
             Ok::<_, ManagedFileError>((transfer, file_use))
         }
         .await;

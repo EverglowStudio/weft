@@ -328,6 +328,10 @@ impl QuerySource {
         self.space_id.flatten()
     }
 
+    pub(super) fn space_epoch(&self) -> &str {
+        &self.version.epoch
+    }
+
     pub(super) fn for_rank(&self, ranking: bool) -> std::borrow::Cow<'_, Self> {
         let mut result = std::borrow::Cow::Borrowed(self);
         if ranking && self.backend == DbBackend::Sqlite {

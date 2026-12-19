@@ -186,7 +186,7 @@ async fn owner_key_contract(url: &str) {
             .unwrap()
             .try_get::<i32>("", "schema_version")
             .unwrap(),
-        21
+        22
     );
     store
         .item_mutate(

@@ -54,6 +54,7 @@ fn layouts(backend: DbBackend) -> BTreeMap<String, TableLayout> {
         entity(operation::Entity),
         entity(chunk::Entity),
         entity(local_file::Entity),
+        entity(file_revocation::Entity),
         entity(body_state::Entity),
         entity(body_update::Entity),
         entity(body_clock::Entity),

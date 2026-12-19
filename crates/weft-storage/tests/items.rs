@@ -1324,6 +1324,41 @@ async fn item_has_ready_file_hash_enforces_workspace_live_ready_binding_and_pagi
     );
 
     // Replacing file hash revokes old hash immediately while leaving ws_b unaffected.
+    let auth_a_before_replace = s
+        .authorize_ready_file_hash(&ws_a, &shared_hash)
+        .await
+        .unwrap()
+        .expect("ws_a authorized before replace");
+    let auth_b_before_replace = s
+        .authorize_ready_file_hash(&ws_b, &shared_hash)
+        .await
+        .unwrap()
+        .expect("ws_b authorized before replace");
+    // Non-revoking metadata edits must NOT invalidate authorization epochs.
+    s.item_mutate(
+        &ws_a,
+        "title-only-edit",
+        None,
+        &[
+            ItemMutation::SetTitle {
+                item: id(&last_a),
+                title: "renamed".into(),
+            },
+            ItemMutation::SetProperty {
+                item: id(&last_a),
+                key: "rating".into(),
+                value: Some(5.into()),
+            },
+        ],
+    )
+    .await
+    .unwrap();
+    assert!(
+        s.verify_file_hash_authorization(&ws_a, &shared_hash, &auth_a_before_replace)
+            .await
+            .unwrap()
+    );
+
     s.item_mutate(
         &ws_a,
         "replace-a",
@@ -1351,6 +1386,52 @@ async fn item_has_ready_file_hash_enforces_workspace_live_ready_binding_and_pagi
     );
     assert!(
         s.item_has_ready_file_hash(&ws_b, &shared_hash)
+            .await
+            .unwrap()
+    );
+    // Workspace B's authorization witness remains valid without any epoch bump.
+    assert!(
+        s.verify_file_hash_authorization(&ws_b, &shared_hash, &auth_b_before_replace)
+            .await
+            .unwrap()
+    );
+    // Re-binding ws_a back to shared_hash must NOT revive auth_a_before_replace!
+    s.item_mutate(
+        &ws_a,
+        "rebind-a",
+        None,
+        &[ItemMutation::SetFile {
+            item: id(&last_a),
+            file: ItemFile {
+                hash: shared_hash.clone(),
+                size: 42,
+                media_type: "application/octet-stream".into(),
+            },
+        }],
+    )
+    .await
+    .unwrap();
+    s.item_record_file_fact(
+        &ws_a,
+        &last_a,
+        &ready_fact(&shared_hash, 42, LocalFileStatus::Ready),
+        true,
+    )
+    .await
+    .unwrap();
+    assert!(
+        !s.verify_file_hash_authorization(&ws_a, &shared_hash, &auth_a_before_replace)
+            .await
+            .unwrap()
+    );
+    let auth_a_fresh = s
+        .authorize_ready_file_hash(&ws_a, &shared_hash)
+        .await
+        .unwrap()
+        .expect("fresh auth after rebind");
+    assert!(auth_a_fresh.lineage[0].1 > auth_a_before_replace.lineage[0].1);
+    assert!(
+        s.verify_file_hash_authorization(&ws_a, &shared_hash, &auth_a_fresh)
             .await
             .unwrap()
     );

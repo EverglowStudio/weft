@@ -656,8 +656,14 @@ impl Store {
                                 row.projection_bytes += item.row.projected_bytes;
                                 replay.check(
                                     project_timer.check(
-                                        bulk.push_item(&tx, item, &mut directory, &mut local_files)
-                                            .await,
+                                        bulk.push_item(
+                                            &tx,
+                                            key,
+                                            item,
+                                            &mut directory,
+                                            &mut local_files,
+                                        )
+                                        .await,
                                     ),
                                 )?;
                             }

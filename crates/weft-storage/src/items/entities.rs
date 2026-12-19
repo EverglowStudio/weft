@@ -243,6 +243,24 @@ pub(super) mod local_file {
     impl ActiveModelBehavior for ActiveModel {}
 }
 
+pub(super) mod file_revocation {
+    use sea_orm::entity::prelude::*;
+    #[derive(Clone, Debug, PartialEq, Eq, sea_orm_macros::DeriveEntityModel)]
+    #[sea_orm(table_name = "weft_item_file_revocation")]
+    pub struct Model {
+        #[sea_orm(primary_key, auto_increment = false)]
+        pub app_id: String,
+        #[sea_orm(primary_key, auto_increment = false)]
+        pub workspace_id: String,
+        #[sea_orm(primary_key, auto_increment = false)]
+        pub hash: String,
+        pub epoch: i64,
+    }
+    #[derive(Copy, Clone, Debug, EnumIter, DeriveRelation)]
+    pub enum Relation {}
+    impl ActiveModelBehavior for ActiveModel {}
+}
+
 pub(super) mod body_state {
     use sea_orm::entity::prelude::*;
     #[derive(Clone, Debug, PartialEq, Eq, sea_orm_macros::DeriveEntityModel)]
