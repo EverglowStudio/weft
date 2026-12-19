@@ -12,7 +12,10 @@ use std::{
     },
     path::PathBuf,
     process::{ExitStatus, Stdio},
-    sync::{Arc, Mutex, OnceLock, Weak},
+    sync::{
+        Arc, Mutex, OnceLock,
+        atomic::{AtomicBool, Ordering},
+    },
     time::Duration,
 };
 use tokio::{
@@ -28,7 +31,7 @@ use weft_plugin_sdk::{
 mod capacity;
 mod shared_capacity;
 pub use capacity::{ProcessCapacity, ProcessReservation};
-pub use shared_capacity::{ExternalSlotGuard, HolderCounts, SharedCapacityLedger};
+pub use shared_capacity::{CapacityHolder, ExternalSlotGuard, HolderCounts, SharedCapacityLedger};
 
 pub const CONTROL_TIMEOUT: Duration = Duration::from_secs(5);
 pub const MAX_REGISTERED: usize = 64;
@@ -163,14 +166,54 @@ impl Registered {
     }
 }
 // The supervisor is the sole publisher of this reservation's exit result.
+// Holding a strong Arc to Registry (never Host) ensures Host::drop stops plugins
+// while keeping the shared holder lock and reconciliation active until the final
+// plugin is reaped.
 struct Supervisor {
     runtime: Arc<Runtime>,
     done: watch::Sender<Option<Result<ExitReport, Error>>>,
-    registry: Weak<Mutex<Registry>>,
+    registry: Arc<Mutex<Registry>>,
 }
 struct SharedBudget {
     ledger: SharedCapacityLedger,
     holder_id: String,
+    incarnation_id: String,
+    holder: Option<CapacityHolder>,
+}
+impl SharedBudget {
+    fn new(ledger: SharedCapacityLedger, holder_id: String) -> Self {
+        Self {
+            ledger,
+            holder_id,
+            incarnation_id: shared_capacity::generate_incarnation_id(),
+            holder: None,
+        }
+    }
+
+    fn sync(&mut self, counts: HolderCounts) -> Result<(), Error> {
+        if let Some(holder) = &self.holder {
+            return holder.sync(counts);
+        }
+        if counts.total() == 0 {
+            return Ok(());
+        }
+        let holder = self
+            .ledger
+            .register_holder_with_incarnation(&self.holder_id, &self.incarnation_id)?;
+        if let Err(error) = holder.sync(counts) {
+            let _ = holder.remove();
+            return Err(error);
+        }
+        self.holder = Some(holder);
+        Ok(())
+    }
+
+    fn remove(&mut self) -> std::io::Result<()> {
+        if let Some(holder) = self.holder.take() {
+            holder.remove()?;
+        }
+        Ok(())
+    }
 }
 struct Registry {
     closing: bool,
@@ -231,6 +274,7 @@ impl Registry {
             plugin_key,
             failure: Mutex::new(None),
             cache_stats: Mutex::new(None),
+            slot_occupied: AtomicBool::new(true),
             done,
         });
         self.plugins.push(Registered {
@@ -247,7 +291,7 @@ impl Registry {
         Ok(Supervisor {
             runtime,
             done: done_tx,
-            registry: Arc::downgrade(registry_ref),
+            registry: registry_ref.clone(),
         })
     }
 }
@@ -273,6 +317,7 @@ pub(crate) struct Runtime {
     pub plugin_key: u64,
     failure: Mutex<Option<Error>>,
     cache_stats: Mutex<Option<ObservedCacheStats>>,
+    slot_occupied: AtomicBool,
     done: watch::Receiver<Option<Result<ExitReport, Error>>>,
 }
 
@@ -284,10 +329,10 @@ enum Stop {
 }
 
 impl Runtime {
-    // Waiters only advance clones of this receiver. The supervisor publishes
-    // once, after reaping the child and closing the socket directory.
+    // Cleared by the supervisor after reaping the child and closing the socket
+    // directory, right before reconciling shared capacity and publishing `done`.
     fn occupies_slot(&self) -> bool {
-        matches!(self.done.has_changed(), Ok(false))
+        self.slot_occupied.load(Ordering::Acquire)
     }
 
     fn stop(&self, reason: Stop) {
@@ -587,7 +632,7 @@ impl Host {
         ledger: SharedCapacityLedger,
         holder_id: String,
     ) -> Self {
-        Self::build(capacity, Some(SharedBudget { ledger, holder_id }))
+        Self::build(capacity, Some(SharedBudget::new(ledger, holder_id)))
     }
 
     fn build(capacity: ProviderCapacity, shared: Option<SharedBudget>) -> Self {
@@ -822,62 +867,46 @@ impl Host {
         let result = runtime.wait().await;
         let mut registry = self.registry.lock().expect("plugin registry lock");
         registry.forget(runtime);
-        if !registry.closing {
-            let _ = registry.sync_shared();
-        }
+        let _ = registry.sync_shared();
         result
     }
     /// Idempotent and cancellation-safe: every caller waits for process reaping,
     /// operation cleanup and socket-directory removal. Failures remain sticky.
     pub async fn close(&self) -> Result<(), Error> {
-        let (plugins, shared_remove) = {
+        let plugins = {
             let mut registry = self.registry.lock().expect("plugin registry lock");
             registry.closing = true;
             let plugins: Vec<_> = registry.plugins.iter().map(|p| p.runtime.clone()).collect();
-            let shared = registry
-                .shared
-                .as_ref()
-                .map(|budget| (budget.ledger.clone(), budget.holder_id.clone()));
-            (plugins, shared)
+            for plugin in &plugins {
+                plugin.stop(Stop::Remove);
+            }
+            let _ = registry.sync_shared();
+            plugins
         };
-        for plugin in &plugins {
-            plugin.stop(Stop::Remove);
-        }
         let mut failure = None;
         for plugin in plugins {
             if let Err(error) = plugin.wait().await {
                 failure.get_or_insert(error);
             }
         }
-        if let Some((ledger, holder_id)) = shared_remove
-            && let Err(error) = ledger.remove_holder(&holder_id)
-        {
-            failure.get_or_insert(error.into());
+        let shared_result = {
+            let mut registry = self.registry.lock().expect("plugin registry lock");
+            registry.sync_shared()
+        };
+        if let Err(error) = shared_result {
+            failure.get_or_insert(error);
         }
         failure.map_or(Ok(()), Err)
     }
 }
 impl Drop for Host {
     fn drop(&mut self) {
-        let registry = self.registry.lock().expect("plugin registry lock");
+        let mut registry = self.registry.lock().expect("plugin registry lock");
+        registry.closing = true;
         for plugin in &registry.plugins {
             plugin.runtime.stop(Stop::Remove);
         }
-        if let Some(shared) = &registry.shared {
-            let has_live_plugins = registry
-                .plugins
-                .iter()
-                .any(|plugin| plugin.runtime.occupies_slot());
-            if !has_live_plugins {
-                let _ = shared.ledger.remove_holder(&shared.holder_id);
-            } else {
-                let _ = shared.ledger.sync_holder(
-                    &shared.holder_id,
-                    std::process::id(),
-                    registry.local_counts(),
-                );
-            }
-        }
+        let _ = registry.sync_shared();
     }
 }
 struct RegisterGuard<'a> {
@@ -896,9 +925,7 @@ impl Drop for RegisterGuard<'_> {
             {
                 p.retiring = true;
             }
-            if !registry.closing {
-                let _ = registry.sync_shared();
-            }
+            let _ = registry.sync_shared();
         }
     }
 }
@@ -981,13 +1008,9 @@ async fn handshake(
     Ok(())
 }
 
-fn sync_registry_shared(registry: &Weak<Mutex<Registry>>) {
-    if let Some(registry) = registry.upgrade() {
-        let registry = registry.lock().expect("plugin registry lock");
-        if !registry.closing {
-            let _ = registry.sync_shared();
-        }
-    }
+fn sync_registry_shared(registry: &Arc<Mutex<Registry>>) {
+    let mut registry = registry.lock().expect("plugin registry lock");
+    let _ = registry.sync_shared();
 }
 
 async fn supervise(
@@ -1071,11 +1094,12 @@ async fn supervise(
         runtime.fail(error.into());
     }
     let failure = runtime.failure.lock().expect("plugin failure lock").clone();
+    runtime.slot_occupied.store(false, Ordering::Release);
+    sync_registry_shared(&registry);
     done.send_replace(Some(match failure {
         Some(error) => Err(error),
         None => result,
     }));
-    sync_registry_shared(&registry);
 }
 
 fn prepare(
@@ -1455,6 +1479,7 @@ mod tests {
             plugin_key: 1,
             failure: Mutex::new(None),
             cache_stats: Mutex::new(None),
+            slot_occupied: AtomicBool::new(true),
             done,
         });
         runtime

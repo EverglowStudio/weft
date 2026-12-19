@@ -1079,9 +1079,7 @@ async fn shared_capacity_ledger_coordinates_two_hosts_and_external_workers() {
     assert_eq!(host_b.process_capacity().executor_replicas, 1);
 
     // Detached external transfer worker takes the final slot (4/4).
-    let worker_guard = ledger_ext
-        .reserve_external("transfer-worker-1", std::process::id(), 1)
-        .unwrap();
+    let worker_guard = ledger_ext.reserve_external("transfer-worker-1", 1).unwrap();
     assert_eq!(
         ledger_a.snapshot().unwrap(),
         ProcessCapacity {
@@ -1110,7 +1108,7 @@ async fn shared_capacity_ledger_coordinates_two_hosts_and_external_workers() {
         Err(Error::Capacity)
     ));
     assert!(matches!(
-        ledger_ext.reserve_external("transfer-worker-2", std::process::id(), 1),
+        ledger_ext.reserve_external("transfer-worker-2", 1),
         Err(Error::Capacity)
     ));
 
@@ -1202,40 +1200,60 @@ async fn shared_capacity_ledger_coordinates_two_hosts_and_external_workers() {
 }
 
 #[tokio::test]
+#[ignore = "spawned by shared_capacity_reclaims_slots_from_crashed_external_child_process"]
+async fn external_capacity_crash_worker() {
+    let ledger_dir = std::env::var_os("LEDGER_DIR").unwrap();
+    let ledger = SharedCapacityLedger::open(&ledger_dir, 2).unwrap();
+    let guard = ledger.reserve_external("crashed-worker", 2).unwrap();
+    // Keep the guard (and its OS flock) held until the parent closes the gate,
+    // then exit abruptly without running Drop to simulate an OOM/SIGKILL crash.
+    hold().await;
+    std::mem::forget(guard);
+    std::process::exit(99);
+}
+
+#[tokio::test]
 async fn shared_capacity_reclaims_slots_from_crashed_external_child_process() {
     let dir = tempfile::tempdir().unwrap();
     let gate = dir.path().join("gate");
-    let _listener = UnixListener::bind(&gate).unwrap();
-    let ledger = SharedCapacityLedger::open(dir.path().join("budget"), 2).unwrap();
+    let listener = UnixListener::bind(&gate).unwrap();
+    let ledger_dir = dir.path().join("budget");
+    let ledger = SharedCapacityLedger::open(&ledger_dir, 2).unwrap();
     let host = Arc::new(Host::with_shared_capacity(
         ProviderCapacity::default(),
         ledger.clone(),
         "host-green".into(),
     ));
 
-    // Spawn a real child held open by stdin, reserve 2/2 slots under its PID,
-    // and forget the guard to simulate an abrupt process crash.
-    let mut child = Command::new("/bin/sh")
-        .args(["-c", "read gate; exit 0"])
-        .stdin(Stdio::piped())
+    // Spawn a real child process that acquires an ExternalSlotGuard (holding its
+    // own OS flock) and then exits abruptly without dropping the guard.
+    let mut child = Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--ignored",
+            "--exact",
+            "process::versions::external_capacity_crash_worker",
+        ])
+        .env("LEDGER_DIR", &ledger_dir)
+        .env("GATE", &gate)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
         .kill_on_drop(true)
         .spawn()
         .unwrap();
-    let child_pid = child.id().unwrap();
-    let child_gate = child.stdin.take().unwrap();
-    let leaked_guard = ledger
-        .reserve_external("crashed-worker", child_pid, 2)
-        .unwrap();
-    std::mem::forget(leaked_guard);
 
-    // While the child is alive, Host cannot acquire any slot.
+    // Waiting on the gate guarantees the child already acquired its flock & slots.
+    let child_gate = held(&listener).await;
+    assert_eq!(ledger.snapshot().unwrap().reserved, 2);
     assert!(matches!(host.reserve_processes(1), Err(Error::Capacity)));
 
-    // Release and reap the child so its PID is genuinely dead (ESRCH).
+    // Release the gate so the child exits abruptly without dropping its guard;
+    // the OS kernel closes its FD and releases the flock immediately on exit.
     drop(child_gate);
-    assert!(child.wait().await.unwrap().success());
+    let status = timeout(WAIT, child.wait()).await.unwrap().unwrap();
+    assert_eq!(status.code(), Some(99));
 
-    // Host immediately reclaims the dead child's slots and spawns a real plugin.
+    // Host immediately reclaims the crashed child's slots and spawns a real plugin.
     let plugin = host
         .register_version(registration("p", "recovered", &gate))
         .await
@@ -1253,4 +1271,160 @@ async fn shared_capacity_reclaims_slots_from_crashed_external_child_process() {
         }
     );
     host.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn dropping_process_reservation_during_host_close_retains_exiting_slots_until_reaped() {
+    let dir = tempfile::tempdir().unwrap();
+    let gate = dir.path().join("gate");
+    let listener = UnixListener::bind(&gate).unwrap();
+    let ledger = SharedCapacityLedger::open(dir.path().join("budget"), 3).unwrap();
+
+    let host_a = Arc::new(Host::with_shared_capacity(
+        ProviderCapacity::default(),
+        ledger.clone(),
+        "host-blue".into(),
+    ));
+    let host_b = Arc::new(Host::with_shared_capacity(
+        ProviderCapacity::default(),
+        ledger.clone(),
+        "host-green".into(),
+    ));
+
+    let mut reservation = host_a.reserve_processes(2).unwrap();
+    let mut reg = registration("p", "hold-exit", &gate);
+    reg.shutdown_timeout = WAIT;
+    let _plugin = reservation.register_version(reg).await.unwrap();
+    assert_eq!(
+        ledger.snapshot().unwrap(),
+        ProcessCapacity {
+            limit: 3,
+            resident: 1,
+            starting: 0,
+            exiting: 0,
+            reserved: 1,
+            executor_replicas: 0,
+        }
+    );
+
+    // Begin Host::close() and wait for the plugin to enter its hold-exit barrier.
+    let host_a_closing = host_a.clone();
+    let close_task = tokio::spawn(async move { host_a_closing.close().await });
+    let exit_gate = held(&listener).await;
+    assert_eq!(
+        ledger.snapshot().unwrap(),
+        ProcessCapacity {
+            limit: 3,
+            resident: 0,
+            starting: 0,
+            exiting: 1,
+            reserved: 1,
+            executor_replicas: 0,
+        }
+    );
+
+    // Dropping the unused ProcessReservation while closing == true MUST return only
+    // the unused reserved slot and keep the exiting plugin slot charged in the ledger!
+    drop(reservation);
+    assert_eq!(
+        ledger.snapshot().unwrap(),
+        ProcessCapacity {
+            limit: 3,
+            resident: 0,
+            starting: 0,
+            exiting: 1,
+            reserved: 0,
+            executor_replicas: 0,
+        }
+    );
+    // Peer host cannot overcommit the exiting slot, but can claim the 2 free slots.
+    assert!(matches!(host_b.reserve_processes(3), Err(Error::Capacity)));
+    let peer_slots = host_b.reserve_processes(2).unwrap();
+    assert!(matches!(host_b.reserve_processes(1), Err(Error::Capacity)));
+
+    // Allow the plugin to exit; once reaped, Host A's holder is removed cleanly.
+    drop(exit_gate);
+    timeout(WAIT, close_task).await.unwrap().unwrap().unwrap();
+    assert_eq!(
+        ledger.snapshot().unwrap(),
+        ProcessCapacity {
+            limit: 3,
+            resident: 0,
+            starting: 0,
+            exiting: 0,
+            reserved: 2,
+            executor_replicas: 0,
+        }
+    );
+    let last_slot = host_b.reserve_processes(1).unwrap();
+    drop((peer_slots, last_slot));
+    host_b.close().await.unwrap();
+    assert_eq!(
+        ledger.snapshot().unwrap(),
+        ProcessCapacity {
+            limit: 3,
+            resident: 0,
+            starting: 0,
+            exiting: 0,
+            reserved: 0,
+            executor_replicas: 0,
+        }
+    );
+}
+
+#[tokio::test]
+async fn dropping_host_with_live_plugin_reaps_and_clears_shared_ledger() {
+    let dir = tempfile::tempdir().unwrap();
+    let gate = dir.path().join("gate");
+    let listener = UnixListener::bind(&gate).unwrap();
+    let ledger = SharedCapacityLedger::open(dir.path().join("budget"), 2).unwrap();
+
+    let host = Host::with_shared_capacity(
+        ProviderCapacity::default(),
+        ledger.clone(),
+        "dropped-host".into(),
+    );
+    let mut reg = registration("p", "hold-exit", &gate);
+    reg.shutdown_timeout = WAIT;
+    let plugin = host.register_version(reg).await.unwrap();
+    assert_eq!(ledger.snapshot().unwrap().resident, 1);
+
+    // Drop Host directly without calling close().await.
+    drop(host);
+
+    // The plugin is stopped and enters its hold-exit barrier; while reaping is in
+    // progress, the shared ledger MUST still charge exiting == 1 and keep the
+    // holder's incarnation lock alive.
+    let exit_gate = held(&listener).await;
+    assert_eq!(
+        ledger.snapshot().unwrap(),
+        ProcessCapacity {
+            limit: 2,
+            resident: 0,
+            starting: 0,
+            exiting: 1,
+            reserved: 0,
+            executor_replicas: 0,
+        }
+    );
+
+    // Release the exit barrier; once the supervisor reaps the plugin, it clears
+    // the shared ledger to 0 and removes the holder entry & lock file cleanly.
+    drop(exit_gate);
+    let report = timeout(WAIT, plugin.wait_exit()).await.unwrap().unwrap();
+    assert!(!report.forced);
+    assert!(report.status.unwrap().success());
+    assert_eq!(
+        ledger.snapshot().unwrap(),
+        ProcessCapacity {
+            limit: 2,
+            resident: 0,
+            starting: 0,
+            exiting: 0,
+            reserved: 0,
+            executor_replicas: 0,
+        }
+    );
+    let holders_dir = ledger.dir().join("process-budget-holders");
+    assert_eq!(std::fs::read_dir(holders_dir).unwrap().count(), 0);
 }

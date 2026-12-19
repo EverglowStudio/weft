@@ -38,17 +38,16 @@ impl Registry {
         counts
     }
 
-    pub(super) fn sync_shared(&self) -> Result<(), Error> {
-        let Some(shared) = &self.shared else {
+    pub(super) fn sync_shared(&mut self) -> Result<(), Error> {
+        let counts = self.local_counts();
+        let closing = self.closing;
+        let Some(shared) = &mut self.shared else {
             return Ok(());
         };
-        let counts = self.local_counts();
-        if self.closing && counts.total() == 0 {
-            shared.ledger.remove_holder(&shared.holder_id)?;
+        if closing && counts.total() == 0 {
+            shared.remove()?;
         } else {
-            shared
-                .ledger
-                .sync_holder(&shared.holder_id, std::process::id(), counts)?;
+            shared.sync(counts)?;
         }
         Ok(())
     }
@@ -84,12 +83,10 @@ impl Registry {
 
     fn reserve_slots(&mut self, count: usize) -> Result<(), Error> {
         let new_reserved = self.reserved.checked_add(count).ok_or(Error::Capacity)?;
-        if let Some(shared) = &self.shared {
-            let mut counts = self.local_counts();
+        let mut counts = self.local_counts();
+        if let Some(shared) = &mut self.shared {
             counts.reserved = new_reserved;
-            shared
-                .ledger
-                .sync_holder(&shared.holder_id, std::process::id(), counts)?;
+            shared.sync(counts)?;
             self.reserved = new_reserved;
             Ok(())
         } else {
@@ -105,14 +102,14 @@ impl Registry {
             *remaining = remaining.checked_sub(1).ok_or(Error::Capacity)?;
             self.reserved -= 1;
             Ok(())
-        } else if let Some(shared) = &self.shared {
-            let mut counts = self.local_counts();
-            counts.starting = counts.starting.checked_add(1).ok_or(Error::Capacity)?;
-            shared
-                .ledger
-                .sync_holder(&shared.holder_id, std::process::id(), counts)
         } else {
-            self.check_available(1)
+            let mut counts = self.local_counts();
+            if let Some(shared) = &mut self.shared {
+                counts.starting = counts.starting.checked_add(1).ok_or(Error::Capacity)?;
+                shared.sync(counts)
+            } else {
+                self.check_available(1)
+            }
         }
     }
 }
@@ -182,16 +179,8 @@ impl Drop for ProcessReservation {
     fn drop(&mut self) {
         let mut registry = self.host.registry.lock().expect("plugin registry lock");
         registry.reserved -= self.remaining;
-        if let Some(shared) = &registry.shared {
-            if registry.closing {
-                let _ = shared.ledger.remove_holder(&shared.holder_id);
-            } else {
-                let _ = shared.ledger.sync_holder(
-                    &shared.holder_id,
-                    std::process::id(),
-                    registry.local_counts(),
-                );
-            }
-        }
+        // Never remove the holder while resident/starting/exiting slots remain
+        // charged during Host::close(); sync_shared removes it only at total() == 0.
+        let _ = registry.sync_shared();
     }
 }
