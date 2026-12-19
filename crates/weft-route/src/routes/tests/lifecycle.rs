@@ -610,3 +610,183 @@ async fn standby_activation_and_route_mutations_fail_closed_when_store_is_fenced
 
     observer.close().await.unwrap();
 }
+
+#[tokio::test]
+async fn repromoted_host_reload_preserves_direct_disabled_across_pool_change_and_restart() {
+    use weft_storage::WriterFence;
+
+    let directory = tempfile::tempdir().unwrap();
+    let url = database_url(directory.path());
+    let executable = directory.path().join("fixture-engine.py");
+    std::fs::write(&executable, include_str!("fixture_engine.py")).unwrap();
+    std::fs::set_permissions(&executable, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let inlet = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    let catalog = parsed(inlet.local_addr().unwrap().port());
+    drop(inlet);
+    let node_id = catalog.nodes[0].id.clone();
+
+    let source = EngineSource::Fixture {
+        executable,
+        directory: directory.path().to_path_buf(),
+        controller: "127.0.0.1:0".parse().unwrap(),
+        mode: "normal".into(),
+    };
+
+    // Bootstrap schema and stage initial catalog with direct_enabled = true.
+    let bootstrap = fixture_store::owner(&url).await.unwrap();
+    stage(&bootstrap, catalog.clone()).await;
+    bootstrap.close().await.unwrap();
+
+    // Host A promotes 1 -> 2, attaches routes, and serves Direct.
+    let owner_a = Owner::open_existing(&url).await.unwrap();
+    let epoch_a = owner_a
+        .storage(|store| {
+            Box::pin(async move {
+                store
+                    .promote_writer_epoch(Some(1), "host-a")
+                    .await
+                    .map_err(Owner::storage_error)
+            })
+        })
+        .await
+        .unwrap();
+    assert_eq!(epoch_a, 2);
+
+    let runtime_a = crate::routes::runtime::attach_route_source(
+        &owner_a,
+        Some(source.clone()),
+        Default::default(),
+    )
+    .await
+    .unwrap();
+    let direct_permit_a = runtime_a
+        .acquire(
+            request("provider", "direct-before-demote", 1, RouteSelection::Direct),
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    let direct_cancel = direct_permit_a.cancellation();
+
+    // Demote Host A (ReadOnly fence) while keeping runtime_a alive in memory.
+    owner_a
+        .storage(|store| {
+            Box::pin(async move {
+                store.set_writer_fence(WriterFence::ReadOnly);
+                Ok(())
+            })
+        })
+        .await
+        .unwrap();
+
+    // Host B promotes 2 -> 3, attaches routes, disables direct, and closes cleanly.
+    let owner_b = Owner::open_existing(&url).await.unwrap();
+    let epoch_b = owner_b
+        .storage(move |store| {
+            Box::pin(async move {
+                store
+                    .promote_writer_epoch(Some(epoch_a), "host-b")
+                    .await
+                    .map_err(Owner::storage_error)
+            })
+        })
+        .await
+        .unwrap();
+    assert_eq!(epoch_b, 3);
+    let runtime_b = crate::routes::runtime::attach_route_source(
+        &owner_b,
+        Some(source.clone()),
+        Default::default(),
+    )
+    .await
+    .unwrap();
+    runtime_b.set_enabled("direct".into(), false).await.unwrap();
+    assert!(!route_catalog(&owner_b).await.unwrap().active.direct_enabled);
+    runtime_b.close().await.unwrap();
+    owner_b.close().await.unwrap();
+
+    // Original Host A re-promotes 3 -> 4 and reloads from authoritative DB.
+    let epoch_a2 = owner_a
+        .storage(move |store| {
+            Box::pin(async move {
+                store
+                    .promote_writer_epoch(Some(epoch_b), "host-a")
+                    .await
+                    .map_err(Owner::storage_error)
+            })
+        })
+        .await
+        .unwrap();
+    assert_eq!(epoch_a2, 4);
+
+    runtime_a.reload_from_store().await.unwrap();
+    // Stale direct lease held across demotion must be revoked when direct is disabled.
+    assert!(direct_cancel.is_cancelled());
+    drop(direct_permit_a);
+
+    // Direct is now unavailable on re-promoted Host A.
+    assert!(matches!(
+        runtime_a
+            .acquire(
+                request("provider", "direct-after-reload", 1, RouteSelection::Direct),
+                CancellationToken::new(),
+            )
+            .await,
+        Err(RouteError::Unavailable)
+    ));
+
+    // Modify a pool on original Host A; wait deterministically via watch::Receiver for activation.
+    let mut status = runtime_a.status();
+    let generation_before = status.borrow_and_update().generation;
+    let pool = RoutePool {
+        id: "pool-after-repromote".into(),
+        node_ids: vec![node_id.clone()],
+        selected_node: node_id.clone(),
+    };
+    runtime_a.put_pool(pool.clone()).await.unwrap();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let current = status.borrow_and_update().clone();
+            if !current.draining && current.generation > generation_before {
+                break;
+            }
+            status.changed().await.unwrap();
+        }
+    })
+    .await
+    .expect("pool update should activate cleanly after reload");
+
+    let committed = route_catalog(&owner_a).await.unwrap();
+    assert!(
+        !committed.active.direct_enabled,
+        "pool modification after reload must preserve direct_enabled = false"
+    );
+    assert!(committed.candidate.is_none());
+    assert!(committed.active.pools.contains(&pool));
+
+    // Proxy lease via the updated pool succeeds cleanly with matching generation.
+    let proxy_permit = runtime_a
+        .acquire(
+            request(
+                "provider",
+                "pool-after-reload",
+                1,
+                RouteSelection::Pool(pool.id.clone()),
+            ),
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    proxy_permit.release().await.unwrap();
+
+    runtime_a.close().await.unwrap();
+    owner_a.close().await.unwrap();
+
+    // Restart / reopen DB and verify direct_enabled stays false and pool persists.
+    let reopened = Owner::open_existing(&url).await.unwrap();
+    let after_restart = route_catalog(&reopened).await.unwrap();
+    assert!(!after_restart.active.direct_enabled);
+    assert!(after_restart.candidate.is_none());
+    assert!(after_restart.active.pools.contains(&pool));
+    reopened.close().await.unwrap();
+}

@@ -54,9 +54,9 @@ where
                     })
                     .await
                     .map_err(|_| error(PrivateError::Database))?;
-                weft_storage::lock_file_lifecycle(&tx)
+                weft_storage::file_lifecycle::lock_file_lifecycle_for(store, &tx)
                     .await
-                    .map_err(weft_core::service::storage_error)?;
+                    .map_err(|error| weft_core::service::storage_error(error.into()))?;
                 match operation(&tx).await {
                     Ok(value) => {
                         tx.commit()
@@ -1884,4 +1884,231 @@ async fn fixed_route_session_never_activates_stored_pairing_binding() {
     route.close().await.unwrap();
     local.close().await.unwrap();
     nas.close().await;
+}
+
+async fn promote_owner(owner: &Owner, expected_epoch: Option<i64>, holder_id: &str) -> i64 {
+    let holder = holder_id.to_owned();
+    owner
+        .storage(move |store| {
+            Box::pin(async move {
+                store
+                    .promote_writer_epoch(expected_epoch, &holder)
+                    .await
+                    .map_err(Owner::storage_error)
+            })
+        })
+        .await
+        .unwrap()
+}
+
+fn assert_fenced_error(err: &weft_core::ConnectError) {
+    assert_eq!(err.code, ErrorCode::FailedPrecondition, "err={err:?}");
+    let source = err
+        .source_arc()
+        .expect("fenced ConnectError must preserve StoreError source");
+    assert!(
+        matches!(
+            source.downcast_ref::<weft_storage::StoreError>(),
+            Some(weft_storage::StoreError::Fenced)
+        ),
+        "expected StoreError::Fenced, got {source:?}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn private_sync_empty_bindings_advances_across_consecutive_writer_epoch_promotions() {
+    use weft_core::item_sync::{SyncPeerOrigin, SyncRoundExtension};
+
+    let directory = tempfile::tempdir().unwrap();
+    let database = format!(
+        "sqlite://{}?mode=rwc",
+        directory.path().join("empty-bindings-epoch.sqlite").display()
+    );
+    let bootstrap = fixture_store::open(&database).await.unwrap();
+    bootstrap.close().await.unwrap();
+
+    let remote = Node::open("sqlite::memory:", true).await;
+    let remote_client = remote.client();
+    let scope = private_scope();
+    let probe_key = key(&scope);
+
+    // Epoch 1 -> 2 on host A (scope exists, zero bindings).
+    let host_a = Owner::open_existing(&database).await.unwrap();
+    PrivateSyncExtension::attach(&host_a).unwrap();
+    assert_eq!(promote_owner(&host_a, Some(1), "host-a").await, 2);
+    ensure(&host_a, &scope, ScopeInitialization::Original).await;
+
+    let ext_a = PrivateSyncExtension::new(&host_a);
+    let mut participant_a = ext_a.start(&space(), "private", None, SyncPeerOrigin::StoredPairing);
+    assert!(!participant_a.step(&remote_client).await.unwrap());
+    assert!(
+        weft_account_private::private_progress(&host_a, probe_key.clone())
+            .await
+            .unwrap()
+            .is_empty()
+    );
+
+    // Epoch 2 -> 3 on host B; host A is now demoted and fenced.
+    let host_b = Owner::open_existing(&database).await.unwrap();
+    PrivateSyncExtension::attach(&host_b).unwrap();
+    assert_eq!(promote_owner(&host_b, Some(2), "host-b").await, 3);
+
+    // Demoted host A must reject sync enumeration and private mutations with FailedPrecondition / Fenced.
+    assert_fenced_error(&participant_a.step(&remote_client).await.unwrap_err());
+    assert_fenced_error(
+        &weft_account_private::private_progress(&host_a, probe_key.clone())
+            .await
+            .unwrap_err(),
+    );
+    assert_fenced_error(
+        &weft_account_private::private_issue_grant(
+            &host_a,
+            PrivateGrantRequest {
+                scope: scope.clone(),
+                binding: account(),
+                peer_id: remote.owner.identity().to_owned(),
+                resources: vec!["credentials".into()],
+            },
+        )
+        .await
+        .err()
+        .expect("fenced private_issue_grant must fail"),
+    );
+
+    // Promoted host B enumerates empty bindings cleanly at epoch 3.
+    let ext_b = PrivateSyncExtension::new(&host_b);
+    let mut participant_b = ext_b.start(&space(), "private", None, SyncPeerOrigin::StoredPairing);
+    assert!(!participant_b.step(&remote_client).await.unwrap());
+    assert!(
+        weft_account_private::private_progress(&host_b, probe_key)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+
+    remote_client.close().await;
+    host_a.close().await.unwrap();
+    host_b.close().await.unwrap();
+    remote.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn private_sync_populated_bindings_advances_across_consecutive_writer_epoch_promotions() {
+    use weft_core::item_sync::{SyncPeerOrigin, SyncRoundExtension};
+
+    let directory = tempfile::tempdir().unwrap();
+    let database = format!(
+        "sqlite://{}?mode=rwc",
+        directory
+            .path()
+            .join("populated-bindings-epoch.sqlite")
+            .display()
+    );
+    let bootstrap = fixture_store::open(&database).await.unwrap();
+    bootstrap.close().await.unwrap();
+
+    let remote = Node::open("sqlite::memory:", true).await;
+    let remote_client = remote.client();
+    let scope = private_scope();
+    let private_key = key(&scope);
+
+    // Epoch 1 -> 2 on host A with populated private binding.
+    let host_a = Owner::open_existing(&database).await.unwrap();
+    PrivateSyncExtension::attach(&host_a).unwrap();
+    assert_eq!(promote_owner(&host_a, Some(1), "host-a").await, 2);
+
+    ensure(&host_a, &scope, ScopeInitialization::Bootstrap).await;
+    ensure(&remote.owner, &scope, ScopeInitialization::Original).await;
+    write(
+        &remote.owner,
+        &private_key,
+        PrivateIntent::Put(br#"{"cookie":"epoch-2-pull"}"#.to_vec()),
+    )
+    .await
+    .unwrap();
+    let (bound, grant) = binding(&host_a, &remote, &remote.url, &scope).await;
+
+    let ext_a = PrivateSyncExtension::new(&host_a);
+    let mut participant_a = ext_a.start(&space(), "private", None, SyncPeerOrigin::StoredPairing);
+    assert!(participant_a.step(&remote_client).await.unwrap());
+    assert_eq!(
+        view(&host_a, &private_key).await.ready_payload(),
+        Some(br#"{"cookie":"epoch-2-pull"}"#.as_slice())
+    );
+
+    // Push a local update from host A at epoch 2.
+    write(
+        &host_a,
+        &private_key,
+        PrivateIntent::Put(br#"{"cookie":"epoch-2-push"}"#.to_vec()),
+    )
+    .await
+    .unwrap();
+    assert!(participant_a.step(&remote_client).await.unwrap());
+    assert_eq!(
+        view(&remote.owner, &private_key).await.ready_payload(),
+        Some(br#"{"cookie":"epoch-2-push"}"#.as_slice())
+    );
+
+    // Epoch 2 -> 3 on host B; host A is demoted and fenced.
+    let host_b = Owner::open_existing(&database).await.unwrap();
+    PrivateSyncExtension::attach(&host_b).unwrap();
+    assert_eq!(promote_owner(&host_b, Some(2), "host-b").await, 3);
+
+    // Demoted host A must fail closed on sync enumeration and all private writes.
+    assert_fenced_error(&participant_a.step(&remote_client).await.unwrap_err());
+    assert_fenced_error(
+        &weft_account_private::private_pair_put(&host_a, bound.clone())
+            .await
+            .unwrap_err(),
+    );
+    assert_fenced_error(
+        &weft_account_private::private_revoke_grant(&host_a, grant.grant_id.clone())
+            .await
+            .unwrap_err(),
+    );
+    assert_fenced_error(
+        &weft_account_private::private_progress(&host_a, private_key.clone())
+            .await
+            .unwrap_err(),
+    );
+
+    // Promoted host B continues pulling and pushing on the persisted binding at epoch 3.
+    write(
+        &remote.owner,
+        &private_key,
+        PrivateIntent::Put(br#"{"cookie":"epoch-3-pull"}"#.to_vec()),
+    )
+    .await
+    .unwrap();
+    let ext_b = PrivateSyncExtension::new(&host_b);
+    let mut participant_b = ext_b.start(&space(), "private", None, SyncPeerOrigin::StoredPairing);
+    assert!(participant_b.step(&remote_client).await.unwrap());
+    assert_eq!(
+        view(&host_b, &private_key).await.ready_payload(),
+        Some(br#"{"cookie":"epoch-3-pull"}"#.as_slice())
+    );
+
+    write(
+        &host_b,
+        &private_key,
+        PrivateIntent::Put(br#"{"cookie":"epoch-3-push"}"#.to_vec()),
+    )
+    .await
+    .unwrap();
+    assert!(participant_b.step(&remote_client).await.unwrap());
+    assert_eq!(
+        view(&remote.owner, &private_key).await.ready_payload(),
+        Some(br#"{"cookie":"epoch-3-push"}"#.as_slice())
+    );
+    let progress = weft_account_private::private_progress(&host_b, private_key)
+        .await
+        .unwrap();
+    assert_eq!(progress.len(), 1);
+    assert_eq!(progress[0].status, PrivateSyncStatus::Synced);
+
+    remote_client.close().await;
+    host_a.close().await.unwrap();
+    host_b.close().await.unwrap();
+    remote.close().await;
 }

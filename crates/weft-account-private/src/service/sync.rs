@@ -11,8 +11,12 @@ use weft_core::{
 /// Install on an owner that serves account-private state.
 pub struct PrivateSyncExtension(std::sync::Weak<Owner>);
 impl PrivateSyncExtension {
+    pub fn new(owner: &Arc<Owner>) -> Self {
+        Self(Arc::downgrade(owner))
+    }
+
     pub fn attach(owner: &Arc<Owner>) -> Result<(), ConnectError> {
-        owner.register_sync_extension(Arc::new(Self(Arc::downgrade(owner))))
+        owner.register_sync_extension(Arc::new(Self::new(owner)))
     }
 }
 impl SyncRoundExtension for PrivateSyncExtension {

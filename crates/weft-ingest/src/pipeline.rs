@@ -1,10 +1,14 @@
 mod checkpoint;
 pub(crate) use checkpoint::ProgressWrites;
 
+use crate::detached::{DetachedFileReader, DetachedProgressSink, DetachedReadRequest};
 use crate::jobs::{DiscoveryPage, JobClaim, JobError, MAX_PAGE, SourceTarget, TargetSnapshot};
 use crate::{Error, Result, disk::Verified, progress::ProgressState, runtime::Inner};
 use futures::stream::{FuturesUnordered, StreamExt};
-use std::sync::Arc;
+use std::sync::{
+    Arc,
+    atomic::{AtomicU64, Ordering},
+};
 use tokio::sync::{OwnedSemaphorePermit, mpsc};
 use weft_core::diagnostics::file_io::{self, Counter, Phase, WaitReason};
 use weft_core::files::{CHUNK_SIZE, OwnedFile};
@@ -18,9 +22,18 @@ use weft_storage::items::{ItemError, ItemFile};
 // Only an opt-in file root arrives with its own Describe result. Never persist
 // the wire target or carry it across a retry.
 type PendingFile = (TargetSnapshot, Option<Target>);
+
+struct PreparedTarget {
+    target: TargetSnapshot,
+    detached_transfer_id: Option<String>,
+}
+
 // The transfer claim travels with the seal until Ready and the publication
 // receipt commit together. Dropping an unsuccessful batch wakes its waiters.
-type SealedFile = (TargetSnapshot, Option<OwnedSemaphorePermit>);
+struct SealedFile {
+    prepared: PreparedTarget,
+    _claim: Option<OwnedSemaphorePermit>,
+}
 
 enum FileAttempt {
     First(Option<u64>),
@@ -38,6 +51,7 @@ enum FileAttempt {
     },
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn run(
     inner: &Arc<Inner>,
     lease: (&JobClaim, &tokio::sync::watch::Sender<tokio::time::Instant>),
@@ -46,6 +60,7 @@ pub(crate) async fn run(
     observed: (&Attempt, &ProgressState),
     disk_stop: &weft_core::CancellationToken,
     writer_stop: &CancellationToken,
+    handoff_stop: &CancellationToken,
 ) -> Result<()> {
     let (claim, renewed) = lease;
     let (attempt, progress) = observed;
@@ -99,6 +114,7 @@ pub(crate) async fn run(
         progress,
         disk_stop,
         writer_stop,
+        handoff_stop,
         stop_admission: CancellationToken::new(),
         root,
     };
@@ -114,12 +130,15 @@ pub(crate) async fn run(
     drop(checkpoints);
     let flushed = checkpoint_task.await?;
     let work = match (discovered, downloaded) {
+        (Err(Error::HandedOff), Err(download)) if download.interrupted() => Err(Error::HandedOff),
+        (Err(discovery), Err(Error::HandedOff)) if discovery.interrupted() => Err(Error::HandedOff),
         (Err(discovery), Err(download)) if discovery.interrupted() => Err(download),
         (Err(discovery), Err(download)) => Err(join_data_errors(discovery, download)),
         (Err(discovery), Ok(_)) => Err(discovery),
         (_, result) => result,
     };
     let target_failure = match (work, flushed) {
+        (Err(Error::HandedOff), Err(flush)) if flush.interrupted() => return Err(Error::HandedOff),
         (Err(error), Err(flush)) if error.interrupted() => return Err(flush),
         (Err(error), flush) => return Err(with_cleanup(error, flush.err())),
         (Ok(target_failure), flush) => {
@@ -127,6 +146,9 @@ pub(crate) async fn run(
             target_failure
         }
     };
+    if handoff_stop.is_cancelled() {
+        return Err(Error::Cancelled);
+    }
     while may_have_placements && let Some(placement) = sql(inner.jobs.next_placement(key)).await? {
         attempt.ensure_current()?;
         let scoped = progress.for_target(&placement.target_key);
@@ -162,6 +184,7 @@ struct Pipeline<'a> {
     progress: &'a ProgressState,
     disk_stop: &'a weft_core::CancellationToken,
     writer_stop: &'a CancellationToken,
+    handoff_stop: &'a CancellationToken,
     stop_admission: CancellationToken,
     root: String,
 }
@@ -174,7 +197,11 @@ impl Pipeline<'_> {
     }
 
     fn stop_after_failure(&self, error: &Error) {
-        if error.provider_wait() {
+        if self.handoff_stop.is_cancelled() || matches!(error, Error::HandedOff) {
+            // Handoff stops admitting new work without cancelling in-flight
+            // detached transfer workers.
+            self.stop_admission.cancel();
+        } else if error.provider_wait() {
             self.stop_admission.cancel();
         } else if !matches!(error, Error::Cancelled) || !self.stop_admission.is_cancelled() {
             // Closing the pending queue also wakes a blocked discovery sender
@@ -189,6 +216,9 @@ impl Pipeline<'_> {
         first_file: Option<PendingFile>,
     ) -> Result<()> {
         if let Some(file) = first_file {
+            if self.handoff_stop.is_cancelled() {
+                return Err(Error::Cancelled);
+            }
             files.send(file).await.map_err(|_| Error::Cancelled)?;
             self.progress.discovered_all();
             return Ok(());
@@ -200,6 +230,9 @@ impl Pipeline<'_> {
             let Some(last) = page.last() else { break };
             after.clone_from(&last.key);
             for target in page {
+                if self.handoff_stop.is_cancelled() {
+                    return Err(Error::Cancelled);
+                }
                 self.attempt.ensure_current()?;
                 files
                     .send((target, None))
@@ -208,6 +241,9 @@ impl Pipeline<'_> {
             }
         }
         while let Some(directory) = sql(self.inner.jobs.next_directory(key)).await? {
+            if self.handoff_stop.is_cancelled() {
+                return Err(Error::Cancelled);
+            }
             self.attempt.ensure_current()?;
             let progress = self.progress.for_target(&directory.key);
             if directory.item_id.is_none()
@@ -342,9 +378,9 @@ impl Pipeline<'_> {
         let publish = async move {
             let mut batch = Vec::new();
             let mut claims = Vec::new();
-            while let Some((first, claim)) = sealed.recv().await {
-                batch.push(first);
-                claims.push(claim);
+            while let Some(SealedFile { prepared, _claim }) = sealed.recv().await {
+                batch.push(prepared);
+                claims.push(_claim);
                 // Coalesce continuous arrivals up to MAX_PAGE while keeping idle latency <= 5 ms.
                 let max_deadline =
                     tokio::time::Instant::now() + std::time::Duration::from_millis(50);
@@ -353,15 +389,19 @@ impl Pipeline<'_> {
                         tokio::time::Instant::now() + std::time::Duration::from_millis(5);
                     let deadline = idle_deadline.min(max_deadline);
                     match tokio::time::timeout_at(deadline, sealed.recv()).await {
-                        Ok(Some((next, claim))) => {
-                            batch.push(next);
-                            claims.push(claim);
+                        Ok(Some(SealedFile { prepared, _claim })) => {
+                            batch.push(prepared);
+                            claims.push(_claim);
                         }
                         _ => break,
                     }
                 }
                 if let Err(error) = self.commit_targets(&batch).await {
-                    self.cancel();
+                    if self.handoff_stop.is_cancelled() || matches!(error, Error::HandedOff) {
+                        self.stop_admission.cancel();
+                    } else {
+                        self.cancel();
+                    }
                     return Err(error);
                 }
                 claims.clear();
@@ -371,6 +411,8 @@ impl Pipeline<'_> {
         };
         let (prepared, committed) = tokio::join!(self.prepare_files(files, send), publish);
         match (prepared, committed) {
+            (Err(Error::HandedOff), Err(b)) if b.interrupted() => Err(Error::HandedOff),
+            (Err(a), Err(Error::HandedOff)) if a.interrupted() => Err(Error::HandedOff),
             (Err(a), Err(b)) if a.interrupted() => Err(b),
             (Err(a), b) => Err(with_cleanup(a, b.err())),
             (Ok(target_failure), b) => b.map(|()| target_failure),
@@ -391,7 +433,10 @@ impl Pipeline<'_> {
                 target = files.recv(), if open && active.len() < self.inner.config.provider_capacity.per_provider() => {
                     // A failed discovery drops its sender but may have already
                     // buffered files. Only drain the reads that are in flight.
-                    if let Some(target) = target && !self.stop_admission.is_cancelled() {
+                    if let Some(target) = target
+                        && !self.stop_admission.is_cancelled()
+                        && !self.handoff_stop.is_cancelled()
+                    {
                         active.push(self.download_file(target, &sealed));
                     } else {
                         files.close();
@@ -436,6 +481,7 @@ impl Pipeline<'_> {
             tokio::select! {
                 biased;
                 _ = self.writer_stop.cancelled() => return Err(Error::Cancelled),
+                _ = self.handoff_stop.cancelled() => return Err(Error::Cancelled),
                 _ = self.stop_admission.cancelled() => return Ok(None),
                 result = slot.acquire_owned() => Some(result.expect("publication slots never close")),
             }
@@ -454,7 +500,10 @@ impl Pipeline<'_> {
             {
                 Ok(Some(prepared)) => {
                     sealed
-                        .send((prepared, claim))
+                        .send(SealedFile {
+                            prepared,
+                            _claim: claim,
+                        })
                         .await
                         .map_err(|_| Error::Cancelled)?;
                     return Ok(None);
@@ -509,6 +558,7 @@ impl Pipeline<'_> {
             let wake = tokio::select! {
                 biased;
                 _ = self.writer_stop.cancelled() => Err(Error::Cancelled),
+                _ = self.handoff_stop.cancelled() => Err(Error::Cancelled),
                 _ = self.stop_admission.cancelled() => {
                     backoff.fail(&Error::Cancelled);
                     return Ok(None);
@@ -537,7 +587,7 @@ impl Pipeline<'_> {
         mut target: TargetSnapshot,
         mut description: Option<Target>,
         file_attempt: &mut FileAttempt,
-    ) -> Result<Option<TargetSnapshot>> {
+    ) -> Result<Option<PreparedTarget>> {
         let Self {
             inner,
             claim,
@@ -555,19 +605,31 @@ impl Pipeline<'_> {
         let scoped = progress.for_target(&target.key);
         let progress = &scoped;
         let result = async {
+            if self.handoff_stop.is_cancelled() {
+                return Err(Error::Cancelled);
+            }
             attempt.ensure_current()?;
             if target.item_id.is_some() || self.excluded(&target).await? {
                 return Ok(None);
             }
-            if target.source.directory {
+            let detached_transfer_id = if target.source.directory {
                 if target.intent.is_none() {
                     sql(inner.jobs.pin_publication(claim, &target.key)).await?;
                     target = file_io::phase(Phase::Prepare, WaitReason::Database)
                         .observe(inner.jobs.prepare(claim, &target.key, None))
                         .await?;
                 }
+                None
             } else if target.intent.is_some() {
                 seal(inner, &target, disk_stop, None, None, progress).await?;
+                match inner.detached_file_reader() {
+                    Some(reader) => {
+                        reader
+                            .active_transfer_id(&claim.snapshot().request.key, &target.key)
+                            .await
+                    }
+                    None => None,
+                }
             } else {
                 return prepare_file(
                     self,
@@ -578,9 +640,12 @@ impl Pipeline<'_> {
                     file_attempt,
                 )
                 .await;
-            }
+            };
             attempt.ensure_current()?;
-            Ok(Some(target))
+            Ok(Some(PreparedTarget {
+                target,
+                detached_transfer_id,
+            }))
         }
         .await;
         // Exclusions and pre-Read failures still own the description. Read and
@@ -615,6 +680,13 @@ impl Pipeline<'_> {
         if !target.excluded {
             progress.confirmed_exclusion(checked_at);
         }
+        if let Some(reader) = self.inner.detached_file_reader()
+            && let Some(transfer_id) = reader
+                .active_transfer_id(&self.claim.snapshot().request.key, &target.key)
+                .await
+        {
+            reader.abort_transfer(&transfer_id).await;
+        }
         if let Some(name) = &target.stage_name {
             let staging = self.inner.staging()?;
             progress
@@ -626,7 +698,7 @@ impl Pipeline<'_> {
         Ok(true)
     }
 
-    async fn commit_targets(&self, targets: &[TargetSnapshot]) -> Result<()> {
+    async fn commit_targets(&self, targets: &[PreparedTarget]) -> Result<()> {
         // Independent sealed files may touch more historical shards than a single
         // graph transaction admits. Retry a smaller prefix after its rollback.
         let mut remaining = targets;
@@ -646,12 +718,14 @@ impl Pipeline<'_> {
         Ok(())
     }
 
-    async fn commit_group(&self, targets: &[TargetSnapshot]) -> Result<()> {
+    async fn commit_group(&self, entries: &[PreparedTarget]) -> Result<()> {
         self.attempt.ensure_current()?;
-        let stages: Vec<_> = targets
+        let snapshots: Vec<TargetSnapshot> =
+            entries.iter().map(|entry| entry.target.clone()).collect();
+        let stages: Vec<_> = entries
             .iter()
-            .map(|target| {
-                let progress = self.progress.for_target(&target.key);
+            .map(|entry| {
+                let progress = self.progress.for_target(&entry.target.key);
                 progress.phase(ProgressPhase::Publish, ProgressStageState::Running);
                 progress.stage(ProgressPhase::Publish, "publish")
             })
@@ -660,7 +734,7 @@ impl Pipeline<'_> {
             .observe(crate::jobs::publish_sealed_job_targets(
                 &self.inner.store,
                 self.claim,
-                targets,
+                &snapshots,
             ))
             .await
             .map_err(|error| match error {
@@ -671,13 +745,17 @@ impl Pipeline<'_> {
             });
         // Ready and the receipt commit atomically. Close every timer before
         // scratch cleanup, even if a later rollback retry splits this batch.
-        match result {
+        let published_flags = match result {
             Ok(receipts) => {
                 let mut receipts = receipts.iter().peekable();
-                for (target, stage) in targets.iter().zip(stages) {
-                    let receipt = receipts.next_if(|r| r.object.reference.target_key == target.key);
+                let mut flags = Vec::with_capacity(entries.len());
+                for (entry, stage) in entries.iter().zip(stages) {
+                    let receipt =
+                        receipts.next_if(|r| r.object.reference.target_key == entry.target.key);
+                    flags.push(receipt.is_some());
                     stage.published(receipt);
                 }
+                flags
             }
             Err(error) => {
                 for stage in stages {
@@ -685,14 +763,31 @@ impl Pipeline<'_> {
                 }
                 return Err(error);
             }
-        }
-        for target in targets {
+        };
+        let detached_reader = self.inner.detached_file_reader();
+        let mut ack_error: Option<Error> = None;
+        for (entry, was_published) in entries.iter().zip(published_flags) {
+            let target = &entry.target;
             let progress = self.progress.for_target(&target.key);
             if !target.source.directory {
                 progress.target_done();
             }
             progress.phase(ProgressPhase::Publish, ProgressStageState::Finished);
-            if let Some(name) = &target.stage_name {
+            let mut transfer_settled = true;
+            if let (Some(reader), Some(transfer_id)) =
+                (&detached_reader, entry.detached_transfer_id.as_deref())
+            {
+                if was_published {
+                    if let Err(error) = reader.ack_published(transfer_id).await {
+                        transfer_settled = false;
+                        ack_error.get_or_insert(error);
+                    }
+                } else {
+                    // Target was excluded during publication; permanently abort its worker.
+                    reader.abort_transfer(transfer_id).await;
+                }
+            }
+            if transfer_settled && let Some(name) = &target.stage_name {
                 let staging = self.inner.staging()?;
                 progress
                     .visible_stage(ProgressPhase::Cleanup, "cleanup")
@@ -702,6 +797,9 @@ impl Pipeline<'_> {
                     )
                     .await?;
             }
+        }
+        if let Some(error) = ack_error {
+            return Err(error);
         }
         Ok(())
     }
@@ -786,6 +884,18 @@ fn source(target: &Target) -> SourceTarget {
     }
 }
 
+fn target_from_source(source: &SourceTarget) -> Target {
+    Target {
+        id: source.id.clone(),
+        display_name: source.name.clone(),
+        version: source.version.clone(),
+        size: source.size,
+        directory: source.directory,
+        public_metadata: source.public_metadata.clone(),
+        ..Default::default()
+    }
+}
+
 async fn prepare_file(
     pipeline: &Pipeline<'_>,
     attempt: &Attempt,
@@ -793,7 +903,7 @@ async fn prepare_file(
     previous: &TargetSnapshot,
     description: &mut Option<Target>,
     file_attempt: &mut FileAttempt,
-) -> Result<Option<TargetSnapshot>> {
+) -> Result<Option<PreparedTarget>> {
     let inner = pipeline.inner;
     let claim = pipeline.claim;
     let checkpoints = pipeline.checkpoints;
@@ -801,6 +911,19 @@ async fn prepare_file(
     let writer_stop = pipeline.writer_stop.child_token();
     file_io::phase(Phase::Download, WaitReason::Provider)
         .observe(async {
+            if let Some(reader) = inner.detached_file_reader() {
+                return prepare_file_detached(
+                    pipeline,
+                    reader,
+                    attempt,
+                    progress,
+                    previous,
+                    description,
+                    file_attempt,
+                    writer_stop,
+                )
+                .await;
+            }
             let describe = || {
                 resolve(
                     inner,
@@ -885,7 +1008,10 @@ async fn prepare_file(
                 progress.phase(ProgressPhase::Seal, ProgressStageState::Reused);
                 file_io::record(Counter::DedupHits, 1);
                 attempt.ensure_current()?;
-                return Ok(Some(reused));
+                return Ok(Some(PreparedTarget {
+                    target: reused,
+                    detached_transfer_id: None,
+                }));
             }
             let resolved = match description {
                 Some(wire) => wire,
@@ -1168,9 +1294,457 @@ async fn prepare_file(
             )
             .await?;
             attempt.ensure_current()?;
-            Ok(Some(prepared))
+            Ok(Some(PreparedTarget {
+                target: prepared,
+                detached_transfer_id: None,
+            }))
         })
         .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn prepare_file_detached(
+    pipeline: &Pipeline<'_>,
+    reader: Arc<dyn DetachedFileReader>,
+    attempt: &Attempt,
+    progress: &ProgressState,
+    previous: &TargetSnapshot,
+    description: &mut Option<Target>,
+    file_attempt: &mut FileAttempt,
+    writer_stop: CancellationToken,
+) -> Result<Option<PreparedTarget>> {
+    let inner = pipeline.inner;
+    let claim = pipeline.claim;
+    let checkpoints = pipeline.checkpoints;
+    let job_key = &claim.snapshot().request.key;
+    let staging = inner.staging()?;
+
+    let existing_transfer = reader.active_transfer_id(job_key, &previous.key).await;
+    let (target, name, read_start, read_target) = if existing_transfer.is_some()
+        && let Some(existing_stage) = previous.stage_name.clone()
+    {
+        // Re-attaching to an already-running or completed detached transfer on an
+        // adopted claim: preserve its live stage file and durable staged_bytes
+        // without re-describing or running staging.recover against an active writer.
+        let read_target = description
+            .take()
+            .unwrap_or_else(|| target_from_source(&previous.source));
+        (
+            previous.clone(),
+            existing_stage,
+            previous.staged_bytes,
+            read_target,
+        )
+    } else {
+        let describe = || {
+            resolve(
+                inner,
+                pipeline.plugin,
+                pipeline.context,
+                attempt,
+                &previous.source.id,
+                progress,
+            )
+        };
+        let resolved = if previous.source.version.is_empty() {
+            let wire = match description {
+                Some(wire) => wire,
+                None => description.insert(describe().await?),
+            };
+            let mut pinned = source(wire);
+            pinned.size = pinned.size.or(previous.source.size);
+            Some(sql(inner.jobs.resolved(claim, &previous.key, pinned)).await?)
+        } else {
+            None
+        };
+        let target = resolved.as_ref().unwrap_or(previous);
+        if resolved.is_some()
+            && previous.source.public_metadata.is_empty()
+            && pipeline.excluded(target).await?
+        {
+            return Ok(None);
+        }
+        let remove_previous = async {
+            if let Some(name) = &previous.stage_name {
+                progress
+                    .visible_stage(ProgressPhase::Cleanup, "cleanup")
+                    .observe(
+                        file_io::phase(Phase::Cleanup, WaitReason::BlockingIo)
+                            .observe(staging.remove(name)),
+                    )
+                    .await?;
+            }
+            Ok::<(), Error>(())
+        };
+        if let Some(file) = progress
+            .stage(ProgressPhase::Verify, "ready_lookup")
+            .observe(sql(inner.jobs.ready_publication_file(claim, target)))
+            .await?
+            && let Some(_reader) = progress
+                .stage(ProgressPhase::Verify, "ready_open")
+                .observe(open_ready_reader(inner, &file))
+                .await?
+        {
+            release_unused(
+                inner,
+                pipeline.plugin,
+                pipeline.context,
+                attempt,
+                description.take(),
+                progress,
+            )
+            .await?;
+            let size = file.size;
+            let reuse = progress.stage(ProgressPhase::Seal, "ready_reuse");
+            let reused = sql(inner
+                .jobs
+                .prepare_ready_publication(claim, &target.key, file))
+            .await
+            .map_err(Error::from);
+            let reused = match reused {
+                Ok(target) => {
+                    reuse.finish(ProgressStageState::Reused);
+                    target
+                }
+                Err(error) => {
+                    reuse.fail(&error);
+                    return Err(error);
+                }
+            };
+            remove_previous.await?;
+            if previous.source.size.is_none() {
+                progress.resolved_size(size);
+            }
+            progress.phase(ProgressPhase::Seal, ProgressStageState::Reused);
+            file_io::record(Counter::DedupHits, 1);
+            attempt.ensure_current()?;
+            return Ok(Some(PreparedTarget {
+                target: reused,
+                detached_transfer_id: None,
+            }));
+        }
+        let resolved = match description {
+            Some(wire) => wire,
+            None => description.insert(describe().await.inspect_err(|_| {
+                if let FileAttempt::Retry {
+                    describe_failed, ..
+                } = file_attempt
+                {
+                    *describe_failed = true;
+                }
+            })?),
+        };
+        let mut pinned = source(resolved);
+        pinned.size = pinned.size.or(previous.source.size);
+        let name = previous
+            .stage_name
+            .clone()
+            .unwrap_or_else(|| format!("{}.part", uuid::Uuid::now_v7()));
+        let recovered = if previous.stage_name.is_some() {
+            previous.source.check_resolution(&pinned)?;
+            let limit = claim.snapshot().request.max_file_bytes;
+            progress
+                .stage(ProgressPhase::Verify, "recover")
+                .observe(staging.recover(&name, &pinned, limit, writer_stop.clone()))
+                .await?
+        } else {
+            None
+        };
+        let read_start = recovered.as_ref().map_or(0, |prefix| prefix.bytes);
+        let had_recovered = recovered.is_some();
+        // Release open file handles before the detached worker opens `<stage_dir>/<name>`.
+        drop(recovered);
+        if let FileAttempt::Final {
+            previous_high,
+            failure,
+        } = file_attempt
+            && (read_start <= *previous_high || pipeline.stop_admission.is_cancelled())
+        {
+            return Err(failure.clone());
+        }
+        let target = sql(inner.jobs.resolve_for_transfer(
+            claim,
+            &previous.key,
+            pinned,
+            &name,
+            read_start,
+        ))
+        .await?;
+        if resolved.public_metadata != previous.source.public_metadata
+            && pipeline.excluded(&target).await?
+        {
+            return Ok(None);
+        }
+        if !had_recovered && !reader.has_live_transfer(job_key).await {
+            remove_previous.await?;
+        }
+        let read_target = description
+            .take()
+            .unwrap_or_else(|| target_from_source(&target.source));
+        (target, name, read_start, read_target)
+    };
+
+    let size = target.source.size;
+    if previous.source.size.is_none()
+        && let Some(size) = size
+    {
+        progress.resolved_size(size);
+    }
+    if pipeline.handoff_stop.is_cancelled() {
+        return Err(if existing_transfer.is_some() {
+            Error::HandedOff
+        } else {
+            Error::Cancelled
+        });
+    }
+    attempt.ensure_current()?;
+    staging.reserve_detached(&name, size.unwrap_or(read_start))?;
+    match file_attempt {
+        FileAttempt::First(high)
+        | FileAttempt::Retry {
+            retry_read_high: high,
+            ..
+        } => {
+            *high = Some(target.high_water_bytes);
+        }
+        FileAttempt::Final { .. } => {}
+    }
+    progress.transfer(
+        previous.high_water_bytes.min(read_start),
+        read_start,
+        size,
+        previous.high_water_bytes,
+    );
+
+    let checkpoint_target: Arc<str> = Arc::from(target.key.as_str());
+    let checkpoint_stage: Arc<str> = Arc::from(name.as_str());
+    let max_file_bytes = claim.snapshot().request.max_file_bytes;
+    let request = DetachedReadRequest {
+        job_key: job_key.clone(),
+        target_key: target.key.clone(),
+        stage_name: name.clone(),
+        stage_dir: staging.dir().to_path_buf(),
+        attempt: attempt.clone(),
+        claim_worker_id: claim.snapshot().worker_id.clone().unwrap_or_default(),
+        claim_token: claim.lease_proof().token,
+        plugin_id: claim.snapshot().request.plugin_id.clone(),
+        artifact: claim.snapshot().request.artifact.clone(),
+        target: read_target,
+        read_start,
+        expected_size: size,
+        max_file_bytes,
+        context: pipeline.context.to_vec(),
+    };
+
+    let (bytes_tx, mut bytes_rx) = tokio::sync::watch::channel(read_start);
+    let last_reported = Arc::new(AtomicU64::new(read_start));
+    let on_bytes_progress = progress.clone();
+    let on_bytes_last = last_reported.clone();
+    let high_water = target.high_water_bytes;
+    let on_bytes: DetachedProgressSink = Arc::new(move |bytes| {
+        let mut current = on_bytes_last.load(Ordering::Relaxed);
+        while bytes > current {
+            match on_bytes_last.compare_exchange_weak(
+                current,
+                bytes,
+                Ordering::AcqRel,
+                Ordering::Relaxed,
+            ) {
+                Ok(_) => {
+                    on_bytes_progress.transfer(current, bytes, size, high_water);
+                    bytes_tx.send_replace(bytes);
+                    break;
+                }
+                Err(observed) => current = observed,
+            }
+        }
+    });
+
+    let read_done = CancellationToken::new();
+    let pump_done = read_done.clone();
+    let pump_handoff = pipeline.handoff_stop.clone();
+    let pump_cancel = writer_stop.clone();
+    let pump = async {
+        let mut reported = read_start;
+        loop {
+            let next = tokio::select! {
+                biased;
+                _ = pump_done.cancelled() => break,
+                _ = pump_handoff.cancelled() => break,
+                _ = pump_cancel.cancelled() => break,
+                changed = bytes_rx.changed() => {
+                    if changed.is_err() {
+                        break;
+                    }
+                    *bytes_rx.borrow_and_update()
+                }
+            };
+            let capped = next.min(max_file_bytes);
+            while reported < capped {
+                let step =
+                    (capped - reported).min(weft_plugin_sdk::MAX_CHUNK_BYTES as u64) as usize;
+                let credit = tokio::select! {
+                    biased;
+                    _ = pump_handoff.cancelled() => return Ok::<u64, Error>(reported),
+                    _ = pump_cancel.cancelled() => return Err(Error::Cancelled),
+                    credit = checkpoints.reserve(step) => match credit {
+                        Ok(credit) => credit,
+                        Err(error) => {
+                            if !pump_handoff.is_cancelled() {
+                                pump_cancel.cancel();
+                            }
+                            return Err(error);
+                        }
+                    },
+                };
+                reported += step as u64;
+                if let Err(error) = checkpoints
+                    .received(&checkpoint_target, &checkpoint_stage, reported, credit)
+                    .await
+                {
+                    if !pump_handoff.is_cancelled() {
+                        pump_cancel.cancel();
+                    }
+                    return Err(error);
+                }
+            }
+        }
+        Ok::<u64, Error>(reported)
+    };
+
+    let transfer_stage = progress.stage(ProgressPhase::Transfer, "detached_transfer");
+    let read_future = async {
+        let res = reader
+            .read_file(
+                request,
+                on_bytes,
+                pipeline.handoff_stop.clone(),
+                writer_stop.clone(),
+            )
+            .await;
+        read_done.cancel();
+        res
+    };
+    let (read_result, pump_result) = tokio::join!(read_future, pump);
+    transfer_stage.result(&read_result);
+
+    if matches!(read_result, Err(Error::HandedOff))
+        || (pipeline.handoff_stop.is_cancelled()
+            && read_result.as_ref().is_err_and(Error::interrupted))
+    {
+        return Err(Error::HandedOff);
+    }
+    let res = match read_result {
+        Ok(res) => res,
+        Err(mut error) => {
+            staging.reconcile_detached_reservation(&name);
+            if untrusted_read(&error) {
+                let cleanup = progress
+                    .stage(ProgressPhase::Cleanup, "discard")
+                    .observe(staging.discard_untrusted_read(&name, read_start))
+                    .await;
+                error = with_cleanup(error, cleanup.err());
+            }
+            let flush = progress
+                .stage(ProgressPhase::Cleanup, "flush")
+                .observe(checkpoints.flush())
+                .await;
+            let error = with_cleanup(error, pump_result.err());
+            return Err(with_cleanup(error, flush.err()));
+        }
+    };
+    if pipeline.handoff_stop.is_cancelled() {
+        return Err(if existing_transfer.is_some() {
+            Error::HandedOff
+        } else {
+            Error::Cancelled
+        });
+    }
+    let mut checkpointed = pump_result?;
+    attempt.ensure_current()?;
+
+    if res.size > max_file_bytes {
+        reader.abort_transfer(&res.transfer_id).await;
+        staging.reconcile_detached_reservation(&name);
+        return Err(JobError::FileSizeLimit {
+            observed: res.size,
+            limit: max_file_bytes,
+        }
+        .into());
+    }
+    if size.is_some_and(|expected| res.size != expected) || res.size < checkpointed {
+        reader.abort_transfer(&res.transfer_id).await;
+        staging.reconcile_detached_reservation(&name);
+        return Err(Error::SourceChanged);
+    }
+    if size.is_none() {
+        staging.reserve_detached(&name, res.size)?;
+    }
+    let final_prev = checkpointed;
+    while checkpointed < res.size {
+        let step = (res.size - checkpointed).min(weft_plugin_sdk::MAX_CHUNK_BYTES as u64) as usize;
+        let credit = tokio::select! {
+            biased;
+            _ = pipeline.handoff_stop.cancelled() => return Err(Error::HandedOff),
+            _ = writer_stop.cancelled() => return Err(Error::Cancelled),
+            credit = checkpoints.reserve(step) => credit?,
+        };
+        checkpointed += step as u64;
+        checkpoints
+            .received(&checkpoint_target, &checkpoint_stage, checkpointed, credit)
+            .await?;
+    }
+    if res.size > final_prev {
+        progress.transfer(final_prev, res.size, size, target.high_water_bytes);
+    }
+
+    let seal_stage = progress.visible_stage(ProgressPhase::Seal, "seal");
+    let sealed_manifest = inner
+        .seal_detached_staged_file(&res.stage_path, res.size, &res.sha256, pipeline.disk_stop)
+        .await;
+    seal_stage.result(&sealed_manifest);
+    let manifest = match sealed_manifest {
+        Ok(manifest) => manifest,
+        Err(error) => {
+            if matches!(error, Error::SourceChanged) {
+                reader.abort_transfer(&res.transfer_id).await;
+            }
+            if !pipeline.handoff_stop.is_cancelled() {
+                let flush = progress
+                    .stage(ProgressPhase::Cleanup, "flush")
+                    .observe(checkpoints.flush())
+                    .await;
+                return Err(with_cleanup(error, flush.err()));
+            }
+            return Err(error);
+        }
+    };
+
+    let file = ItemFile {
+        hash: manifest.hash.clone(),
+        size: manifest.size,
+        media_type: "application/octet-stream".into(),
+    };
+    let readiness = file_io::phase(Phase::CasReady, WaitReason::Database);
+    let (prepared, _) = progress
+        .stage(ProgressPhase::Verify, "prepare")
+        .observe(
+            file_io::phase(Phase::Prepare, WaitReason::Database)
+                .observe(readiness.observe(checkpoints.prepare(target.key, file))),
+        )
+        .await?;
+    if target.source.size.is_none() {
+        progress.resolved_size(manifest.size);
+    }
+    sql(inner
+        .jobs
+        .sealed(claim, &prepared.key, &manifest.hash, manifest.size))
+    .await?;
+    attempt.ensure_current()?;
+    Ok(Some(PreparedTarget {
+        target: prepared,
+        detached_transfer_id: Some(res.transfer_id),
+    }))
 }
 
 /// Ready SQL facts attest to verified bytes. Opening the manifest also checks

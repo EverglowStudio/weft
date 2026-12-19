@@ -29,11 +29,11 @@ pub(super) struct ChunkLog {
 impl ChunkLog {
     pub fn new(raw: &Path, target: &str, version: &str) -> Self {
         let mut binding = blake3::Hasher::new_derive_key("weft ingest stage blocks v1");
-        for field in [
-            raw.file_name().unwrap().as_encoded_bytes(),
-            target.as_bytes(),
-            version.as_bytes(),
-        ] {
+        let file_name = raw
+            .file_name()
+            .map(|name| name.as_encoded_bytes())
+            .unwrap_or_default();
+        for field in [file_name, target.as_bytes(), version.as_bytes()] {
             binding.update(&(field.len() as u64).to_le_bytes());
             binding.update(field);
         }
@@ -65,7 +65,10 @@ impl ChunkLog {
             // writer separately owns the durability of its private candidate.
             File::open(raw)?.sync_data()?;
             log.sync_data()?;
-            File::open(raw.parent().unwrap())?.sync_all()?;
+            let parent = raw
+                .parent()
+                .ok_or(Error::Invalid("staging path has no parent directory"))?;
+            File::open(parent)?.sync_all()?;
         }
         Ok(())
     }
@@ -132,6 +135,53 @@ impl ChunkLog {
             whole,
             bytes,
         }))
+    }
+
+    /// Verify every block in `[0..resume_from)`, fold them into both full-file
+    /// BLAKE3 and SHA-256 hashers, truncate any unverified tail, and position
+    /// both files at `resume_from` for continued appending.
+    pub fn recover_exact(
+        &mut self,
+        raw: &Path,
+        resume_from: u64,
+    ) -> Result<(Streamed, crate::sha256::Sha256)> {
+        if resume_from == 0 || !resume_from.is_multiple_of(CHUNK_SIZE as u64) {
+            return Err(Error::Invalid("resume offset must align to chunk boundary"));
+        }
+        let Some(mut data) = exclusive_file(raw)? else {
+            return Err(Error::SourceChanged);
+        };
+        let Some(mut log) = exclusive_file(&self.path)? else {
+            return Err(Error::SourceChanged);
+        };
+        let mut digest = [0; blake3::OUT_LEN];
+        if !read_exact(&mut log, &mut digest)? || &digest != self.identity.as_bytes() {
+            return Err(Error::SourceChanged);
+        }
+        let blocks = resume_from / CHUNK_SIZE as u64;
+        let expected_log_end = log_end(resume_from);
+        if data.metadata()?.len() < resume_from || log.metadata()?.len() < expected_log_end {
+            return Err(Error::SourceChanged);
+        }
+        let mut buffer = vec![0; CHUNK_SIZE];
+        let mut whole = blake3::Hasher::new();
+        let mut sha256 = crate::sha256::Sha256::new();
+        for _ in 0..blocks {
+            if !read_exact(&mut Io::new(&mut log, IoKind::Manifest), &mut digest)?
+                || !read_exact(&mut Io::new(&mut data, IoKind::Content), &mut buffer)?
+                || blake3::hash(&buffer).as_bytes() != &digest
+            {
+                return Err(Error::SourceChanged);
+            }
+            whole.update(&buffer);
+            sha256.update(&buffer);
+        }
+        log.set_len(expected_log_end)?;
+        log.seek(SeekFrom::Start(expected_log_end))?;
+        data.set_len(resume_from)?;
+        data.seek(SeekFrom::Start(resume_from))?;
+        self.file = Some(log);
+        Ok((Streamed::new(data, whole), sha256))
     }
 }
 

@@ -54,13 +54,7 @@ pub async fn has_ready_file_in(
 /// and retain it through actual settlement. Connection loss releases SQL locks;
 /// it does not prove a filesystem operation stopped. No file operation is done here.
 pub async fn lock_file_lifecycle(tx: &DatabaseTransaction) -> Result<(), StoreError> {
-    lock_file_lifecycle_raw(tx)
-        .await
-        .map_err(|error| match error {
-            LockError::MetadataRowCount => StoreError::Schema,
-            LockError::Fenced => StoreError::Fenced,
-            LockError::Database(error) => error.into(),
-        })
+    lock_file_lifecycle_raw(tx).await.map_err(StoreError::from)
 }
 
 /// The raw lock outcome lets a domain retain the original database error for diagnostics.
@@ -68,6 +62,16 @@ pub enum LockError {
     MetadataRowCount,
     Fenced,
     Database(sea_orm::DbErr),
+}
+
+impl From<LockError> for StoreError {
+    fn from(error: LockError) -> Self {
+        match error {
+            LockError::MetadataRowCount => StoreError::Schema,
+            LockError::Fenced => StoreError::Fenced,
+            LockError::Database(error) => error.into(),
+        }
+    }
 }
 
 pub async fn lock_file_lifecycle_raw(tx: &DatabaseTransaction) -> Result<(), LockError> {

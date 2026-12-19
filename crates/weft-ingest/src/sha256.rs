@@ -46,12 +46,10 @@ impl Sha256 {
                 self.buffered = 0;
             }
         }
-        let mut chunks = input.chunks_exact(64);
-        for chunk in &mut chunks {
-            let block: &[u8; 64] = chunk.try_into().expect("64-byte SHA-256 block");
+        let (chunks, remainder) = input.as_chunks::<64>();
+        for block in chunks {
             compress(&mut self.state, block);
         }
-        let remainder = chunks.remainder();
         if !remainder.is_empty() {
             self.buffer[..remainder.len()].copy_from_slice(remainder);
             self.buffered = remainder.len();
@@ -87,8 +85,9 @@ impl Sha256 {
 
 fn compress(state: &mut [u32; 8], block: &[u8; 64]) {
     let mut w = [0u32; 64];
-    for (slot, chunk) in w[..16].iter_mut().zip(block.chunks_exact(4)) {
-        *slot = u32::from_be_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+    let (words, _) = block.as_chunks::<4>();
+    for (slot, chunk) in w[..16].iter_mut().zip(words) {
+        *slot = u32::from_be_bytes(*chunk);
     }
     for i in 16..64 {
         let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);

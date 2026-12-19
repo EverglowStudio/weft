@@ -4,6 +4,7 @@ use crate::jobs::{
 };
 use crate::{
     Error, ProgressSnapshot, ProgressStream, Result,
+    detached::DetachedFileReader,
     disk::Staging,
     pipeline,
     progress::{ProgressState, Stage},
@@ -17,7 +18,7 @@ use std::{
     io::Read,
     path::{Path, PathBuf},
     sync::{
-        Arc, Mutex, Weak,
+        Arc, Mutex, RwLock, Weak,
         atomic::{AtomicBool, Ordering},
     },
     time::Duration,
@@ -265,6 +266,7 @@ enum WriterState {
         staging: Arc<Staging>,
         worker_id: String,
         generation_stop: CancellationToken,
+        handoff_stop: CancellationToken,
     },
     Deactivating {
         staging: Arc<Staging>,
@@ -282,6 +284,7 @@ pub(crate) struct Inner {
     staging_root: PathBuf,
     writer_state: Mutex<WriterState>,
     writer_lifecycle: Arc<tokio::sync::Mutex<()>>,
+    detached_file_reader: RwLock<Option<Arc<dyn DetachedFileReader>>>,
     pub config: Config,
     completion: Option<CompletionObserver>,
     node: String,
@@ -452,6 +455,7 @@ impl IngestRuntime {
                 staging_root: staging_root.into(),
                 writer_state: Mutex::new(WriterState::Standby),
                 writer_lifecycle: Arc::new(tokio::sync::Mutex::new(())),
+                detached_file_reader: RwLock::new(None),
                 completion,
                 node,
                 stop: CancellationToken::new(),
@@ -526,14 +530,33 @@ impl IngestRuntime {
         }
         let worker_id = staging.worker_id.clone();
         let generation_stop = self.inner.stop.child_token();
+        let handoff_stop = self.inner.stop.child_token();
         let mut state = self.inner.writer_state.lock().expect("ingest writer state");
         *state = WriterState::Active {
             staging,
             worker_id,
             generation_stop,
+            handoff_stop,
         };
         self.inner.write_gate.store(true, Ordering::Release);
         Ok(())
+    }
+
+    /// Install or clear a file-level [`DetachedFileReader`] on this runtime.
+    pub fn set_detached_file_reader(&self, reader: Option<Arc<dyn DetachedFileReader>>) {
+        *self
+            .inner
+            .detached_file_reader
+            .write()
+            .expect("ingest detached file reader lock") = reader;
+    }
+
+    /// Stop accepting new ingest runs, detach live detached transfers without
+    /// cancelling their underlying workers (leaving their durable claims `Running`
+    /// for a replacement host to adopt), pause non-detached jobs, drain all tasks
+    /// and seals, and release `staging/writer.lock`.
+    pub async fn deactivate_writer_for_handoff(&self) -> Result<()> {
+        self.deactivate_writer_inner(true).await
     }
 
     /// Stop accepting new ingest runs, drain in-flight tasks and seals for this
@@ -541,14 +564,24 @@ impl IngestRuntime {
     /// closing the runtime (allowing rollback to re-activate). Cancellation-safe:
     /// dropping this future lets the owned background drain complete and release
     /// `staging/writer.lock`, and any concurrent or retry call awaits the same drain.
+    ///
+    /// When a [`DetachedFileReader`] is installed, signals `handoff_stop` first so
+    /// active detached transfers detach cleanly before cancelling `generation_stop`.
     pub async fn deactivate_writer(&self) -> Result<()> {
-        {
+        let handoff = self.inner.detached_file_reader().is_some();
+        self.deactivate_writer_inner(handoff).await
+    }
+
+    async fn deactivate_writer_inner(&self, handoff: bool) -> Result<()> {
+        let existing = {
             let state = self.inner.writer_state.lock().expect("ingest writer state");
-            if let WriterState::Deactivating { done, .. } = &*state {
-                let wait = done.clone();
-                drop(state);
-                return wait.wait().await;
+            match &*state {
+                WriterState::Deactivating { done, .. } => Some(done.clone()),
+                _ => None,
             }
+        };
+        if let Some(wait) = existing {
+            return wait.wait().await;
         }
         let lifecycle = self.inner.writer_lifecycle.clone().lock_owned().await;
         let done = {
@@ -556,18 +589,18 @@ impl IngestRuntime {
             match std::mem::replace(&mut *state, WriterState::Standby) {
                 WriterState::Standby => {
                     self.inner.write_gate.store(false, Ordering::Release);
-                    return Ok(());
+                    None
                 }
                 WriterState::Deactivating { staging, done } => {
                     let wait = done.clone();
                     *state = WriterState::Deactivating { staging, done };
-                    drop(state);
                     drop(lifecycle);
-                    return wait.wait().await;
+                    Some(wait)
                 }
                 WriterState::Active {
                     staging,
                     generation_stop,
+                    handoff_stop,
                     ..
                 } => {
                     self.inner.write_gate.store(false, Ordering::Release);
@@ -576,7 +609,6 @@ impl IngestRuntime {
                     let done: Deactivation = Owned::observe(
                         async move {
                             let _lifecycle = lifecycle;
-                            generation_stop.cancel();
                             let (done_tasks, done_seals) = {
                                 let admission =
                                     inner.admission.lock().expect("ingest admission");
@@ -584,7 +616,9 @@ impl IngestRuntime {
                                     if entry.done.completed().is_none() {
                                         entry.progress.draining();
                                     }
-                                    entry.stop.cancel();
+                                    if !handoff {
+                                        entry.stop.cancel();
+                                    }
                                 }
                                 let tasks: Vec<_> = admission
                                     .active
@@ -595,6 +629,11 @@ impl IngestRuntime {
                                 let seals = admission.seals.clone();
                                 (tasks, seals)
                             };
+                            if handoff {
+                                handoff_stop.cancel();
+                            } else {
+                                generation_stop.cancel();
+                            }
                             for done in done_tasks {
                                 if let Err(error) = done.await
                                     && !error.interrupted()
@@ -604,6 +643,14 @@ impl IngestRuntime {
                             }
                             for seal in done_seals {
                                 let _ = seal.await;
+                            }
+                            if handoff {
+                                generation_stop.cancel();
+                                let admission =
+                                    inner.admission.lock().expect("ingest admission");
+                                for entry in admission.active.values() {
+                                    entry.stop.cancel();
+                                }
                             }
                             {
                                 let mut admission =
@@ -637,11 +684,14 @@ impl IngestRuntime {
                         staging,
                         done: done.clone(),
                     };
-                    done
+                    Some(done)
                 }
             }
         };
-        done.wait().await
+        match done {
+            Some(wait) => wait.wait().await,
+            None => Ok(()),
+        }
     }
 
     /// Open `path` once with `O_NOFOLLOW`, stream its exact bytes directly into an
@@ -662,18 +712,7 @@ impl IngestRuntime {
         ) {
             return Err(Error::Fenced);
         }
-        if expected_sha256.len() != 64
-            || !expected_sha256
-                .bytes()
-                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
-        {
-            return Err(Error::Invalid(
-                "expected_sha256 must be 64 lowercase hexadecimal characters",
-            ));
-        }
-        if expected_size > weft_core::files::MAX_FILE_SIZE {
-            return Err(Error::Invalid("staged file size exceeds maximum"));
-        }
+        validate_seal_inputs(expected_size, expected_sha256)?;
         let done = {
             let mut admission = self.inner.admission.lock().expect("ingest admission");
             if self.inner.stop.is_cancelled() {
@@ -689,7 +728,7 @@ impl IngestRuntime {
             let expected_hash = expected_sha256.to_owned();
             let task = tokio::spawn(async move {
                 inner
-                    .run_seal_staged_file(path, expected_size, expected_hash)
+                    .run_seal_staged_file(path, expected_size, expected_hash, None)
                     .await
             });
             let done: SealCompletion =
@@ -725,6 +764,7 @@ impl IngestRuntime {
             .unwrap_or_else(|| ProgressState::new(key.clone(), self.inner.node.clone(), false)))
     }
 
+    #[allow(clippy::misnamed_getters)]
     pub fn jobs(&self) -> &JobStore {
         &self.inner.public_jobs
     }
@@ -866,6 +906,144 @@ impl IngestRuntime {
         .await
     }
 
+    /// Resume an already-adopted `Running` claim without calling `JobStore::claim`
+    /// (preserving its exact `attempt` number and durable progress) while attaching
+    /// the caller's live `TargetExclusion` policy.
+    pub async fn start_adopted_resumable(
+        &self,
+        claim: JobClaim,
+        plugin: PluginHandle,
+        prepare: ContextPreparation,
+        exclusion: TargetExclusion,
+    ) -> Result<RunHandle> {
+        let _ = self.inner.active_writer()?;
+        let claim = claim.with_target_exclusion(exclusion);
+        let snapshot = claim.snapshot().clone();
+        let transfer = claim.transfer().clone();
+        let key = snapshot.request.key.clone();
+        if snapshot.request.target_node != self.inner.node
+            || snapshot.request.plugin_id != plugin.manifest().plugin_id
+            || snapshot.request.artifact != plugin.manifest().artifact
+        {
+            return Err(Error::Invalid("job registration or node differs"));
+        }
+        if snapshot.state != JobState::Running || snapshot.attempt < 1 {
+            return Err(JobError::LeaseLost.into());
+        }
+        let file_use = self.inner.files.acquire_use().await?;
+        let pool = &self.inner.downloads;
+        let slots = self
+            .inner
+            .admission
+            .lock()
+            .expect("ingest admission")
+            .run_slots(
+                plugin.manifest(),
+                self.inner.config.provider_capacity.per_provider(),
+                pool.running.clone(),
+            );
+        let ready_permits = slots.try_acquire();
+        let mut admission = self.inner.admission.lock().expect("ingest admission");
+        if self.inner.stop.is_cancelled() {
+            return Err(Error::Closed);
+        }
+        let (_, _, generation_stop, handoff_stop) = self.inner.active_writer()?;
+        let active = &mut admission.active;
+        let previous_task_id = active
+            .get(&key)
+            .map(|entry| entry.observation_task_id)
+            .filter(|id| *id != 0);
+        self.inner.reap_completed(active, None);
+        if active.contains_key(&key) {
+            return Err(JobError::Conflict.into());
+        }
+        if active.len() >= self.inner.config.max_active() {
+            return Err(Error::Capacity);
+        }
+        let queued = pool
+            .waiting
+            .clone()
+            .try_acquire_owned()
+            .map_err(|_| Error::Capacity)?;
+        let stop = generation_stop.child_token();
+        let inner = self.inner.clone();
+        let task_stop = stop.clone();
+        let progress = ProgressState::with_capacity(
+            key.clone(),
+            self.inner.node.clone(),
+            true,
+            self.inner.config.provider_capacity.per_provider(),
+        );
+        progress.queued(&snapshot, &transfer);
+        progress.phase(ProgressPhase::Queued, ProgressStageState::Running);
+        let task_progress = progress.clone();
+        let queued_stage = progress.deferred_stage(ProgressPhase::Queued, "queue");
+        let queued_event = queued_stage.timer();
+        let observation = Task::begin(TaskKind::Ingest, previous_task_id);
+        let observation_task_id = observation.task_id();
+        let observation_run_id = observation.run_id();
+        let observed = observation.context();
+        let queue = observed.phase(Phase::Queue, WaitReason::IngestSlot);
+        let (start_tx, start_rx) = tokio::sync::oneshot::channel::<()>();
+        let task = tokio::spawn(async move {
+            let _ = start_rx.await;
+            let result = observed
+                .scope(async {
+                    let result = inner
+                        .clone()
+                        .execute_adopted(
+                            claim,
+                            plugin,
+                            ContextInput::Resumable(prepare, exclusion),
+                            task_stop,
+                            handoff_stop,
+                            queued,
+                            slots,
+                            ready_permits,
+                            queue,
+                            queued_stage,
+                            &task_progress,
+                        )
+                        .await;
+                    if let Ok(snapshot) = &result {
+                        task_progress.durable(snapshot.state);
+                    }
+                    task_progress.draining();
+                    let result = inner
+                        .completed(result.map(Box::new).map(JobRecord::Full))
+                        .await;
+                    task_progress.finish(public_result(&result));
+                    drop(file_use);
+                    result
+                })
+                .await;
+            observation.finish(outcome(public_result(&result)), true);
+            result
+        });
+        let done = tracked_completion(task, progress.clone(), &self.inner);
+        active.insert(
+            key,
+            Active {
+                stop: stop.clone(),
+                done: done.clone(),
+                cancelling: false,
+                compacting: false,
+                reclaiming: false,
+                observation_task_id,
+                progress: progress.clone(),
+            },
+        );
+        drop(admission);
+        queued_event.start(&progress);
+        let _ = start_tx.send(());
+        Ok(RunHandle {
+            done,
+            stop,
+            observation_run_id,
+            progress,
+        })
+    }
+
     async fn start_inner(
         &self,
         key: &JobKey,
@@ -912,7 +1090,7 @@ impl IngestRuntime {
         if self.inner.stop.is_cancelled() {
             return Err(Error::Closed);
         }
-        let (_, worker_id, generation_stop) = self.inner.active_writer()?;
+        let (_, worker_id, generation_stop, handoff_stop) = self.inner.active_writer()?;
         let active = &mut admission.active;
         let previous_task_id = active
             .get(key)
@@ -981,6 +1159,7 @@ impl IngestRuntime {
                                 plugin,
                                 context,
                                 task_stop,
+                                handoff_stop,
                                 QueuedRun {
                                     waiting: queued,
                                     slots,
@@ -1452,6 +1631,13 @@ impl Drop for IngestRuntime {
 }
 
 impl Inner {
+    pub(crate) fn detached_file_reader(&self) -> Option<Arc<dyn DetachedFileReader>> {
+        self.detached_file_reader
+            .read()
+            .expect("ingest detached file reader lock")
+            .clone()
+    }
+
     pub(crate) fn staging(&self) -> Result<Arc<Staging>> {
         let state = self.writer_state.lock().expect("ingest writer state");
         match &*state {
@@ -1462,11 +1648,35 @@ impl Inner {
         }
     }
 
+    pub(crate) async fn seal_detached_staged_file(
+        &self,
+        path: &Path,
+        expected_size: u64,
+        expected_sha256: &str,
+        disk_stop: &weft_core::CancellationToken,
+    ) -> Result<weft_core::files::FileManifest> {
+        if matches!(
+            self.files.store().writer_fence(),
+            weft_core::files::FileWriterFence::ReadOnly
+        ) {
+            return Err(Error::Fenced);
+        }
+        validate_seal_inputs(expected_size, expected_sha256)?;
+        self.run_seal_staged_file(
+            path.to_path_buf(),
+            expected_size,
+            expected_sha256.to_owned(),
+            Some(disk_stop.clone()),
+        )
+        .await
+    }
+
     async fn run_seal_staged_file(
-        self: Arc<Self>,
+        &self,
         path: PathBuf,
         expected_size: u64,
         expected_hash: String,
+        cancel: Option<weft_core::CancellationToken>,
     ) -> Result<weft_core::files::FileManifest> {
         let cas_stop = weft_core::CancellationToken::new();
         let watcher_done = CancellationToken::new();
@@ -1475,10 +1685,19 @@ impl Inner {
             let cas_stop = cas_stop.clone();
             let watcher_stop = watcher_done.clone();
             tokio::spawn(async move {
+                let extra_cancel = async {
+                    match cancel {
+                        Some(token) => token.cancelled().await,
+                        None => futures::future::pending::<()>().await,
+                    }
+                };
                 tokio::select! {
                     biased;
                     _ = watcher_stop.cancelled() => {}
                     _ = runtime_stop.cancelled() => {
+                        cas_stop.cancel();
+                    }
+                    _ = extra_cancel => {
                         cas_stop.cancel();
                     }
                 }
@@ -1571,7 +1790,9 @@ impl Inner {
         result
     }
 
-    fn active_writer(&self) -> Result<(Arc<Staging>, String, CancellationToken)> {
+    fn active_writer(
+        &self,
+    ) -> Result<(Arc<Staging>, String, CancellationToken, CancellationToken)> {
         if self.stop.is_cancelled() {
             return Err(Error::Closed);
         }
@@ -1581,7 +1802,13 @@ impl Inner {
                 staging,
                 worker_id,
                 generation_stop,
-            } => Ok((staging.clone(), worker_id.clone(), generation_stop.clone())),
+                handoff_stop,
+            } => Ok((
+                staging.clone(),
+                worker_id.clone(),
+                generation_stop.clone(),
+                handoff_stop.clone(),
+            )),
             WriterState::Standby | WriterState::Deactivating { .. } => Err(Error::Fenced),
         }
     }
@@ -1742,6 +1969,11 @@ impl Inner {
                 return Ok(());
             }
             for target in &page {
+                if let Some(reader) = self.detached_file_reader()
+                    && let Some(transfer_id) = reader.active_transfer_id(key, &target.key).await
+                {
+                    reader.abort_transfer(&transfer_id).await;
+                }
                 if let Some(name) = &target.stage_name {
                     let staging = self.staging()?;
                     let scoped = progress.for_target(&target.key);
@@ -1758,6 +1990,62 @@ impl Inner {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
+    async fn execute_adopted(
+        self: Arc<Self>,
+        claim: JobClaim,
+        plugin: PluginHandle,
+        context: ContextInput,
+        stop: CancellationToken,
+        handoff_stop: CancellationToken,
+        waiting: OwnedSemaphorePermit,
+        slots: RunSlots,
+        ready_permits: Option<RunPermits>,
+        observation_phase: file_io::PhaseGuard,
+        queued_stage: Stage,
+        progress: &ProgressState,
+    ) -> RunResult<JobSnapshot> {
+        let _permits = match queued_stage
+            .observe(observation_phase.observe(async {
+                tokio::select! { biased;
+                    _ = self.stop.cancelled() => Err(Error::Cancelled),
+                    _ = stop.cancelled() => Err(Error::Cancelled),
+                    _ = handoff_stop.cancelled() => Err(Error::HandedOff),
+                    permits = async {
+                        if let Some(permits) = ready_permits {
+                            return Ok(permits);
+                        }
+                        slots.acquire().await
+                    } => permits,
+                }
+            }))
+            .await
+        {
+            Ok(permits) => permits,
+            Err(Error::HandedOff) => {
+                let has_live = match self.detached_file_reader() {
+                    Some(reader) => reader.has_live_transfer(&claim.snapshot().request.key).await,
+                    None => false,
+                };
+                if has_live {
+                    return Err(RunFailure::Settled(Error::HandedOff));
+                }
+                return Err(self.persist_failure(&claim, progress, Error::Cancelled).await);
+            }
+            Err(error) => return Err(error.into()),
+        };
+        drop(waiting);
+        file_io::current().claimed(claim.snapshot().attempt);
+        progress.claimed(claim.snapshot(), claim.transfer());
+        let observation = Observation::begin(Operation::JobAttempt);
+        let result = file_io::phase(Phase::Execute, WaitReason::None)
+            .observe(self.run_claim(&claim, &plugin, context, &stop, &handoff_stop, progress))
+            .await;
+        observation.finish(outcome(public_result(&result)));
+        result
+    }
+
+    #[allow(clippy::too_many_arguments)]
     async fn execute(
         self: Arc<Self>,
         key: JobKey,
@@ -1765,6 +2053,7 @@ impl Inner {
         plugin: PluginHandle,
         context: ContextInput,
         stop: CancellationToken,
+        handoff_stop: CancellationToken,
         queued: QueuedRun,
         progress: &ProgressState,
     ) -> RunResult<JobSnapshot> {
@@ -1775,6 +2064,7 @@ impl Inner {
                 tokio::select! { biased;
                     _ = self.stop.cancelled() => Err(Error::Cancelled),
                     _ = stop.cancelled() => Err(Error::Cancelled),
+                    _ = handoff_stop.cancelled() => Err(Error::Cancelled),
                     permits = async {
                         if let Some((permits, tx)) = queued.ready {
                             return Ok((permits, Some(tx)));
@@ -1790,12 +2080,16 @@ impl Inner {
                 .stage(ProgressPhase::Queued, "admission")
                 .observe(async {
                     let result = tokio::task::spawn_blocking(move || check()).await?;
-                    if self.stop.is_cancelled() || stop.is_cancelled() {
+                    if self.stop.is_cancelled() || stop.is_cancelled() || handoff_stop.is_cancelled()
+                    {
                         return Err(Error::Cancelled);
                     }
                     result.map_err(|error| Error::DownloadAdmission(Arc::new(error)))
                 })
                 .await?;
+        }
+        if self.stop.is_cancelled() || stop.is_cancelled() || handoff_stop.is_cancelled() {
+            return Err(Error::Cancelled.into());
         }
         let claim_stage = progress.stage(ProgressPhase::Queued, "claim");
         let claim = file_io::phase(Phase::Claim, WaitReason::Database)
@@ -1832,7 +2126,7 @@ impl Inner {
         claim_stage.finish(ProgressStageState::Finished);
         let observation = Observation::begin(Operation::JobAttempt);
         let result = file_io::phase(Phase::Execute, WaitReason::None)
-            .observe(self.run_claim(&claim, &plugin, context, &stop, progress))
+            .observe(self.run_claim(&claim, &plugin, context, &stop, &handoff_stop, progress))
             .await;
         observation.finish(outcome(public_result(&result)));
         result
@@ -1844,6 +2138,7 @@ impl Inner {
         plugin: &PluginHandle,
         context: ContextInput,
         stop: &CancellationToken,
+        handoff_stop: &CancellationToken,
         progress: &ProgressState,
     ) -> RunResult<JobSnapshot> {
         let resumable = matches!(context, ContextInput::Resumable(..));
@@ -1854,6 +2149,9 @@ impl Inner {
         .map_err(Error::from)?;
         let disk_stop = weft_core::CancellationToken::new();
         let context_stop = CancellationToken::new();
+        // Only cancelled during in-flight ContextPreparation; never revokes a
+        // detached transfer after preparation has completed.
+        let prepare_stop = context_stop.child_token();
         // Stopping sibling writers after a file failure must preserve the route
         // lease until the host observes that failure and joins the attempt.
         let writer_stop = context_stop.child_token();
@@ -1866,7 +2164,7 @@ impl Inner {
                         .stage(ProgressPhase::Resolve, "context")
                         .observe(async {
                             file_io::phase(Phase::ContextPreparation, WaitReason::Provider)
-                                .observe(prepare(attempt.clone(), context_stop.clone()))
+                                .observe(prepare(attempt.clone(), prepare_stop.clone()))
                                 .await
                                 .map_err(|error| Error::ContextPreparation(Arc::new(error)))
                         })
@@ -1887,6 +2185,7 @@ impl Inner {
                 (&attempt, progress),
                 &disk_stop,
                 &writer_stop,
+                handoff_stop,
             )
             .await;
             // Reaping can take longer than the entire lease. Keep the heartbeat
@@ -1894,6 +2193,7 @@ impl Inner {
             if resumable && result.as_ref().is_err_and(Error::provider_disconnected) {
                 tokio::select! { biased;
                     _ = context_stop.cancelled() => return Err(Error::Cancelled),
+                    _ = handoff_stop.cancelled() => return Err(Error::Cancelled),
                     exit = tokio::time::timeout(Duration::from_millis(500), plugin.wait_exit()) => {
                         if matches!(exit, Ok(Err(weft_plugin_host::Error::Crashed(_)))) {
                             return Err(Error::ProviderLost);
@@ -1935,11 +2235,23 @@ impl Inner {
         let beat_done = async move { beat_task.await? }.fuse();
         tokio::pin!(beat_done);
         let mut interrupted: Option<Error> = None;
+        let mut handed_off = false;
         let result = loop {
             tokio::select! { biased;
                 _ = self.stop.cancelled(), if interrupted.is_none() => { interrupted = Some(Error::Cancelled); },
                 _ = stop.cancelled(), if interrupted.is_none() => { interrupted = Some(Error::Cancelled); },
-                result = &mut beat_done, if interrupted.is_none() => {
+                _ = handoff_stop.cancelled(), if interrupted.is_none() && !handed_off => {
+                    handed_off = true;
+                    progress.draining();
+                    attempt.cancel();
+                    prepare_stop.cancel();
+                    heartbeat_stop.cancel();
+                    if self.detached_file_reader().is_none() {
+                        disk_stop.cancel();
+                        context_stop.cancel();
+                    }
+                },
+                result = &mut beat_done, if interrupted.is_none() && !handed_off => {
                     interrupted = Some(result.err().unwrap_or(Error::Cancelled));
                 },
                 result = &mut work => break result,
@@ -1949,6 +2261,7 @@ impl Inner {
                 attempt.cancel();
                 disk_stop.cancel();
                 context_stop.cancel();
+                prepare_stop.cancel();
                 heartbeat_stop.cancel();
             }
         };
@@ -1959,9 +2272,20 @@ impl Inner {
             && let Err(error) = file_io::phase(Phase::HeartbeatDrain, WaitReason::OwnedDrain)
                 .observe(beat_done)
                 .await
-            && (interrupted.is_none() || !error.interrupted())
+            && ((interrupted.is_none() && !handed_off) || !error.interrupted())
         {
             interrupted = Some(error);
+        }
+        let has_live_detached = match self.detached_file_reader() {
+            Some(reader) => reader.has_live_transfer(&claim.snapshot().request.key).await,
+            None => false,
+        };
+        if interrupted.is_none()
+            && (matches!(result, Err(Error::HandedOff)) || (handed_off && has_live_detached))
+        {
+            // Leave the durable PG claim Running for the replacement host to adopt;
+            // neither pause nor fail the job on clean detached handoff.
+            return Err(RunFailure::Settled(Error::HandedOff));
         }
         if interrupted.is_none() && matches!(result, Err(Error::ProviderLost)) {
             let paused = self.jobs.pause(claim).await?;
@@ -2031,6 +2355,22 @@ impl Drop for RecoveryFileCleanup {
             let _ = std::fs::remove_file(&path);
         }
     }
+}
+
+fn validate_seal_inputs(expected_size: u64, expected_sha256: &str) -> Result<()> {
+    if expected_sha256.len() != 64
+        || !expected_sha256
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+    {
+        return Err(Error::Invalid(
+            "expected_sha256 must be 64 lowercase hexadecimal characters",
+        ));
+    }
+    if expected_size > weft_core::files::MAX_FILE_SIZE {
+        return Err(Error::Invalid("staged file size exceeds maximum"));
+    }
+    Ok(())
 }
 
 fn seal_open_error(error: weft_core::files::FileError) -> Error {

@@ -86,6 +86,12 @@ impl Journal {
 
     pub async fn begin(&self) -> Result<DatabaseTransaction> {
         crate::schema::local_backend(self.store.connection())?;
+        if matches!(
+            self.store.writer_fence(),
+            weft_storage::WriterFence::ReadOnly
+        ) {
+            return Err(weft_storage::StoreError::Fenced.into());
+        }
         let tx = self
             .store
             .connection()
@@ -95,8 +101,15 @@ impl Journal {
             })
             .await?;
         // Fence metadata before the dirty-root epoch and catalog/Item SQL locks.
-        if let Err(error) = weft_storage::lock_file_lifecycle(&tx).await {
-            return finish(tx, Err(error.into()), &self.root_id).await;
+        if let Err(error) =
+            weft_storage::file_lifecycle::lock_file_lifecycle_for(&self.store, &tx).await
+        {
+            return finish(
+                tx,
+                Err(weft_storage::StoreError::from(error).into()),
+                &self.root_id,
+            )
+            .await;
         }
         Ok(tx)
     }
@@ -583,5 +596,88 @@ pub(crate) async fn finish<T>(tx: DatabaseTransaction, result: Result<T>, op: &s
                 rollback: Arc::new(rollback),
             }),
         },
+    }
+}
+
+#[cfg(test)]
+mod writer_fence_tests {
+    use super::*;
+    use weft_storage::{StoreError, WriterFence};
+
+    #[tokio::test]
+    async fn journal_begin_enforces_store_writer_fence_across_epoch_promotions() {
+        let dir = tempfile::tempdir().unwrap();
+        let url = format!("sqlite:{}", dir.path().join("writeback-fence.db").display());
+        let init = Store::open(&url).await.unwrap();
+        crate::create_schema(init.connection()).await.unwrap();
+        let node = init.identity().await.unwrap();
+        init.close().await.unwrap();
+
+        let limits = Limits {
+            max_dirty_bytes: 1024 * 1024,
+            max_sessions: 8,
+            max_operations_per_session: 64,
+        };
+
+        let store_a = Arc::new(Store::open_existing(&url).await.unwrap());
+        let store_b = Arc::new(Store::open_existing(&url).await.unwrap());
+        let store_ro = Arc::new(Store::open_existing(&url).await.unwrap());
+        store_ro.set_writer_fence(WriterFence::ReadOnly);
+
+        let root_id = uuid::Uuid::now_v7().to_string();
+        assert_eq!(
+            store_a.promote_writer_epoch(Some(1), "host-a").await.unwrap(),
+            2
+        );
+
+        let journal_a = Journal::open(
+            store_a.clone(),
+            root_id.clone(),
+            node.clone(),
+            limits.clone(),
+            false,
+        )
+        .await
+        .unwrap();
+        let tx_a = journal_a.begin().await.unwrap();
+        tx_a.rollback().await.unwrap();
+
+        assert!(matches!(
+            Journal::open(
+                store_ro.clone(),
+                root_id.clone(),
+                node.clone(),
+                limits.clone(),
+                false,
+            )
+            .await,
+            Err(Error::Store(StoreError::Fenced))
+        ));
+
+        assert_eq!(
+            store_b.promote_writer_epoch(Some(2), "host-b").await.unwrap(),
+            3
+        );
+        assert!(matches!(
+            journal_a.begin().await,
+            Err(Error::Store(StoreError::Fenced))
+        ));
+
+        let journal_b = Journal::open(
+            store_b.clone(),
+            root_id,
+            node,
+            limits,
+            false,
+        )
+        .await
+        .unwrap();
+        let tx_b = journal_b.begin().await.unwrap();
+        tx_b.rollback().await.unwrap();
+
+        drop((journal_a, journal_b));
+        Arc::try_unwrap(store_ro).ok().unwrap().close().await.unwrap();
+        Arc::try_unwrap(store_a).ok().unwrap().close().await.unwrap();
+        Arc::try_unwrap(store_b).ok().unwrap().close().await.unwrap();
     }
 }

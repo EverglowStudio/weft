@@ -20,6 +20,9 @@ async fn transaction<T, F>(store: &Store, operation: F) -> Result<(T, bool), Con
 where
     F: for<'a> FnOnce(&'a DatabaseTransaction) -> StorageFuture<'a, PrivateResult<(T, bool)>>,
 {
+    if matches!(store.writer_fence(), weft_storage::WriterFence::ReadOnly) {
+        return Err(Owner::storage_error(weft_storage::StoreError::Fenced));
+    }
     let backend = store.connection().get_database_backend();
     let tx =
         db!(store
@@ -33,9 +36,9 @@ where
             }))
         .map_err(|_| error(PrivateError::Database))?;
     let result: Result<(T, bool), ConnectError> = async {
-        weft_storage::lock_file_lifecycle(&tx)
+        weft_storage::file_lifecycle::lock_file_lifecycle_for(store, &tx)
             .await
-            .map_err(Owner::storage_error)?;
+            .map_err(|error| Owner::storage_error(error.into()))?;
         let result = operation(&tx).await.map_err(error)?;
         if result.1 {
             weft_storage::notify_changed(&tx)

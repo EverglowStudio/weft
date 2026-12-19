@@ -957,3 +957,294 @@ async fn seal_staged_file_verifies_size_sha256_and_enforces_fencing() {
     files.close().await.unwrap();
     Arc::try_unwrap(store).ok().unwrap().close().await.unwrap();
 }
+
+#[tokio::test]
+async fn reclaim_interrupted_handoff_lease_handles_secondary_takeover_and_rejects_invalid_states() {
+    use weft_ingest::jobs::{TargetExclusion, publish_job_target};
+
+    let dir = tempfile::tempdir().unwrap();
+    let url = format!("sqlite:{}", dir.path().join("secondary-takeover.db").display());
+    fixture_store::migrate(&url).await.unwrap();
+
+    let store_a = Store::open_existing(&url).await.unwrap();
+    let store_b = Store::open_existing(&url).await.unwrap();
+    let store_c = Store::open_existing(&url).await.unwrap();
+    let store_ro = Store::open_existing(&url).await.unwrap();
+    store_ro.set_writer_fence(WriterFence::ReadOnly);
+
+    let node = store_a.identity().await.unwrap();
+    let worker_a = uuid::Uuid::now_v7().to_string();
+    let worker_b = uuid::Uuid::now_v7().to_string();
+    let worker_c = uuid::Uuid::now_v7().to_string();
+
+    // Host A promotes 1 -> 2, claims job on attempt 1, stages partial bytes.
+    assert_eq!(store_a.promote_writer_epoch(Some(1), "host-a").await.unwrap(), 2);
+    let jobs_a = JobStore::new(&store_a);
+    let jobs_b = JobStore::new(&store_b);
+    let jobs_c = JobStore::new(&store_c);
+    let jobs_ro = JobStore::new(&store_ro);
+
+    let req = submit_request(&node, "cmd-secondary");
+    let key = req.key.clone();
+    jobs_a.submit(req).await.unwrap();
+    let claim_a = jobs_a.claim(&key, &node, &worker_a, 30_000).await.unwrap();
+    assert_eq!(claim_a.snapshot().attempt, 1);
+    let root = jobs_a
+        .record_root(&claim_a, file_source("video-1", 4096))
+        .await
+        .unwrap();
+    jobs_a.pin_publication(&claim_a, &root.key).await.unwrap();
+    let stage_name = format!("{}.part", uuid::Uuid::now_v7());
+    jobs_a.start_staging(&claim_a, &root.key, &stage_name).await.unwrap();
+    jobs_a.progress(&claim_a, &root.key, &stage_name, 1024).await.unwrap();
+
+    // Host B promotes 2 -> 3 and rotates the DB lease via adopt_lease_for_handoff,
+    // then crashes BEFORE updating TransferWorker credentials!
+    assert_eq!(store_b.promote_writer_epoch(Some(2), "host-b").await.unwrap(), 3);
+    let expect_a = HandoffClaimExpectation {
+        attempt: 1,
+        worker_id: worker_a.clone(),
+        claim_token: Some(claim_a.lease_proof().token.clone()),
+    };
+    let claim_b = jobs_b
+        .adopt_lease_for_handoff(&key, &expect_a, &worker_b, 30_000)
+        .await
+        .unwrap();
+    let rev_after_b = claim_b.snapshot().revision;
+    assert_eq!(claim_b.snapshot().attempt, 1);
+    assert_eq!(claim_b.snapshot().worker_id.as_deref(), Some(worker_b.as_str()));
+
+    // Host C promotes 3 -> 4 to take over after Host B crashed.
+    assert_eq!(store_c.promote_writer_epoch(Some(3), "host-c").await.unwrap(), 4);
+
+    // Normal adopt_lease_for_handoff expecting worker_a fails because Host B already rotated DB.
+    assert!(matches!(
+        jobs_c
+            .adopt_lease_for_handoff(&key, &expect_a, &worker_c, 30_000)
+            .await,
+        Err(JobError::LeaseLost)
+    ));
+
+    // Fenced Host B and ReadOnly store must be rejected with JobError::Fenced.
+    assert!(matches!(
+        jobs_b
+            .reclaim_interrupted_handoff_lease(&key, 1, "stale-b", 30_000)
+            .await,
+        Err(JobError::Fenced)
+    ));
+    assert!(matches!(
+        jobs_ro
+            .reclaim_interrupted_handoff_lease(&key, 1, "ro", 30_000)
+            .await,
+        Err(JobError::Fenced)
+    ));
+
+    // Wrong attempt (0 or 2) must fail closed with JobError::LeaseLost.
+    assert!(matches!(
+        jobs_c
+            .reclaim_interrupted_handoff_lease(&key, 0, &worker_c, 30_000)
+            .await,
+        Err(JobError::LeaseLost)
+    ));
+    assert!(matches!(
+        jobs_c
+            .reclaim_interrupted_handoff_lease(&key, 2, &worker_c, 30_000)
+            .await,
+        Err(JobError::LeaseLost)
+    ));
+
+    // Secondary takeover succeeds on matching expected_attempt = 1 without incrementing attempt!
+    let claim_c = jobs_c
+        .reclaim_interrupted_handoff_lease(&key, 1, &worker_c, 30_000)
+        .await
+        .unwrap();
+    assert_eq!(claim_c.snapshot().state, JobState::Running);
+    assert_eq!(claim_c.snapshot().attempt, 1);
+    assert_eq!(claim_c.snapshot().worker_id.as_deref(), Some(worker_c.as_str()));
+    assert_eq!(claim_c.snapshot().revision, rev_after_b + 1);
+    assert_ne!(claim_c.lease_proof().token, claim_b.lease_proof().token);
+    assert_ne!(claim_c.lease_proof().token, claim_a.lease_proof().token);
+
+    // Stage progress is completely preserved.
+    let target = jobs_c.target(&key, &root.key).await.unwrap();
+    assert_eq!(target.stage_name.as_deref(), Some(stage_name.as_str()));
+    assert_eq!(target.staged_bytes, 1024);
+    assert_eq!(target.high_water_bytes, 1024);
+
+    // Old claims A and B are both invalidated; claim C can heartbeat, publish, and complete!
+    assert!(matches!(
+        jobs_c.heartbeat(&claim_a, 30_000).await,
+        Err(JobError::LeaseLost)
+    ));
+    assert!(matches!(
+        jobs_c.heartbeat(&claim_b, 30_000).await,
+        Err(JobError::LeaseLost)
+    ));
+    jobs_c.heartbeat(&claim_c, 30_000).await.unwrap();
+
+    // Finish the job cleanly under claim_c, then prove completed job cannot be reclaimed.
+    let item_file = ItemFile {
+        hash: "c".repeat(64),
+        size: 4096,
+        media_type: "application/octet-stream".into(),
+    };
+    jobs_c
+        .prepare_with_progress(
+            &claim_c,
+            &root.key,
+            item_file.clone(),
+            &[TransferCheckpoint {
+                target: root.key.clone(),
+                stage: stage_name.clone(),
+                bytes: 4096,
+            }],
+            30_000,
+        )
+        .await
+        .unwrap();
+    jobs_c
+        .sealed(&claim_c, &root.key, &item_file.hash, item_file.size)
+        .await
+        .unwrap();
+    publish_job_target(&store_c, &claim_c, &root.key)
+        .await
+        .unwrap();
+    let completed = jobs_c.complete(&claim_c).await.unwrap();
+    assert_eq!(completed.state, JobState::Completed);
+
+    assert!(matches!(
+        jobs_c
+            .reclaim_interrupted_handoff_lease(&key, 1, "after-complete", 30_000)
+            .await,
+        Err(JobError::LeaseLost)
+    ));
+
+    // Also verify paused job cannot be reclaimed and exclusion-attached adopt/bind enforce exclusion.
+    let mut excl_req = submit_request(&node, "cmd-excl-adopt");
+    excl_req.incremental = Some(weft_ingest::IncrementalDiscovery::Initial);
+    jobs_c.submit(excl_req.clone()).await.unwrap();
+    let excl_claim = jobs_c
+        .claim(&excl_req.key, &node, &worker_c, 30_000)
+        .await
+        .unwrap();
+    let dir_root = jobs_c
+        .record_root(
+            &excl_claim,
+            SourceTarget {
+                id: "dir-root".into(),
+                version: "v1".into(),
+                name: "dir".into(),
+                directory: true,
+                size: None,
+                public_metadata: Vec::new(),
+            },
+        )
+        .await
+        .unwrap();
+    jobs_c.pin_publication(&excl_claim, &dir_root.key).await.unwrap();
+    jobs_c.prepare(&excl_claim, &dir_root.key, None).await.unwrap();
+    publish_job_target(&store_c, &excl_claim, &dir_root.key)
+        .await
+        .unwrap();
+    let files = jobs_c
+        .record_page(
+            &excl_claim,
+            &dir_root.key,
+            &[],
+            weft_ingest::jobs::DiscoveryPage {
+                next_cursor: &[],
+                targets: &[file_source("deleted-file", 64)],
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    let policy = TargetExclusion {
+        identity: |_, source| Ok(Some(source.id.clone())),
+        excluded: |_, _, id| {
+            Box::pin(async move {
+                Ok((id == "deleted-file").then_some(weft_plugin_sdk::SkipReason::Suppressed))
+            })
+        },
+        before_publish: None,
+    };
+    let rebound = jobs_c
+        .bind_lease_with_exclusion(&excl_claim.lease_proof(), policy)
+        .await
+        .unwrap();
+    assert!(jobs_c.exclude_if_needed(&rebound, &files[0]).await.unwrap());
+
+    // Adopting with exclusion preserves exclusion on another non-excluded target too.
+    let mut excl_req2 = submit_request(&node, "cmd-excl-adopt-2");
+    excl_req2.incremental = Some(weft_ingest::IncrementalDiscovery::Initial);
+    jobs_c.submit(excl_req2.clone()).await.unwrap();
+    let excl_claim2 = jobs_c
+        .claim(&excl_req2.key, &node, &worker_c, 30_000)
+        .await
+        .unwrap();
+    let dir_root2 = jobs_c
+        .record_root(
+            &excl_claim2,
+            SourceTarget {
+                id: "dir-root-2".into(),
+                version: "v1".into(),
+                name: "dir".into(),
+                directory: true,
+                size: None,
+                public_metadata: Vec::new(),
+            },
+        )
+        .await
+        .unwrap();
+    jobs_c.pin_publication(&excl_claim2, &dir_root2.key).await.unwrap();
+    jobs_c.prepare(&excl_claim2, &dir_root2.key, None).await.unwrap();
+    publish_job_target(&store_c, &excl_claim2, &dir_root2.key)
+        .await
+        .unwrap();
+    let files2 = jobs_c
+        .record_page(
+            &excl_claim2,
+            &dir_root2.key,
+            &[],
+            weft_ingest::jobs::DiscoveryPage {
+                next_cursor: &[],
+                targets: &[file_source("deleted-file", 64)],
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    let adopted_excl = jobs_c
+        .adopt_lease_for_handoff_with_exclusion(
+            &excl_req2.key,
+            &HandoffClaimExpectation {
+                attempt: 1,
+                worker_id: worker_c.clone(),
+                claim_token: Some(excl_claim2.lease_proof().token.clone()),
+            },
+            "worker-d",
+            30_000,
+            policy,
+        )
+        .await
+        .unwrap();
+    assert!(
+        jobs_c
+            .exclude_if_needed(&adopted_excl, &files2[0])
+            .await
+            .unwrap()
+    );
+    jobs_c.pause(&adopted_excl).await.unwrap();
+    assert!(matches!(
+        jobs_c
+            .reclaim_interrupted_handoff_lease(&excl_req2.key, 1, "worker-e", 30_000)
+            .await,
+        Err(JobError::LeaseLost)
+    ));
+
+    drop((jobs_a, jobs_b, jobs_c, jobs_ro));
+    store_ro.close().await.unwrap();
+    store_a.close().await.unwrap();
+    store_b.close().await.unwrap();
+    store_c.close().await.unwrap();
+}

@@ -9,15 +9,20 @@ mod fixture_store;
 #[cfg(test)]
 extern crate self as weft_ingest;
 
+pub mod detached;
+pub mod disk;
 pub mod jobs;
 pub use jobs::offline;
-mod disk;
 mod error;
 mod pipeline;
 mod progress;
 mod runtime;
 mod sha256;
 
+pub use detached::{
+    DetachedFileReader, DetachedProgressSink, DetachedReadRequest, DetachedReadResult,
+};
+pub use disk::{DetachedStageWriter, DetachedStagedFile};
 pub use error::{Error, Result, provider_file_failure, target_failure_kind};
 pub use jobs::{
     CompletedJobReceipt, FailureKind, HandoffClaimExpectation, IncrementalDiscovery, JobFailure,

@@ -152,6 +152,7 @@ enum Command {
     },
     Pool(super::RoutePool, oneshot::Sender<Result<(), RouteError>>),
     Enable(String, bool, oneshot::Sender<Result<(), RouteError>>),
+    Reload(oneshot::Sender<Result<(), RouteError>>),
     Watch(
         String,
         oneshot::Sender<Result<CancellationToken, RouteError>>,
@@ -332,6 +333,16 @@ impl RouteRuntime {
         validate_route_id(&node_id)?;
         let (reply, receive) = oneshot::channel();
         self.send(Command::Enable(node_id, enabled, reply)).await?;
+        receive.await.map_err(|_| RouteError::Unavailable)?
+    }
+
+    /// Re-read the committed route catalog from storage and reconcile in-memory
+    /// active/candidate state and live engines with it. Call after re-promoting
+    /// a previously demoted host so subsequent edits never overwrite another
+    /// writer's committed catalog.
+    pub async fn reload_from_store(&self) -> Result<(), RouteError> {
+        let (reply, receive) = oneshot::channel();
+        self.send(Command::Reload(reply)).await?;
         receive.await.map_err(|_| RouteError::Unavailable)?
     }
 
@@ -755,6 +766,36 @@ impl Actor {
                     result?;
                 }
             }
+            Command::Reload(reply) => {
+                if reply.is_closed() {
+                    return Ok(());
+                }
+                let result = self.reload_from_store().await;
+                let fatal = matches!(
+                    result,
+                    Err(RouteError::Shutdown
+                        | RouteError::Storage
+                        | RouteError::Engine
+                        | RouteError::Artifact)
+                );
+                if let Err(
+                    error @ (RouteError::Controller
+                    | RouteError::Engine
+                    | RouteError::Artifact
+                    | RouteError::Shutdown
+                    | RouteError::Storage),
+                ) = &result
+                {
+                    self.record_failure(error.clone());
+                }
+                if fatal {
+                    self.fail_closed().await;
+                }
+                let _ = reply.send(result.clone());
+                if fatal {
+                    result?;
+                }
+            }
         }
         Ok(())
     }
@@ -843,6 +884,90 @@ impl Actor {
             }
         }
         result
+    }
+
+    async fn reload_from_store(&mut self) -> Result<(), RouteError> {
+        if self.stop.is_cancelled() {
+            return Err(RouteError::Cancelled);
+        }
+        let fresh = self
+            .owner()?
+            .storage(|store| Box::pin(async move { Ok(store.route_catalog().await) }))
+            .await
+            .map_err(|_| {
+                if self.stop.is_cancelled() {
+                    RouteError::Cancelled
+                } else {
+                    RouteError::Storage
+                }
+            })??;
+        if self.options.is_none() && requires_engine(&fresh) {
+            return Err(RouteError::Unavailable);
+        }
+        if let Some(source) = &self.options {
+            source.validate_catalog(&fresh.active)?;
+            if let Some(candidate) = &fresh.candidate {
+                source.validate_catalog(candidate)?;
+            }
+        }
+        let previous_active = self.state.as_ref().map(|state| &state.active);
+        let stale_leases: Vec<String> = self
+            .active
+            .iter()
+            .filter_map(|(id, active)| {
+                let valid = if active.lease.node_id == "direct" {
+                    fresh.active.direct_enabled
+                } else {
+                    let prev_node = previous_active.and_then(|catalog| {
+                        catalog
+                            .nodes
+                            .iter()
+                            .find(|node| node.id == active.lease.node_id)
+                    });
+                    fresh
+                        .active
+                        .nodes
+                        .iter()
+                        .find(|node| node.id == active.lease.node_id)
+                        .is_some_and(|node| {
+                            node.enabled
+                                && node.revision == active.lease.node_revision
+                                && prev_node.is_none_or(|prev| prev == node)
+                        })
+                };
+                (!valid).then(|| id.clone())
+            })
+            .collect();
+        for id in &stale_leases {
+            if let Some(active) = self.active.get(id) {
+                active.cancellation.cancel();
+            }
+        }
+        let mut reap_result = Ok(());
+        for id in stale_leases {
+            if let Err(error) = self.reap_lease(&id, true).await
+                && (reap_result.is_ok() || error == RouteError::Shutdown)
+            {
+                reap_result = Err(error);
+            }
+        }
+        if let Some(engine) = self.validation.as_mut() {
+            match engine.close().await {
+                Ok(()) => self.validation = None,
+                Err(error) if reap_result.is_ok() || error == RouteError::Shutdown => {
+                    reap_result = Err(error);
+                }
+                Err(_) => {}
+            }
+        }
+        reap_result?;
+        if fresh.candidate.is_some() && self.active.is_empty() {
+            self.rebuild().await?;
+        } else {
+            self.state = Some(fresh);
+            self.publish();
+        }
+        Ok(())
     }
 
     async fn fail_closed(&mut self) {

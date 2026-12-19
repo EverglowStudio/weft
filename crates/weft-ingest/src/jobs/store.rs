@@ -478,7 +478,7 @@ impl JobStore {
             {
                 return Err(JobError::LeaseLost);
             }
-            if current.revision >= i64::MAX {
+            if current.revision == i64::MAX {
                 return Err(JobError::Capacity);
             }
             let mut update = E::update_many()
@@ -514,6 +514,119 @@ impl JobStore {
         }
         .await;
         finish(tx, result).await
+    }
+
+    /// Adopt a running job's lease for handoff and immediately attach the caller's
+    /// target exclusion / ownership policy to the returned claim.
+    pub async fn adopt_lease_for_handoff_with_exclusion(
+        &self,
+        key: &JobKey,
+        expected: &HandoffClaimExpectation,
+        new_worker_id: &str,
+        lease_ms: u64,
+        exclusion: TargetExclusion,
+    ) -> JobResult<JobClaim> {
+        let claim = self
+            .adopt_lease_for_handoff(key, expected, new_worker_id, lease_ms)
+            .await?;
+        Ok(claim.with_target_exclusion(exclusion))
+    }
+
+    /// Reclaim a `Running` job lease on `expected_attempt` after an intermediate
+    /// host crashed between database lease rotation and updating the detached
+    /// transfer worker's credentials.
+    ///
+    /// Enforces this store's active `WriterFence` under `begin_reference_write()`
+    /// so only the newly promoted writer may rotate `worker_id`, issue a fresh
+    /// `claim_token`, extend `lease_until_ms`, and increment `revision`. Fails
+    /// closed with `JobError::LeaseLost` if the job is not `Running`, is paused
+    /// by user, or has moved to a different attempt.
+    pub async fn reclaim_interrupted_handoff_lease(
+        &self,
+        key: &JobKey,
+        expected_attempt: u64,
+        new_worker_id: &str,
+        lease_ms: u64,
+    ) -> JobResult<JobClaim> {
+        key.validate()?;
+        validate_text(new_worker_id, 256)?;
+        let lease_ms = u32::try_from(lease_ms)
+            .map_err(|_| JobError::Invalid("invalid lease duration"))?;
+        validate_lease(lease_ms)?;
+        let expected_attempt = i64::try_from(expected_attempt).map_err(|_| JobError::LeaseLost)?;
+        if expected_attempt < 1 {
+            return Err(JobError::LeaseLost);
+        }
+        let token = weft_storage::random_secret_hex()
+            .map_err(|_| JobError::Invalid("claim randomness unavailable"))?;
+        let tx = self.begin_reference_write().await?;
+        let result = async {
+            let backend = tx.get_database_backend();
+            let mut select = E::find().filter(job_key(key));
+            if backend == DbBackend::Postgres {
+                select = select.lock_exclusive();
+            }
+            let current = select.one(&tx).await?.ok_or(JobError::NotFound)?;
+            if !matches!(current.details.as_str(), "full" | super::compact::RETAINED) {
+                return Err(JobError::Invalid("job details are compacting or compacted"));
+            }
+            if current.state != "running" || current.paused_by_user {
+                return Err(JobError::LeaseLost);
+            }
+            if current.attempt < 1 || current.lease_started_ms.is_none() {
+                return Err(JobError::Schema);
+            }
+            if current.attempt != expected_attempt {
+                return Err(JobError::LeaseLost);
+            }
+            if current.revision == i64::MAX {
+                return Err(JobError::Capacity);
+            }
+            let updated = E::update_many()
+                .col_expr(C::ClaimToken, Expr::val(token.clone()))
+                .col_expr(C::WorkerId, Expr::val(new_worker_id))
+                .col_expr(
+                    C::LeaseUntilMs,
+                    now_ms(backend).add(i64::from(lease_ms)),
+                )
+                .col_expr(C::Revision, Expr::col(C::Revision).add(1))
+                .filter(job_key(key))
+                .filter(C::State.eq("running"))
+                .filter(C::PausedByUser.eq(false))
+                .filter(C::Attempt.eq(expected_attempt))
+                .filter(C::Revision.eq(current.revision))
+                .exec_with_returning(&tx)
+                .await?
+                .into_iter()
+                .next()
+                .ok_or(JobError::LeaseLost)?;
+            let transfer = super::records::transfer(&updated)?;
+            let snapshot = super::records::record(updated)?.into_full()?;
+            Ok(JobClaim {
+                snapshot,
+                transfer,
+                token,
+                exclusion: None,
+            })
+        }
+        .await;
+        finish(tx, result).await
+    }
+
+    /// Reclaim an interrupted handoff lease and immediately attach the caller's
+    /// target exclusion / ownership policy to the returned claim.
+    pub async fn reclaim_interrupted_handoff_lease_with_exclusion(
+        &self,
+        key: &JobKey,
+        expected_attempt: u64,
+        new_worker_id: &str,
+        lease_ms: u64,
+        exclusion: TargetExclusion,
+    ) -> JobResult<JobClaim> {
+        let claim = self
+            .reclaim_interrupted_handoff_lease(key, expected_attempt, new_worker_id, lease_ms)
+            .await?;
+        Ok(claim.with_target_exclusion(exclusion))
     }
 
     /// Explicitly acquire or resume one job, using the database clock and a
@@ -656,6 +769,17 @@ impl JobStore {
         let tx = self.begin_metadata().await?;
         let result = self.bind_lease_in(&tx, proof).await;
         finish_quiet(tx, result).await
+    }
+
+    /// Rehydrate a validated lease proof and attach the caller's target exclusion
+    /// / ownership policy to the returned claim.
+    pub async fn bind_lease_with_exclusion(
+        &self,
+        proof: &JobLeaseProof,
+        exclusion: TargetExclusion,
+    ) -> JobResult<JobClaim> {
+        let claim = self.bind_lease(proof).await?;
+        Ok(claim.with_target_exclusion(exclusion))
     }
 
     pub(super) async fn bind_lease_in(

@@ -13,6 +13,8 @@ pub enum Error {
     ProviderLost,
     #[error("ingest attempt was interrupted")]
     Cancelled,
+    #[error("ingest transfer was handed off to a replacement host")]
+    HandedOff,
     #[error("ingest scheduling or staging budget exhausted")]
     Capacity,
     #[error("download admission declined before claim")]
@@ -275,6 +277,7 @@ impl Error {
         matches!(
             self,
             Self::Cancelled
+                | Self::HandedOff
                 | Self::ProviderLost
                 | Self::Closed
                 | Self::Fenced
