@@ -343,3 +343,28 @@ pub(super) fn regular_or_missing(path: &Path) -> FileResult<()> {
         Err(error) => Err(error.into()),
     }
 }
+
+/// Open an existing regular file read-only without following a trailing symlink
+/// (`O_NOFOLLOW | O_NONBLOCK`) and verify the opened descriptor is a regular file.
+#[cfg(unix)]
+pub fn open_regular_nofollow(path: &Path) -> FileResult<File> {
+    use std::os::unix::fs::OpenOptionsExt;
+    let file = match OpenOptions::new()
+        .read(true)
+        .custom_flags(nix::libc::O_NOFOLLOW | nix::libc::O_NONBLOCK)
+        .open(path)
+    {
+        Ok(file) => file,
+        Err(error)
+            if error.raw_os_error() == Some(nix::libc::ELOOP)
+                || error.raw_os_error() == Some(nix::libc::EMLINK) =>
+        {
+            return Err(FileError::Invalid("staged path is not a regular file"));
+        }
+        Err(error) => return Err(error.into()),
+    };
+    if !file.metadata()?.is_file() {
+        return Err(FileError::Invalid("staged path is not a regular file"));
+    }
+    Ok(file)
+}

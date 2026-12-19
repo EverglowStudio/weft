@@ -7,11 +7,11 @@ use std::{
     collections::BTreeSet,
     fs,
     path::{Path, PathBuf},
-    time::Duration,
+    time::{Duration, SystemTime, UNIX_EPOCH},
 };
 use weft_core::{
     CancellationToken,
-    file_http::{FileHttp, FileHttpBody},
+    file_http::{FileHttp, FileHttpBody, MAX_READ_TTL},
     files::{CHUNK_SIZE, FileError, FileStore, FileWriterFence},
     lan::{AccessConfig, LanConfig, serve_lan_service_with_grace},
     peer::{PeerScope, PeerService, RouteError},
@@ -160,6 +160,20 @@ fn cas_readonly_and_monotonic_epoch_fencing() {
     owned_writer.write(b"owned-from-a", &stop).unwrap();
     let pending_owned = owned_writer.finish(&stop).unwrap();
 
+    // Pre-create two live OwnedFileWriters on Host A at epoch=1 to prove both
+    // `write()` and `finish()` fail closed once Host B installs epoch=2 (P1 #7).
+    let in_flight_write_path = stage_dir.join("in-flight-write.part");
+    let mut in_flight_write = host_a
+        .create_owned_file(&in_flight_write_path, 16)
+        .unwrap();
+    in_flight_write.write(b"first-8!", &stop).unwrap();
+
+    let in_flight_finish_path = stage_dir.join("in-flight-finish.part");
+    let mut in_flight_finish = host_a
+        .create_owned_file(&in_flight_finish_path, 8)
+        .unwrap();
+    in_flight_finish.write(b"complete", &stop).unwrap();
+
     // ReadOnly store can read published blobs but cannot perform any CAS mutation.
     assert_eq!(ro.manifest(&manifest_a.hash).unwrap(), manifest_a);
     let mut reader = ro.open_reader(&manifest_a.hash).unwrap();
@@ -204,6 +218,56 @@ fn cas_readonly_and_monotonic_epoch_fencing() {
 
     let before_stale = snapshot_tree(&cas_root);
 
+    // Stale Host A's live OwnedFileWriters created at epoch=1 fail write() and finish() with Fenced!
+    assert!(matches!(
+        in_flight_write.write(b"second8!", &stop),
+        Err(FileError::Fenced)
+    ));
+    assert_eq!(
+        fs::read(&in_flight_write_path).unwrap(),
+        b"first-8!",
+        "fenced write() must not append bytes to scratch"
+    );
+    assert!(matches!(
+        in_flight_finish.finish(&stop),
+        Err(FileError::Fenced)
+    ));
+    drop(in_flight_write);
+
+    // Reopening a fresh Unfenced FileStore once writer.epoch exists must fail closed on all mutations!
+    let reopened_unfenced = FileStore::open(&cas_root).unwrap();
+    assert_eq!(reopened_unfenced.writer_fence(), FileWriterFence::Unfenced);
+    assert!(matches!(
+        reopened_unfenced.import_file(&src_b),
+        Err(FileError::Fenced)
+    ));
+    assert!(matches!(
+        reopened_unfenced.seal_owned_file_cancellable(&src_b, &stop, |_, _| {}),
+        Err(FileError::Fenced)
+    ));
+    assert!(matches!(
+        reopened_unfenced.create_owned_file(stage_dir.join("unfenced.part"), 8),
+        Err(FileError::Fenced)
+    ));
+    assert!(!stage_dir.join("unfenced.part").exists());
+    assert!(matches!(
+        reopened_unfenced.discard_owned_file(&pending_recovery),
+        Err(FileError::Fenced)
+    ));
+    assert!(matches!(
+        reopened_unfenced.try_release_exact(&manifest_a),
+        Err(FileError::Fenced)
+    ));
+    assert!(matches!(
+        reopened_unfenced.try_recover_exact(&manifest_a, &stop),
+        Err(FileError::Fenced)
+    ));
+    // Reopened Unfenced FileStore can still read published blobs.
+    assert_eq!(
+        reopened_unfenced.manifest(&manifest_a.hash).unwrap(),
+        manifest_a
+    );
+
     // Stale Host A (still holding epoch=1) is rejected on EVERY CAS write path with zero CAS change.
     assert!(matches!(host_a.import_file(&src_b), Err(FileError::Fenced)));
     assert!(matches!(
@@ -225,6 +289,15 @@ fn cas_readonly_and_monotonic_epoch_fencing() {
     ));
     assert!(matches!(
         host_a.discard_owned_file(&pending_recovery),
+        Err(FileError::Fenced)
+    ));
+    // With all live FileUse guards dropped, reopened Unfenced still fails closed through use.lock -> writer.lock.
+    assert!(matches!(
+        reopened_unfenced.try_release_exact(&manifest_a),
+        Err(FileError::Fenced)
+    ));
+    assert!(matches!(
+        reopened_unfenced.try_recover_exact(&manifest_a, &stop),
         Err(FileError::Fenced)
     ));
 
@@ -286,24 +359,83 @@ async fn signed_file_http_tickets_work_across_hosts_and_reject_tampering_or_expi
     let store_b = FileStore::open(dir.path().join("cas")).unwrap();
     let store_c = FileStore::open(dir.path().join("cas")).unwrap();
 
-    // Derive signing keys through AccessConfig::with_files (same library token on A and B,
-    // different library token on C).
+    // AccessConfig::with_files uses local in-memory tickets only and NEVER derives a
+    // signing key from the client bearer token.
     let shared_token = "shared-library-token-0123456789abcdef";
+    let local_a = AccessConfig::new(shared_token)
+        .unwrap()
+        .with_files(store_a.clone())
+        .file_http()
+        .unwrap();
+    let local_b = AccessConfig::new(shared_token)
+        .unwrap()
+        .with_files(store_b.clone())
+        .file_http()
+        .unwrap();
+    let local_ticket = local_a
+        .issue_read(&manifest_a.hash, Duration::from_secs(60))
+        .await
+        .unwrap();
+    // Same instance accepts its own in-memory ticket, but another instance does not.
+    assert_eq!(
+        http_request(&local_a, &local_ticket.path, Method::GET, &[])
+            .await
+            .status(),
+        StatusCode::OK
+    );
+    assert_eq!(
+        http_request(&local_b, &local_ticket.path, Method::GET, &[])
+            .await
+            .status(),
+        StatusCode::FORBIDDEN
+    );
+    // A client knowing the LAN bearer token cannot forge a capability accepted by with_files().
+    let now_unix_ms = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as u64;
+    let bearer_derived_key = blake3::derive_key("weft.file_http.cap.v1", shared_token.as_bytes());
+    let bearer_forged = forge_signed_token(
+        &bearer_derived_key,
+        &manifest_a.hash,
+        now_unix_ms + 60_000,
+        [1u8; 8],
+    );
+    let bearer_forged_path = format!("/weft/files/{}?cap={bearer_forged}", manifest_a.hash);
+    assert_eq!(
+        http_request(&local_a, &bearer_forged_path, Method::GET, &[])
+            .await
+            .status(),
+        StatusCode::FORBIDDEN
+    );
+
+    // Server-only signing keys via AccessConfig::with_files_signing_key work across Host A & B
+    // (same server key on A and B, different key on C).
+    let server_key_ab = [0x9au8; 32];
+    let server_key_c = [0x3cu8; 32];
     let http_a = AccessConfig::new(shared_token)
         .unwrap()
-        .with_files(store_a)
+        .with_files_signing_key(store_a, server_key_ab)
         .file_http()
         .unwrap();
     let http_b = AccessConfig::new(shared_token)
         .unwrap()
-        .with_files(store_b)
+        .with_files_signing_key(store_b, server_key_ab)
         .file_http()
         .unwrap();
-    let http_c = AccessConfig::new("different-library-token-fedcba9876543210")
+    let http_c = AccessConfig::new(shared_token)
         .unwrap()
-        .with_files(store_c)
+        .with_files_signing_key(store_c, server_key_c)
         .file_http()
         .unwrap();
+
+    // Tokens signed with the bearer token are also rejected by with_files_signing_key().
+    assert_eq!(
+        http_request(&http_b, &bearer_forged_path, Method::GET, &[])
+            .await
+            .status(),
+        StatusCode::FORBIDDEN
+    );
 
     // Ticket issued on Instance A has a 64-lowercase-hex capability token.
     let ticket = http_a
@@ -361,11 +493,49 @@ async fn signed_file_http_tickets_work_across_hosts_and_reject_tampering_or_expi
     assert_eq!(resp.status(), StatusCode::FORBIDDEN);
 
     // Deterministically expired signed ticket (expires_unix_ms = 1, valid MAC) is rejected without sleeping.
-    let key = blake3::derive_key("weft.file_http.cap.v1", shared_token.as_bytes());
-    let expired_cap = forge_signed_token(&key, &manifest_a.hash, 1, [7u8; 8]);
+    let expired_cap = forge_signed_token(&server_key_ab, &manifest_a.hash, 1, [7u8; 8]);
     let expired_path = format!("/weft/files/{}?cap={expired_cap}", manifest_a.hash);
     let resp = http_request(&http_b, &expired_path, Method::GET, &[]).await;
     assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+
+    // Over-TTL signed tickets (> now + MAX_READ_TTL, including far future) are rejected with 403!
+    let max_ttl_ms = MAX_READ_TTL.as_millis() as u64;
+    for over_ttl_ms in [
+        now_unix_ms + max_ttl_ms + 60_000,
+        4_102_444_800_000, // 2100-01-01T00:00:00Z
+        u64::MAX,
+    ] {
+        let over_cap = forge_signed_token(&server_key_ab, &manifest_a.hash, over_ttl_ms, [9u8; 8]);
+        let over_path = format!("/weft/files/{}?cap={over_cap}", manifest_a.hash);
+        let resp = http_request(&http_b, &over_path, Method::GET, &[]).await;
+        assert_eq!(
+            resp.status(),
+            StatusCode::FORBIDDEN,
+            "over-TTL token ({over_ttl_ms}) must be rejected"
+        );
+    }
+
+    // LanConfig::with_files_signing_key wires the same server-only key across instances.
+    let cert = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
+    let cert_pem = cert.cert.pem();
+    let key_pem = cert.signing_key.serialize_pem();
+    let lan_a = LanConfig::from_pem(cert_pem.as_bytes(), key_pem.as_bytes(), shared_token)
+        .unwrap()
+        .with_files_signing_key(FileStore::open(dir.path().join("cas")).unwrap(), server_key_ab)
+        .file_http()
+        .unwrap();
+    let lan_b = LanConfig::from_pem(cert_pem.as_bytes(), key_pem.as_bytes(), shared_token)
+        .unwrap()
+        .with_files_signing_key(FileStore::open(dir.path().join("cas")).unwrap(), server_key_ab)
+        .file_http()
+        .unwrap();
+    let lan_ticket = lan_a
+        .issue_read(&manifest_b.hash, Duration::from_secs(30))
+        .await
+        .unwrap();
+    let resp = http_request(&lan_b, &lan_ticket.path, Method::GET, &[]).await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert_eq!(response_bytes(resp).await.as_ref(), bytes_b.as_slice());
 
     // Direct FileHttp::with_signing_key cross-instance check.
     let explicit_key = [0x42u8; 32];

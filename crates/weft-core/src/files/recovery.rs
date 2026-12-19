@@ -110,9 +110,7 @@ impl FileStore {
     ) -> FileResult<HeldRecoveryGuard> {
         expected.validate()?;
         check_cancelled(stop)?;
-        if matches!(self.writer_fence(), super::FileWriterFence::ReadOnly) {
-            return Err(FileError::Fenced);
-        }
+        drop(self.check_writer_fence_with_shared_lock()?);
         let use_lock = lock_file_result(FileLock::try_exclusive(self.open_use_lock()?))?;
         let writer = self.writer()?;
         let blob_name = self.object_path(&expected.hash)?;

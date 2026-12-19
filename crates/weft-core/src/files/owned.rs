@@ -19,7 +19,7 @@ use std::{
 /// No descriptor, mutable path or caller-supplied digest can be extracted.
 /// Drop retains raw scratch for the caller's durable recovery and budget catalog.
 pub struct OwnedFileWriter {
-    root: Arc<PathBuf>,
+    store: FileStore,
     recovery: PathBuf,
     blob: StagedFile,
     mirror: Option<File>,
@@ -95,9 +95,13 @@ impl OwnedFileWriter {
             .checked_add(bytes.len() as u64)
             .filter(|end| *end <= self.size)
             .ok_or(FileError::Integrity("owned file exceeds declared length"))?;
+        if bytes.is_empty() {
+            let _gate = self.store.check_writer_fence_with_shared_lock()?;
+        }
         for chunk in bytes.chunks(CHUNK_SIZE) {
             check_cancelled(stop)?;
             check_cancelled(&self.lifetime)?;
+            let _gate = self.store.check_writer_fence_with_shared_lock()?;
             Io::new(&mut self.blob.file, IoKind::Content).write_all(chunk)?;
             if let Some(mirror) = &mut self.mirror {
                 Io::new(mirror, IoKind::Content).write_all(chunk)?;
@@ -115,6 +119,7 @@ impl OwnedFileWriter {
     pub fn finish(mut self, stop: &CancellationToken) -> FileResult<OwnedFile> {
         check_cancelled(stop)?;
         check_cancelled(&self.lifetime)?;
+        let _gate = self.store.check_writer_fence_with_shared_lock()?;
         if self.failed || self.written != self.size || self.blob.file.metadata()?.len() != self.size
         {
             return Err(FileError::Integrity("owned file incomplete or failed"));
@@ -161,7 +166,7 @@ impl OwnedFileWriter {
         check_cancelled(stop)?;
         check_cancelled(&self.lifetime)?;
         Ok(OwnedFile {
-            root: self.root,
+            root: self.store.root,
             recovery: self.recovery,
             blob: self.blob,
             mirror,
@@ -215,7 +220,7 @@ impl FileStore {
         let mut table = create_private(self.owned_path(&path, "manifest"))?;
         let hashes = ManifestWriter::new(&mut table.file, size)?;
         Ok(OwnedFileWriter {
-            root: self.root.clone(),
+            store: self.clone(),
             recovery: path,
             blob,
             mirror,

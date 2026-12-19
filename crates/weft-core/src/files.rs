@@ -26,6 +26,8 @@ mod release_tests;
 pub use activity::FileActivity;
 pub use disk::{FileStore, FileWriterFence};
 pub use layout::FileLock;
+#[cfg(unix)]
+pub use layout::open_regular_nofollow;
 pub use manifest::{Manifest, ManifestPage};
 pub type FileManifest = Manifest;
 pub use network::{

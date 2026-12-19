@@ -172,10 +172,15 @@ impl FileStore {
     }
 
     /// Enforce this `FileStore`'s writer fence while the caller holds `writer.lock`
-    /// (shared or exclusive).
+    /// (shared or exclusive). `Unfenced` writes are permitted only when
+    /// `<cas_root>/writer.epoch` does not exist; once an epoch file is established,
+    /// reopened `Unfenced` stores fail closed with `FileError::Fenced`.
     pub(super) fn check_writer_fence_locked(&self) -> FileResult<()> {
         match self.writer_fence() {
-            FileWriterFence::Unfenced => Ok(()),
+            FileWriterFence::Unfenced => match self.read_writer_epoch()? {
+                None => Ok(()),
+                Some(_) => Err(FileError::Fenced),
+            },
             FileWriterFence::ReadOnly => Err(FileError::Fenced),
             FileWriterFence::Active { epoch, holder_id } => match self.read_writer_epoch()? {
                 Some((disk_epoch, disk_holder))
@@ -188,20 +193,16 @@ impl FileStore {
         }
     }
 
-    /// Verify the writer fence under a shared `writer.lock` guard. Returns `None`
-    /// when `Unfenced`, `Err(FileError::Fenced)` immediately when `ReadOnly`, or
-    /// holds the shared lock across the check and returns it to the caller.
-    pub(super) fn check_writer_fence_with_shared_lock(&self) -> FileResult<Option<FileLock>> {
-        match self.writer_fence() {
-            FileWriterFence::Unfenced => Ok(None),
-            FileWriterFence::ReadOnly => Err(FileError::Fenced),
-            FileWriterFence::Active { .. } => {
-                let gate =
-                    lock_file_result(FileLock::try_shared(self.open_lock("writer.lock")?))?;
-                self.check_writer_fence_locked()?;
-                Ok(Some(gate))
-            }
+    /// Verify the writer fence under a shared `writer.lock` guard. Fails immediately
+    /// when `ReadOnly`; otherwise acquires shared `writer.lock`, checks the persisted
+    /// `<cas_root>/writer.epoch` against this handle's fence, and returns the lock guard.
+    pub(super) fn check_writer_fence_with_shared_lock(&self) -> FileResult<FileLock> {
+        if matches!(self.writer_fence(), FileWriterFence::ReadOnly) {
+            return Err(FileError::Fenced);
         }
+        let gate = lock_file_result(FileLock::try_shared(self.open_lock("writer.lock")?))?;
+        self.check_writer_fence_locked()?;
+        Ok(gate)
     }
 
     /// Confirm that the attached directory still denotes the original CAS root.
