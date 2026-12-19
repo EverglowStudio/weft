@@ -10,7 +10,9 @@ use weft_core::files::FileLock;
 pub const ACTIVE_FILE: &str = "host.jsonl";
 pub const MAX_FILE_BYTES: u64 = 20 * 1024 * 1024;
 pub const HISTORY_FILES: usize = 4;
-const LOCK_FILE: &str = "host.lock";
+pub(crate) const DEFAULT_LOCK_FILE: &str = "host.lock";
+pub(crate) const DEFAULT_FILE_PREFIX: &str = "host";
+const MAX_SINK_NAME_BYTES: usize = 64;
 
 /// Original I/O causes remain available through source(); paths are not redacted.
 #[derive(Debug, Clone, thiserror::Error)]
@@ -42,19 +44,75 @@ pub(crate) trait Sink: Send + 'static {
 
 pub(crate) struct FileSink {
     directory: PathBuf,
+    file_prefix: String,
     file: Option<File>,
     size: u64,
     overwritten_files: u64,
     _lock: FileLock,
 }
 
+fn is_valid_sink_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= MAX_SINK_NAME_BYTES
+        && name != "."
+        && name != ".."
+        && !name.contains("..")
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+}
+
+pub(crate) fn validate_sink_names(
+    directory: &Path,
+    lock_name: &str,
+    file_prefix: &str,
+) -> Result<(), OutputError> {
+    if !is_valid_sink_name(lock_name) {
+        return Err(OutputError::new(
+            "validate lock name",
+            directory,
+            io::Error::new(io::ErrorKind::InvalidInput, "invalid log lock filename"),
+        ));
+    }
+    if !is_valid_sink_name(file_prefix) {
+        return Err(OutputError::new(
+            "validate file prefix",
+            directory,
+            io::Error::new(io::ErrorKind::InvalidInput, "invalid log file prefix"),
+        ));
+    }
+    if lock_name == log_filename(file_prefix, 0)
+        || (1..=HISTORY_FILES).any(|index| lock_name == log_filename(file_prefix, index))
+    {
+        return Err(OutputError::new(
+            "validate lock name",
+            directory,
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "log lock filename must not collide with log output files",
+            ),
+        ));
+    }
+    Ok(())
+}
+
 impl FileSink {
+    #[cfg(test)]
     pub fn open(directory: &Path) -> Result<Self, crate::InitError> {
+        Self::open_named(directory, DEFAULT_LOCK_FILE, DEFAULT_FILE_PREFIX)
+    }
+
+    pub fn open_named(
+        directory: &Path,
+        lock_name: &str,
+        file_prefix: &str,
+    ) -> Result<Self, crate::InitError> {
+        validate_sink_names(directory, lock_name, file_prefix)?;
         fs::create_dir_all(directory)
             .map_err(|error| OutputError::new("create directory", directory, error))?;
         let directory = fs::canonicalize(directory)
             .map_err(|error| OutputError::new("canonicalize directory", directory, error))?;
-        let lock_path = directory.join(LOCK_FILE);
+        let lock_path = directory.join(lock_name);
         regular_or_missing(&lock_path)?;
         let lock = OpenOptions::new()
             .create(true)
@@ -71,11 +129,11 @@ impl FileSink {
             }
         };
         for index in 0..=HISTORY_FILES {
-            let path = log_path(&directory, index);
+            let path = log_path_for(&directory, file_prefix, index);
             regular_or_missing(&path)?;
             validate_existing(&path)?;
         }
-        let path = log_path(&directory, 0);
+        let path = log_path_for(&directory, file_prefix, 0);
         let file = OpenOptions::new()
             .create(true)
             .truncate(false)
@@ -90,6 +148,7 @@ impl FileSink {
         sync_directory(&directory)?;
         Ok(Self {
             directory,
+            file_prefix: file_prefix.to_owned(),
             file: Some(file),
             size,
             overwritten_files: 0,
@@ -97,25 +156,29 @@ impl FileSink {
         })
     }
 
+    fn path_for(&self, index: usize) -> PathBuf {
+        log_path_for(&self.directory, &self.file_prefix, index)
+    }
+
     fn rotate(&mut self) -> Result<(), OutputError> {
         self.finish()?;
         drop(self.file.take());
-        let oldest = log_path(&self.directory, HISTORY_FILES);
+        let oldest = self.path_for(HISTORY_FILES);
         match fs::remove_file(&oldest) {
             Ok(()) => self.overwritten_files = self.overwritten_files.saturating_add(1),
             Err(error) if error.kind() == io::ErrorKind::NotFound => {}
             Err(error) => return Err(OutputError::new("remove oldest", &oldest, error)),
         }
         for index in (0..HISTORY_FILES).rev() {
-            let from = log_path(&self.directory, index);
-            let to = log_path(&self.directory, index + 1);
+            let from = self.path_for(index);
+            let to = self.path_for(index + 1);
             match fs::rename(&from, &to) {
                 Ok(()) => {}
                 Err(error) if error.kind() == io::ErrorKind::NotFound && index != 0 => {}
                 Err(error) => return Err(OutputError::new("rotate", &from, error)),
             }
         }
-        let path = log_path(&self.directory, 0);
+        let path = self.path_for(0);
         self.file = Some(
             OpenOptions::new()
                 .create_new(true)
@@ -136,7 +199,7 @@ impl Sink for FileSink {
         }
         let record = frame.render(self.overwritten_files);
         debug_assert!(record.len() <= crate::MAX_RECORD_BYTES && record.ends_with(b"\n"));
-        let path = log_path(&self.directory, 0);
+        let path = self.path_for(0);
         let file = self
             .file
             .as_mut()
@@ -151,7 +214,7 @@ impl Sink for FileSink {
     }
 
     fn finish(&mut self) -> Result<(), OutputError> {
-        let path = log_path(&self.directory, 0);
+        let path = self.path_for(0);
         self.file
             .as_ref()
             .expect("active file while sink is healthy")
@@ -161,12 +224,21 @@ impl Sink for FileSink {
     }
 }
 
-pub(crate) fn log_path(directory: &Path, index: usize) -> PathBuf {
-    directory.join(if index == 0 {
-        ACTIVE_FILE.to_owned()
+fn log_filename(file_prefix: &str, index: usize) -> String {
+    if index == 0 {
+        format!("{file_prefix}.jsonl")
     } else {
-        format!("host.{index}.jsonl")
-    })
+        format!("{file_prefix}.{index}.jsonl")
+    }
+}
+
+pub(crate) fn log_path_for(directory: &Path, file_prefix: &str, index: usize) -> PathBuf {
+    directory.join(log_filename(file_prefix, index))
+}
+
+#[cfg(test)]
+pub(crate) fn log_path(directory: &Path, index: usize) -> PathBuf {
+    log_path_for(directory, DEFAULT_FILE_PREFIX, index)
 }
 
 fn regular_or_missing(path: &Path) -> Result<(), OutputError> {

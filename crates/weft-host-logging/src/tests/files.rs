@@ -164,3 +164,36 @@ fn known_log_paths_must_be_regular_files_and_do_not_follow_symlinks() {
         assert!(path.is_dir());
     }
 }
+
+#[test]
+fn named_file_sink_rotates_under_its_own_prefix_without_touching_peer_files() {
+    let directory = tempfile::tempdir().expect("log directory");
+    let peer = directory.path().join("host-green.jsonl");
+    fs::write(&peer, b"{\"peer\":true}\n").expect("seed peer active file");
+
+    let active_blue = directory.path().join("host-blue.jsonl");
+    let mut file = File::create(&active_blue).expect("seed blue active");
+    let full = full_record(0).render(0);
+    let per_file = MAX_FILE_BYTES as usize / MAX_RECORD_BYTES;
+    for _ in 0..per_file - 1 {
+        file.write_all(&full).expect("seed complete line");
+    }
+    file.write_all(b"{}\n").expect("seed short line");
+    file.sync_all().expect("sync seed");
+    drop(file);
+
+    let mut sink =
+        FileSink::open_named(directory.path(), "host-blue.lock", "host-blue").expect("open blue");
+    sink.append(full_record(7)).expect("rotate blue");
+    sink.finish().expect("sync blue");
+    drop(sink);
+
+    assert!(directory.path().join("host-blue.1.jsonl").is_file());
+    let active = super::records(&active_blue);
+    assert_eq!(active.len(), 1);
+    assert_eq!(active[0]["sequence"].as_u64(), Some(7));
+    assert_eq!(
+        fs::read(&peer).expect("peer untouched"),
+        b"{\"peer\":true}\n"
+    );
+}

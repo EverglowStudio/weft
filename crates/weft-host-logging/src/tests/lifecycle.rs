@@ -308,3 +308,77 @@ async fn a_real_directory_sync_failure_remains_a_close_failure() {
     assert!(logging.close().await.is_err());
     drop(FileSink::open(&moved).expect("failed worker released its lock"));
 }
+
+#[tokio::test]
+async fn named_slots_coexist_in_one_directory_while_duplicate_locks_fail() {
+    let directory = tempfile::tempdir().expect("log directory");
+    let blue = Logging::open_named(directory.path(), "info", "host-blue.lock", "host-blue")
+        .expect("open blue slot");
+    let green = Logging::open_named(directory.path(), "info", "host-green.lock", "host-green")
+        .expect("open green slot concurrently");
+
+    assert!(matches!(
+        Logging::open_named(
+            directory.path(),
+            "info",
+            "host-blue.lock",
+            "host-blue-other",
+        ),
+        Err(InitError::AlreadyOwned)
+    ));
+    assert!(matches!(
+        Logging::open_named(directory.path(), "info", "host-green.lock", "host-green"),
+        Err(InitError::AlreadyOwned)
+    ));
+
+    emit(&blue, 10);
+    emit(&green, 20);
+    emit(&blue, 11);
+
+    assert_eq!(blue.close().await.expect("close blue"), Counts::default());
+    assert_eq!(green.close().await.expect("close green"), Counts::default());
+
+    let blue_records = super::records(&directory.path().join("host-blue.jsonl"));
+    let green_records = super::records(&directory.path().join("host-green.jsonl"));
+    assert_eq!(blue_records.len(), 2);
+    assert_eq!(blue_records[0]["fields"]["sequence"].as_u64(), Some(10));
+    assert_eq!(blue_records[1]["fields"]["sequence"].as_u64(), Some(11));
+    assert_eq!(green_records.len(), 1);
+    assert_eq!(green_records[0]["fields"]["sequence"].as_u64(), Some(20));
+
+    // Reopening the released blue lock succeeds immediately.
+    let reopened = Logging::open_named(directory.path(), "info", "host-blue.lock", "host-blue")
+        .expect("reopen released blue slot");
+    reopened.close().await.expect("close reopened blue");
+}
+
+#[tokio::test]
+async fn open_named_rejects_invalid_names_before_creating_directory() {
+    let parent = tempfile::tempdir().expect("parent directory");
+    let missing = parent.path().join("never-created");
+    for (lock_name, file_prefix) in [
+        ("", "host"),
+        ("host.lock", ""),
+        ("../escape.lock", "host"),
+        ("sub/host.lock", "host"),
+        ("sub\\host.lock", "host"),
+        ("host..lock", "host"),
+        (".", "host"),
+        ("..", "host"),
+        ("host.lock", "../escape"),
+        ("host.lock", "a/b"),
+        ("host.lock", "bad name"),
+        ("host.lock", "host..blue"),
+        ("host-blue.jsonl", "host-blue"),
+        ("host-blue.1.jsonl", "host-blue"),
+        ("host-blue.4.jsonl", "host-blue"),
+    ] {
+        let Err(InitError::Output(error)) =
+            Logging::open_named(&missing, "info", lock_name, file_prefix)
+        else {
+            panic!("expected InvalidInput for ({lock_name:?}, {file_prefix:?})");
+        };
+        assert_eq!(error.source.kind(), io::ErrorKind::InvalidInput);
+    }
+    assert!(!missing.exists());
+}

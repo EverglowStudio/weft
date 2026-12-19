@@ -1,6 +1,8 @@
 use crate::{
     MAX_FILTER_BYTES, QUEUE_CAPACITY,
-    file::{FileSink, OutputError, Sink},
+    file::{
+        DEFAULT_FILE_PREFIX, DEFAULT_LOCK_FILE, FileSink, OutputError, Sink, validate_sink_names,
+    },
     record::{Encoded, EventLayer, Record, Rejection},
 };
 use std::{
@@ -183,9 +185,22 @@ impl Logging {
     /// Startup performs bounded filesystem opens/metadata reads on this thread.
     /// A running Tokio runtime owns the single long-lived blocking writer task.
     pub fn open(directory: impl AsRef<Path>, filter: &str) -> Result<Self, InitError> {
+        Self::open_named(directory, filter, DEFAULT_LOCK_FILE, DEFAULT_FILE_PREFIX)
+    }
+
+    /// Open a slot-scoped log sink using explicit `lock_name` and `file_prefix`
+    /// so multiple host generations can coexist in one log directory without lock
+    /// or file collisions.
+    pub fn open_named(
+        directory: impl AsRef<Path>,
+        filter: &str,
+        lock_name: &str,
+        file_prefix: &str,
+    ) -> Result<Self, InitError> {
         let filter = parse_filter(filter)?;
         tokio::runtime::Handle::try_current().map_err(|_| InitError::RuntimeRequired)?;
-        let sink = FileSink::open(directory.as_ref())?;
+        validate_sink_names(directory.as_ref(), lock_name, file_prefix)?;
+        let sink = FileSink::open_named(directory.as_ref(), lock_name, file_prefix)?;
         Ok(Self::start(sink, filter))
     }
 
