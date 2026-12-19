@@ -38,12 +38,122 @@ pub struct LanConfig {
 #[derive(Clone)]
 pub struct AccessConfig {
     token: Arc<str>,
-    files: Option<FileAccess>,
+    files: Option<LanFileAccess>,
 }
+
+/// Authorized CAS file access mounted on an authenticated LAN or loopback listener.
+///
+/// Every `FileService` RPC (`Manifest`, `ManifestPage`, `DownloadChunk`, `OpenRead`)
+/// invokes `authorize` before touching CAS, and every `FileHttp` GET/HEAD ticket read
+/// revalidates live authorization through `http`'s configured `TicketAuthorizer`.
 #[derive(Clone)]
-struct FileAccess {
+pub struct LanFileAccess {
     store: crate::files::FileStore,
     http: FileHttp,
+    authorize: crate::files::FileScopeAuthorizer,
+}
+
+impl LanFileAccess {
+    /// Bind LAN/loopback file serving strictly to one `(app_id, workspace_id)` space on `owner`.
+    ///
+    /// Both `FileService` RPCs and `FileHttp` GET/HEAD ticket reads verify live that
+    /// `owner` currently holds an alive `File` Item referencing the requested hash
+    /// whose local file state is `Ready` in that exact workspace. Empty or invalid
+    /// space components fail closed and deny every request and ticket.
+    pub fn for_workspace(
+        store: crate::files::FileStore,
+        owner: Arc<Owner>,
+        app_id: impl Into<String>,
+        workspace_id: impl Into<String>,
+    ) -> Self {
+        let space = crate::items::ItemSpaceKey {
+            app_id: app_id.into(),
+            workspace_id: workspace_id.into(),
+        };
+        let expected_scope = (valid_space_component(&space.app_id)
+            && valid_space_component(&space.workspace_id))
+        .then(|| format!("{}\0{}", space.app_id, space.workspace_id));
+
+        let rpc_owner = owner.clone();
+        let rpc_space = space.clone();
+        let rpc_scope = expected_scope.clone();
+        let authorize: crate::files::FileScopeAuthorizer = Arc::new(move |_ctx, hash| {
+            let owner = rpc_owner.clone();
+            let space = rpc_space.clone();
+            let scope = rpc_scope.clone();
+            let hash = hash.to_owned();
+            Box::pin(async move {
+                let Some(scope) = scope else {
+                    return Err(ConnectError::permission_denied(
+                        "item space is not authorized for this endpoint",
+                    ));
+                };
+                if crate::files::validate_hash(&hash).is_err() {
+                    return Err(ConnectError::invalid_argument(
+                        "hash must be 64 lowercase hexadecimal characters",
+                    ));
+                }
+                if owner.item_has_ready_file_hash(space, hash).await? {
+                    Ok(Some(scope))
+                } else {
+                    Err(ConnectError::permission_denied(
+                        "blob is not bound to an authorized ready file item",
+                    ))
+                }
+            })
+        });
+
+        let ticket_owner = owner;
+        let ticket_space = space;
+        let ticket_scope = expected_scope;
+        let ticket_authorizer: crate::file_http::TicketAuthorizer =
+            Arc::new(move |hash, bound_scope| {
+                let owner = ticket_owner.clone();
+                let space = ticket_space.clone();
+                let scope_matches = ticket_scope
+                    .as_deref()
+                    .is_some_and(|expected| bound_scope == Some(expected));
+                let hash = hash.to_owned();
+                Box::pin(async move {
+                    if !scope_matches {
+                        return false;
+                    }
+                    owner
+                        .item_has_ready_file_hash(space, hash)
+                        .await
+                        .unwrap_or(false)
+                })
+            });
+
+        Self::with_authorizers(store, authorize, ticket_authorizer)
+    }
+
+    /// Construct authorized LAN/loopback file access with explicit `FileScopeAuthorizer`
+    /// and `TicketAuthorizer` hooks. Both `FileService` RPCs and `FileHttp` GET/HEAD
+    /// ticket reads enforce their respective authorizers before touching CAS.
+    pub fn with_authorizers(
+        store: crate::files::FileStore,
+        authorize: crate::files::FileScopeAuthorizer,
+        ticket_authorizer: crate::file_http::TicketAuthorizer,
+    ) -> Self {
+        Self {
+            http: FileHttp::with_ticket_authorizer(store.clone(), ticket_authorizer),
+            store,
+            authorize,
+        }
+    }
+
+    pub fn file_http(&self) -> FileHttp {
+        self.http.clone()
+    }
+
+    pub fn file_store(&self) -> crate::files::FileStore {
+        self.store.clone()
+    }
+}
+
+fn valid_space_component(value: &str) -> bool {
+    !value.is_empty() && value.len() <= 128 && !value.contains('\0')
 }
 
 impl AccessConfig {
@@ -54,21 +164,35 @@ impl AccessConfig {
         })
     }
 
-    pub fn with_files(mut self, store: crate::files::FileStore) -> Self {
-        // Create once during configuration; subsequent connections/requests clone the same registry and reader quota.
-        self.files = Some(FileAccess {
-            http: FileHttp::new(store.clone()),
-            store,
-        });
+    /// Mount authorized CAS file access. Configure once so `FileService` and `FileHttp`
+    /// share the same ticket registry, authorizers, and reader quota.
+    pub fn with_files(mut self, files: LanFileAccess) -> Self {
+        self.files = Some(files);
         self
     }
 
+    /// Mount CAS file access strictly scoped to one `(app_id, workspace_id)` space on `owner`.
+    pub fn with_workspace_files(
+        self,
+        store: crate::files::FileStore,
+        owner: Arc<Owner>,
+        app_id: impl Into<String>,
+        workspace_id: impl Into<String>,
+    ) -> Self {
+        self.with_files(LanFileAccess::for_workspace(
+            store,
+            owner,
+            app_id,
+            workspace_id,
+        ))
+    }
+
     pub fn file_http(&self) -> Option<FileHttp> {
-        self.files.as_ref().map(|files| files.http.clone())
+        self.files.as_ref().map(LanFileAccess::file_http)
     }
     /// Attach this same CAS to Owner before serving it. HTTP only reads published blobs.
     pub fn file_store(&self) -> Option<crate::files::FileStore> {
-        self.files.as_ref().map(|files| files.store.clone())
+        self.files.as_ref().map(LanFileAccess::file_store)
     }
 }
 
@@ -94,9 +218,23 @@ impl LanConfig {
         })
     }
 
-    /// Mount the file service only on authenticated entry points, not on the old TCP fixtures without tokens.
-    pub fn with_files(mut self, store: crate::files::FileStore) -> Self {
-        self.access = self.access.with_files(store);
+    /// Mount authorized file access only on authenticated entry points, not on old TCP fixtures without tokens.
+    pub fn with_files(mut self, files: LanFileAccess) -> Self {
+        self.access = self.access.with_files(files);
+        self
+    }
+
+    /// Mount CAS file access strictly scoped to one `(app_id, workspace_id)` space on `owner`.
+    pub fn with_workspace_files(
+        mut self,
+        store: crate::files::FileStore,
+        owner: Arc<Owner>,
+        app_id: impl Into<String>,
+        workspace_id: impl Into<String>,
+    ) -> Self {
+        self.access = self
+            .access
+            .with_workspace_files(store, owner, app_id, workspace_id);
         self
     }
 
@@ -266,6 +404,20 @@ async fn serve_authenticated(
     tls: Option<Arc<rustls::ServerConfig>>,
 ) -> io::Result<()> {
     let acceptor = tls.map(tokio_rustls::TlsAcceptor::from);
+    let file_http = access.files.as_ref().map(LanFileAccess::file_http);
+    let file_handler = access.files.as_ref().map(|files| {
+        crate::files::handler_with_http_scoped_authorized(
+            files.store.clone(),
+            files.http.clone(),
+            files.authorize.clone(),
+        )
+    });
+    let service = authenticated(
+        service,
+        access.token.clone(),
+        file_http.clone(),
+        file_handler.clone(),
+    );
     let mut connections = JoinSet::new();
     let result = loop {
         tokio::select! {
@@ -277,7 +429,6 @@ async fn serve_authenticated(
                 let acceptor = acceptor.clone();
                 let cancelled = stop.clone();
                 let service = service.clone();
-                let access = access.clone();
                 connections.spawn(async move {
                     if let Some(acceptor) = acceptor {
                         let stream = tokio::select! {
@@ -287,9 +438,9 @@ async fn serve_authenticated(
                                 match handshake { Ok(Ok(stream)) => stream, _ => return }
                             }
                         };
-                        serve_connection(stream, service, cancelled, access).await;
+                        serve_connection(stream, service, cancelled).await;
                     } else {
-                        serve_connection(stream, service, cancelled, access).await;
+                        serve_connection(stream, service, cancelled).await;
                     }
                 });
             }
@@ -297,6 +448,12 @@ async fn serve_authenticated(
     };
     drop(listener);
     stop.cancel();
+    if let Some(handler) = &file_handler {
+        handler.begin_close();
+    }
+    if let Some(http) = &file_http {
+        http.begin_close();
+    }
     if tokio::time::timeout(Duration::from_secs(2), async {
         while connections.join_next().await.is_some() {}
     })
@@ -306,18 +463,26 @@ async fn serve_authenticated(
         connections.abort_all();
         while connections.join_next().await.is_some() {}
     }
+    if let Some(handler) = &file_handler {
+        handler.drain().await;
+    }
+    if let Some(http) = &file_http {
+        http.drain().await;
+    }
     result
 }
 
 async fn serve_connection<S>(
     stream: S,
-    service: crate::rpc::Service,
+    service: tower::util::BoxCloneService<
+        http::Request<hyper::body::Incoming>,
+        http::Response<FileHttpBody>,
+        Infallible,
+    >,
     cancelled: CancellationToken,
-    access: AccessConfig,
 ) where
     S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
 {
-    let service = authenticated(service, access);
     let builder = hyper_util::server::conn::auto::Builder::new(TokioExecutor::new());
     let connection =
         builder.serve_connection(TokioIo::new(stream), TowerToHyperService::new(service));
@@ -333,16 +498,21 @@ async fn serve_connection<S>(
 
 fn authenticated(
     service: crate::rpc::Service,
-    config: AccessConfig,
+    token: Arc<str>,
+    file_http: Option<FileHttp>,
+    file_handler: Option<crate::files::FileHandler>,
 ) -> tower::util::BoxCloneService<
     http::Request<hyper::body::Incoming>,
     http::Response<FileHttpBody>,
     Infallible,
 > {
+    let file_service = file_handler.map(crate::files::service_from_handler);
     tower::util::BoxCloneService::new(tower::service_fn(
         move |request: http::Request<hyper::body::Incoming>| {
             let service = service.clone();
-            let config = config.clone();
+            let token = token.clone();
+            let file_http = file_http.clone();
+            let file_service = file_service.clone();
             async move {
                 let file_route = request.uri().path().starts_with(FILE_HTTP_PREFIX);
                 let mut response = if file_route {
@@ -353,8 +523,8 @@ fn authenticated(
                     {
                         empty_response(StatusCode::NO_CONTENT).map(file_http::connect_body)
                     } else {
-                        match &config.files {
-                            Some(files) => files.http.handle(request).await,
+                        match &file_http {
+                            Some(http) => http.handle(request).await,
                             None => error_response(StatusCode::NOT_FOUND, br#"{"code":"unimplemented","message":"file service is not enabled"}"#).map(file_http::connect_body),
                         }
                     }
@@ -364,7 +534,7 @@ fn authenticated(
                         && valid_preflight(&request)
                     {
                         empty_response(StatusCode::NO_CONTENT)
-                    } else if !authorized(request.headers(), &config.token) {
+                    } else if !authorized(request.headers(), &token) {
                         let mut response = error_response(
                             StatusCode::UNAUTHORIZED,
                             br#"{"code":"unauthenticated","message":"LAN authorization required"}"#,
@@ -388,9 +558,9 @@ fn authenticated(
                         .path()
                         .starts_with("/weft.files.v1.FileService/")
                     {
-                        match config.files {
-                            // OpenRead ticket issuance and the capability handler above share the same FileHttp.
-                            Some(files) => crate::files::service_with_http(files.store, files.http).call(request).await?,
+                        match file_service {
+                            // OpenRead ticket issuance and the capability handler above share the same authorized FileHttp.
+                            Some(mut file_service) => file_service.call(request).await?,
                             None => error_response(StatusCode::NOT_FOUND, br#"{"code":"unimplemented","message":"file service is not enabled"}"#),
                         }
                     } else {

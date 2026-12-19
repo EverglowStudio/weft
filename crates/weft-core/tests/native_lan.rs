@@ -215,18 +215,47 @@ async fn trusted_tls_token_share_owner_and_stream_then_stop() {
 
 #[tokio::test]
 async fn file_routes_share_tls_auth_and_item_owner() {
-    use weft_core::files::{CHUNK_SIZE, FileClient, FileRemote, FileStore};
+    use weft_core::{
+        files::{CHUNK_SIZE, FileClient, FileRemote, FileStore},
+        items::{ApplyItems, ItemContentKind, ItemFile, ItemMutation},
+    };
     let root = tempfile::tempdir().unwrap();
     let source = root.path().join("source");
     let contents = vec![42; CHUNK_SIZE + 1];
     std::fs::write(&source, &contents).unwrap();
     let store = FileStore::open(root.path().join("files")).unwrap();
     let manifest = store.import_file(&source).unwrap();
+    let owner = Owner::open("sqlite::memory:").await.unwrap();
+    owner.attach_files(store.clone()).unwrap();
+    let created = owner
+        .item_apply(ApplyItems {
+            space: stored_space(),
+            command_id: "seed-lan-file".into(),
+            expected_version: None,
+            mutations: vec![ItemMutation::Create {
+                temp_id: "f".into(),
+                kind: ItemContentKind::File,
+                types: Vec::new(),
+                title: "source".into(),
+                properties: Default::default(),
+                file: Some(ItemFile {
+                    hash: manifest.hash.clone(),
+                    size: manifest.size,
+                    media_type: "application/octet-stream".into(),
+                }),
+            }],
+        })
+        .await
+        .unwrap()
+        .created_items;
+    owner
+        .item_mark_local_ready(stored_space(), created["f"].clone())
+        .await
+        .unwrap();
     let (cert, key) = identity(&["127.0.0.1"]);
     let config = LanConfig::from_pem(cert.as_bytes(), key.as_bytes(), TOKEN)
         .unwrap()
-        .with_files(store);
-    let owner = Owner::open("sqlite::memory:").await.unwrap();
+        .with_workspace_files(store, owner.clone(), "platform", "lan");
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("https://{}", listener.local_addr().unwrap());
     let stop = CancellationToken::new();

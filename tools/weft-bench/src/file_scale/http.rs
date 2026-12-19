@@ -59,7 +59,11 @@ impl Resources {
     ) -> Result<Endpoint> {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
         let url = format!("http://{}", listener.local_addr()?);
-        let access = AccessConfig::new(TOKEN)?.with_files(store);
+        let access = AccessConfig::new(TOKEN)?.with_files(lan::LanFileAccess::with_authorizers(
+            store,
+            Arc::new(|_, _| Box::pin(async { Ok(None) })),
+            Arc::new(|_, _| Box::pin(async { true })),
+        ));
         let stop = CancellationToken::new();
         let task = tokio::spawn(lan::serve_ssh_loopback(
             listener,

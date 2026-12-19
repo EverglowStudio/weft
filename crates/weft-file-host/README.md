@@ -191,9 +191,12 @@ the existing snapshot ordering and close barrier. No mount yields Conflict,
 close rejects admission, and dropped observers do not abandon admitted work.
 No network request is made while these gates are held.
 
-`with_lan_files(LanConfig) -> Result<LanConfig>` attaches the same existing
-FileStore to a caller-owned authenticated listener. It creates neither a
-second writer nor a ManagedFiles runtime. Configure once so FileService and
+`with_lan_files(LanConfig, app_id, workspace_id) -> Result<LanConfig>` attaches
+the same existing FileStore to a caller-owned authenticated listener with live
+workspace-scoped authorization on both FileService RPCs and FileHttp tickets
+(and `with_lan_files_authorized` accepts explicit authorizer hooks for roles
+that also serve older immutable published writeback hashes). It creates neither
+a second writer nor a ManagedFiles runtime. Configure once so FileService and
 FileHttp share the registry, and stop/join the external listener before host
 close. The helper does not supervise that listener or provide a NAS ACK service.
 

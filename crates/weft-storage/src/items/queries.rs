@@ -568,6 +568,91 @@ impl Store {
         finish_read(tx, result).await
     }
 
+    /// Return whether `key` currently contains at least one alive `File` Item
+    /// referencing `hash` whose local file state is `Ready` with matching
+    /// `verified_bytes == file_size`.
+    pub async fn item_has_ready_file_hash(
+        &self,
+        key: &ItemSpaceKey,
+        hash: &str,
+    ) -> ItemResult<bool> {
+        const FILE_HASH_AUTH_BATCH: u64 = 128;
+        crdt::validate_key(key)?;
+        if hash.len() != 64
+            || !hash
+                .bytes()
+                .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+        {
+            return Err(ItemError::InvalidMutation);
+        }
+        let tx = self.item_query_snapshot().await?;
+        let result = async {
+            let input = QuerySource::resolve(&tx, key).await?;
+            let Some(space_id) = input.resolved_space_id() else {
+                return Ok(false);
+            };
+            let mut cursor: Option<Vec<u8>> = None;
+            loop {
+                let mut item_query = Query::select();
+                item_query
+                    .column(Alias::new("item_id"))
+                    .column(Alias::new("file_size"))
+                    .from(input.table(QueryTable::Item))
+                    .and_where(Expr::col(Alias::new("file_hash")).eq(hash))
+                    .and_where(Expr::col(Alias::new("space_id")).eq(space_id))
+                    .and_where(Expr::col(Alias::new("alive")).eq(true))
+                    .and_where(Expr::col(Alias::new("kind")).eq("file"))
+                    .and_where(Expr::col(Alias::new("file_size")).is_not_null())
+                    .and_where(Expr::col(Alias::new("file_size")).gte(0_i64))
+                    .order_by(Alias::new("item_id"), Order::Asc)
+                    .limit(FILE_HASH_AUTH_BATCH);
+                if let Some(after) = cursor.as_ref() {
+                    item_query.and_where(Expr::col(Alias::new("item_id")).gt(after.clone()));
+                }
+                let rows = db!(tx.query_all(&item_query))?;
+                if rows.is_empty() {
+                    return Ok(false);
+                }
+                let batch_len = rows.len();
+                let mut candidates = std::collections::HashMap::with_capacity(batch_len);
+                let mut item_ids = Vec::with_capacity(batch_len);
+                let mut last_id: Option<Vec<u8>> = None;
+                for row in rows {
+                    let raw_id: Vec<u8> = row.try_get("", "item_id")?;
+                    let file_size: i64 = row.try_get("", "file_size")?;
+                    let item_id = physical_keys::uuid_string(&raw_id)?;
+                    last_id = Some(raw_id);
+                    candidates.insert(item_id.clone(), file_size);
+                    item_ids.push(item_id);
+                }
+                let local_query = Query::select()
+                    .column(Alias::new("item_id"))
+                    .column(Alias::new("verified_bytes"))
+                    .from(Alias::new("weft_item_local_file"))
+                    .and_where(Expr::col(Alias::new("app_id")).eq(&key.app_id))
+                    .and_where(Expr::col(Alias::new("workspace_id")).eq(&key.workspace_id))
+                    .and_where(Expr::col(Alias::new("hash")).eq(hash))
+                    .and_where(Expr::col(Alias::new("status")).eq("ready"))
+                    .and_where(Expr::col(Alias::new("item_id")).is_in(item_ids))
+                    .to_owned();
+                let local_rows = db!(tx.query_all(&local_query))?;
+                for row in local_rows {
+                    let item_id: String = row.try_get("", "item_id")?;
+                    let verified_bytes: i64 = row.try_get("", "verified_bytes")?;
+                    if candidates.get(&item_id) == Some(&verified_bytes) {
+                        return Ok(true);
+                    }
+                }
+                if (batch_len as u64) < FILE_HASH_AUTH_BATCH {
+                    return Ok(false);
+                }
+                cursor = last_id;
+            }
+        }
+        .await;
+        finish_read(tx, result).await
+    }
+
     pub async fn item_snapshot(
         &self,
         key: &ItemSpaceKey,

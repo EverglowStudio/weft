@@ -324,6 +324,10 @@ impl QuerySource {
         self.space_id.is_some()
     }
 
+    pub(super) fn resolved_space_id(&self) -> Option<i64> {
+        self.space_id.flatten()
+    }
+
     pub(super) fn for_rank(&self, ranking: bool) -> std::borrow::Cow<'_, Self> {
         let mut result = std::borrow::Cow::Borrowed(self);
         if ranking && self.backend == DbBackend::Sqlite {

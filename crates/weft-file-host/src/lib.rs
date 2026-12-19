@@ -191,16 +191,44 @@ impl FileHost {
     pub fn files(&self) -> Arc<ManagedFiles> {
         self.services.files.as_ref().expect("attached CAS").clone()
     }
-    /// Attach this host's existing CAS to a caller-owned authenticated listener.
+    /// Attach this host's existing CAS to a caller-owned authenticated listener,
+    /// enforcing live workspace-scoped authorization on both `FileService` RPCs
+    /// and `FileHttp` GET/HEAD ticket reads.
     /// Configure once before serving; the caller must stop and join the listener
     /// before closing this host. This does not create another CAS writer/runtime.
     pub fn with_lan_files(
         &self,
         config: weft_core::lan::LanConfig,
+        app_id: impl Into<String>,
+        workspace_id: impl Into<String>,
     ) -> Result<weft_core::lan::LanConfig> {
         let _gate = self.done.lock().expect("host close");
         self.ensure_open()?;
-        Ok(config.with_files(self.services.file_store.as_ref().expect("same CAS").clone()))
+        Ok(config.with_workspace_files(
+            self.services.file_store.as_ref().expect("same CAS").clone(),
+            self.owner(),
+            app_id,
+            workspace_id,
+        ))
+    }
+
+    /// Attach this host's existing CAS to a caller-owned authenticated listener
+    /// with explicit `FileScopeAuthorizer` and `TicketAuthorizer` hooks.
+    pub fn with_lan_files_authorized(
+        &self,
+        config: weft_core::lan::LanConfig,
+        authorize: weft_core::files::FileScopeAuthorizer,
+        ticket_authorizer: weft_core::file_http::TicketAuthorizer,
+    ) -> Result<weft_core::lan::LanConfig> {
+        let _gate = self.done.lock().expect("host close");
+        self.ensure_open()?;
+        Ok(
+            config.with_files(weft_core::lan::LanFileAccess::with_authorizers(
+                self.services.file_store.as_ref().expect("same CAS").clone(),
+                authorize,
+                ticket_authorizer,
+            )),
+        )
     }
     pub fn ingest(&self) -> Arc<IngestRuntime> {
         self.services

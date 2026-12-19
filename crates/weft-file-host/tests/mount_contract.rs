@@ -135,9 +135,13 @@ async fn missing_remote_body_preserves_the_mount_and_the_open_reader() {
     let peer = weft_file_cache::ReadPeer::from(
         Client::authenticated_loopback(&origin, MOUNT_TOKEN).unwrap(),
     );
-    let access = AccessConfig::new(MOUNT_TOKEN)
-        .unwrap()
-        .with_files(files.clone());
+    let access = AccessConfig::new(MOUNT_TOKEN).unwrap().with_files(
+        weft_core::lan::LanFileAccess::with_authorizers(
+            files.clone(),
+            std::sync::Arc::new(|_, _| Box::pin(async { Ok(None) })),
+            std::sync::Arc::new(|_, _| Box::pin(async { true })),
+        ),
+    );
     let remote_stop = weft_core::CancellationToken::new();
     let remote = tokio::spawn(serve_ssh_loopback(
         listener,
@@ -290,9 +294,13 @@ async fn transient_remote_outage_preserves_the_mount_and_the_open_reader() {
     let peer = weft_file_cache::ReadPeer::from(
         Client::authenticated_loopback(&origin, MOUNT_TOKEN).unwrap(),
     );
-    let access = AccessConfig::new(MOUNT_TOKEN)
-        .unwrap()
-        .with_files(files.clone());
+    let access = AccessConfig::new(MOUNT_TOKEN).unwrap().with_files(
+        weft_core::lan::LanFileAccess::with_authorizers(
+            files.clone(),
+            std::sync::Arc::new(|_, _| Box::pin(async { Ok(None) })),
+            std::sync::Arc::new(|_, _| Box::pin(async { true })),
+        ),
+    );
     let remote_stop = weft_core::CancellationToken::new();
     let remote = tokio::spawn(serve_ssh_loopback(
         listener,
@@ -418,9 +426,13 @@ async fn transient_remote_outage_preserves_the_mount_and_the_open_reader() {
 
     // Restart the remote server on the same address and verify the same handle recovers.
     let restarted_listener = tokio::net::TcpListener::bind(addr).await.unwrap();
-    let restarted_access = AccessConfig::new(MOUNT_TOKEN)
-        .unwrap()
-        .with_files(files.clone());
+    let restarted_access = AccessConfig::new(MOUNT_TOKEN).unwrap().with_files(
+        weft_core::lan::LanFileAccess::with_authorizers(
+            files.clone(),
+            std::sync::Arc::new(|_, _| Box::pin(async { Ok(None) })),
+            std::sync::Arc::new(|_, _| Box::pin(async { true })),
+        ),
+    );
     let restarted_stop = weft_core::CancellationToken::new();
     let restarted = tokio::spawn(serve_ssh_loopback(
         restarted_listener,
@@ -474,9 +486,13 @@ async fn failed_write_open_during_remote_outage_preserves_bridge_reads_and_write
     let peer = weft_file_cache::ReadPeer::from(
         Client::authenticated_loopback(&origin, MOUNT_TOKEN).unwrap(),
     );
-    let access = AccessConfig::new(MOUNT_TOKEN)
-        .unwrap()
-        .with_files(remote_files.clone());
+    let access = AccessConfig::new(MOUNT_TOKEN).unwrap().with_files(
+        weft_core::lan::LanFileAccess::with_authorizers(
+            remote_files.clone(),
+            std::sync::Arc::new(|_, _| Box::pin(async { Ok(None) })),
+            std::sync::Arc::new(|_, _| Box::pin(async { true })),
+        ),
+    );
     let remote_stop = weft_core::CancellationToken::new();
     let remote = tokio::spawn(serve_ssh_loopback(
         listener,
@@ -612,9 +628,13 @@ async fn failed_write_open_during_remote_outage_preserves_bridge_reads_and_write
 
     // Restart the remote peer; cold reads and retrying the pending write open both recover cleanly.
     let restarted_listener = tokio::net::TcpListener::bind(addr).await.unwrap();
-    let restarted_access = AccessConfig::new(MOUNT_TOKEN)
-        .unwrap()
-        .with_files(remote_files.clone());
+    let restarted_access = AccessConfig::new(MOUNT_TOKEN).unwrap().with_files(
+        weft_core::lan::LanFileAccess::with_authorizers(
+            remote_files.clone(),
+            std::sync::Arc::new(|_, _| Box::pin(async { Ok(None) })),
+            std::sync::Arc::new(|_, _| Box::pin(async { true })),
+        ),
+    );
     let restarted_stop = weft_core::CancellationToken::new();
     let restarted = tokio::spawn(serve_ssh_loopback(
         restarted_listener,

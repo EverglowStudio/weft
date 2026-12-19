@@ -41,7 +41,11 @@ impl Node {
             TOKEN,
         )
         .unwrap()
-        .with_files(store.clone());
+        .with_files(lan::LanFileAccess::with_authorizers(
+            store.clone(),
+            std::sync::Arc::new(|_, _| Box::pin(async { Ok(None) })),
+            std::sync::Arc::new(|_, _| Box::pin(async { true })),
+        ));
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("https://{}", listener.local_addr().unwrap());
         let stop = CancellationToken::new();

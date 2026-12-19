@@ -36,9 +36,8 @@ pub type FileHttpBody = UnsyncBoxBody<Bytes, FileError>;
 /// Live per-request revalidation hook for issued HTTP read tickets.
 /// Called on every GET/HEAD request with `(hash, bound_scope)`; returning `false`
 /// immediately revokes the ticket and responds `403 Forbidden`.
-pub type TicketAuthorizer = Arc<
-    dyn Fn(&str, Option<&str>) -> Pin<Box<dyn Future<Output = bool> + Send>> + Send + Sync,
->;
+pub type TicketAuthorizer =
+    Arc<dyn Fn(&str, Option<&str>) -> Pin<Box<dyn Future<Output = bool> + Send>> + Send + Sync>;
 
 struct Capability {
     hash: String,
@@ -237,6 +236,9 @@ impl FileHttp {
             Ok(permit) => permit,
             Err(_) => return empty(StatusCode::SERVICE_UNAVAILABLE),
         };
+        if self.closing.load(Ordering::Acquire) {
+            return empty(StatusCode::SERVICE_UNAVAILABLE);
+        }
         let store = self.store.clone();
         let hash = hash.to_owned();
         let reader = match tokio::task::spawn_blocking(move || {

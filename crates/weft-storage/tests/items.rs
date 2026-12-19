@@ -1078,3 +1078,282 @@ async fn ten_thousand_items_remain_queryable_with_bounded_pages() {
     assert_eq!(count, 10_000);
     s.close().await.unwrap();
 }
+
+#[tokio::test]
+async fn item_has_ready_file_hash_enforces_workspace_live_ready_binding_and_pagination() {
+    let s = memory().await;
+    let ws_a = ItemSpaceKey {
+        app_id: "app".into(),
+        workspace_id: "ws-a".into(),
+    };
+    let ws_b = ItemSpaceKey {
+        app_id: "app".into(),
+        workspace_id: "ws-b".into(),
+    };
+    let shared_hash = "a".repeat(64);
+    let replacement_hash = "b".repeat(64);
+
+    // Invalid key and malformed hash fail closed.
+    assert_eq!(
+        s.item_has_ready_file_hash(
+            &ItemSpaceKey {
+                app_id: String::new(),
+                workspace_id: "ws-a".into(),
+            },
+            &shared_hash,
+        )
+        .await,
+        Err(ItemError::InvalidKey)
+    );
+    assert_eq!(
+        s.item_has_ready_file_hash(&ws_a, "not-a-hash").await,
+        Err(ItemError::InvalidMutation)
+    );
+    // Absent space returns false.
+    assert!(
+        !s.item_has_ready_file_hash(&ws_a, &shared_hash)
+            .await
+            .unwrap()
+    );
+
+    let create_file = |temp_id: &str, hash: &str, size: u64| ItemMutation::Create {
+        temp_id: temp_id.into(),
+        kind: ItemContentKind::File,
+        types: Vec::new(),
+        title: temp_id.into(),
+        properties: Default::default(),
+        file: Some(ItemFile {
+            hash: hash.into(),
+            size,
+            media_type: "application/octet-stream".into(),
+        }),
+    };
+
+    // Create 130 alive items in ws_a pointing to shared_hash (exceeding the 128-row batch size)
+    // and mark only the last one Ready; also create 1 Ready item in ws_b with the same hash.
+    let mut batch_a = Vec::with_capacity(130);
+    for idx in 0..130 {
+        batch_a.push(create_file(&format!("f-{idx}"), &shared_hash, 42));
+    }
+    let created_a = s
+        .item_mutate(&ws_a, "seed-a", None, &batch_a)
+        .await
+        .unwrap()
+        .created_items;
+    let created_b = s
+        .item_mutate(
+            &ws_b,
+            "seed-b",
+            None,
+            &[create_file("fb", &shared_hash, 42)],
+        )
+        .await
+        .unwrap()
+        .created_items;
+    let last_a = created_a["f-129"].clone();
+    let item_b = created_b["fb"].clone();
+
+    // Unready items must NOT authorize reads.
+    assert!(
+        !s.item_has_ready_file_hash(&ws_a, &shared_hash)
+            .await
+            .unwrap()
+    );
+    assert!(
+        !s.item_has_ready_file_hash(&ws_b, &shared_hash)
+            .await
+            .unwrap()
+    );
+
+    let ready_fact = |hash: &str, size: u64, status: LocalFileStatus| LocalFileFact {
+        hash: hash.into(),
+        size,
+        status,
+        verified_bytes: if status == LocalFileStatus::Ready {
+            size
+        } else {
+            0
+        },
+    };
+    s.item_record_file_fact(
+        &ws_a,
+        &last_a,
+        &ready_fact(&shared_hash, 42, LocalFileStatus::Ready),
+        true,
+    )
+    .await
+    .unwrap();
+    s.item_record_file_fact(
+        &ws_b,
+        &item_b,
+        &ready_fact(&shared_hash, 42, LocalFileStatus::Ready),
+        true,
+    )
+    .await
+    .unwrap();
+
+    // Pagination must reach the 130th item in ws_a; ws_b is also Ready.
+    assert!(
+        s.item_has_ready_file_hash(&ws_a, &shared_hash)
+            .await
+            .unwrap()
+    );
+    assert!(
+        s.item_has_ready_file_hash(&ws_b, &shared_hash)
+            .await
+            .unwrap()
+    );
+
+    // Managed hide revokes ws_a live while leaving ws_b authorized.
+    let hide_tag = uuid::Uuid::now_v7().to_string();
+    {
+        use weft_storage::sea_orm::TransactionTrait;
+        let tx = s.connection().begin().await.unwrap();
+        s.item_mutate_in_transaction(
+            &tx,
+            &ws_a,
+            "hide-a",
+            None,
+            &[ItemMutation::SetManagedItemHidden {
+                item: id(&last_a),
+                tag: hide_tag.clone(),
+                hidden: true,
+            }],
+        )
+        .await
+        .unwrap();
+        tx.commit().await.unwrap();
+    }
+    assert!(
+        !s.item_has_ready_file_hash(&ws_a, &shared_hash)
+            .await
+            .unwrap()
+    );
+    assert!(
+        s.item_has_ready_file_hash(&ws_b, &shared_hash)
+            .await
+            .unwrap()
+    );
+
+    // Unhiding restores authorization.
+    {
+        use weft_storage::sea_orm::TransactionTrait;
+        let tx = s.connection().begin().await.unwrap();
+        s.item_mutate_in_transaction(
+            &tx,
+            &ws_a,
+            "unhide-a",
+            None,
+            &[ItemMutation::SetManagedItemHidden {
+                item: id(&last_a),
+                tag: hide_tag,
+                hidden: false,
+            }],
+        )
+        .await
+        .unwrap();
+        tx.commit().await.unwrap();
+    }
+    assert!(
+        s.item_has_ready_file_hash(&ws_a, &shared_hash)
+            .await
+            .unwrap()
+    );
+
+    // Delete revokes ws_a live; Restore re-authorizes.
+    s.item_mutate(
+        &ws_a,
+        "del-a",
+        None,
+        &[ItemMutation::Delete { item: id(&last_a) }],
+    )
+    .await
+    .unwrap();
+    assert!(
+        !s.item_has_ready_file_hash(&ws_a, &shared_hash)
+            .await
+            .unwrap()
+    );
+    assert!(
+        s.item_has_ready_file_hash(&ws_b, &shared_hash)
+            .await
+            .unwrap()
+    );
+
+    s.item_mutate(
+        &ws_a,
+        "restore-a",
+        None,
+        &[ItemMutation::Restore { item: id(&last_a) }],
+    )
+    .await
+    .unwrap();
+    assert!(
+        s.item_has_ready_file_hash(&ws_a, &shared_hash)
+            .await
+            .unwrap()
+    );
+
+    // Marking local status Failed revokes even while item stays alive.
+    s.item_record_file_fact(
+        &ws_a,
+        &last_a,
+        &ready_fact(&shared_hash, 42, LocalFileStatus::Failed),
+        false,
+    )
+    .await
+    .unwrap();
+    assert!(
+        !s.item_has_ready_file_hash(&ws_a, &shared_hash)
+            .await
+            .unwrap()
+    );
+
+    s.item_record_file_fact(
+        &ws_a,
+        &last_a,
+        &ready_fact(&shared_hash, 42, LocalFileStatus::Ready),
+        true,
+    )
+    .await
+    .unwrap();
+    assert!(
+        s.item_has_ready_file_hash(&ws_a, &shared_hash)
+            .await
+            .unwrap()
+    );
+
+    // Replacing file hash revokes old hash immediately while leaving ws_b unaffected.
+    s.item_mutate(
+        &ws_a,
+        "replace-a",
+        None,
+        &[ItemMutation::SetFile {
+            item: id(&last_a),
+            file: ItemFile {
+                hash: replacement_hash.clone(),
+                size: 99,
+                media_type: "application/octet-stream".into(),
+            },
+        }],
+    )
+    .await
+    .unwrap();
+    assert!(
+        !s.item_has_ready_file_hash(&ws_a, &shared_hash)
+            .await
+            .unwrap()
+    );
+    assert!(
+        !s.item_has_ready_file_hash(&ws_a, &replacement_hash)
+            .await
+            .unwrap()
+    );
+    assert!(
+        s.item_has_ready_file_hash(&ws_b, &shared_hash)
+            .await
+            .unwrap()
+    );
+
+    s.close().await.unwrap();
+}

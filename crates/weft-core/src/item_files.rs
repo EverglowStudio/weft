@@ -109,6 +109,34 @@ impl Owner {
             .map(|(_, state)| state)
     }
 
+    /// Return whether `space` currently has at least one alive `File` Item bound to `hash`
+    /// whose local file status is `Ready` with matching `verified_bytes == file_size`.
+    pub async fn item_has_ready_file_hash(
+        &self,
+        space: ItemSpaceKey,
+        hash: String,
+    ) -> Result<bool, ConnectError> {
+        if hash.len() != 64
+            || !hash
+                .bytes()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+        {
+            return Err(ConnectError::invalid_argument(
+                "hash must be 64 lowercase hexadecimal characters",
+            ));
+        }
+        self.item_access()
+            .submit(false, move |store| {
+                Box::pin(async move {
+                    store
+                        .item_has_ready_file_hash(&space, &hash)
+                        .await
+                        .map_err(items::error)
+                })
+            })
+            .await
+    }
+
     /// The stream holds actor access only; dropping the last Owner still stops its runtime.
     pub fn item_watch_file(
         self: &Arc<Self>,

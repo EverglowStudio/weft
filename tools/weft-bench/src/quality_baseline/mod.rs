@@ -295,7 +295,11 @@ impl Node {
         let stop = CancellationToken::new();
         let mut access = AccessConfig::new(TOKEN)?;
         if let Some(files) = files {
-            access = access.with_files(files);
+            access = access.with_files(lan::LanFileAccess::with_authorizers(
+                files,
+                Arc::new(|_, _| Box::pin(async { Ok(None) })),
+                Arc::new(|_, _| Box::pin(async { true })),
+            ));
         }
         let task = tokio::spawn(lan::serve_ssh_loopback(
             listener,
