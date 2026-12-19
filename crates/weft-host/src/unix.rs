@@ -5,7 +5,10 @@ use std::{
     os::unix::ffi::OsStrExt,
     os::unix::fs::{DirBuilderExt, FileTypeExt, MetadataExt, OpenOptionsExt, PermissionsExt},
     path::{Path, PathBuf},
-    sync::Mutex,
+    sync::{
+        Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
 };
 use tokio::{
     net::UnixListener,
@@ -63,10 +66,11 @@ fn lock_file(path: &Path, create: bool) -> io::Result<FileLock> {
     })
 }
 
-/// Removes only a socket bearing this binding's filesystem identity.
+/// Removes only a socket bearing this binding's filesystem identity when armed.
 pub struct BoundSocket {
     path: PathBuf,
     identity: (u64, u64),
+    armed: AtomicBool,
 }
 #[derive(Debug)]
 pub enum SocketPathError {
@@ -117,17 +121,54 @@ impl BoundSocket {
         let bound = Self {
             path: path.into(),
             identity: (metadata.dev(), metadata.ino()),
+            armed: AtomicBool::new(true),
         };
         fs::set_permissions(path, fs::Permissions::from_mode(0o600))?;
         Ok((bound, listener))
     }
+
+    /// Adopt an existing Unix socket pathname without arming automatic unlink on drop.
+    /// The caller must invoke [`Self::arm_unlink`] only after ownership handoff commits.
+    pub fn adopt_existing(path: PathBuf) -> io::Result<Self> {
+        super::single_line(path.as_os_str().as_bytes())?;
+        let metadata = fs::symlink_metadata(&path)?;
+        if !metadata.file_type().is_socket() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                SocketPathError::NotSocket,
+            ));
+        }
+        Ok(Self {
+            path,
+            identity: (metadata.dev(), metadata.ino()),
+            armed: AtomicBool::new(false),
+        })
+    }
+
+    /// Arm automatic unlink on drop for this socket's recorded `(dev, ino)` identity.
+    pub fn arm_unlink(&self) {
+        self.armed.store(true, Ordering::Release);
+    }
+
+    /// Disarm automatic unlink on drop so handing off this socket preserves its pathname.
+    pub fn disarm_unlink(&self) {
+        self.armed.store(false, Ordering::Release);
+    }
+
+    /// Whether dropping this `BoundSocket` will unlink its recorded socket identity.
+    pub fn is_unlink_armed(&self) -> bool {
+        self.armed.load(Ordering::Acquire)
+    }
+
     pub fn remove(&self) -> io::Result<()> {
         remove_socket(&self.path, self.identity)
     }
 }
 impl Drop for BoundSocket {
     fn drop(&mut self) {
-        let _ = self.remove();
+        if self.armed.load(Ordering::Acquire) {
+            let _ = self.remove();
+        }
     }
 }
 
@@ -229,7 +270,7 @@ impl RootLease {
         }
     }
 
-    pub fn bind(&self, name: &str) -> io::Result<UnixListener> {
+    fn validate_socket_name(name: &str) -> io::Result<()> {
         if name.is_empty()
             || name.len() > 32
             || !name
@@ -240,6 +281,11 @@ impl RootLease {
         {
             return Err(invalid("invalid socket filename"));
         }
+        Ok(())
+    }
+
+    pub fn bind(&self, name: &str) -> io::Result<UnixListener> {
+        Self::validate_socket_name(name)?;
         let mut sockets = self.sockets.lock().expect("root lease");
         let sockets = sockets
             .as_mut()
@@ -253,6 +299,42 @@ impl RootLease {
         let (socket, listener) = BoundSocket::bind(&self.root.join(name))?;
         sockets.insert(name.into(), socket);
         Ok(listener)
+    }
+
+    /// Adopt an existing socket pathname under this root lease in disarmed state.
+    /// Call [`Self::arm_socket`] only after handoff commits.
+    pub fn adopt_socket(&self, name: &str) -> io::Result<()> {
+        Self::validate_socket_name(name)?;
+        let mut sockets = self.sockets.lock().expect("root lease");
+        let sockets = sockets
+            .as_mut()
+            .ok_or_else(|| invalid("root lease released"))?;
+        if sockets.contains_key(name) {
+            return Err(io::Error::new(
+                io::ErrorKind::AddrInUse,
+                "socket already tracked by this host",
+            ));
+        }
+        let socket = BoundSocket::adopt_existing(self.root.join(name))?;
+        sockets.insert(name.into(), socket);
+        Ok(())
+    }
+
+    /// Arm automatic unlink on drop/release for a tracked socket name.
+    pub fn arm_socket(&self, name: &str) {
+        let sockets = self.sockets.lock().expect("root lease");
+        if let Some(socket) = sockets.as_ref().and_then(|map| map.get(name)) {
+            socket.arm_unlink();
+        }
+    }
+
+    /// Disarm automatic unlink for a bound socket whose ownership has been
+    /// handed off so releasing or dropping this lease never unlinks its path.
+    pub fn disarm_socket(&self, name: &str) {
+        let sockets = self.sockets.lock().expect("root lease");
+        if let Some(socket) = sockets.as_ref().and_then(|map| map.get(name)) {
+            socket.disarm_unlink();
+        }
     }
 
     pub fn release(&self) {
@@ -275,7 +357,7 @@ pub mod fd_passing {
         io::{self, IoSlice, IoSliceMut},
         mem::MaybeUninit,
         os::unix::{
-            io::{AsFd, BorrowedFd, OwnedFd, RawFd},
+            io::{AsFd, BorrowedFd, OwnedFd},
             net::UnixStream as StdUnixStream,
         },
     };
@@ -317,7 +399,7 @@ pub mod fd_passing {
         }
     }
 
-    fn validate_send_args(payload: &[u8], fds: &[RawFd]) -> io::Result<()> {
+    fn validate_send_args(payload: &[u8], fds: &[BorrowedFd<'_>]) -> io::Result<()> {
         if payload.is_empty() {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
@@ -328,12 +410,6 @@ pub mod fd_passing {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 "too many file descriptors for a single SCM_RIGHTS message",
-            ));
-        }
-        if fds.iter().any(|&fd| fd < 0) {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "negative file descriptor",
             ));
         }
         Ok(())
@@ -355,37 +431,24 @@ pub mod fd_passing {
         Ok(())
     }
 
-    fn sendmsg_once(socket: BorrowedFd<'_>, payload: &[u8], fds: &[RawFd]) -> io::Result<usize> {
-        let borrowed: Vec<BorrowedFd<'_>> = fds
-            .iter()
-            .map(|&raw| {
-                if raw < 0 {
-                    return Err(io::Error::new(
-                        io::ErrorKind::InvalidInput,
-                        "negative file descriptor",
-                    ));
-                }
-                // SAFETY: `raw >= 0` satisfies `BorrowedFd`'s non-`-1` layout niche.
-                // `sendmsg` with `SCM_RIGHTS` only duplicates open descriptors in the
-                // kernel (or returns `EBADF`) and never closes them; these borrows do
-                // not escape this function call.
-                Ok(unsafe { BorrowedFd::borrow_raw(raw) })
-            })
-            .collect::<io::Result<Vec<_>>>()?;
-
+    fn sendmsg_once(
+        socket: BorrowedFd<'_>,
+        payload: &[u8],
+        fds: &[BorrowedFd<'_>],
+    ) -> io::Result<usize> {
         let iov = [IoSlice::new(payload)];
         let flags = send_flags();
-        let mut cmsg_space = if borrowed.is_empty() {
+        let mut cmsg_space = if fds.is_empty() {
             Vec::new()
         } else {
-            vec![MaybeUninit::<u8>::uninit(); rustix::cmsg_space!(ScmRights(borrowed.len()))]
+            vec![MaybeUninit::<u8>::uninit(); rustix::cmsg_space!(ScmRights(fds.len()))]
         };
-        let mut control = if borrowed.is_empty() {
+        let mut control = if fds.is_empty() {
             SendAncillaryBuffer::default()
         } else {
             SendAncillaryBuffer::new(&mut cmsg_space)
         };
-        if !borrowed.is_empty() && !control.push(SendAncillaryMessage::ScmRights(&borrowed)) {
+        if !fds.is_empty() && !control.push(SendAncillaryMessage::ScmRights(fds)) {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 "control message buffer too small for file descriptors",
@@ -453,12 +516,16 @@ pub mod fd_passing {
     }
 
     /// Send `payload` together with `fds` via `SCM_RIGHTS` over a Unix stream socket.
-    pub fn send_fds(stream: &StdUnixStream, payload: &[u8], fds: &[RawFd]) -> io::Result<()> {
+    pub fn send_fds(
+        stream: &StdUnixStream,
+        payload: &[u8],
+        fds: &[BorrowedFd<'_>],
+    ) -> io::Result<()> {
         validate_send_args(payload, fds)?;
         let mut offset = 0;
         let mut fds_sent = false;
         while offset < payload.len() {
-            let batch: &[RawFd] = if fds_sent { &[] } else { fds };
+            let batch: &[BorrowedFd<'_>] = if fds_sent { &[] } else { fds };
             let written = sendmsg_once(stream.as_fd(), &payload[offset..], batch)?;
             if written == 0 {
                 return Err(io::Error::new(
@@ -483,19 +550,29 @@ pub mod fd_passing {
     }
 
     /// Async convenience wrapper around `SCM_RIGHTS` sending for a Tokio Unix stream.
+    /// Duplicates every borrowed descriptor into an owned `CLOEXEC` descriptor before
+    /// awaiting writability so concurrent closes can never recycle descriptors across `.await`.
     pub async fn send_fds_async(
         stream: &TokioUnixStream,
         payload: &[u8],
-        fds: &[RawFd],
+        fds: &[BorrowedFd<'_>],
     ) -> io::Result<()> {
         validate_send_args(payload, fds)?;
+        let mut owned_fds: Vec<OwnedFd> = fds
+            .iter()
+            .map(|fd| fd.try_clone_to_owned())
+            .collect::<io::Result<Vec<_>>>()?;
         let mut offset = 0;
         let mut fds_sent = false;
         while offset < payload.len() {
             stream.writable().await?;
-            let batch: &[RawFd] = if fds_sent { &[] } else { fds };
+            let batch: Vec<BorrowedFd<'_>> = if fds_sent {
+                Vec::new()
+            } else {
+                owned_fds.iter().map(AsFd::as_fd).collect()
+            };
             match stream.try_io(tokio::io::Interest::WRITABLE, || {
-                sendmsg_once(stream.as_fd(), &payload[offset..], batch)
+                sendmsg_once(stream.as_fd(), &payload[offset..], &batch)
             }) {
                 Ok(0) => {
                     return Err(io::Error::new(
@@ -505,7 +582,10 @@ pub mod fd_passing {
                 }
                 Ok(written) => {
                     offset += written;
-                    fds_sent = true;
+                    if !fds_sent {
+                        fds_sent = true;
+                        owned_fds.clear();
+                    }
                 }
                 Err(error) if error.kind() == io::ErrorKind::WouldBlock => continue,
                 Err(error) => return Err(error),
@@ -631,7 +711,7 @@ mod tests {
     use super::*;
     use std::{
         process::{Command, Stdio},
-        sync::atomic::{AtomicBool, AtomicUsize, Ordering},
+        sync::atomic::AtomicUsize,
     };
 
     struct TempRoot(PathBuf);
@@ -808,7 +888,7 @@ mod tests {
             io::{Read, Write},
             net::{Ipv4Addr, TcpListener as StdTcpListener, TcpStream as StdTcpStream},
             os::unix::{
-                io::AsRawFd,
+                io::AsFd,
                 net::{UnixListener as StdUnixListener, UnixStream as StdUnixStream},
             },
         };
@@ -821,12 +901,7 @@ mod tests {
 
         let (tx, rx) = StdUnixStream::pair().unwrap();
         let payload = br#"{"listeners":["tcp","unix"]}"#;
-        fd_passing::send_fds(
-            &tx,
-            payload,
-            &[tcp_listener.as_raw_fd(), unix_listener.as_raw_fd()],
-        )
-        .unwrap();
+        fd_passing::send_fds(&tx, payload, &[tcp_listener.as_fd(), unix_listener.as_fd()]).unwrap();
 
         // Drop the sender's copies before accepting on the receiver's descriptors.
         drop(tcp_listener);
@@ -879,7 +954,7 @@ mod tests {
     async fn fd_passing_transfers_real_tcp_and_unix_listeners_async() {
         use std::{
             net::{Ipv4Addr, TcpListener as StdTcpListener},
-            os::unix::{io::AsRawFd, net::UnixListener as StdUnixListener},
+            os::unix::{io::AsFd, net::UnixListener as StdUnixListener},
         };
         use tokio::{
             io::{AsyncReadExt, AsyncWriteExt},
@@ -894,7 +969,7 @@ mod tests {
 
         let (tx, rx) = UnixStream::pair().unwrap();
         let payload = b"handoff-v1";
-        let fds = [tcp_listener.as_raw_fd(), unix_listener.as_raw_fd()];
+        let fds = [tcp_listener.as_fd(), unix_listener.as_fd()];
 
         let (send_res, recv_res) = tokio::join!(
             fd_passing::send_fds_async(&tx, payload, &fds),
@@ -943,16 +1018,12 @@ mod tests {
     fn fd_passing_rejects_invalid_arguments_and_truncated_cmsg() {
         use std::{
             net::{Ipv4Addr, TcpListener as StdTcpListener},
-            os::unix::{io::AsRawFd, net::UnixStream as StdUnixStream},
+            os::unix::{io::AsFd, net::UnixStream as StdUnixStream},
         };
 
         let (tx, rx) = StdUnixStream::pair().unwrap();
         assert_eq!(
             fd_passing::send_fds(&tx, b"", &[]).unwrap_err().kind(),
-            io::ErrorKind::InvalidInput
-        );
-        assert_eq!(
-            fd_passing::send_fds(&tx, b"x", &[-1]).unwrap_err().kind(),
             io::ErrorKind::InvalidInput
         );
         assert_eq!(
@@ -962,8 +1033,177 @@ mod tests {
 
         let l1 = StdTcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
         let l2 = StdTcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
-        fd_passing::send_fds(&tx, b"two", &[l1.as_raw_fd(), l2.as_raw_fd()]).unwrap();
+        let too_many = vec![l1.as_fd(); fd_passing::MAX_FDS_PER_MESSAGE + 1];
+        assert_eq!(
+            fd_passing::send_fds(&tx, b"x", &too_many)
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::InvalidInput
+        );
+        fd_passing::send_fds(&tx, b"two", &[l1.as_fd(), l2.as_fd()]).unwrap();
         let err = fd_passing::recv_fds(&rx, 16, 0).unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+    }
+
+    #[tokio::test]
+    async fn bound_socket_and_root_lease_handoff_preserve_path_and_aborted_receiver_is_harmless() {
+        use std::os::unix::{io::AsFd, net::UnixListener as StdUnixListener};
+        use tokio::{
+            io::{AsyncReadExt, AsyncWriteExt},
+            net::UnixStream,
+        };
+
+        let parent = TempRoot::new();
+        let root = parent.0.join("host");
+        let sender_lease = RootLease::open(&root, true).unwrap();
+        let sender_listener = sender_lease.bind("control.sock").unwrap();
+        let sock_path = root.join("control.sock");
+        assert!(sock_path.exists());
+
+        // `adopt_existing` rejects non-socket files.
+        let regular_path = root.join("not-a-socket");
+        fs::write(&regular_path, b"data").unwrap();
+        assert_eq!(
+            BoundSocket::adopt_existing(regular_path)
+                .err()
+                .unwrap()
+                .kind(),
+            io::ErrorKind::InvalidInput
+        );
+
+        // Transfer the UnixListener over SCM_RIGHTS using safe BorrowedFd.
+        let (tx, rx) = UnixStream::pair().unwrap();
+        let fds = [sender_listener.as_fd()];
+        let (send_res, recv_res) = tokio::join!(
+            fd_passing::send_fds_async(&tx, b"control-handoff", &fds),
+            fd_passing::recv_fds_async(&rx, 64, 2),
+        );
+        send_res.unwrap();
+        let (payload, mut received_fds) = recv_res.unwrap();
+        assert_eq!(payload, b"control-handoff");
+        assert_eq!(received_fds.len(), 1);
+
+        // An aborted receiver that adopted the path (disarmed by default) MUST NOT
+        // unlink the sender's live socket pathname when dropped.
+        {
+            let aborted_adopt = BoundSocket::adopt_existing(sock_path.clone()).unwrap();
+            assert!(!aborted_adopt.is_unlink_armed());
+        }
+        assert!(sock_path.exists());
+
+        // Same guarantee via RootLease::adopt_socket when a standby receiver aborts.
+        {
+            let aborted_lease = RootLease::open_standby(&root).unwrap();
+            aborted_lease.adopt_socket("control.sock").unwrap();
+            aborted_lease.release();
+        }
+        assert!(sock_path.exists());
+
+        // Committed handoff: sender disarms unlink before releasing/dropping its lease,
+        // and receiver arms its adopted BoundSocket to take cleanup responsibility.
+        let receiver_adopted = BoundSocket::adopt_existing(sock_path.clone()).unwrap();
+        sender_lease.disarm_socket("control.sock");
+        receiver_adopted.arm_unlink();
+        assert!(receiver_adopted.is_unlink_armed());
+
+        drop(sender_listener);
+        sender_lease.release_exclusive().unwrap();
+        sender_lease.release();
+        drop(sender_lease);
+
+        // The socket pathname MUST remain intact after the old RootLease releases & drops.
+        assert!(sock_path.exists());
+
+        let std_unix: StdUnixListener = received_fds.pop().unwrap().into();
+        std_unix.set_nonblocking(true).unwrap();
+        let receiver_listener = UnixListener::from_std(std_unix).unwrap();
+
+        let (client, accepted) =
+            tokio::join!(UnixStream::connect(&sock_path), receiver_listener.accept());
+        let mut client = client.unwrap();
+        let (mut accepted, _) = accepted.unwrap();
+        client.write_all(b"post-handoff").await.unwrap();
+        let mut buf = [0u8; 12];
+        accepted.read_exact(&mut buf).await.unwrap();
+        assert_eq!(&buf, b"post-handoff");
+
+        // Direct BoundSocket::disarm_unlink test: a disarmed BoundSocket leaves its socket on disk.
+        let direct_path = root.join("direct.sock");
+        let (direct_bound, direct_listener) = BoundSocket::bind(&direct_path).unwrap();
+        assert!(direct_bound.is_unlink_armed());
+        direct_bound.disarm_unlink();
+        assert!(!direct_bound.is_unlink_armed());
+        drop(direct_bound);
+        assert!(direct_path.exists());
+        drop(direct_listener);
+        let direct_reclaimed = BoundSocket::adopt_existing(direct_path.clone()).unwrap();
+        direct_reclaimed.arm_unlink();
+        drop(direct_reclaimed);
+        assert!(!direct_path.exists());
+
+        // Dropping the receiver's armed BoundSocket cleanly unlinks the handed-off pathname.
+        drop(receiver_listener);
+        drop(receiver_adopted);
+        assert!(!sock_path.exists());
+    }
+
+    #[tokio::test]
+    async fn fd_passing_send_async_duplicates_before_await_across_backpressure() {
+        use std::{
+            net::{Ipv4Addr, TcpListener as StdTcpListener},
+            os::unix::io::AsFd,
+        };
+        use tokio::{
+            io::{AsyncReadExt, AsyncWriteExt},
+            net::{TcpListener, TcpStream, UnixStream},
+        };
+
+        let (tx, mut rx) = UnixStream::pair().unwrap();
+        // Saturate the Unix stream send buffer so `send_fds_async` must yield at
+        // `stream.writable().await` before sending the SCM_RIGHTS control message.
+        tx.writable().await.unwrap();
+        let filler = vec![0x41u8; 4096];
+        let mut filled_bytes = 0usize;
+        loop {
+            match tx.try_write(&filler) {
+                Ok(0) => break,
+                Ok(n) => filled_bytes += n,
+                Err(err) if err.kind() == io::ErrorKind::WouldBlock => break,
+                Err(err) => panic!("unexpected filler write error: {err}"),
+            }
+        }
+        assert!(filled_bytes > 0);
+
+        let tcp_listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let tcp_addr = tcp_listener.local_addr().unwrap();
+
+        // Start sending while the buffer is full; drain on the receiver concurrently.
+        let send_task = async {
+            let fds = [tcp_listener.as_fd()];
+            fd_passing::send_fds_async(&tx, b"after-backpressure", &fds).await
+        };
+        let recv_task = async {
+            let mut drained = vec![0u8; filled_bytes];
+            rx.read_exact(&mut drained).await.unwrap();
+            fd_passing::recv_fds_async(&rx, 64, 2).await
+        };
+        let (send_res, recv_res) = tokio::join!(send_task, recv_task);
+        send_res.unwrap();
+        let (payload, mut fds) = recv_res.unwrap();
+        assert_eq!(payload, b"after-backpressure");
+        assert_eq!(fds.len(), 1);
+
+        drop(tcp_listener);
+        let std_tcp: StdTcpListener = fds.pop().unwrap().into();
+        std_tcp.set_nonblocking(true).unwrap();
+        let handed_tcp = TcpListener::from_std(std_tcp).unwrap();
+
+        let (client, server) = tokio::join!(TcpStream::connect(tcp_addr), handed_tcp.accept());
+        let mut client = client.unwrap();
+        let (mut server, _) = server.unwrap();
+        client.write_all(b"ok").await.unwrap();
+        let mut buf = [0u8; 2];
+        server.read_exact(&mut buf).await.unwrap();
+        assert_eq!(&buf, b"ok");
     }
 }
