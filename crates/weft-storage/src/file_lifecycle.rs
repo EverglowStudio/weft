@@ -84,92 +84,68 @@ pub async fn lock_file_lifecycle_for(
 }
 
 /// Acquire the exclusive file-lifecycle metadata lock while enforcing an explicit `WriterFence`.
+///
+/// `WriterFence::Unfenced` is permitted only on never-promoted stores
+/// (`writer_epoch == 1 && writer_holder_id == ""`). Once any writer epoch has
+/// been established, reopened `Unfenced` handles fail closed with `LockError::Fenced`.
 pub async fn lock_file_lifecycle_raw_fenced(
     tx: &DatabaseTransaction,
     fence: &WriterFence,
 ) -> Result<(), LockError> {
-    match fence {
+    let (expected_epoch, expected_holder) = match fence {
         WriterFence::ReadOnly => return Err(LockError::Fenced),
-        WriterFence::Unfenced => {
-            if tx.get_database_backend() == DbBackend::Sqlite {
-                // Callers hold SQLite `BEGIN IMMEDIATE` (database-wide RESERVED lock).
-                // Verify row `id = 1` uniquely exists without a no-op UPDATE that would
-                // dirty a WAL page on read-only or no-op transactions.
-                let rows = db!(metadata::Entity::find()
-                    .select_only()
-                    .column(metadata::Column::Id)
-                    .filter(metadata::Column::Id.eq(1))
-                    .limit(2)
-                    .into_tuple::<i32>()
-                    .all(tx))
-                .map_err(LockError::Database)?;
-                if rows.len() != 1 {
-                    return Err(LockError::MetadataRowCount);
-                }
-                return Ok(());
-            }
-            let updated = db!(metadata::Entity::update_many()
-                .col_expr(
-                    metadata::Column::SchemaVersion,
-                    Expr::col(metadata::Column::SchemaVersion),
-                )
-                .filter(metadata::Column::Id.eq(1))
-                .exec(tx))
-            .map_err(LockError::Database)?;
-            if updated.rows_affected != 1 {
-                return Err(LockError::MetadataRowCount);
-            }
-            Ok(())
+        WriterFence::Unfenced => (1_i64, ""),
+        WriterFence::Active { epoch, holder_id } => (*epoch, holder_id.as_str()),
+    };
+    if tx.get_database_backend() == DbBackend::Sqlite {
+        // Callers hold SQLite `BEGIN IMMEDIATE` (database-wide RESERVED lock).
+        // Verify row `id = 1` uniquely exists and matches the expected fence
+        // without a no-op UPDATE that would dirty a WAL page on read-only or
+        // no-op transactions.
+        let rows = db!(metadata::Entity::find()
+            .select_only()
+            .columns([
+                metadata::Column::WriterEpoch,
+                metadata::Column::WriterHolderId,
+            ])
+            .filter(metadata::Column::Id.eq(1))
+            .limit(2)
+            .into_tuple::<(i64, String)>()
+            .all(tx))
+        .map_err(LockError::Database)?;
+        if rows.len() != 1 {
+            return Err(LockError::MetadataRowCount);
         }
-        WriterFence::Active { epoch, holder_id } => {
-            if tx.get_database_backend() == DbBackend::Sqlite {
-                // Callers hold SQLite `BEGIN IMMEDIATE` (database-wide RESERVED lock).
-                let rows = db!(metadata::Entity::find()
-                    .select_only()
-                    .columns([
-                        metadata::Column::WriterEpoch,
-                        metadata::Column::WriterHolderId,
-                    ])
-                    .filter(metadata::Column::Id.eq(1))
-                    .limit(2)
-                    .into_tuple::<(i64, String)>()
-                    .all(tx))
-                .map_err(LockError::Database)?;
-                if rows.len() != 1 {
-                    return Err(LockError::MetadataRowCount);
-                }
-                if rows[0].0 != *epoch || rows[0].1 != *holder_id {
-                    return Err(LockError::Fenced);
-                }
-                return Ok(());
-            }
-            let updated = db!(metadata::Entity::update_many()
-                .col_expr(
-                    metadata::Column::SchemaVersion,
-                    Expr::col(metadata::Column::SchemaVersion),
-                )
-                .filter(metadata::Column::Id.eq(1))
-                .filter(metadata::Column::WriterEpoch.eq(*epoch))
-                .filter(metadata::Column::WriterHolderId.eq(holder_id.as_str()))
-                .exec(tx))
-            .map_err(LockError::Database)?;
-            if updated.rows_affected == 1 {
-                return Ok(());
-            }
-            let rows = db!(metadata::Entity::find()
-                .select_only()
-                .column(metadata::Column::Id)
-                .filter(metadata::Column::Id.eq(1))
-                .limit(2)
-                .into_tuple::<i32>()
-                .all(tx))
-            .map_err(LockError::Database)?;
-            if rows.len() == 1 {
-                Err(LockError::Fenced)
-            } else {
-                Err(LockError::MetadataRowCount)
-            }
+        if rows[0].0 != expected_epoch || rows[0].1 != expected_holder {
+            return Err(LockError::Fenced);
         }
+        return Ok(());
+    }
+    let updated = db!(metadata::Entity::update_many()
+        .col_expr(
+            metadata::Column::SchemaVersion,
+            Expr::col(metadata::Column::SchemaVersion),
+        )
+        .filter(metadata::Column::Id.eq(1))
+        .filter(metadata::Column::WriterEpoch.eq(expected_epoch))
+        .filter(metadata::Column::WriterHolderId.eq(expected_holder))
+        .exec(tx))
+    .map_err(LockError::Database)?;
+    if updated.rows_affected == 1 {
+        return Ok(());
+    }
+    let rows = db!(metadata::Entity::find()
+        .select_only()
+        .column(metadata::Column::Id)
+        .filter(metadata::Column::Id.eq(1))
+        .limit(2)
+        .into_tuple::<i32>()
+        .all(tx))
+    .map_err(LockError::Database)?;
+    if rows.len() == 1 {
+        Err(LockError::Fenced)
+    } else {
+        Err(LockError::MetadataRowCount)
     }
 }
 
@@ -188,43 +164,37 @@ pub async fn lock_metadata_shared_for(
 }
 
 /// Hold the metadata row in shared mode while enforcing an explicit `WriterFence`.
+///
+/// `WriterFence::Unfenced` is permitted only on never-promoted stores
+/// (`writer_epoch == 1 && writer_holder_id == ""`). Once any writer epoch has
+/// been established, reopened `Unfenced` handles fail closed with `LockError::Fenced`.
 pub async fn lock_metadata_shared_fenced(
     tx: &DatabaseTransaction,
     fence: &WriterFence,
 ) -> Result<(), LockError> {
-    match fence {
-        WriterFence::ReadOnly => Err(LockError::Fenced),
-        WriterFence::Unfenced => {
-            let mut query = metadata::Entity::find_by_id(1);
-            if tx.get_database_backend() == DbBackend::Postgres {
-                query = query.lock_shared();
-            }
-            db!(query.one(tx))
-                .map_err(LockError::Database)?
-                .ok_or(LockError::MetadataRowCount)?;
-            Ok(())
-        }
-        WriterFence::Active { epoch, holder_id } => {
-            let mut query = metadata::Entity::find()
-                .select_only()
-                .columns([
-                    metadata::Column::WriterEpoch,
-                    metadata::Column::WriterHolderId,
-                ])
-                .filter(metadata::Column::Id.eq(1))
-                .limit(2);
-            if tx.get_database_backend() == DbBackend::Postgres {
-                query = query.lock_shared();
-            }
-            let rows = db!(query.into_tuple::<(i64, String)>().all(tx))
-                .map_err(LockError::Database)?;
-            if rows.len() != 1 {
-                return Err(LockError::MetadataRowCount);
-            }
-            if rows[0].0 != *epoch || rows[0].1 != *holder_id {
-                return Err(LockError::Fenced);
-            }
-            Ok(())
-        }
+    let (expected_epoch, expected_holder) = match fence {
+        WriterFence::ReadOnly => return Err(LockError::Fenced),
+        WriterFence::Unfenced => (1_i64, ""),
+        WriterFence::Active { epoch, holder_id } => (*epoch, holder_id.as_str()),
+    };
+    let mut query = metadata::Entity::find()
+        .select_only()
+        .columns([
+            metadata::Column::WriterEpoch,
+            metadata::Column::WriterHolderId,
+        ])
+        .filter(metadata::Column::Id.eq(1))
+        .limit(2);
+    if tx.get_database_backend() == DbBackend::Postgres {
+        query = query.lock_shared();
     }
+    let rows = db!(query.into_tuple::<(i64, String)>().all(tx))
+        .map_err(LockError::Database)?;
+    if rows.len() != 1 {
+        return Err(LockError::MetadataRowCount);
+    }
+    if rows[0].0 != expected_epoch || rows[0].1 != expected_holder {
+        return Err(LockError::Fenced);
+    }
+    Ok(())
 }

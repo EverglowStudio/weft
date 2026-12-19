@@ -8,7 +8,7 @@ use weft_storage::{
     items::*,
     ledger,
     pairings::{PairingError, PairingRecord, PairingRoute},
-    relay::{RelayEnvelope, RelayError, RelayTarget},
+    relay::{AcknowledgeRelay, PullRelay, RelayEnvelope, RelayError, RelayTarget},
 };
 
 fn space() -> ItemSpaceKey {
@@ -84,9 +84,23 @@ async fn writer_epoch_initializes_and_promotes_monotonically() {
     assert_eq!(store.writer_epoch().await.unwrap(), (1, String::new()));
     assert_eq!(store.writer_fence(), WriterFence::Unfenced);
 
-    // Promote 1 -> 2 -> 3.
+    // Promote 1 -> 2 -> 3, including atomic expected_prev_holder verification.
+    assert!(matches!(
+        store
+            .promote_writer_epoch_from(Some(1), Some("bad\0prev"), "host-a")
+            .await,
+        Err(StoreError::InvalidDatabase)
+    ));
+    assert!(matches!(
+        store
+            .promote_writer_epoch_from(Some(1), Some("wrong-holder"), "host-a")
+            .await,
+        Err(StoreError::Fenced)
+    ));
+    assert_eq!(store.writer_epoch().await.unwrap(), (1, String::new()));
+
     let e2 = store
-        .promote_writer_epoch(Some(1), "host-a")
+        .promote_writer_epoch_from(Some(1), Some(""), "host-a")
         .await
         .unwrap();
     assert_eq!(e2, 2);
@@ -99,8 +113,24 @@ async fn writer_epoch_initializes_and_promotes_monotonically() {
         }
     );
 
+    // Matching epoch with wrong expected_prev_holder is fenced without mutation.
+    assert!(matches!(
+        store
+            .promote_writer_epoch_from(Some(2), Some("impostor"), "host-b")
+            .await,
+        Err(StoreError::Fenced)
+    ));
+    // Wrong epoch with matching expected_prev_holder is also fenced without mutation.
+    assert!(matches!(
+        store
+            .promote_writer_epoch_from(Some(1), Some("host-a"), "host-b")
+            .await,
+        Err(StoreError::Fenced)
+    ));
+    assert_eq!(store.writer_epoch().await.unwrap(), (2, "host-a".into()));
+
     let e3 = store
-        .promote_writer_epoch(Some(2), "host-b")
+        .promote_writer_epoch_from(Some(2), Some("host-a"), "host-b")
         .await
         .unwrap();
     assert_eq!(e3, 3);
@@ -136,6 +166,19 @@ async fn readonly_fence_rejects_all_writes_with_zero_mutation() {
     let doc_id = created.created_items["doc"].clone();
     let file_id = created.created_items["file"].clone();
     seed.pairing_save(pairing("p1")).await.unwrap();
+    let relay_target = RelayTarget {
+        app_id: "fence-test".into(),
+        workspace_id: "ws-1".into(),
+        node_id: "remote-1".into(),
+    };
+    let seeded_relay = RelayEnvelope::new(
+        relay_target.clone(),
+        "cmd-seed".into(),
+        b"seed-ctx".to_vec(),
+        b"seed-body".to_vec(),
+    )
+    .unwrap();
+    let seeded_receipt = seed.relay_submit(&seeded_relay).await.unwrap();
     seed.close().await.unwrap();
 
     let ro = Store::open_existing(&url).await.unwrap();
@@ -148,6 +191,18 @@ async fn readonly_fence_rejects_all_writes_with_zero_mutation() {
     );
     assert!(ro.item_get(&key, &doc_id).await.unwrap().is_some());
     assert_eq!(ro.pairing_list("fence-test", "ws-1").await.unwrap().len(), 1);
+    let pulled = ro
+        .relay_pull(&PullRelay {
+            target: relay_target.clone(),
+            after: 0,
+            limit: 16,
+        })
+        .await
+        .unwrap();
+    assert_eq!(pulled.entries.len(), 1);
+    assert_eq!(pulled.entries[0].receipt, seeded_receipt);
+    assert_eq!(pulled.entries[0].payload.as_deref(), Some(&b"seed-body"[..]));
+    assert_eq!(ro.relay_query(&seeded_relay.command).await.unwrap(), seeded_receipt);
     let body_key = ItemBodyKey {
         space: key.clone(),
         item_id: doc_id.clone(),
@@ -236,6 +291,18 @@ async fn readonly_fence_rejects_all_writes_with_zero_mutation() {
     )
     .unwrap();
     assert_eq!(ro.relay_submit(&envelope).await, Err(RelayError::Fenced));
+    assert_eq!(
+        ro.relay_withdraw(&seeded_relay.command).await,
+        Err(RelayError::Fenced)
+    );
+    assert_eq!(
+        ro.relay_acknowledge(&AcknowledgeRelay {
+            command: seeded_relay.command.clone(),
+            revision: seeded_receipt.revision,
+        })
+        .await,
+        Err(RelayError::Fenced)
+    );
 
     // Direct ledger::begin_fenced and file_lifecycle locks fail with Fenced.
     assert!(matches!(ledger::begin_fenced(&ro).await, Err(StoreError::Fenced)));
@@ -262,6 +329,18 @@ async fn readonly_fence_rejects_all_writes_with_zero_mutation() {
     assert_eq!(ro.item_body_get(&body_key).await.unwrap().text.as_deref(), Some(""));
     assert!(ro.item_local_file(&key, &file_id).await.unwrap().is_none());
     assert_eq!(ro.pairing_list("fence-test", "ws-1").await.unwrap().len(), 1);
+    let pulled = ro
+        .relay_pull(&PullRelay {
+            target: relay_target.clone(),
+            after: 0,
+            limit: 16,
+        })
+        .await
+        .unwrap();
+    assert_eq!(pulled.entries.len(), 1);
+    assert_eq!(pulled.entries[0].receipt, seeded_receipt);
+    assert_eq!(pulled.entries[0].payload.as_deref(), Some(&b"seed-body"[..]));
+    assert_eq!(ro.relay_query(&seeded_relay.command).await.unwrap(), seeded_receipt);
     ro.close().await.unwrap();
 }
 
@@ -432,4 +511,145 @@ async fn stale_active_store_is_fenced_with_zero_mutation_after_promotion() {
 
     host_a.close().await.unwrap();
     host_b.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn reopened_unfenced_store_is_fenced_after_epoch_promotion() {
+    let dir = tempfile::tempdir().unwrap();
+    let url = format!("sqlite:{}", dir.path().join("reopen-unfenced.db").display());
+    Store::migrate(&url).await.unwrap();
+
+    let host_a = Store::open_existing(&url).await.unwrap();
+    let epoch = host_a
+        .promote_writer_epoch_from(Some(1), Some(""), "host-a")
+        .await
+        .unwrap();
+    assert_eq!(epoch, 2);
+
+    let key = space();
+    let created = host_a
+        .item_mutate(&key, "seed", None, &create_text_and_file())
+        .await
+        .unwrap();
+    let doc_id = created.created_items["doc"].clone();
+    let file_id = created.created_items["file"].clone();
+    let body_key = ItemBodyKey {
+        space: key.clone(),
+        item_id: doc_id.clone(),
+    };
+    host_a
+        .item_body_edit(&body_key, "seed-body", None, "initial")
+        .await
+        .unwrap();
+    host_a.pairing_save(pairing("p-seed")).await.unwrap();
+
+    // Reopen a fresh Store with default WriterFence::Unfenced against the promoted DB.
+    let reopened = Store::open_existing(&url).await.unwrap();
+    assert_eq!(reopened.writer_fence(), WriterFence::Unfenced);
+
+    // Every write path must fail closed with Fenced once an epoch has been established.
+    assert_eq!(
+        reopened
+            .item_mutate(
+                &key,
+                "unfenced-create",
+                None,
+                &[ItemMutation::Create {
+                    temp_id: "x".into(),
+                    kind: ItemContentKind::Metadata,
+                    types: vec![],
+                    title: "Bypass".into(),
+                    properties: Default::default(),
+                    file: None,
+                }]
+            )
+            .await,
+        Err(ItemError::Fenced)
+    );
+    assert_eq!(
+        reopened
+            .item_record_file_fact(
+                &key,
+                &file_id,
+                &LocalFileFact {
+                    hash: "a".repeat(64),
+                    size: 11,
+                    status: LocalFileStatus::Ready,
+                    verified_bytes: 11,
+                },
+                false,
+            )
+            .await,
+        Err(ItemError::Fenced)
+    );
+    assert_eq!(
+        reopened
+            .item_body_edit(&body_key, "unfenced-edit", None, "bypassed")
+            .await,
+        Err(ItemError::Fenced)
+    );
+    assert_eq!(
+        reopened.pairing_save(pairing("p-unfenced")).await,
+        Err(PairingError::Fenced)
+    );
+    assert_eq!(
+        reopened.pairing_delete("fence-test", "ws-1", "p-seed").await,
+        Err(PairingError::Fenced)
+    );
+    let envelope = RelayEnvelope::new(
+        RelayTarget {
+            app_id: "fence-test".into(),
+            workspace_id: "ws-1".into(),
+            node_id: "remote-1".into(),
+        },
+        "unfenced-relay".into(),
+        b"ctx".to_vec(),
+        b"body".to_vec(),
+    )
+    .unwrap();
+    assert_eq!(
+        reopened.relay_submit(&envelope).await,
+        Err(RelayError::Fenced)
+    );
+    assert!(matches!(
+        ledger::begin_fenced(&reopened).await,
+        Err(StoreError::Fenced)
+    ));
+
+    let raw_tx = ledger::begin(reopened.connection()).await.unwrap();
+    assert!(matches!(
+        lock_file_lifecycle_for(&reopened, &raw_tx).await,
+        Err(LockError::Fenced)
+    ));
+    assert!(matches!(
+        lock_metadata_shared_for(&reopened, &raw_tx).await,
+        Err(LockError::Fenced)
+    ));
+    assert!(matches!(
+        reopened.verify_writer_fence(&raw_tx).await,
+        Err(StoreError::Fenced)
+    ));
+    raw_tx.rollback().await.unwrap();
+
+    // Pure reads still succeed, and DB state is completely unchanged.
+    assert_eq!(
+        reopened
+            .item_state_without_recovery(&key)
+            .await
+            .unwrap()
+            .item_count,
+        2
+    );
+    assert_eq!(
+        reopened.item_body_get(&body_key).await.unwrap().text.as_deref(),
+        Some("initial")
+    );
+    assert!(reopened.item_local_file(&key, &file_id).await.unwrap().is_none());
+    assert_eq!(
+        reopened.pairing_list("fence-test", "ws-1").await.unwrap().len(),
+        1
+    );
+
+    reopened.close().await.unwrap();
+    host_a.close().await.unwrap();
 }

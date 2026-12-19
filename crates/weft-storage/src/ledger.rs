@@ -177,9 +177,8 @@ where
             return Err(LedgerError::Fenced);
         }
         let transaction = begin(&store.connection).await?;
-        if !matches!(fence, crate::WriterFence::Unfenced)
-            && let Err(error) =
-                crate::file_lifecycle::lock_metadata_shared_fenced(&transaction, &fence).await
+        if let Err(error) =
+            crate::file_lifecycle::lock_metadata_shared_fenced(&transaction, &fence).await
         {
             let primary = match error {
                 crate::file_lifecycle::LockError::Fenced => LedgerError::Fenced,

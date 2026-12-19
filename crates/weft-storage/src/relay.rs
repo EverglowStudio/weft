@@ -14,8 +14,9 @@ use crate::{
 use entities::{command as row, metadata};
 use row::{Column as C, Entity as E};
 use sea_orm::{
-    ActiveModelTrait, ColumnTrait, ConnectionTrait, DatabaseTransaction, EntityTrait,
-    FromQueryResult, IntoActiveModel, QueryFilter, QueryOrder, QuerySelect, Set,
+    AccessMode, ActiveModelTrait, ColumnTrait, ConnectionTrait, DatabaseTransaction, DbBackend,
+    EntityTrait, FromQueryResult, IntoActiveModel, IsolationLevel, QueryFilter, QueryOrder,
+    QuerySelect, Set, TransactionTrait,
     sea_query::{Expr, ExprTrait},
 };
 
@@ -126,11 +127,23 @@ impl Store {
     }
 
     /// Pull never acknowledges. Pages contain each command's latest state, ordered by change revision.
+    /// Executes in a non-mutating read-only snapshot so `ReadOnly`-fenced stores
+    /// serve pulls without writes or WAL traffic.
     pub async fn relay_pull(&self, request: &PullRelay) -> RelayResult<RelayPage> {
         request.validate()?;
-        let scope = self.relay_read_scope().await?;
-        let transaction = &scope.transaction;
+        let connection = self.read_connection();
+        let (isolation, access) = if connection.get_database_backend() == DbBackend::Postgres {
+            (
+                Some(IsolationLevel::RepeatableRead),
+                Some(AccessMode::ReadOnly),
+            )
+        } else {
+            (None, None)
+        };
+        let transaction = db!(connection.begin_with_config(isolation, access))?;
         let result = async {
+            db!(metadata::Entity::find_by_id(1).one(&transaction))?
+                .ok_or(RelayError::Schema)?;
             let candidates = db!(ledger::sequence_page(
                 for_target(&request.target),
                 C::Revision,
@@ -141,7 +154,7 @@ impl Store {
             .columns([C::CommandId, C::Revision, C::RetainedBytes])
             .filter(Expr::col(C::AcknowledgedRevision).lt(Expr::col(C::Revision)))
             .into_model::<Candidate>()
-            .all(transaction))?;
+            .all(&transaction))?;
             let selected = Page::collect(
                 candidates,
                 request.after,
@@ -163,7 +176,7 @@ impl Store {
                 db!(for_target(&request.target)
                     .filter(C::CommandId.is_in(selected.entries))
                     .order_by_asc(C::Revision)
-                    .all(transaction))?
+                    .all(&transaction))?
                 .into_iter()
                 .map(delivery)
                 .collect::<RelayResult<Vec<_>>>()?
@@ -175,19 +188,11 @@ impl Store {
             })
         }
         .await;
-        scope
-            .finish(result, RelayError::from, RelayError::Rollback)
-            .await
+        ledger::finish(transaction, result, RelayError::from, RelayError::Rollback).await
     }
     async fn relay_scope(&self) -> RelayResult<ledger::Scope<metadata::Entity>> {
         Ok(
             ledger::Scope::open_fenced(self, metadata::Entity, metadata::Column::Id, 1)
-                .await?,
-        )
-    }
-    async fn relay_read_scope(&self) -> RelayResult<ledger::Scope<metadata::Entity>> {
-        Ok(
-            ledger::Scope::open(self.connection(), metadata::Entity, metadata::Column::Id, 1)
                 .await?,
         )
     }

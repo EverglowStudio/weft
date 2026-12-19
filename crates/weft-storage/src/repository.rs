@@ -556,7 +556,24 @@ impl Store {
         expected_prev_epoch: Option<i64>,
         holder_id: &str,
     ) -> Result<i64, StoreError> {
+        self.promote_writer_epoch_from(expected_prev_epoch, None, holder_id)
+            .await
+    }
+
+    /// Atomically increment `weft_metadata.writer_epoch`, bind `writer_holder_id`,
+    /// and update this `Store`'s active `WriterFence` upon commit, optionally
+    /// requiring both `expected_prev_epoch` and `expected_prev_holder` to match
+    /// inside the single conditional `UPDATE weft_metadata` statement.
+    pub async fn promote_writer_epoch_from(
+        &self,
+        expected_prev_epoch: Option<i64>,
+        expected_prev_holder: Option<&str>,
+        holder_id: &str,
+    ) -> Result<i64, StoreError> {
         if holder_id.is_empty() || holder_id.contains('\0') {
+            return Err(StoreError::InvalidDatabase);
+        }
+        if expected_prev_holder.is_some_and(|prev| prev.contains('\0')) {
             return Err(StoreError::InvalidDatabase);
         }
         let backend = self.connection.get_database_backend();
@@ -583,6 +600,9 @@ impl Store {
                 .filter(metadata::Column::WriterEpoch.lt(i64::MAX));
             if let Some(prev) = expected_prev_epoch {
                 update = update.filter(metadata::Column::WriterEpoch.eq(prev));
+            }
+            if let Some(prev_holder) = expected_prev_holder {
+                update = update.filter(metadata::Column::WriterHolderId.eq(prev_holder));
             }
             let updated = db!(update.exec(&tx))?;
             if updated.rows_affected != 1 {
@@ -618,15 +638,15 @@ impl Store {
     }
 
     /// Enforce this `Store`'s `WriterFence` inside an already-open write transaction.
-    /// No-op when `Unfenced`; fails immediately when `ReadOnly`; acquires a shared
-    /// metadata lock on PostgreSQL (or reads under `BEGIN IMMEDIATE` on SQLite) and
-    /// requires exact `(writer_epoch, writer_holder_id)` equality when `Active`.
+    /// Fails immediately when `ReadOnly`; acquires a shared metadata lock on PostgreSQL
+    /// (or reads under `BEGIN IMMEDIATE` on SQLite) and requires exact
+    /// `(writer_epoch, writer_holder_id)` equality — `(1, "")` when `Unfenced` and
+    /// `(epoch, holder_id)` when `Active`.
     pub async fn verify_writer_fence(&self, tx: &DatabaseTransaction) -> Result<(), StoreError> {
         let fence = self.writer_fence();
         match fence {
-            WriterFence::Unfenced => Ok(()),
             WriterFence::ReadOnly => Err(StoreError::Fenced),
-            WriterFence::Active { .. } => {
+            WriterFence::Unfenced | WriterFence::Active { .. } => {
                 crate::file_lifecycle::lock_metadata_shared_fenced(tx, &fence)
                     .await
                     .map_err(|error| match error {
