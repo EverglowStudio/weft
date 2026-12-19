@@ -1431,6 +1431,7 @@ async fn find_authorized_lineage(
                     .and_where(Expr::col(Alias::new("hash")).eq(&step.hash))
                     .and_where(Expr::col(Alias::new("status")).eq("ready"))
                     .and_where(Expr::col(Alias::new("item_id")).is_in(item_ids))
+                    .order_by(Alias::new("item_id"), Order::Asc)
                     .to_owned();
                 let local_rows = db!(tx.query_all(&local_query))?;
                 let mut ready_item_ids = Vec::with_capacity(local_rows.len());
@@ -1441,6 +1442,7 @@ async fn find_authorized_lineage(
                         ready_item_ids.push(item_id);
                     }
                 }
+                ready_item_ids.sort();
                 if !ready_item_ids.is_empty() {
                     if !has_publication_table {
                         return Ok(Some(step.lineage));
@@ -1467,7 +1469,9 @@ async fn find_authorized_lineage(
                             Cond::any()
                                 .add(col("o", "namespace").is_in(DERIVED_NAMESPACES))
                                 .add(col("s", "plugin_id").is_in(DERIVED_NAMESPACES)),
-                        );
+                        )
+                        .order_by((Alias::new("o"), Alias::new("item_id")), Order::Asc)
+                        .order_by((Alias::new("o"), Alias::new("canonical_id")), Order::Asc);
                     let pub_rows = db!(tx.query_all(&pub_query))?;
                     let mut derived_sources: std::collections::HashMap<
                         String,
@@ -1493,6 +1497,9 @@ async fn find_authorized_lineage(
                             }
                             _ => {}
                         }
+                    }
+                    for sources in derived_sources.values_mut() {
+                        sources.sort();
                     }
                     // Prefer any independent non-derived Ready File Item in this workspace.
                     for item_id in &ready_item_ids {

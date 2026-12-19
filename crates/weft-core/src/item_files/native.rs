@@ -16,6 +16,9 @@ pub(crate) use runtime::ItemFileRuntime;
 fn file_error(error: ManagedFileError) -> ConnectError {
     match error {
         ManagedFileError::Closed => ConnectError::failed_precondition("file runtime is closed"),
+        ManagedFileError::File(FileError::Fenced) => {
+            ConnectError::failed_precondition("CAS writer epoch is fenced")
+        }
         ManagedFileError::Worker(_)
         | ManagedFileError::File(FileError::Task(_) | FileError::Worker(_)) => {
             ConnectError::internal("file worker stopped unexpectedly")
