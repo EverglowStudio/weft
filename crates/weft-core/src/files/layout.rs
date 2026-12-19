@@ -96,8 +96,13 @@ impl FileStore {
 
     // Retain the lock file: unlinking it would allow processes to lock different inodes.
     pub(super) fn writer(&self) -> FileResult<FileLock> {
+        if matches!(self.writer_fence(), super::FileWriterFence::ReadOnly) {
+            return Err(FileError::Fenced);
+        }
         let file = self.open_lock("writer.lock")?;
-        lock_file_result(FileLock::try_exclusive(file))
+        let lock = lock_file_result(FileLock::try_exclusive(file))?;
+        self.check_writer_fence_locked()?;
+        Ok(lock)
     }
 
     // Release and recovery still exclude cooperative publishers. Distinct objects
@@ -107,7 +112,11 @@ impl FileStore {
         hash: &str,
         wait: Option<&CancellationToken>,
     ) -> FileResult<(FileLock, FileLock)> {
+        if matches!(self.writer_fence(), super::FileWriterFence::ReadOnly) {
+            return Err(FileError::Fenced);
+        }
         let gate = lock_file_result(FileLock::try_shared(self.open_lock("writer.lock")?))?;
+        self.check_writer_fence_locked()?;
         let path = self.sharded_path("locks", hash, "lock")?;
         // Keep the lock inode for all live processes. After a power loss there are
         // no surviving lock holders, so this coordination namespace can be recreated.
@@ -139,7 +148,7 @@ impl FileStore {
         self.open_lock("use.lock")
     }
 
-    fn open_lock(&self, name: &str) -> FileResult<File> {
+    pub(super) fn open_lock(&self, name: &str) -> FileResult<File> {
         let path = self.root.join(name);
         regular_or_missing(&path)?;
         let file = OpenOptions::new()
@@ -206,6 +215,7 @@ impl FileStore {
     }
 
     pub(super) fn staging(&self, kind: &str) -> FileResult<StagedFile> {
+        let _gate = self.check_writer_fence_with_shared_lock()?;
         let directory = self.root.join("staging");
         ensure_directory(&directory)?;
         let path = directory.join(format!("{kind}-{}.tmp", uuid::Uuid::now_v7()));

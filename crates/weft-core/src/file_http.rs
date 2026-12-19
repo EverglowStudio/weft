@@ -21,10 +21,14 @@ use std::{
     task::{Context, Poll},
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
+use subtle::ConstantTimeEq;
 use tokio::{
     sync::{OwnedSemaphorePermit, Semaphore},
     task::JoinHandle,
 };
+
+const CAP_DOMAIN: &[u8] = b"weft.file_http.cap.v1";
+const SCOPED_CAP_DOMAIN: &[u8] = b"weft.file_http.cap.scoped.v1";
 
 pub const FILE_HTTP_PREFIX: &str = "/weft/files/";
 pub const MAX_READ_TTL: Duration = Duration::from_secs(300);
@@ -38,6 +42,13 @@ pub type FileHttpBody = UnsyncBoxBody<Bytes, FileError>;
 /// immediately revokes the ticket and responds `403 Forbidden`.
 pub type TicketAuthorizer =
     Arc<dyn Fn(&str, Option<&str>) -> Pin<Box<dyn Future<Output = bool> + Send>> + Send + Sync>;
+
+/// Live per-request canonical scope resolver for stateless signed HTTP read tickets.
+/// Called on every GET/HEAD request with `hash`; returns the current canonical
+/// authorization scope string (or `None` if `hash` is not currently authorized),
+/// which is authenticated into the keyed-BLAKE3 ticket MAC under `SCOPED_CAP_DOMAIN`.
+pub type TicketScopeResolver =
+    Arc<dyn Fn(&str) -> Pin<Box<dyn Future<Output = Option<String>> + Send>> + Send + Sync>;
 
 struct Capability {
     hash: String,
@@ -53,6 +64,8 @@ pub struct FileHttp {
     readers: Arc<Semaphore>,
     closing: Arc<AtomicBool>,
     validator: Option<TicketAuthorizer>,
+    signing_key: Option<[u8; 32]>,
+    scope_resolver: Option<TicketScopeResolver>,
 }
 
 impl FileHttp {
@@ -64,6 +77,42 @@ impl FileHttp {
             readers: Arc::new(Semaphore::new(MAX_HTTP_READERS)),
             closing: Arc::new(AtomicBool::new(false)),
             validator: None,
+            signing_key: None,
+            scope_resolver: None,
+        }
+    }
+
+    /// Create an instance that issues and validates stateless keyed-BLAKE3 read capabilities
+    /// shareable across hosts holding the same 32-byte signing key.
+    pub fn with_signing_key(store: FileStore, key: [u8; 32]) -> Self {
+        Self {
+            store,
+            tickets: Arc::new(Mutex::new(HashMap::new())),
+            readers: Arc::new(Semaphore::new(MAX_HTTP_READERS)),
+            closing: Arc::new(AtomicBool::new(false)),
+            validator: None,
+            signing_key: Some(key),
+            scope_resolver: None,
+        }
+    }
+
+    /// Create an instance that issues and validates stateless keyed-BLAKE3 read capabilities
+    /// bound to a live canonical authorization scope resolved on every GET/HEAD request.
+    /// Tickets use a distinct MAC domain from unscoped signed tickets and never fall back
+    /// to unscoped verification.
+    pub fn with_signing_key_and_scope_resolver(
+        store: FileStore,
+        key: [u8; 32],
+        scope_resolver: TicketScopeResolver,
+    ) -> Self {
+        Self {
+            store,
+            tickets: Arc::new(Mutex::new(HashMap::new())),
+            readers: Arc::new(Semaphore::new(MAX_HTTP_READERS)),
+            closing: Arc::new(AtomicBool::new(false)),
+            validator: None,
+            signing_key: Some(key),
+            scope_resolver: Some(scope_resolver),
         }
     }
 
@@ -75,6 +124,8 @@ impl FileHttp {
             readers: Arc::new(Semaphore::new(MAX_HTTP_READERS)),
             closing: Arc::new(AtomicBool::new(false)),
             validator: Some(validator),
+            signing_key: None,
+            scope_resolver: None,
         }
     }
 
@@ -116,7 +167,8 @@ impl FileHttp {
     }
 
     /// Only call from a Rust OpenRead handler after authentication and blob authorization.
-    /// Tickets are not persisted and expire on restart; new tickets do not evict valid existing tickets.
+    /// Unsigned tickets are memory-only and expire on restart; signed tickets are stateless and
+    /// remain valid across hosts sharing the same signing key until `expires_unix_ms`.
     pub async fn issue_read(&self, hash: &str, ttl: Duration) -> FileResult<ReadTicket> {
         self.issue_read_scoped(hash, ttl, None).await
     }
@@ -136,6 +188,11 @@ impl FileHttp {
         if ttl.is_zero() || ttl > MAX_READ_TTL {
             return Err(FileError::Invalid("read ticket TTL must be in (0, 300s]"));
         }
+        if self.signing_key.is_some() && self.scope_resolver.is_some() && scope.is_none() {
+            return Err(FileError::Invalid(
+                "scoped signed read ticket requires authorization scope",
+            ));
+        }
         let permit = self
             .readers
             .clone()
@@ -148,13 +205,7 @@ impl FileHttp {
             Ok::<_, FileError>(store.open_reader(&hash)?.manifest)
         })
         .await??;
-        let mut tickets = self
-            .tickets
-            .lock()
-            .map_err(|_| FileError::Invalid("ticket registry unavailable"))?;
-        let now = Instant::now();
-        tickets.retain(|_, value| value.expires > now);
-        if tickets.len() >= MAX_READ_TICKETS {
+        if self.closing.load(Ordering::Acquire) {
             return Err(FileError::Busy);
         }
         let expires_unix_ms = SystemTime::now()
@@ -162,21 +213,48 @@ impl FileHttp {
             .and_then(|time| time.duration_since(UNIX_EPOCH).ok())
             .and_then(|time| u64::try_from(time.as_millis()).ok())
             .ok_or(FileError::Invalid("read ticket clock unavailable"))?;
-        let token = loop {
-            let token = crate::random_secret_hex()
+        let token = if let Some(key) = &self.signing_key {
+            let random_hex = crate::random_secret_hex()
                 .map_err(|_| FileError::Invalid("read ticket randomness unavailable"))?;
-            if !tickets.contains_key(&token) {
-                break token;
+            let random_bytes = decode_hex_32(&random_hex)
+                .ok_or(FileError::Invalid("read ticket randomness unavailable"))?;
+            let mut nonce = [0u8; 8];
+            nonce.copy_from_slice(&random_bytes[..8]);
+            if self.scope_resolver.is_some() {
+                let bound_scope = scope.as_deref().ok_or(FileError::Invalid(
+                    "scoped signed read ticket requires authorization scope",
+                ))?;
+                sign_scoped_ticket_token(key, &manifest.hash, expires_unix_ms, &nonce, bound_scope)
+            } else {
+                sign_ticket_token(key, &manifest.hash, expires_unix_ms, &nonce)
             }
+        } else {
+            let mut tickets = self
+                .tickets
+                .lock()
+                .map_err(|_| FileError::Invalid("ticket registry unavailable"))?;
+            let now = Instant::now();
+            tickets.retain(|_, value| value.expires > now);
+            if tickets.len() >= MAX_READ_TICKETS {
+                return Err(FileError::Busy);
+            }
+            let token = loop {
+                let token = crate::random_secret_hex()
+                    .map_err(|_| FileError::Invalid("read ticket randomness unavailable"))?;
+                if !tickets.contains_key(&token) {
+                    break token;
+                }
+            };
+            tickets.insert(
+                token.clone(),
+                Capability {
+                    hash: manifest.hash.clone(),
+                    expires: now + ttl,
+                    scope,
+                },
+            );
+            token
         };
-        tickets.insert(
-            token.clone(),
-            Capability {
-                hash: manifest.hash.clone(),
-                expires: now + ttl,
-                scope,
-            },
-        );
         Ok(ReadTicket {
             path: format!("{FILE_HTTP_PREFIX}{}?cap={token}", manifest.hash),
             etag: etag(&manifest.hash),
@@ -213,7 +291,7 @@ impl FileHttp {
         {
             return empty(StatusCode::FORBIDDEN);
         }
-        let (expires, scope) = match self.authorize(token, hash) {
+        let (expires, scope) = match self.authorize(token, hash).await {
             Some(found) => found,
             None => return empty(StatusCode::FORBIDDEN),
         };
@@ -326,12 +404,130 @@ impl FileHttp {
         response
     }
 
-    fn authorize(&self, token: &str, hash: &str) -> Option<(Instant, Option<String>)> {
+    async fn authorize(&self, token: &str, hash: &str) -> Option<(Instant, Option<String>)> {
+        if let Some(key) = &self.signing_key {
+            let raw = decode_hex_32(token)?;
+            let expires_be: [u8; 8] = raw[..8].try_into().ok()?;
+            let nonce: [u8; 8] = raw[8..16].try_into().ok()?;
+            let provided_mac = &raw[16..32];
+            let now_instant = Instant::now();
+            let expires_unix_ms = u64::from_be_bytes(expires_be);
+            let now_unix_ms = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .ok()
+                .and_then(|duration| u64::try_from(duration.as_millis()).ok())?;
+            let max_expires_unix_ms = now_unix_ms.saturating_add(MAX_READ_TTL.as_millis() as u64);
+            if expires_unix_ms <= now_unix_ms || expires_unix_ms > max_expires_unix_ms {
+                return None;
+            }
+            let remaining = Duration::from_millis(expires_unix_ms - now_unix_ms);
+            let expires = now_instant.checked_add(remaining)?;
+            if let Some(resolver) = &self.scope_resolver {
+                let scope = (resolver)(hash).await?;
+                let expected_mac = scoped_cap_mac(key, hash, &expires_be, &nonce, &scope);
+                if !bool::from(provided_mac.ct_eq(&expected_mac)) {
+                    return None;
+                }
+                return Some((expires, Some(scope)));
+            }
+            let expected_mac = cap_mac(key, hash, &expires_be, &nonce);
+            if !bool::from(provided_mac.ct_eq(&expected_mac)) {
+                return None;
+            }
+            return Some((expires, None));
+        }
         let mut tickets = self.tickets.lock().ok()?;
         let now = Instant::now();
         tickets.retain(|_, value| value.expires > now);
         let capability = tickets.get(token)?;
         (capability.hash == hash).then(|| (capability.expires, capability.scope.clone()))
+    }
+}
+
+fn cap_mac(key: &[u8; 32], hash: &str, expires_be: &[u8; 8], nonce: &[u8; 8]) -> [u8; 16] {
+    let mut hasher = blake3::Hasher::new_keyed(key);
+    hasher.update(CAP_DOMAIN);
+    hasher.update(hash.as_bytes());
+    hasher.update(expires_be);
+    hasher.update(nonce);
+    let mut mac = [0u8; 16];
+    mac.copy_from_slice(&hasher.finalize().as_bytes()[..16]);
+    mac
+}
+
+fn scoped_cap_mac(
+    key: &[u8; 32],
+    hash: &str,
+    expires_be: &[u8; 8],
+    nonce: &[u8; 8],
+    scope: &str,
+) -> [u8; 16] {
+    let mut hasher = blake3::Hasher::new_keyed(key);
+    hasher.update(SCOPED_CAP_DOMAIN);
+    hasher.update(hash.as_bytes());
+    hasher.update(expires_be);
+    hasher.update(nonce);
+    hasher.update(scope.as_bytes());
+    let mut mac = [0u8; 16];
+    mac.copy_from_slice(&hasher.finalize().as_bytes()[..16]);
+    mac
+}
+
+fn sign_ticket_token(key: &[u8; 32], hash: &str, expires_unix_ms: u64, nonce: &[u8; 8]) -> String {
+    let expires_be = expires_unix_ms.to_be_bytes();
+    let mac = cap_mac(key, hash, &expires_be, nonce);
+    encode_signed_token(&expires_be, nonce, &mac)
+}
+
+fn sign_scoped_ticket_token(
+    key: &[u8; 32],
+    hash: &str,
+    expires_unix_ms: u64,
+    nonce: &[u8; 8],
+    scope: &str,
+) -> String {
+    let expires_be = expires_unix_ms.to_be_bytes();
+    let mac = scoped_cap_mac(key, hash, &expires_be, nonce, scope);
+    encode_signed_token(&expires_be, nonce, &mac)
+}
+
+fn encode_signed_token(expires_be: &[u8; 8], nonce: &[u8; 8], mac: &[u8; 16]) -> String {
+    let mut raw = [0u8; 32];
+    raw[..8].copy_from_slice(expires_be);
+    raw[8..16].copy_from_slice(nonce);
+    raw[16..32].copy_from_slice(mac);
+    encode_hex_32(&raw)
+}
+
+fn encode_hex_32(bytes: &[u8; 32]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(64);
+    for &byte in bytes {
+        out.push(HEX[usize::from(byte >> 4)] as char);
+        out.push(HEX[usize::from(byte & 0x0f)] as char);
+    }
+    out
+}
+
+fn decode_hex_32(token: &str) -> Option<[u8; 32]> {
+    let bytes = token.as_bytes();
+    if bytes.len() != 64 {
+        return None;
+    }
+    let mut out = [0u8; 32];
+    for (slot, pair) in out.iter_mut().zip(bytes.chunks_exact(2)) {
+        let hi = decode_hex_nibble(pair[0])?;
+        let lo = decode_hex_nibble(pair[1])?;
+        *slot = (hi << 4) | lo;
+    }
+    Some(out)
+}
+
+fn decode_hex_nibble(byte: u8) -> Option<u8> {
+    match byte {
+        b'0'..=b'9' => Some(byte - b'0'),
+        b'a'..=b'f' => Some(byte - b'a' + 10),
+        _ => None,
     }
 }
 

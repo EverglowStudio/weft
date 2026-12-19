@@ -1,7 +1,7 @@
 use super::{
-    CHUNK_SIZE, FileError, FileReader, FileResult, MAX_FILE_SIZE, Manifest, ManifestPage,
+    CHUNK_SIZE, FileError, FileLock, FileReader, FileResult, MAX_FILE_SIZE, Manifest, ManifestPage,
     check_cancelled, chunk_offset,
-    layout::{ensure_directory, regular_or_missing, sync_parent},
+    layout::{ensure_directory, lock_file_result, regular_or_missing, sync_parent},
     manifest::{ManifestFile, ManifestWriter, write_header},
     reader::{Pins, ReadPin},
     validate_hash,
@@ -9,11 +9,11 @@ use super::{
 use crate::diagnostics::file_io::{self, Counter, Io, IoKind, Phase, WaitReason};
 use rust_runtime::CancellationToken;
 use std::{
-    fs::{self, File},
+    fs::{self, File, OpenOptions},
     io::{self, Read, Seek, SeekFrom, Write},
     os::unix::fs::MetadataExt,
     path::{Path, PathBuf},
-    sync::{Arc, Mutex},
+    sync::{Arc, Mutex, RwLock},
 };
 
 // Android and HarmonyOS app storage restricts hard links. Move only private staging names,
@@ -40,17 +40,168 @@ use rename_exclusive as publish_staged;
 #[cfg(not(any(target_os = "android", target_env = "ohos")))]
 use std::fs::hard_link as publish_staged;
 
+/// Process-level CAS writer epoch fence enforced on all CAS mutations.
+#[derive(Clone, Debug, PartialEq, Eq, Default)]
+pub enum FileWriterFence {
+    #[default]
+    Unfenced,
+    ReadOnly,
+    Active {
+        epoch: u64,
+        holder_id: String,
+    },
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PersistedWriterEpoch {
+    epoch: u64,
+    holder_id: String,
+}
+
 #[derive(Clone)]
 pub struct FileStore {
     pub(super) root: Arc<PathBuf>,
     root_identity: (u64, u64),
     pins: Pins,
+    writer_fence: Arc<RwLock<FileWriterFence>>,
     pub(super) activity: super::activity::Activity,
 }
 
 impl FileStore {
     pub fn root(&self) -> &Path {
         &self.root
+    }
+
+    pub fn writer_fence(&self) -> FileWriterFence {
+        self.writer_fence
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    pub fn set_writer_fence(&self, fence: FileWriterFence) {
+        *self.writer_fence.write().unwrap_or_else(|e| e.into_inner()) = fence;
+    }
+
+    /// Read the persisted `<cas_root>/writer.epoch` record if present.
+    pub fn read_writer_epoch(&self) -> FileResult<Option<(u64, String)>> {
+        let path = self.root.join("writer.epoch");
+        regular_or_missing(&path)?;
+        let bytes = match fs::read(&path) {
+            Ok(bytes) => bytes,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(error) => return Err(error.into()),
+        };
+        let record: PersistedWriterEpoch = serde_json::from_slice(&bytes)
+            .map_err(|_| FileError::Integrity("invalid writer epoch file"))?;
+        if record.epoch == 0 || record.holder_id.is_empty() || record.holder_id.contains('\0') {
+            return Err(FileError::Integrity("invalid writer epoch record"));
+        }
+        Ok(Some((record.epoch, record.holder_id)))
+    }
+
+    /// Atomically advance `<cas_root>/writer.epoch` under exclusive `writer.lock`
+    /// and update this `FileStore`'s active `FileWriterFence`.
+    pub fn advance_writer_epoch(
+        &self,
+        expected_prev: Option<u64>,
+        new_epoch: u64,
+        holder_id: &str,
+    ) -> FileResult<()> {
+        if new_epoch == 0 || holder_id.is_empty() || holder_id.contains('\0') {
+            return Err(FileError::Invalid(
+                "CAS writer epoch must be >= 1 and holder_id non-empty",
+            ));
+        }
+        let _lock = lock_file_result(FileLock::try_exclusive(self.open_lock("writer.lock")?))?;
+        match self.read_writer_epoch()? {
+            Some((current_epoch, _)) => {
+                if new_epoch <= current_epoch
+                    || expected_prev.is_some_and(|prev| prev != current_epoch)
+                {
+                    return Err(FileError::Fenced);
+                }
+            }
+            None => {
+                if expected_prev.is_some_and(|prev| prev != 0) {
+                    return Err(FileError::Fenced);
+                }
+            }
+        }
+        let payload = serde_json::to_vec(&PersistedWriterEpoch {
+            epoch: new_epoch,
+            holder_id: holder_id.to_owned(),
+        })
+        .map_err(|_| FileError::Invalid("failed to encode writer epoch"))?;
+        let target = self.root.join("writer.epoch");
+        regular_or_missing(&target)?;
+        let tmp = self
+            .root
+            .join(format!("writer.epoch.{}.tmp", uuid::Uuid::now_v7()));
+        let mut options = OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        let write_result = (|| -> FileResult<()> {
+            let mut file = options.open(&tmp)?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                file.set_permissions(fs::Permissions::from_mode(0o600))?;
+            }
+            file.write_all(&payload)?;
+            file.sync_all()?;
+            drop(file);
+            fs::rename(&tmp, &target)?;
+            File::open(self.root.as_path())?.sync_all()?;
+            Ok(())
+        })();
+        if write_result.is_err() {
+            let _ = fs::remove_file(&tmp);
+        }
+        write_result?;
+        self.set_writer_fence(FileWriterFence::Active {
+            epoch: new_epoch,
+            holder_id: holder_id.to_owned(),
+        });
+        Ok(())
+    }
+
+    /// Enforce this `FileStore`'s writer fence while the caller holds `writer.lock`
+    /// (shared or exclusive).
+    pub(super) fn check_writer_fence_locked(&self) -> FileResult<()> {
+        match self.writer_fence() {
+            FileWriterFence::Unfenced => Ok(()),
+            FileWriterFence::ReadOnly => Err(FileError::Fenced),
+            FileWriterFence::Active { epoch, holder_id } => match self.read_writer_epoch()? {
+                Some((disk_epoch, disk_holder))
+                    if disk_epoch == epoch && disk_holder == holder_id =>
+                {
+                    Ok(())
+                }
+                _ => Err(FileError::Fenced),
+            },
+        }
+    }
+
+    /// Verify the writer fence under a shared `writer.lock` guard. Returns `None`
+    /// when `Unfenced`, `Err(FileError::Fenced)` immediately when `ReadOnly`, or
+    /// holds the shared lock across the check and returns it to the caller.
+    pub(super) fn check_writer_fence_with_shared_lock(&self) -> FileResult<Option<FileLock>> {
+        match self.writer_fence() {
+            FileWriterFence::Unfenced => Ok(None),
+            FileWriterFence::ReadOnly => Err(FileError::Fenced),
+            FileWriterFence::Active { .. } => {
+                let gate =
+                    lock_file_result(FileLock::try_shared(self.open_lock("writer.lock")?))?;
+                self.check_writer_fence_locked()?;
+                Ok(Some(gate))
+            }
+        }
     }
 
     /// Confirm that the attached directory still denotes the original CAS root.
@@ -78,6 +229,7 @@ impl FileStore {
             root: Arc::new(root),
             root_identity: (metadata.dev(), metadata.ino()),
             pins: Arc::new(Mutex::new(Default::default())),
+            writer_fence: Arc::new(RwLock::new(FileWriterFence::Unfenced)),
             activity: Default::default(),
         })
     }
@@ -95,6 +247,7 @@ impl FileStore {
         stop: &CancellationToken,
     ) -> FileResult<Manifest> {
         check_cancelled(stop)?;
+        drop(self.check_writer_fence_with_shared_lock()?);
         let _file_use = self.acquire_use()?;
         let source = source.as_ref();
         regular_or_missing(source)?;
@@ -155,6 +308,7 @@ impl FileStore {
         progress: impl FnMut(u64, u64),
     ) -> FileResult<Manifest> {
         check_cancelled(stop)?;
+        drop(self.check_writer_fence_with_shared_lock()?);
         let _file_use = self.acquire_use()?;
         let source = source.as_ref();
         regular_or_missing(source)?;

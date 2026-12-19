@@ -46,6 +46,7 @@ fn item_rpc_mapping_preserves_classification_and_local_database_causes() {
         (ItemError::Conflict, ErrorCode::Aborted),
         (ItemError::Capacity, ErrorCode::ResourceExhausted),
         (ItemError::Schema, ErrorCode::FailedPrecondition),
+        (ItemError::Fenced, ErrorCode::FailedPrecondition),
         (
             ItemError::PropertyNotIndexed {
                 property: "rating".into(),
@@ -86,6 +87,7 @@ fn storage_rpc_mapping_keeps_cleanup_branches_and_existing_codes() {
     for (error, expected) in [
         (StoreError::InvalidDatabase, ErrorCode::InvalidArgument),
         (StoreError::Schema, ErrorCode::FailedPrecondition),
+        (StoreError::Fenced, ErrorCode::FailedPrecondition),
         (StoreError::BrowserStorage, ErrorCode::Unavailable),
     ] {
         assert_eq!(storage_error(error).code, expected);

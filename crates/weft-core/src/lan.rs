@@ -82,39 +82,7 @@ impl LanFileAccess {
         };
         let valid_space =
             valid_space_component(&space.app_id) && valid_space_component(&space.workspace_id);
-
-        let rpc_owner = owner.clone();
-        let rpc_space = space.clone();
-        let authorize: crate::files::FileScopeAuthorizer = Arc::new(move |_ctx, hash| {
-            let owner = rpc_owner.clone();
-            let space = rpc_space.clone();
-            let hash = hash.to_owned();
-            Box::pin(async move {
-                if !valid_space {
-                    return Err(ConnectError::permission_denied(
-                        "item space is not authorized for this endpoint",
-                    ));
-                }
-                if crate::files::validate_hash(&hash).is_err() {
-                    return Err(ConnectError::invalid_argument(
-                        "hash must be 64 lowercase hexadecimal characters",
-                    ));
-                }
-                let Some(auth) = owner.authorize_ready_file_hash(space.clone(), hash).await? else {
-                    return Err(ConnectError::permission_denied(
-                        "blob is not bound to an authorized ready file item",
-                    ));
-                };
-                let encoded = serde_json::to_string(&BoundWorkspaceTicketScope {
-                    app_id: space.app_id,
-                    workspace_id: space.workspace_id,
-                    space_epoch: auth.space_epoch,
-                    lineage: auth.lineage,
-                })
-                .map_err(|_| ConnectError::internal("failed to encode ticket scope"))?;
-                Ok(Some(encoded))
-            })
-        });
+        let authorize = workspace_file_authorizer(owner.clone(), space.clone(), valid_space);
 
         let ticket_owner = owner;
         let ticket_space = space;
@@ -150,6 +118,57 @@ impl LanFileAccess {
         Self::with_authorizers(store, authorize, ticket_authorizer)
     }
 
+    /// Bind LAN/loopback file serving strictly to one `(app_id, workspace_id)` space on `owner`
+    /// using a server-only signing key shared across rolling host generations.
+    ///
+    /// Never derive `signing_key` from the client bearer token. Every `FileHttp` GET/HEAD
+    /// request resolves the live canonical workspace authorization witness (including derived
+    /// lineage and per-hash revocation epochs) and authenticates it into the keyed-BLAKE3
+    /// capability MAC. Empty or invalid space components fail closed.
+    pub fn for_workspace_with_signing_key(
+        store: crate::files::FileStore,
+        owner: Arc<Owner>,
+        app_id: impl Into<String>,
+        workspace_id: impl Into<String>,
+        signing_key: [u8; 32],
+    ) -> Self {
+        let space = crate::items::ItemSpaceKey {
+            app_id: app_id.into(),
+            workspace_id: workspace_id.into(),
+        };
+        let valid_space =
+            valid_space_component(&space.app_id) && valid_space_component(&space.workspace_id);
+        let authorize = workspace_file_authorizer(owner.clone(), space.clone(), valid_space);
+
+        let resolver_owner = owner;
+        let resolver_space = space;
+        let scope_resolver: crate::file_http::TicketScopeResolver = Arc::new(move |hash| {
+            let owner = resolver_owner.clone();
+            let space = resolver_space.clone();
+            let hash = hash.to_owned();
+            Box::pin(async move {
+                if !valid_space || crate::files::validate_hash(&hash).is_err() {
+                    return None;
+                }
+                let auth = owner
+                    .authorize_ready_file_hash(space.clone(), hash)
+                    .await
+                    .ok()??;
+                encode_workspace_ticket_scope(&space, auth).ok()
+            })
+        });
+
+        Self {
+            http: FileHttp::with_signing_key_and_scope_resolver(
+                store.clone(),
+                signing_key,
+                scope_resolver,
+            ),
+            store,
+            authorize,
+        }
+    }
+
     /// Construct authorized LAN/loopback file access with explicit `FileScopeAuthorizer`
     /// and `TicketAuthorizer` hooks. Both `FileService` RPCs and `FileHttp` GET/HEAD
     /// ticket reads enforce their respective authorizers before touching CAS.
@@ -174,6 +193,50 @@ impl LanFileAccess {
     }
 }
 
+fn workspace_file_authorizer(
+    owner: Arc<Owner>,
+    space: crate::items::ItemSpaceKey,
+    valid_space: bool,
+) -> crate::files::FileScopeAuthorizer {
+    Arc::new(move |_ctx, hash| {
+        let owner = owner.clone();
+        let space = space.clone();
+        let hash = hash.to_owned();
+        Box::pin(async move {
+            if !valid_space {
+                return Err(ConnectError::permission_denied(
+                    "item space is not authorized for this endpoint",
+                ));
+            }
+            if crate::files::validate_hash(&hash).is_err() {
+                return Err(ConnectError::invalid_argument(
+                    "hash must be 64 lowercase hexadecimal characters",
+                ));
+            }
+            let Some(auth) = owner.authorize_ready_file_hash(space.clone(), hash).await? else {
+                return Err(ConnectError::permission_denied(
+                    "blob is not bound to an authorized ready file item",
+                ));
+            };
+            let encoded = encode_workspace_ticket_scope(&space, auth)?;
+            Ok(Some(encoded))
+        })
+    })
+}
+
+fn encode_workspace_ticket_scope(
+    space: &crate::items::ItemSpaceKey,
+    auth: crate::items::FileHashAuthorization,
+) -> Result<String, ConnectError> {
+    serde_json::to_string(&BoundWorkspaceTicketScope {
+        app_id: space.app_id.clone(),
+        workspace_id: space.workspace_id.clone(),
+        space_epoch: auth.space_epoch,
+        lineage: auth.lineage,
+    })
+    .map_err(|_| ConnectError::internal("failed to encode ticket scope"))
+}
+
 fn valid_space_component(value: &str) -> bool {
     !value.is_empty() && value.len() <= 128 && !value.contains('\0')
 }
@@ -188,6 +251,7 @@ impl AccessConfig {
 
     /// Mount authorized CAS file access. Configure once so `FileService` and `FileHttp`
     /// share the same ticket registry, authorizers, and reader quota.
+    /// Never derive a capability signing key from the client bearer token.
     pub fn with_files(mut self, files: LanFileAccess) -> Self {
         self.files = Some(files);
         self
@@ -206,6 +270,25 @@ impl AccessConfig {
             owner,
             app_id,
             workspace_id,
+        ))
+    }
+
+    /// Mount workspace-scoped CAS file access with a server-only signing key shared
+    /// across rolling host generations.
+    pub fn with_workspace_files_signing_key(
+        self,
+        store: crate::files::FileStore,
+        owner: Arc<Owner>,
+        app_id: impl Into<String>,
+        workspace_id: impl Into<String>,
+        signing_key: [u8; 32],
+    ) -> Self {
+        self.with_files(LanFileAccess::for_workspace_with_signing_key(
+            store,
+            owner,
+            app_id,
+            workspace_id,
+            signing_key,
         ))
     }
 
@@ -257,6 +340,26 @@ impl LanConfig {
         self.access = self
             .access
             .with_workspace_files(store, owner, app_id, workspace_id);
+        self
+    }
+
+    /// Mount workspace-scoped CAS file access with a server-only signing key shared
+    /// across rolling host generations.
+    pub fn with_workspace_files_signing_key(
+        mut self,
+        store: crate::files::FileStore,
+        owner: Arc<Owner>,
+        app_id: impl Into<String>,
+        workspace_id: impl Into<String>,
+        signing_key: [u8; 32],
+    ) -> Self {
+        self.access = self.access.with_workspace_files_signing_key(
+            store,
+            owner,
+            app_id,
+            workspace_id,
+            signing_key,
+        );
         self
     }
 
@@ -397,7 +500,27 @@ pub async fn serve_lan_service(
     stop: CancellationToken,
     config: LanConfig,
 ) -> io::Result<()> {
-    serve_authenticated(listener, service, stop, config.access, Some(config.tls)).await
+    serve_lan_service_with_grace(listener, service, stop, config, Duration::from_secs(2)).await
+}
+
+/// Serve TLS-authenticated LAN requests with an explicit graceful drain budget
+/// after `stop` is cancelled.
+pub async fn serve_lan_service_with_grace(
+    listener: TcpListener,
+    service: crate::rpc::Service,
+    stop: CancellationToken,
+    config: LanConfig,
+    grace: Duration,
+) -> io::Result<()> {
+    serve_authenticated(
+        listener,
+        service,
+        stop,
+        config.access,
+        Some(config.tls),
+        grace,
+    )
+    .await
 }
 
 /// Authenticated loopback HTTP entry point for a Caddy HTTPS reverse proxy upstream or SSH tunnel target.
@@ -409,13 +532,26 @@ pub async fn serve_ssh_loopback_service(
     stop: CancellationToken,
     access: AccessConfig,
 ) -> io::Result<()> {
+    serve_ssh_loopback_service_with_grace(listener, service, stop, access, Duration::from_secs(2))
+        .await
+}
+
+/// Authenticated loopback HTTP entry point with an explicit graceful drain budget
+/// after `stop` is cancelled.
+pub async fn serve_ssh_loopback_service_with_grace(
+    listener: TcpListener,
+    service: crate::rpc::Service,
+    stop: CancellationToken,
+    access: AccessConfig,
+    grace: Duration,
+) -> io::Result<()> {
     if !listener.local_addr()?.ip().is_loopback() {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
             "authenticated HTTP requires a loopback listener",
         ));
     }
-    serve_authenticated(listener, service, stop, access, None).await
+    serve_authenticated(listener, service, stop, access, None, grace).await
 }
 
 async fn serve_authenticated(
@@ -424,6 +560,7 @@ async fn serve_authenticated(
     stop: CancellationToken,
     access: AccessConfig,
     tls: Option<Arc<rustls::ServerConfig>>,
+    grace: Duration,
 ) -> io::Result<()> {
     let acceptor = tls.map(tokio_rustls::TlsAcceptor::from);
     let file_http = access.files.as_ref().map(LanFileAccess::file_http);
@@ -470,18 +607,18 @@ async fn serve_authenticated(
     };
     drop(listener);
     stop.cancel();
-    if let Some(handler) = &file_handler {
-        handler.begin_close();
-    }
-    if let Some(http) = &file_http {
-        http.begin_close();
-    }
-    if tokio::time::timeout(Duration::from_secs(2), async {
+    if tokio::time::timeout(grace, async {
         while connections.join_next().await.is_some() {}
     })
     .await
     .is_err()
     {
+        if let Some(handler) = &file_handler {
+            handler.begin_close();
+        }
+        if let Some(http) = &file_http {
+            http.begin_close();
+        }
         connections.abort_all();
         while connections.join_next().await.is_some() {}
     }

@@ -452,7 +452,7 @@ pub fn storage_error(error: StoreError) -> ConnectError {
     let message = error.to_string();
     let mapped = match error {
         StoreError::InvalidDatabase => ConnectError::invalid_argument(message),
-        StoreError::Schema => ConnectError::failed_precondition(message),
+        StoreError::Schema | StoreError::Fenced => ConnectError::failed_precondition(message),
         StoreError::Database(_) | StoreError::BrowserStorage | StoreError::Cleanup { .. } => {
             ConnectError::unavailable(message)
         }

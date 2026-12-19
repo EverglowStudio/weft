@@ -189,6 +189,7 @@ impl FileStore {
         if size > MAX_FILE_SIZE {
             return Err(FileError::Invalid("source type or size out of bounds"));
         }
+        let _gate = self.check_writer_fence_with_shared_lock()?;
         let file_use = self.acquire_use()?;
         let path = recovery_path(path.as_ref())?;
         if path.starts_with(self.root.as_ref())
@@ -232,6 +233,7 @@ impl FileStore {
     /// any queued seal have joined. The caller then removes its raw recovery name
     /// and releases its reservation. This is targeted scratch cleanup, not CAS GC.
     pub fn discard_owned_file(&self, recovery: impl AsRef<Path>) -> FileResult<()> {
+        let _gate = self.check_writer_fence_with_shared_lock()?;
         let _file_use = self.acquire_use()?;
         let recovery = recovery_path(recovery.as_ref())?;
         let mut removed = false;
@@ -273,6 +275,9 @@ impl FileStore {
             return Err(FileError::Invalid(
                 "owned candidate belongs to another file store",
             ));
+        }
+        if matches!(self.writer_fence(), super::FileWriterFence::ReadOnly) {
+            return Err(FileError::Fenced);
         }
         owned.check_sources()?;
         let _writer = self.object_writer(&owned.summary.hash, Some(stop))?;

@@ -24,9 +24,10 @@ mod transfer;
 mod release_tests;
 
 pub use activity::FileActivity;
-pub use disk::FileStore;
+pub use disk::{FileStore, FileWriterFence};
 pub use layout::FileLock;
 pub use manifest::{Manifest, ManifestPage};
+pub type FileManifest = Manifest;
 pub use network::{
     FileAuthorizer, FileClient, FileHandler, FileRemote, FileScopeAuthorizer, fixed_file_remote,
     handler_with_http_authorized, handler_with_http_scoped_authorized, service,
@@ -62,6 +63,8 @@ pub enum FileError {
     Integrity(&'static str),
     #[error("the file store has a conflicting user or writer")]
     Busy,
+    #[error("CAS writer epoch is fenced")]
+    Fenced,
     #[error("exact file release at {stage:?} ({state:?}): {source}")]
     Release {
         stage: ReleaseStage,

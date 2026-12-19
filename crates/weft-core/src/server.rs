@@ -60,7 +60,7 @@ pub async fn serve_tcp_service(
     };
     drop(listener);
     stop.cancel();
-    drain_connections(&mut connections).await;
+    drain_connections(&mut connections, Duration::from_secs(2)).await;
     result
 }
 #[cfg(unix)]
@@ -85,7 +85,17 @@ pub async fn serve_unix_service(
     service: crate::rpc::Service,
     stop: CancellationToken,
 ) -> io::Result<()> {
-    serve_unix_http2(listener, service, stop, || {}).await
+    serve_unix_service_with_grace(listener, service, stop, Duration::from_secs(2)).await
+}
+
+#[cfg(unix)]
+pub async fn serve_unix_service_with_grace(
+    listener: tokio::net::UnixListener,
+    service: crate::rpc::Service,
+    stop: CancellationToken,
+    grace: Duration,
+) -> io::Result<()> {
+    serve_unix_http2(listener, service, stop, grace, || {}).await
 }
 
 /// Authorized local CAS access mounted on a UDS listener alongside Connect RPC.
@@ -129,6 +139,26 @@ pub async fn serve_unix_service_with_files(
     files: Option<UnixFileAccess>,
     stop: CancellationToken,
 ) -> io::Result<()> {
+    serve_unix_service_with_files_with_grace(
+        listener,
+        service,
+        files,
+        stop,
+        Duration::from_secs(2),
+    )
+    .await
+}
+
+/// Serve local Connect RPC alongside authorized CAS FileService and FileHttp with an explicit
+/// graceful drain budget after `stop` is cancelled.
+#[cfg(unix)]
+pub async fn serve_unix_service_with_files_with_grace(
+    listener: tokio::net::UnixListener,
+    service: crate::rpc::Service,
+    files: Option<UnixFileAccess>,
+    stop: CancellationToken,
+    grace: Duration,
+) -> io::Result<()> {
     let file_http = files.as_ref().map(|access| access.http.clone());
     let file_handler = files.map(|access| {
         crate::files::handler_with_http_scoped_authorized(
@@ -138,7 +168,7 @@ pub async fn serve_unix_service_with_files(
         )
     });
     let service = unix_with_files(service, file_http.clone(), file_handler.clone());
-    let result = serve_unix_http2(listener, service, stop, || {
+    let result = serve_unix_http2(listener, service, stop, grace, || {
         if let Some(handler) = &file_handler {
             handler.begin_close();
         }
@@ -161,7 +191,8 @@ async fn serve_unix_http2<S, B>(
     listener: tokio::net::UnixListener,
     service: S,
     stop: CancellationToken,
-    on_stopping: impl FnOnce(),
+    grace: Duration,
+    on_force_close: impl FnOnce(),
 ) -> io::Result<()>
 where
     S: Service<
@@ -203,8 +234,7 @@ where
     };
     drop(listener);
     stop.cancel();
-    on_stopping();
-    drain_connections(&mut connections).await;
+    drain_connections_with_force_close(&mut connections, grace, on_force_close).await;
     result
 }
 
@@ -285,14 +315,24 @@ fn error_response(status: StatusCode, body: &'static [u8]) -> http::Response<Con
     );
     response
 }
-async fn drain_connections(connections: &mut JoinSet<()>) {
-    // Stop accepting new requests and let in-flight calls finish; allow long-lived watches up to two seconds, then cancel and join tasks.
-    if tokio::time::timeout(Duration::from_secs(2), async {
+
+async fn drain_connections(connections: &mut JoinSet<()>, grace: Duration) {
+    drain_connections_with_force_close(connections, grace, || {}).await;
+}
+
+async fn drain_connections_with_force_close(
+    connections: &mut JoinSet<()>,
+    grace: Duration,
+    on_force_close: impl FnOnce(),
+) {
+    // Stop accepting new requests and let in-flight calls finish within `grace`, then force-close, abort, and join tasks.
+    if tokio::time::timeout(grace, async {
         while connections.join_next().await.is_some() {}
     })
     .await
     .is_err()
     {
+        on_force_close();
         connections.abort_all();
         while connections.join_next().await.is_some() {}
     }

@@ -416,6 +416,7 @@ fn rpc_error(error: FileError) -> ConnectError {
         FileError::Invalid(message) => ConnectError::invalid_argument(message),
         FileError::Integrity(message) => ConnectError::data_loss(message),
         FileError::Busy => ConnectError::resource_exhausted("file capacity exhausted"),
+        FileError::Fenced => ConnectError::failed_precondition("CAS writer epoch is fenced"),
         FileError::Io(error) if error.kind() == std::io::ErrorKind::NotFound => {
             ConnectError::not_found("file not found")
         }

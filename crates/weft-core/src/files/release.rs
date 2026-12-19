@@ -180,6 +180,9 @@ impl FileStore {
     /// automatically completed from an old recovery record. No business checks run here.
     pub fn try_release_exact(&self, expected: &Manifest) -> FileResult<ExactReleaseGuard> {
         expected.validate()?;
+        if matches!(self.writer_fence(), super::FileWriterFence::ReadOnly) {
+            return Err(FileError::Fenced);
+        }
         let gate = lock_file_result(FileLock::try_exclusive(self.open_use_lock()?))?;
         let writer = self.writer()?;
         let names = Names {

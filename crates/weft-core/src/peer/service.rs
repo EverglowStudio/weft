@@ -18,14 +18,23 @@ pub struct PeerService {
 
 impl PeerService {
     pub fn new(owner: Arc<Owner>, scope: PeerScope) -> Result<Self, RouteError> {
+        Self::with_generation(owner, scope, uuid::Uuid::now_v7().to_string())
+    }
+
+    pub fn with_generation(
+        owner: Arc<Owner>,
+        scope: PeerScope,
+        generation: String,
+    ) -> Result<Self, RouteError> {
         scope.validate()?;
         component(owner.identity())?;
+        component(&generation)?;
         Ok(Self {
             identity: PeerIdentity {
                 app_id: scope.app_id,
                 workspace_id: scope.workspace_id,
                 node_id: owner.identity().to_owned(),
-                service_generation: uuid::Uuid::now_v7().to_string(),
+                service_generation: generation,
                 ..Default::default()
             },
             owner,
