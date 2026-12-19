@@ -159,7 +159,17 @@ async fn row_count_and_database_failures_roll_back(url: &str) {
                         .integer()
                         .not_null(),
                 )
-                .col(ColumnDef::new(Alias::new("owner_id")).string().not_null()),
+                .col(ColumnDef::new(Alias::new("owner_id")).string().not_null())
+                .col(
+                    ColumnDef::new(Alias::new("writer_epoch"))
+                        .big_integer()
+                        .not_null(),
+                )
+                .col(
+                    ColumnDef::new(Alias::new("writer_holder_id"))
+                        .string()
+                        .not_null(),
+                ),
         )
         .await
         .unwrap();
@@ -172,8 +182,16 @@ async fn row_count_and_database_failures_roll_back(url: &str) {
                         Alias::new("id"),
                         Alias::new("schema_version"),
                         Alias::new("owner_id"),
+                        Alias::new("writer_epoch"),
+                        Alias::new("writer_holder_id"),
                     ])
-                    .values_panic([1.into(), original.1.into(), original.2.clone().into()]),
+                    .values_panic([
+                        1.into(),
+                        original.1.into(),
+                        original.2.clone().into(),
+                        1_i64.into(),
+                        "".into(),
+                    ]),
             )
             .await
             .unwrap();

@@ -9,6 +9,8 @@ pub(crate) mod metadata {
         pub id: i32,
         pub schema_version: i32,
         pub owner_id: String,
+        pub writer_epoch: i64,
+        pub writer_holder_id: String,
     }
 
     #[derive(Copy, Clone, Debug, EnumIter, DeriveRelation)]

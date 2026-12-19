@@ -38,6 +38,8 @@ pub enum LedgerError {
     Corrupt,
     #[error("revision does not belong to this command")]
     InvalidRevision,
+    #[error("database writer epoch is fenced")]
+    Fenced,
     #[error("ledger database operation failed")]
     Database(#[from] DbErr),
     #[error(transparent)]
@@ -53,6 +55,24 @@ pub async fn begin(conn: &DatabaseConnection) -> Result<DatabaseTransaction, DbE
             .then_some(sea_orm::SqliteTransactionMode::Immediate),
         ..Default::default()
     }))
+}
+
+/// Start a write transaction and enforce `store`'s `WriterFence` before returning.
+pub async fn begin_fenced(store: &crate::Store) -> Result<DatabaseTransaction, crate::StoreError> {
+    if matches!(store.writer_fence(), crate::WriterFence::ReadOnly) {
+        return Err(crate::StoreError::Fenced);
+    }
+    let tx = begin(&store.connection).await?;
+    if let Err(error) = store.verify_writer_fence(&tx).await {
+        return match db!(tx.rollback()) {
+            Ok(()) => Err(error),
+            Err(cleanup) => Err(crate::StoreError::Cleanup {
+                primary: Box::new(error),
+                cleanup: Box::new(cleanup.into()),
+            }),
+        };
+    }
+    Ok(tx)
 }
 
 pub async fn finish<T, E>(
@@ -128,6 +148,52 @@ where
         value: impl Into<Value>,
     ) -> Result<Self, LedgerError> {
         let transaction = begin(conn).await?;
+        match lock(&transaction, entity, key, value).await {
+            Ok(state) => Ok(Self {
+                transaction,
+                original: state.clone(),
+                state,
+            }),
+            Err(error) => {
+                finish(
+                    transaction,
+                    Err(error),
+                    LedgerError::from,
+                    LedgerError::Rollback,
+                )
+                .await
+            }
+        }
+    }
+
+    pub async fn open_fenced(
+        store: &crate::Store,
+        entity: E,
+        key: E::Column,
+        value: impl Into<Value>,
+    ) -> Result<Self, LedgerError> {
+        let fence = store.writer_fence();
+        if matches!(fence, crate::WriterFence::ReadOnly) {
+            return Err(LedgerError::Fenced);
+        }
+        let transaction = begin(&store.connection).await?;
+        if !matches!(fence, crate::WriterFence::Unfenced)
+            && let Err(error) =
+                crate::file_lifecycle::lock_metadata_shared_fenced(&transaction, &fence).await
+        {
+            let primary = match error {
+                crate::file_lifecycle::LockError::Fenced => LedgerError::Fenced,
+                crate::file_lifecycle::LockError::MetadataRowCount => LedgerError::Corrupt,
+                crate::file_lifecycle::LockError::Database(error) => LedgerError::Database(error),
+            };
+            return finish(
+                transaction,
+                Err(primary),
+                LedgerError::from,
+                LedgerError::Rollback,
+            )
+            .await;
+        }
         match lock(&transaction, entity, key, value).await {
             Ok(state) => Ok(Self {
                 transaction,

@@ -385,6 +385,8 @@ pub enum ItemError {
     Capacity,
     #[error("item storage schema or projection is inconsistent")]
     Schema,
+    #[error("database writer epoch is fenced")]
+    Fenced,
     #[error("metadata schema constraint violated")]
     SchemaViolation,
     #[error("metadata property has no enabled value index")]

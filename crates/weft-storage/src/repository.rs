@@ -1,8 +1,10 @@
 use crate::entities::metadata;
 use sea_orm::{
-    ConnectOptions, ConnectionTrait, Database, DatabaseConnection, DbBackend, DbErr, EntityTrait,
-    Schema, Set, TransactionTrait, sea_query::OnConflict,
+    ColumnTrait, ConnectOptions, ConnectionTrait, Database, DatabaseConnection,
+    DatabaseTransaction, DbBackend, DbErr, EntityTrait, QueryFilter, Schema, Set, TransactionTrait,
+    sea_query::{Expr, OnConflict},
 };
+use std::sync::{Arc, RwLock};
 #[cfg(not(target_arch = "wasm32"))]
 use std::time::Duration;
 
@@ -27,10 +29,22 @@ macro_rules! db {
 
 pub(crate) use db;
 
-const SCHEMA_VERSION: i32 = 7;
+const SCHEMA_VERSION: i32 = 8;
 const METADATA_ID: i32 = 1;
 #[cfg(not(target_arch = "wasm32"))]
 const SQLITE_READ_POOL_MAX_CONNECTIONS: u32 = 4;
+
+/// Process-level writer epoch fence enforced on database write transactions.
+#[derive(Clone, Debug, PartialEq, Eq, Default)]
+pub enum WriterFence {
+    #[default]
+    Unfenced,
+    ReadOnly,
+    Active {
+        epoch: i64,
+        holder_id: String,
+    },
+}
 
 #[derive(Clone, Debug, thiserror::Error)]
 pub enum StoreError {
@@ -38,6 +52,8 @@ pub enum StoreError {
     InvalidDatabase,
     #[error("database schema is unavailable or unsupported; run the server migration first")]
     Schema,
+    #[error("database writer epoch is fenced")]
+    Fenced,
     #[error("database operation failed")]
     Database(#[from] crate::DatabaseError),
     #[error("browser OPFS storage is unavailable or already owned by another worker")]
@@ -60,6 +76,7 @@ pub struct Store {
     pub(crate) connection: DatabaseConnection,
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) read_connection: Option<DatabaseConnection>,
+    pub(crate) writer_fence: Arc<RwLock<WriterFence>>,
     pub(crate) body_cache: std::sync::Mutex<crate::items::BodyCache>,
     pub(crate) item_cache: std::sync::Mutex<crate::items::ItemCache>,
     #[cfg(not(target_arch = "wasm32"))]
@@ -176,6 +193,7 @@ impl Store {
             connection,
             #[cfg(not(target_arch = "wasm32"))]
             read_connection: None,
+            writer_fence: Arc::new(RwLock::new(WriterFence::Unfenced)),
             body_cache: Default::default(),
             item_cache: Default::default(),
             #[cfg(not(target_arch = "wasm32"))]
@@ -347,7 +365,7 @@ impl Store {
         let row = db!(metadata::Entity::find_by_id(METADATA_ID).one(connection))
             .map_err(|_| StoreError::Schema)?
             .ok_or(StoreError::Schema)?;
-        if row.schema_version != SCHEMA_VERSION {
+        if row.schema_version != SCHEMA_VERSION || row.writer_epoch < 1 {
             return Err(StoreError::Schema);
         }
         crate::items::validate_schema(connection)
@@ -400,7 +418,7 @@ impl Store {
                 .map_err(|_| StoreError::Schema)?
                 .ok_or(StoreError::Schema)?;
             // Reject old layouts before any DDL, even when all domain tables are empty.
-            if metadata.schema_version != SCHEMA_VERSION {
+            if metadata.schema_version != SCHEMA_VERSION || metadata.writer_epoch < 1 {
                 return Err(StoreError::Schema);
             }
         } else if names.iter().any(|name| name.starts_with("weft_")) {
@@ -416,6 +434,8 @@ impl Store {
             id: Set(METADATA_ID),
             schema_version: Set(SCHEMA_VERSION),
             owner_id: Set(format!("owner-{}", uuid::Uuid::now_v7())),
+            writer_epoch: Set(1),
+            writer_holder_id: Set(String::new()),
         })
         .on_conflict(
             OnConflict::column(metadata::Column::Id)
@@ -427,6 +447,7 @@ impl Store {
             .await
             .map_err(|error| match error {
                 crate::items::ItemError::Database(error) => StoreError::Database(error),
+                crate::items::ItemError::Fenced => StoreError::Fenced,
                 _ => StoreError::Schema,
             })?;
         crate::pairings::create_schema(&transaction).await?;
@@ -480,6 +501,7 @@ impl Store {
             store: tokio::sync::Mutex::new(Self {
                 connection,
                 read_connection: None,
+                writer_fence: Arc::new(RwLock::new(WriterFence::ReadOnly)),
                 body_cache: Default::default(),
                 item_cache: Default::default(),
                 item_read_snapshot: Some(PinnedItemReads {
@@ -497,6 +519,125 @@ impl Store {
         })
     }
 
+    /// Return this handle's current writer epoch fence.
+    pub fn writer_fence(&self) -> WriterFence {
+        self.writer_fence
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    /// Update this handle's writer epoch fence. Cloned handles that share this
+    /// fence (such as `JobStore`) observe the change immediately.
+    pub fn set_writer_fence(&self, fence: WriterFence) {
+        *self.writer_fence.write().unwrap_or_else(|e| e.into_inner()) = fence;
+    }
+
+    /// Borrow a shared handle to this store's live `WriterFence` for sibling
+    /// domain stores (`JobStore`, etc.) that share the underlying connection.
+    pub fn writer_fence_handle(&self) -> Arc<RwLock<WriterFence>> {
+        Arc::clone(&self.writer_fence)
+    }
+
+    /// Read the current persisted `(writer_epoch, writer_holder_id)` from `weft_metadata`.
+    pub async fn writer_epoch(&self) -> Result<(i64, String), StoreError> {
+        let row = db!(metadata::Entity::find_by_id(METADATA_ID).one(&self.connection))?
+            .ok_or(StoreError::Schema)?;
+        if row.schema_version != SCHEMA_VERSION || row.writer_epoch < 1 {
+            return Err(StoreError::Schema);
+        }
+        Ok((row.writer_epoch, row.writer_holder_id))
+    }
+
+    /// Atomically increment `weft_metadata.writer_epoch`, bind `writer_holder_id`,
+    /// and update this `Store`'s active `WriterFence` upon commit.
+    pub async fn promote_writer_epoch(
+        &self,
+        expected_prev_epoch: Option<i64>,
+        holder_id: &str,
+    ) -> Result<i64, StoreError> {
+        if holder_id.is_empty() || holder_id.contains('\0') {
+            return Err(StoreError::InvalidDatabase);
+        }
+        let backend = self.connection.get_database_backend();
+        let tx = db!(self
+            .connection
+            .begin_with_options(sea_orm::TransactionOptions {
+                isolation_level: (backend == DbBackend::Postgres)
+                    .then_some(sea_orm::IsolationLevel::ReadCommitted),
+                sqlite_transaction_mode: (backend == DbBackend::Sqlite)
+                    .then_some(sea_orm::SqliteTransactionMode::Immediate),
+                ..Default::default()
+            }))?;
+        let result = async {
+            use sea_orm::sea_query::ExprTrait;
+            let mut update = metadata::Entity::update_many()
+                .col_expr(
+                    metadata::Column::WriterEpoch,
+                    Expr::col(metadata::Column::WriterEpoch).add(1),
+                )
+                .col_expr(metadata::Column::WriterHolderId, Expr::value(holder_id))
+                .filter(metadata::Column::Id.eq(METADATA_ID))
+                .filter(metadata::Column::SchemaVersion.eq(SCHEMA_VERSION))
+                .filter(metadata::Column::WriterEpoch.gte(1))
+                .filter(metadata::Column::WriterEpoch.lt(i64::MAX));
+            if let Some(prev) = expected_prev_epoch {
+                update = update.filter(metadata::Column::WriterEpoch.eq(prev));
+            }
+            let updated = db!(update.exec(&tx))?;
+            if updated.rows_affected != 1 {
+                let existing = db!(metadata::Entity::find_by_id(METADATA_ID).one(&tx))?
+                    .ok_or(StoreError::Schema)?;
+                if existing.schema_version != SCHEMA_VERSION || existing.writer_epoch < 1 {
+                    return Err(StoreError::Schema);
+                }
+                return Err(StoreError::Fenced);
+            }
+            let row = db!(metadata::Entity::find_by_id(METADATA_ID).one(&tx))?
+                .ok_or(StoreError::Schema)?;
+            Ok::<i64, StoreError>(row.writer_epoch)
+        }
+        .await;
+        match result {
+            Ok(new_epoch) => {
+                db!(tx.commit())?;
+                self.set_writer_fence(WriterFence::Active {
+                    epoch: new_epoch,
+                    holder_id: holder_id.to_owned(),
+                });
+                Ok(new_epoch)
+            }
+            Err(primary) => match db!(tx.rollback()) {
+                Ok(()) => Err(primary),
+                Err(cleanup) => Err(StoreError::Cleanup {
+                    primary: Box::new(primary),
+                    cleanup: Box::new(cleanup.into()),
+                }),
+            },
+        }
+    }
+
+    /// Enforce this `Store`'s `WriterFence` inside an already-open write transaction.
+    /// No-op when `Unfenced`; fails immediately when `ReadOnly`; acquires a shared
+    /// metadata lock on PostgreSQL (or reads under `BEGIN IMMEDIATE` on SQLite) and
+    /// requires exact `(writer_epoch, writer_holder_id)` equality when `Active`.
+    pub async fn verify_writer_fence(&self, tx: &DatabaseTransaction) -> Result<(), StoreError> {
+        let fence = self.writer_fence();
+        match fence {
+            WriterFence::Unfenced => Ok(()),
+            WriterFence::ReadOnly => Err(StoreError::Fenced),
+            WriterFence::Active { .. } => {
+                crate::file_lifecycle::lock_metadata_shared_fenced(tx, &fence)
+                    .await
+                    .map_err(|error| match error {
+                        crate::file_lifecycle::LockError::MetadataRowCount => StoreError::Schema,
+                        crate::file_lifecycle::LockError::Fenced => StoreError::Fenced,
+                        crate::file_lifecycle::LockError::Database(error) => error.into(),
+                    })
+            }
+        }
+    }
+
     /// The persistent identity shared by platform services and domain repositories.
     pub async fn identity(&self) -> Result<String, StoreError> {
         Self::identity_in(&self.connection).await
@@ -506,7 +647,7 @@ impl Store {
     pub async fn identity_in(connection: &impl ConnectionTrait) -> Result<String, StoreError> {
         let row = db!(metadata::Entity::find_by_id(METADATA_ID).one(connection))?
             .ok_or(StoreError::Schema)?;
-        if row.schema_version != SCHEMA_VERSION {
+        if row.schema_version != SCHEMA_VERSION || row.writer_epoch < 1 {
             return Err(StoreError::Schema);
         }
         Ok(row.owner_id)

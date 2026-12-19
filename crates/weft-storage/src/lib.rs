@@ -25,7 +25,7 @@ pub use file_lifecycle::lock_file_lifecycle;
 pub use offline::{OfflineCheck, OfflineFileCursor, OfflineReadyFile, OfflineReadyPage};
 #[cfg(not(target_arch = "wasm32"))]
 pub use repository::ItemReadSnapshot;
-pub use repository::{Store, StoreError};
+pub use repository::{Store, StoreError, WriterFence};
 
 pub fn random_secret_hex() -> Result<String, getrandom::Error> {
     const HEX: &[u8; 16] = b"0123456789abcdef";

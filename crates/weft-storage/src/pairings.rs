@@ -1,8 +1,8 @@
 //! Single-user pairing persistence. Credentials are stored in plaintext by user agreement; only PairingState is exposed to the UI.
-use crate::{Store, repository::db};
+use crate::{Store, StoreError, WriterFence, repository::db};
 use sea_orm::{
     ColumnTrait, ConnectionTrait, DatabaseTransaction, EntityTrait, PaginatorTrait, QueryFilter,
-    QueryOrder, QuerySelect, Schema, Set, TransactionTrait,
+    QueryOrder, QuerySelect, Schema, Set,
     sea_query::{Expr, OnConflict},
 };
 use std::{fmt, net::IpAddr};
@@ -80,6 +80,8 @@ pub enum PairingError {
     InvalidRoute,
     #[error("pairing capacity reached (64 records including disabled)")]
     Capacity,
+    #[error("pairing database writer epoch is fenced")]
+    Fenced,
     #[error("pairing database operation failed")]
     Database,
 }
@@ -134,9 +136,15 @@ impl Store {
     /// Atomically replace the same namespace/id. enabled=false retains credentials, but callers must not connect automatically.
     pub async fn pairing_save(&self, record: PairingRecord) -> Result<PairingState, PairingError> {
         record.validate()?;
+        if matches!(self.writer_fence(), WriterFence::ReadOnly) {
+            return Err(PairingError::Fenced);
+        }
         let state = record.state();
-        let transaction = db!(self.connection.begin())?;
+        let transaction = crate::ledger::begin(&self.connection).await?;
         let result = async {
+            self.verify_writer_fence(&transaction)
+                .await
+                .map_err(pairing_fence_error)?;
             lock_capacity(&transaction).await?;
             let exists = db!(entity::Entity::find_by_id((
                 record.app_id.clone(),
@@ -238,8 +246,14 @@ impl Store {
         id: &str,
     ) -> Result<bool, PairingError> {
         validate_key(app_id, workspace_id, id)?;
-        let transaction = db!(self.connection.begin())?;
+        if matches!(self.writer_fence(), WriterFence::ReadOnly) {
+            return Err(PairingError::Fenced);
+        }
+        let transaction = crate::ledger::begin(&self.connection).await?;
         let result = async {
+            self.verify_writer_fence(&transaction)
+                .await
+                .map_err(pairing_fence_error)?;
             lock_capacity(&transaction).await?;
             Ok(db!(entity::Entity::delete_by_id((
                 app_id.to_owned(),
@@ -252,6 +266,13 @@ impl Store {
         }
         .await;
         finish(transaction, result).await
+    }
+}
+
+fn pairing_fence_error(error: StoreError) -> PairingError {
+    match error {
+        StoreError::Fenced => PairingError::Fenced,
+        _ => PairingError::Database,
     }
 }
 

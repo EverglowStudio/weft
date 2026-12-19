@@ -88,6 +88,7 @@ pub(super) async fn current_cursor(
             // cursor if no discovery poll observed the intervening clock.
             let owner = Store::identity_in(db).await.map_err(|error| match error {
                 crate::StoreError::Database(error) => ItemError::Database(error),
+                crate::StoreError::Fenced => ItemError::Fenced,
                 _ => ItemError::Schema,
             })?;
             let mut hash = blake3::Hasher::new_derive_key("weft.item.body.empty-index.v1");

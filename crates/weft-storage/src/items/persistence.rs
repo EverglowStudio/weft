@@ -33,10 +33,9 @@ pub(super) fn shards(key: &ItemSpaceKey) -> sea_orm::Select<shard::Entity> {
         .filter(shard::Column::AppId.eq(&key.app_id))
         .filter(shard::Column::WorkspaceId.eq(&key.workspace_id))
 }
-/// Start a transaction without a database-wide file-reference fence. Pure body
-/// operations lock only their Item/body rows and the final publication clock.
-/// Organization and file lifecycle operations must use `begin` instead.
-pub(super) async fn begin_transaction(store: &Store) -> ItemResult<DatabaseTransaction> {
+/// Start a raw transaction without writer-epoch fencing (for read-only snapshots
+/// such as `item_body_page` that do not mutate durable state).
+pub(super) async fn begin_raw_transaction(store: &Store) -> ItemResult<DatabaseTransaction> {
     let backend = store.connection.get_database_backend();
     let tx = db!(store
         .connection
@@ -49,13 +48,37 @@ pub(super) async fn begin_transaction(store: &Store) -> ItemResult<DatabaseTrans
         }))?;
     Ok(tx)
 }
+/// Start a fenced write transaction without a database-wide file-reference lock.
+/// Pure body operations enforce the store's `WriterFence`, then lock only their
+/// Item/body rows and the final publication clock. Organization and file lifecycle
+/// operations must use `begin` instead.
+pub(super) async fn begin_transaction(store: &Store) -> ItemResult<DatabaseTransaction> {
+    if matches!(store.writer_fence(), crate::WriterFence::ReadOnly) {
+        return Err(ItemError::Fenced);
+    }
+    let tx = begin_raw_transaction(store).await?;
+    if let Err(error) = store.verify_writer_fence(&tx).await {
+        let primary = match error {
+            crate::StoreError::Fenced => ItemError::Fenced,
+            crate::StoreError::Database(error) => ItemError::Database(error),
+            _ => ItemError::Schema,
+        };
+        db!(tx.rollback())?;
+        return Err(primary);
+    }
+    Ok(tx)
+}
 pub(super) async fn begin(store: &Store) -> ItemResult<DatabaseTransaction> {
-    let tx = begin_transaction(store).await?;
+    if matches!(store.writer_fence(), crate::WriterFence::ReadOnly) {
+        return Err(ItemError::Fenced);
+    }
+    let tx = begin_raw_transaction(store).await?;
     // File-reference writers, recovery and projection retain the lifecycle fence
     // before taking any space/Item/body lock, including new body initialization.
-    if let Err(error) = crate::file_lifecycle::lock_file_lifecycle_raw(&tx).await {
+    if let Err(error) = crate::file_lifecycle::lock_file_lifecycle_for(store, &tx).await {
         let primary = match error {
             crate::file_lifecycle::LockError::MetadataRowCount => ItemError::Schema,
+            crate::file_lifecycle::LockError::Fenced => ItemError::Fenced,
             crate::file_lifecycle::LockError::Database(error) => error.into(),
         };
         // ItemError retains its existing sanitized rollback boundary.
@@ -670,6 +693,7 @@ impl Store {
                 .await
                 .map_err(|error| match error {
                     ItemError::Database(error) => crate::StoreError::Database(error),
+                    ItemError::Fenced => crate::StoreError::Fenced,
                     _ => crate::StoreError::Schema,
                 })?;
         }

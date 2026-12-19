@@ -128,7 +128,7 @@ impl Store {
     /// Pull never acknowledges. Pages contain each command's latest state, ordered by change revision.
     pub async fn relay_pull(&self, request: &PullRelay) -> RelayResult<RelayPage> {
         request.validate()?;
-        let scope = self.relay_scope().await?;
+        let scope = self.relay_read_scope().await?;
         let transaction = &scope.transaction;
         let result = async {
             let candidates = db!(ledger::sequence_page(
@@ -180,6 +180,12 @@ impl Store {
             .await
     }
     async fn relay_scope(&self) -> RelayResult<ledger::Scope<metadata::Entity>> {
+        Ok(
+            ledger::Scope::open_fenced(self, metadata::Entity, metadata::Column::Id, 1)
+                .await?,
+        )
+    }
+    async fn relay_read_scope(&self) -> RelayResult<ledger::Scope<metadata::Entity>> {
         Ok(
             ledger::Scope::open(self.connection(), metadata::Entity, metadata::Column::Id, 1)
                 .await?,
@@ -297,6 +303,7 @@ impl From<LedgerError> for RelayError {
             LedgerError::Capacity => Self::Capacity,
             LedgerError::Corrupt => Self::Schema,
             LedgerError::InvalidRevision => Self::InvalidRequest,
+            LedgerError::Fenced => Self::Fenced,
             LedgerError::Database(error) => error.into(),
             LedgerError::Rollback(failure) => Self::Rollback(failure.map(Self::from)),
         }

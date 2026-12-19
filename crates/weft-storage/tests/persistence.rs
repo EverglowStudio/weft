@@ -194,7 +194,7 @@ async fn sqlite_rejects_existing_layout_without_identity_instead_of_reinitializi
 #[tokio::test]
 async fn old_platform_version_is_rejected_before_ddl_and_preserves_existing_tables() {
     use weft_storage::sea_orm::{Database, sea_query::Table};
-    for old_version in [1, 3, 4, 6] {
+    for old_version in [1, 3, 4, 6, 7] {
         let directory = tempfile::tempdir().unwrap();
         let url = format!(
             "sqlite:{}",

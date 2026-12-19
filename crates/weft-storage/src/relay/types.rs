@@ -21,6 +21,8 @@ pub enum RelayError {
     Capacity,
     #[error("relay schema or stored state is unsupported")]
     Schema,
+    #[error("relay database writer epoch is fenced")]
+    Fenced,
     #[error("relay database operation failed")]
     Database(#[from] crate::DatabaseError),
     #[error(transparent)]

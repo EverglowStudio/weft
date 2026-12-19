@@ -248,6 +248,12 @@ async fn compact_references(connection: &impl ConnectionTrait) -> Result<(), Sto
 }
 
 async fn states(connection: &impl ConnectionTrait) -> Result<(), StoreError> {
+    reject(
+        connection,
+        "weft_metadata",
+        col("r", "writer_epoch").lt(1),
+    )
+    .await?;
     let unknown_kind = col("r", "kind").is_not_in(["metadata", "text", "structured", "file"]);
     let invalid_file = col("r", "kind").eq("file").and(
         col("r", "file_hash")
