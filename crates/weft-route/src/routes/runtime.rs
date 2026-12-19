@@ -1,6 +1,6 @@
 use super::{
-    CancellationToken, ProviderCapacity, RouteCatalog, RouteCatalogState, RouteClient,
-    RouteEndpoint, RouteEngineConfig, RouteError, RouteLease,
+    CancellationToken, ProviderCapacity, RemoteRouteEngineHandle, RouteCatalog, RouteCatalogState,
+    RouteClient, RouteEndpoint, RouteEngineConfig, RouteEngineLauncher, RouteError, RouteLease,
     engine::{Engine, EngineSource},
 };
 use crate::storage::{MAX_ROUTE_REQUESTS, RouteStore, RouteStoreError, validate_route_id};
@@ -54,29 +54,79 @@ pub struct DetachedRouteLease {
     pub engine_pgid: Option<u32>,
     pub directory: Option<PathBuf>,
     pub extra_socket_dir: Option<PathBuf>,
+    #[serde(default)]
+    pub trusted_root: Option<PathBuf>,
+    #[serde(default)]
+    pub marker_token: Option<String>,
+    #[serde(default)]
+    pub process_start_id: Option<String>,
+    #[serde(default)]
+    pub remote_engine: Option<RemoteRouteEngineHandle>,
 }
 
 impl DetachedRouteLease {
     /// Safely terminate the detached proxy engine (if any) and remove its
-    /// private generation directories. Idempotent if already exited or removed.
+    /// verified private generation directories. Fails closed if process
+    /// identity or ownership markers cannot be verified. Idempotent if already
+    /// exited or removed.
     pub async fn cleanup(&self) {
-        super::engine::cleanup_detached(
-            self.engine_pid,
-            self.engine_pgid,
-            self.directory.as_deref(),
-            self.extra_socket_dir.as_deref(),
-        )
-        .await;
+        self.cleanup_with_launcher(None).await;
+    }
+
+    /// Safely terminate the detached proxy engine (using `launcher` when a
+    /// [`RemoteRouteEngineHandle`] is attached) and remove its verified private
+    /// generation directories.
+    pub async fn cleanup_with_launcher(&self, launcher: Option<&dyn RouteEngineLauncher>) {
+        super::engine::cleanup_detached(self, launcher).await;
     }
 
     /// Blocking counterpart to [`Self::cleanup`] for synchronous teardown paths.
     pub fn cleanup_blocking(&self) {
-        super::engine::cleanup_detached_blocking(
-            self.engine_pid,
-            self.engine_pgid,
-            self.directory.as_deref(),
-            self.extra_socket_dir.as_deref(),
-        );
+        super::engine::cleanup_detached_blocking(self);
+    }
+}
+
+/// Armed ownership guard for transferring a [`DetachedRouteLease`] across the
+/// actor oneshot channel. If the caller cancels `detach_for_handoff` after the
+/// actor sends the reply (dropping the oneshot receiver before consuming it),
+/// `Drop` triggers detached cleanup instead of orphaning the proxy process.
+struct PendingDetachedLease {
+    lease: Option<DetachedRouteLease>,
+    launcher: Option<Arc<dyn RouteEngineLauncher>>,
+}
+
+impl PendingDetachedLease {
+    fn armed(lease: DetachedRouteLease, launcher: Option<Arc<dyn RouteEngineLauncher>>) -> Self {
+        Self {
+            lease: Some(lease),
+            launcher,
+        }
+    }
+
+    fn into_lease(mut self) -> DetachedRouteLease {
+        self.lease
+            .take()
+            .expect("pending detached lease already consumed")
+    }
+}
+
+impl Drop for PendingDetachedLease {
+    fn drop(&mut self) {
+        if let Some(lease) = self.lease.take() {
+            let launcher = self.launcher.take();
+            if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                handle.spawn(async move {
+                    lease.cleanup_with_launcher(launcher.as_deref()).await;
+                });
+            } else {
+                if let (Some(launcher), Some(remote)) = (launcher.as_ref(), lease.remote_engine.as_ref()) {
+                    launcher.start_stop(remote);
+                }
+                std::thread::spawn(move || {
+                    lease.cleanup_blocking();
+                });
+            }
+        }
     }
 }
 
@@ -120,9 +170,14 @@ impl RoutePermit {
         .await
         .map_err(|_| RouteError::Unavailable)?;
         // Command is queued for the actor; disarm Drop so it neither cancels the
-        // lease nor races with a Release command.
+        // lease nor races with a Release command. If this future is cancelled
+        // before receiving the reply, `PendingDetachedLease::drop` (or the
+        // actor's send-error path) cleans up the detached proxy automatically.
         self.release = None;
-        receive.await.map_err(|_| RouteError::Unavailable)?
+        receive
+            .await
+            .map_err(|_| RouteError::Unavailable)?
+            .map(PendingDetachedLease::into_lease)
     }
     async fn release_inner(mut self, retire: bool) -> Result<(), RouteError> {
         self.cancellation.cancel();
@@ -189,7 +244,7 @@ enum Command {
     },
     DetachForHandoff {
         id: String,
-        reply: oneshot::Sender<Result<DetachedRouteLease, RouteError>>,
+        reply: oneshot::Sender<Result<PendingDetachedLease, RouteError>>,
     },
     RetireAttempt {
         plugin_id: String,
@@ -223,6 +278,7 @@ impl RouteRuntime {
     fn prepare(
         owner: &Arc<Owner>,
         options: Option<EngineSource>,
+        launcher: Option<Arc<dyn RouteEngineLauncher>>,
         capacity: ProviderCapacity,
     ) -> (
         Arc<Self>,
@@ -258,11 +314,13 @@ impl RouteRuntime {
             let mut actor = Actor {
                 owner,
                 options,
+                launcher,
                 capacity,
                 tx: tx.downgrade(),
                 rx,
                 stop,
                 state: None,
+                admission_suspended: false,
                 validation: None,
                 engines: BTreeMap::new(),
                 failure: None,
@@ -523,10 +581,12 @@ struct Actor {
     capacity: ProviderCapacity,
     owner: Weak<Owner>,
     options: Option<EngineSource>,
+    launcher: Option<Arc<dyn RouteEngineLauncher>>,
     tx: mpsc::WeakSender<Command>,
     rx: mpsc::Receiver<Command>,
     stop: CancellationToken,
     state: Option<RouteCatalogState>,
+    admission_suspended: bool,
     validation: Option<Engine>,
     engines: BTreeMap<String, Engine>,
     failure: Option<RouteError>,
@@ -580,7 +640,11 @@ impl Actor {
         if let Some(options) = &self.options
             && !catalog.nodes.is_empty()
         {
-            self.validation = Some(options.start_validation(catalog, &self.stop).await?);
+            self.validation = Some(
+                options
+                    .start_validation(self.launcher.as_ref(), catalog, &self.stop)
+                    .await?,
+            );
             self.close_engines().await?;
         }
         if self.stop.is_cancelled() {
@@ -635,14 +699,12 @@ impl Actor {
             if self.stop.is_cancelled() {
                 return Ok(());
             }
-            let exited: Vec<_> = self
-                .engines
-                .iter_mut()
-                .filter_map(|(id, engine)| match engine.exited() {
-                    Ok(false) => None,
-                    _ => Some(id.clone()),
-                })
-                .collect();
+            let mut exited = Vec::new();
+            for (id, engine) in &mut self.engines {
+                if !matches!(engine.exited().await, Ok(false)) {
+                    exited.push(id.clone());
+                }
+            }
             for id in exited {
                 self.reap_lease(&id, false).await?;
                 self.record_failure(RouteError::Engine);
@@ -666,18 +728,20 @@ impl Actor {
             self.pending.retain(|pending| {
                 !pending.reply.is_closed() && !pending.cancellation.is_cancelled()
             });
-            if self
-                .state
-                .as_ref()
-                .is_some_and(|state| state.candidate.is_some())
+            if !self.admission_suspended
+                && self
+                    .state
+                    .as_ref()
+                    .is_some_and(|state| state.candidate.is_some())
                 && self.active.is_empty()
             {
                 self.rebuild().await?;
             }
-            if self
-                .state
-                .as_ref()
-                .is_some_and(|state| state.candidate.is_none())
+            if !self.admission_suspended
+                && self
+                    .state
+                    .as_ref()
+                    .is_some_and(|state| state.candidate.is_none())
             {
                 self.schedule().await?;
             }
@@ -688,7 +752,10 @@ impl Actor {
     async fn handle(&mut self, command: Command) -> Result<(), RouteError> {
         match command {
             Command::Acquire(pending) => {
-                if self.options.is_none() && pending.request.selection != RouteSelection::Direct {
+                if self.admission_suspended
+                    || (self.options.is_none()
+                        && pending.request.selection != RouteSelection::Direct)
+                {
                     let _ = pending.reply.send(Err(RouteError::Unavailable));
                 } else {
                     self.pending.push_back(pending);
@@ -738,9 +805,15 @@ impl Actor {
                     }
                     return Ok(());
                 }
-                let result = self.detach_for_handoff(&id);
-                if let Err(Ok(detached)) = reply.send(result) {
-                    detached.cleanup().await;
+                let launcher = self.launcher.clone();
+                let result = self
+                    .detach_for_handoff(&id)
+                    .map(|detached| PendingDetachedLease::armed(detached, launcher.clone()));
+                if let Err(Ok(pending)) = reply.send(result) {
+                    let detached = pending.into_lease();
+                    tokio::spawn(async move {
+                        detached.cleanup_with_launcher(launcher.as_deref()).await;
+                    });
                 }
             }
             Command::RetireAttempt {
@@ -780,7 +853,11 @@ impl Actor {
                 if reply.is_closed() {
                     return Ok(());
                 }
-                let result = self.stage(catalog).await;
+                let result = if self.admission_suspended {
+                    Err(RouteError::Unavailable)
+                } else {
+                    self.stage(catalog).await
+                };
                 let _ = reply.send(result);
             }
             Command::Import {
@@ -791,6 +868,10 @@ impl Actor {
                 reply,
             } => {
                 if reply.is_closed() {
+                    return Ok(());
+                }
+                if self.admission_suspended {
+                    let _ = reply.send(Err(RouteError::Unavailable));
                     return Ok(());
                 }
                 let state = self.state.as_ref().ok_or(RouteError::Storage)?;
@@ -820,6 +901,10 @@ impl Actor {
                 if reply.is_closed() {
                     return Ok(());
                 }
+                if self.admission_suspended {
+                    let _ = reply.send(Err(RouteError::Unavailable));
+                    return Ok(());
+                }
                 let state = self.state.as_ref().ok_or(RouteError::Storage)?;
                 let mut catalog = state.candidate.as_ref().unwrap_or(&state.active).clone();
                 catalog.pools.retain(|prior| prior.id != pool.id);
@@ -829,6 +914,10 @@ impl Actor {
             }
             Command::Enable(id, enabled, reply) => {
                 if reply.is_closed() {
+                    return Ok(());
+                }
+                if self.admission_suspended {
+                    let _ = reply.send(Err(RouteError::Unavailable));
                     return Ok(());
                 }
                 let result = self.enable(&id, enabled).await;
@@ -970,7 +1059,29 @@ impl Actor {
         result
     }
 
+    fn suspend_admission(&mut self) {
+        self.admission_suspended = true;
+        for pending in self.pending.drain(..) {
+            let _ = pending.reply.send(Err(RouteError::Unavailable));
+        }
+        self.publish();
+    }
+
     async fn reload_from_store(&mut self) -> Result<(), RouteError> {
+        let result = self.reload_from_store_inner().await;
+        match result {
+            Ok(()) => {
+                self.admission_suspended = false;
+                Ok(())
+            }
+            Err(error) => {
+                self.suspend_admission();
+                Err(error)
+            }
+        }
+    }
+
+    async fn reload_from_store_inner(&mut self) -> Result<(), RouteError> {
         if self.stop.is_cancelled() {
             return Err(RouteError::Cancelled);
         }
@@ -986,6 +1097,22 @@ impl Actor {
                 }
             })??;
         if self.options.is_none() && requires_engine(&fresh) {
+            if !fresh.active.direct_enabled {
+                let stale_direct: Vec<String> = self
+                    .active
+                    .iter()
+                    .filter(|(_, active)| active.lease.node_id == "direct")
+                    .map(|(id, _)| id.clone())
+                    .collect();
+                for id in &stale_direct {
+                    if let Some(active) = self.active.get(id) {
+                        active.cancellation.cancel();
+                    }
+                }
+                for id in stale_direct {
+                    let _ = self.reap_lease(&id, true).await;
+                }
+            }
             return Err(RouteError::Unavailable);
         }
         if let Some(source) = &self.options {
@@ -1130,13 +1257,17 @@ impl Actor {
     fn detach_for_handoff(&mut self, id: &str) -> Result<DetachedRouteLease, RouteError> {
         let active = self.active.remove(id).ok_or(RouteError::Unavailable)?;
         if let Some(engine) = self.engines.remove(id) {
-            let (engine_pid, engine_pgid, directory, extra_socket_dir) = engine.detach();
+            let detached = engine.detach();
             Ok(DetachedRouteLease {
                 lease: active.lease,
-                engine_pid,
-                engine_pgid,
-                directory: Some(directory),
-                extra_socket_dir,
+                engine_pid: detached.engine_pid,
+                engine_pgid: detached.engine_pgid,
+                directory: Some(detached.directory),
+                extra_socket_dir: detached.extra_socket_dir,
+                trusted_root: Some(detached.trusted_root),
+                marker_token: Some(detached.marker_token),
+                process_start_id: detached.process_start_id,
+                remote_engine: detached.remote_engine,
             })
         } else {
             Ok(DetachedRouteLease {
@@ -1145,6 +1276,10 @@ impl Actor {
                 engine_pgid: None,
                 directory: None,
                 extra_socket_dir: None,
+                trusted_root: None,
+                marker_token: None,
+                process_start_id: None,
+                remote_engine: None,
             })
         }
     }
@@ -1479,6 +1614,9 @@ impl Actor {
     }
 
     async fn grant(&mut self, pending: &Pending) -> Result<RoutePermit, RouteError> {
+        if self.admission_suspended {
+            return Err(RouteError::Unavailable);
+        }
         let (node_id, revision) = self.resolve(&pending.request.selection)?;
         let request = pending.request.clone();
         let owner = self.owner()?;
@@ -1575,7 +1713,9 @@ impl Actor {
             let generation = self.reserve_generation().await?;
             let catalog = &self.state.as_ref().ok_or(RouteError::Storage)?.active;
             let source = self.options.as_ref().ok_or(RouteError::Unavailable)?;
-            let (engine, address) = source.start_lease(catalog, &node_id, &cancellation).await?;
+            let (engine, address) = source
+                .start_lease(self.launcher.as_ref(), catalog, &node_id, &cancellation)
+                .await?;
             self.engines.insert(lease_id.clone(), engine);
             (RouteEndpoint::Mixed { address }, generation)
         };
@@ -1637,6 +1777,7 @@ impl OwnerCloseHook for RouteRuntime {
 pub struct StandbyRoutes {
     owner: Arc<Owner>,
     options: Option<EngineSource>,
+    launcher: Option<Arc<dyn RouteEngineLauncher>>,
     capacity: ProviderCapacity,
     catalog: RouteCatalogState,
 }
@@ -1650,7 +1791,8 @@ impl StandbyRoutes {
     /// Promote standby routes into an active [`RouteRuntime`] by running
     /// `Actor::rebuild()` and attaching the close hook to the owner.
     pub async fn activate(self) -> Result<Arc<RouteRuntime>, weft_core::ConnectError> {
-        attach_route_source(&self.owner, self.options, self.capacity).await
+        attach_route_source_with_launcher(&self.owner, self.options, self.launcher, self.capacity)
+            .await
     }
 }
 
@@ -1663,6 +1805,16 @@ impl RouteRuntime {
     ) -> Result<StandbyRoutes, RouteError> {
         attach_routes_standby(owner, options, capacity).await
     }
+
+    /// Alias for [`attach_routes_standby_with_launcher`].
+    pub async fn open_standby_with_launcher(
+        owner: &Arc<Owner>,
+        options: Option<RouteEngineConfig>,
+        launcher: Option<Arc<dyn RouteEngineLauncher>>,
+        capacity: ProviderCapacity,
+    ) -> Result<StandbyRoutes, RouteError> {
+        attach_routes_standby_with_launcher(owner, options, launcher, capacity).await
+    }
 }
 
 pub async fn attach_routes(
@@ -1670,7 +1822,19 @@ pub async fn attach_routes(
     options: Option<RouteEngineConfig>,
     capacity: ProviderCapacity,
 ) -> Result<Arc<RouteRuntime>, weft_core::ConnectError> {
-    attach_route_source(owner, options.map(EngineSource::Mihomo), capacity).await
+    attach_routes_with_launcher(owner, options, None, capacity).await
+}
+
+/// Attach routes using an optional external [`RouteEngineLauncher`] for
+/// spawning and stopping proxy engines outside the host process.
+pub async fn attach_routes_with_launcher(
+    owner: &Arc<Owner>,
+    options: Option<RouteEngineConfig>,
+    launcher: Option<Arc<dyn RouteEngineLauncher>>,
+    capacity: ProviderCapacity,
+) -> Result<Arc<RouteRuntime>, weft_core::ConnectError> {
+    attach_route_source_with_launcher(owner, options.map(EngineSource::Mihomo), launcher, capacity)
+        .await
 }
 
 /// Verify the route artifact and catalog read-only for a standby host without
@@ -1680,12 +1844,38 @@ pub async fn attach_routes_standby(
     options: Option<RouteEngineConfig>,
     capacity: ProviderCapacity,
 ) -> Result<StandbyRoutes, RouteError> {
-    attach_route_source_standby(owner, options.map(EngineSource::Mihomo), capacity).await
+    attach_routes_standby_with_launcher(owner, options, None, capacity).await
 }
 
+/// Standby counterpart to [`attach_routes_with_launcher`].
+pub async fn attach_routes_standby_with_launcher(
+    owner: &Arc<Owner>,
+    options: Option<RouteEngineConfig>,
+    launcher: Option<Arc<dyn RouteEngineLauncher>>,
+    capacity: ProviderCapacity,
+) -> Result<StandbyRoutes, RouteError> {
+    attach_route_source_standby_with_launcher(
+        owner,
+        options.map(EngineSource::Mihomo),
+        launcher,
+        capacity,
+    )
+    .await
+}
+
+#[cfg(test)]
 pub(super) async fn attach_route_source_standby(
     owner: &Arc<Owner>,
     options: Option<EngineSource>,
+    capacity: ProviderCapacity,
+) -> Result<StandbyRoutes, RouteError> {
+    attach_route_source_standby_with_launcher(owner, options, None, capacity).await
+}
+
+pub(super) async fn attach_route_source_standby_with_launcher(
+    owner: &Arc<Owner>,
+    options: Option<EngineSource>,
+    launcher: Option<Arc<dyn RouteEngineLauncher>>,
     capacity: ProviderCapacity,
 ) -> Result<StandbyRoutes, RouteError> {
     owner.ensure_open().map_err(|_| RouteError::Unavailable)?;
@@ -1709,18 +1899,29 @@ pub(super) async fn attach_route_source_standby(
     Ok(StandbyRoutes {
         owner: owner.clone(),
         options,
+        launcher,
         capacity,
         catalog,
     })
 }
 
+#[cfg(test)]
 pub(super) async fn attach_route_source(
     owner: &Arc<Owner>,
     options: Option<EngineSource>,
     capacity: ProviderCapacity,
 ) -> Result<Arc<RouteRuntime>, weft_core::ConnectError> {
+    attach_route_source_with_launcher(owner, options, None, capacity).await
+}
+
+pub(super) async fn attach_route_source_with_launcher(
+    owner: &Arc<Owner>,
+    options: Option<EngineSource>,
+    launcher: Option<Arc<dyn RouteEngineLauncher>>,
+    capacity: ProviderCapacity,
+) -> Result<Arc<RouteRuntime>, weft_core::ConnectError> {
     owner.ensure_open()?;
-    let (runtime, ready, worker) = RouteRuntime::prepare(owner, options, capacity);
+    let (runtime, ready, worker) = RouteRuntime::prepare(owner, options, launcher, capacity);
     owner.register_close_hook(runtime.clone())?;
     drop(weft_core::spawn(worker));
     let cancelled_on_drop = runtime.stop.clone().drop_guard();

@@ -87,7 +87,11 @@ pub trait DetachedFileReader: Send + Sync {
 
     /// Permanently abort `transfer_id` after job withdrawal, exclusion, or
     /// unrecoverable validation failure.
-    fn abort_transfer(&self, transfer_id: &str) -> BoxFuture<'_, ()>;
+    ///
+    /// Must return `Ok(())` only once the detached transfer worker has settled
+    /// and can no longer write to the stage file; returning `Err(_)` prevents
+    /// scratch deletion and untrusted-block truncation.
+    fn abort_transfer(&self, transfer_id: &str) -> BoxFuture<'_, Result<()>>;
 
     /// Return `true` when at least one detached transfer belonging to `job_key`
     /// is still alive (or awaiting publication acknowledgment) so handoff leaves
@@ -99,9 +103,14 @@ pub trait DetachedFileReader: Send + Sync {
     /// transient publication failure, and targeted abort on exclusion/withdrawal.
     fn active_transfer_id(
         &self,
-        _job_key: &JobKey,
-        _target_key: &str,
-    ) -> BoxFuture<'_, Option<String>> {
-        Box::pin(async { None })
+        job_key: &JobKey,
+        target_key: &str,
+    ) -> BoxFuture<'_, Option<String>>;
+
+    /// Return `true` when `job_key` may safely detach across a rolling host
+    /// handoff (preserving its `Running` claim for replacement adoption).
+    /// Returning `false` pauses the job cleanly instead of handing it off.
+    fn can_detach_for_handoff(&self, _job_key: &JobKey) -> BoxFuture<'_, bool> {
+        Box::pin(async { true })
     }
 }

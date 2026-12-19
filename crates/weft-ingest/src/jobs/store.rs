@@ -491,6 +491,7 @@ impl JobStore {
                 .col_expr(C::Revision, Expr::col(C::Revision).add(1))
                 .filter(job_key(key))
                 .filter(C::State.eq("running"))
+                .filter(C::PausedByUser.eq(false))
                 .filter(C::Attempt.eq(expected.attempt))
                 .filter(C::WorkerId.eq(expected.worker_id.as_str()))
                 .filter(C::Revision.eq(current.revision));
@@ -532,29 +533,60 @@ impl JobStore {
         Ok(claim.with_target_exclusion(exclusion))
     }
 
+    /// Read the currently active database claim identity (`attempt`, `worker_id`,
+    /// `revision`) for a running job without acquiring a write lock, enabling
+    /// callers to build an [`ExpectedClaimPrecondition`] for interrupted-handoff
+    /// reclaim. Returns `Ok(None)` when the job is not currently `Running`.
+    pub async fn current_claim_snapshot(
+        &self,
+        key: &JobKey,
+    ) -> JobResult<Option<CurrentClaimSnapshot>> {
+        key.validate()?;
+        let Some(row) = read_row(&self.connection, key).await? else {
+            return Err(JobError::NotFound);
+        };
+        if row.state != "running" || row.paused_by_user || row.attempt < 1 {
+            return Ok(None);
+        }
+        let Some(worker_id) = row.worker_id else {
+            return Ok(None);
+        };
+        let revision = u64::try_from(row.revision).map_err(|_| JobError::Schema)?;
+        Ok(Some(CurrentClaimSnapshot {
+            attempt: row.attempt as u64,
+            worker_id,
+            revision,
+        }))
+    }
+
     /// Reclaim a `Running` job lease on `expected_attempt` after an intermediate
     /// host crashed between database lease rotation and updating the detached
     /// transfer worker's credentials.
     ///
     /// Enforces this store's active `WriterFence` under `begin_reference_write()`
-    /// so only the newly promoted writer may rotate `worker_id`, issue a fresh
-    /// `claim_token`, extend `lease_until_ms`, and increment `revision`. Fails
-    /// closed with `JobError::LeaseLost` if the job is not `Running`, is paused
-    /// by user, or has moved to a different attempt.
+    /// and atomically matches `expected.worker_id` and `expected.revision` in the
+    /// SQL `WHERE` predicate so a stale or replayed reclaim can never supersede
+    /// a valid same-attempt adoption. Fails closed with `JobError::LeaseLost` if
+    /// the job is not `Running`, is paused by user, or does not match the
+    /// expected attempt, worker, and revision.
     pub async fn reclaim_interrupted_handoff_lease(
         &self,
         key: &JobKey,
         expected_attempt: u64,
+        expected: &ExpectedClaimPrecondition,
         new_worker_id: &str,
         lease_ms: u64,
     ) -> JobResult<JobClaim> {
         key.validate()?;
+        validate_text(&expected.worker_id, 256)?;
         validate_text(new_worker_id, 256)?;
         let lease_ms = u32::try_from(lease_ms)
             .map_err(|_| JobError::Invalid("invalid lease duration"))?;
         validate_lease(lease_ms)?;
         let expected_attempt = i64::try_from(expected_attempt).map_err(|_| JobError::LeaseLost)?;
-        if expected_attempt < 1 {
+        let expected_revision =
+            i64::try_from(expected.revision).map_err(|_| JobError::LeaseLost)?;
+        if expected_attempt < 1 || expected_revision < 1 {
             return Err(JobError::LeaseLost);
         }
         let token = weft_storage::random_secret_hex()
@@ -576,7 +608,10 @@ impl JobStore {
             if current.attempt < 1 || current.lease_started_ms.is_none() {
                 return Err(JobError::Schema);
             }
-            if current.attempt != expected_attempt {
+            if current.attempt != expected_attempt
+                || current.worker_id.as_deref() != Some(expected.worker_id.as_str())
+                || current.revision != expected_revision
+            {
                 return Err(JobError::LeaseLost);
             }
             if current.revision == i64::MAX {
@@ -594,7 +629,8 @@ impl JobStore {
                 .filter(C::State.eq("running"))
                 .filter(C::PausedByUser.eq(false))
                 .filter(C::Attempt.eq(expected_attempt))
-                .filter(C::Revision.eq(current.revision))
+                .filter(C::WorkerId.eq(expected.worker_id.as_str()))
+                .filter(C::Revision.eq(expected_revision))
                 .exec_with_returning(&tx)
                 .await?
                 .into_iter()
@@ -619,12 +655,19 @@ impl JobStore {
         &self,
         key: &JobKey,
         expected_attempt: u64,
+        expected: &ExpectedClaimPrecondition,
         new_worker_id: &str,
         lease_ms: u64,
         exclusion: TargetExclusion,
     ) -> JobResult<JobClaim> {
         let claim = self
-            .reclaim_interrupted_handoff_lease(key, expected_attempt, new_worker_id, lease_ms)
+            .reclaim_interrupted_handoff_lease(
+                key,
+                expected_attempt,
+                expected,
+                new_worker_id,
+                lease_ms,
+            )
             .await?;
         Ok(claim.with_target_exclusion(exclusion))
     }
@@ -794,6 +837,7 @@ impl JobStore {
         let row = E::find()
             .filter(job_key(&proof.key))
             .filter(C::State.eq("running"))
+            .filter(C::PausedByUser.eq(false))
             .filter(C::Attempt.eq(proof.attempt as i64))
             .filter(C::ClaimToken.eq(&proof.token))
             .one(tx)

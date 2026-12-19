@@ -10,12 +10,14 @@ use crate::storage::{
     RouteCatalog, RouteCatalogState, RouteNode, RoutePool, RouteSubscription, TrojanNode,
 };
 pub use engine::{
-    MIHOMO_ARCHIVE_SHA256, MIHOMO_ASSET, MIHOMO_VERSION, MihomoArtifact, RouteEngineConfig,
+    LaunchEngineRequest, LaunchedEngine, MIHOMO_ARCHIVE_SHA256, MIHOMO_ASSET, MIHOMO_VERSION,
+    MihomoArtifact, RemoteRouteEngineHandle, RouteEngineConfig, RouteEngineLauncher,
 };
 pub use rpc::register;
 pub use runtime::{
     AcquireRoute, DetachedRouteLease, MAX_QUEUED_LEASES, RoutePermit, RouteRuntime, RouteSelection,
-    RouteStatus, StandbyRoutes, attach_routes, attach_routes_standby, route_catalog,
+    RouteStatus, StandbyRoutes, attach_routes, attach_routes_standby,
+    attach_routes_standby_with_launcher, attach_routes_with_launcher, route_catalog,
     route_worker_failure, routes,
 };
 pub use subscription::{

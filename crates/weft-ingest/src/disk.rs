@@ -217,6 +217,13 @@ impl Staging {
             .fold(0_u64, |sum, value| sum.saturating_add(*value))
     }
 
+    pub(crate) fn has_reservation(&self, name: &str) -> bool {
+        self.reservations
+            .lock()
+            .expect("staging reservations")
+            .contains_key(name)
+    }
+
     pub fn check_budget(&self) -> Result<()> {
         let used = self
             .reservations
@@ -265,6 +272,32 @@ impl Staging {
             return Err(Error::Capacity);
         }
         reservations.insert(name.into(), bytes);
+        Ok(())
+    }
+
+    /// Monotonically grow the staging reservation for an unknown-length detached
+    /// read as bytes arrive, failing closed with [`Error::Capacity`] before
+    /// total staging reservations across all active transfers can exceed `limit`.
+    pub(crate) fn try_reserve_incremental(&self, name: &str, bytes: u64) -> Result<()> {
+        validate_name(name)?;
+        let mut reservations = self.reservations.lock().expect("staging reservations");
+        let previous = reservations.get(name).copied();
+        if previous.is_none() && reservations.len() >= MAX_STAGE_FILES {
+            return Err(Error::Capacity);
+        }
+        let old = previous.unwrap_or(0);
+        let next = old.max(bytes);
+        if previous.is_some() && next == old {
+            return Ok(());
+        }
+        let total = reservations
+            .values()
+            .try_fold(0_u64, |sum, size| sum.checked_add(*size))
+            .and_then(|sum| (sum - old).checked_add(next));
+        if total.is_none_or(|sum| sum > self.limit) {
+            return Err(Error::Capacity);
+        }
+        reservations.insert(name.into(), next);
         Ok(())
     }
 

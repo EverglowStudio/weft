@@ -368,6 +368,34 @@ impl std::fmt::Debug for HandoffClaimExpectation {
     }
 }
 
+/// Expected current claim identity checked atomically under the job row lock
+/// during `JobStore::reclaim_interrupted_handoff_lease`, preventing a stale or
+/// replayed reclaim from superseding a valid same-attempt adoption.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ExpectedClaimPrecondition {
+    pub worker_id: String,
+    pub revision: u64,
+}
+
+/// Authoritative snapshot of a currently running job's database claim identity,
+/// used to construct an [`ExpectedClaimPrecondition`] for interrupted-handoff
+/// lease reclaim.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CurrentClaimSnapshot {
+    pub attempt: u64,
+    pub worker_id: String,
+    pub revision: u64,
+}
+
+impl CurrentClaimSnapshot {
+    pub fn precondition(&self) -> ExpectedClaimPrecondition {
+        ExpectedClaimPrecondition {
+            worker_id: self.worker_id.clone(),
+            revision: self.revision,
+        }
+    }
+}
+
 /// Bearer proof for an authenticated transport. Never log or persist this value.
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]

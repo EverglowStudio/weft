@@ -790,3 +790,216 @@ async fn repromoted_host_reload_preserves_direct_disabled_across_pool_change_and
     assert!(after_restart.active.pools.contains(&pool));
     reopened.close().await.unwrap();
 }
+
+#[tokio::test]
+async fn failed_reload_on_direct_only_host_suspends_admission_until_valid_reload_succeeds() {
+    use weft_storage::WriterFence;
+
+    let directory = tempfile::tempdir().unwrap();
+    let url = database_url(directory.path());
+    let executable = directory.path().join("fixture-engine.py");
+    std::fs::write(&executable, include_str!("fixture_engine.py")).unwrap();
+    std::fs::set_permissions(&executable, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let inlet = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    let catalog = parsed(inlet.local_addr().unwrap().port());
+    drop(inlet);
+    let node_id = catalog.nodes[0].id.clone();
+
+    let proxy_source = EngineSource::Fixture {
+        executable,
+        directory: directory.path().to_path_buf(),
+        controller: "127.0.0.1:0".parse().unwrap(),
+        mode: "normal".into(),
+    };
+
+    // Bootstrap empty direct-enabled database.
+    let bootstrap = fixture_store::owner(&url).await.unwrap();
+    bootstrap.close().await.unwrap();
+
+    // Direct-only Host A starts and grants direct leases.
+    let owner_a = Owner::open_existing(&url).await.unwrap();
+    let epoch_a = owner_a
+        .storage(|store| {
+            Box::pin(async move {
+                store
+                    .promote_writer_epoch(Some(1), "direct-host-a")
+                    .await
+                    .map_err(Owner::storage_error)
+            })
+        })
+        .await
+        .unwrap();
+    let runtime_a = attach_routes(&owner_a, None, Default::default())
+        .await
+        .unwrap();
+    let active_direct = runtime_a
+        .acquire(
+            request("provider", "direct-initial", 1, RouteSelection::Direct),
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    let active_direct_cancel = active_direct.cancellation();
+
+    // Demote Host A.
+    owner_a
+        .storage(|store| {
+            Box::pin(async move {
+                store.set_writer_fence(WriterFence::ReadOnly);
+                Ok(())
+            })
+        })
+        .await
+        .unwrap();
+
+    // Proxy-capable Host B promotes, stages an enabled proxy node, and disables direct.
+    let owner_b = Owner::open_existing(&url).await.unwrap();
+    let epoch_b = owner_b
+        .storage(move |store| {
+            Box::pin(async move {
+                store
+                    .promote_writer_epoch(Some(epoch_a), "proxy-host-b")
+                    .await
+                    .map_err(Owner::storage_error)
+            })
+        })
+        .await
+        .unwrap();
+    let runtime_b = crate::routes::runtime::attach_route_source(
+        &owner_b,
+        Some(proxy_source.clone()),
+        Default::default(),
+    )
+    .await
+    .unwrap();
+    let mut status_b = runtime_b.status();
+    let gen_before = status_b.borrow_and_update().generation;
+    runtime_b.stage_catalog(catalog).await.unwrap();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let current = status_b.borrow_and_update().clone();
+            if !current.draining && current.generation > gen_before {
+                break;
+            }
+            status_b.changed().await.unwrap();
+        }
+    })
+    .await
+    .unwrap();
+    runtime_b.set_enabled("direct".into(), false).await.unwrap();
+
+    // Host A re-promotes (while Host B demotes) and attempts reload_from_store:
+    // fails with Unavailable because proxies are enabled and direct is disabled.
+    owner_b
+        .storage(|store| {
+            Box::pin(async move {
+                store.set_writer_fence(WriterFence::ReadOnly);
+                Ok(())
+            })
+        })
+        .await
+        .unwrap();
+    let epoch_a2 = owner_a
+        .storage(move |store| {
+            Box::pin(async move {
+                store
+                    .promote_writer_epoch(Some(epoch_b), "direct-host-a")
+                    .await
+                    .map_err(Owner::storage_error)
+            })
+        })
+        .await
+        .unwrap();
+
+    assert_eq!(runtime_a.reload_from_store().await, Err(RouteError::Unavailable));
+    assert!(
+        active_direct_cancel.is_cancelled(),
+        "stale active direct lease must be cancelled when fresh catalog disables direct"
+    );
+    drop(active_direct);
+
+    // Admission and catalog mutations MUST remain suspended (fail closed) instead of serving stale state.
+    assert_eq!(
+        runtime_a
+            .acquire(
+                request("provider", "direct-while-suspended-1", 1, RouteSelection::Direct),
+                CancellationToken::new(),
+            )
+            .await
+            .err(),
+        Some(RouteError::Unavailable)
+    );
+    assert_eq!(
+        runtime_a.stage_catalog(RouteCatalog::default()).await,
+        Err(RouteError::Unavailable)
+    );
+    assert_eq!(
+        runtime_a.set_enabled("direct".into(), true).await,
+        Err(RouteError::Unavailable)
+    );
+    // Repeated failed reload keeps admission suspended.
+    assert_eq!(runtime_a.reload_from_store().await, Err(RouteError::Unavailable));
+    assert_eq!(
+        runtime_a
+            .acquire(
+                request("provider", "direct-while-suspended-2", 1, RouteSelection::Direct),
+                CancellationToken::new(),
+            )
+            .await
+            .err(),
+        Some(RouteError::Unavailable)
+    );
+
+    // Restore a direct-only valid catalog via Host B, then reload on Host A.
+    owner_a
+        .storage(|store| {
+            Box::pin(async move {
+                store.set_writer_fence(WriterFence::ReadOnly);
+                Ok(())
+            })
+        })
+        .await
+        .unwrap();
+    let epoch_b2 = owner_b
+        .storage(move |store| {
+            Box::pin(async move {
+                store
+                    .promote_writer_epoch(Some(epoch_a2), "proxy-host-b")
+                    .await
+                    .map_err(Owner::storage_error)
+            })
+        })
+        .await
+        .unwrap();
+    runtime_b.reload_from_store().await.unwrap();
+    runtime_b.set_enabled(node_id, false).await.unwrap();
+    runtime_b.set_enabled("direct".into(), true).await.unwrap();
+    runtime_b.close().await.unwrap();
+    owner_b.close().await.unwrap();
+
+    owner_a
+        .storage(move |store| {
+            Box::pin(async move {
+                store
+                    .promote_writer_epoch(Some(epoch_b2), "direct-host-a")
+                    .await
+                    .map_err(Owner::storage_error)
+            })
+        })
+        .await
+        .unwrap();
+
+    // Valid reload succeeds and restores direct admission cleanly.
+    runtime_a.reload_from_store().await.unwrap();
+    let restored = runtime_a
+        .acquire(
+            request("provider", "direct-after-recovery", 1, RouteSelection::Direct),
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    restored.release().await.unwrap();
+
+    runtime_a.close().await.unwrap();
+    owner_a.close().await.unwrap();
+}

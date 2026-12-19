@@ -500,12 +500,13 @@ impl DetachedFileReader for MockDetachedReader {
         })
     }
 
-    fn abort_transfer(&self, transfer_id: &str) -> BoxFuture<'_, ()> {
+    fn abort_transfer(&self, transfer_id: &str) -> BoxFuture<'_, weft_ingest::Result<()>> {
         let tid = transfer_id.to_owned();
         Box::pin(async move {
             let mut state = self.state.lock().unwrap();
             state.aborted.push(tid.clone());
             state.live.retain(|_, entry| entry.transfer_id != tid);
+            Ok(())
         })
     }
 

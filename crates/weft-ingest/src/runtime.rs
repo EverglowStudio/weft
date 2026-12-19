@@ -609,12 +609,20 @@ impl IngestRuntime {
                     let done: Deactivation = Owned::observe(
                         async move {
                             let _lifecycle = lifecycle;
-                            let (done_tasks, done_seals) = {
+                            let (active_jobs, done_tasks, done_seals) = {
                                 let admission =
                                     inner.admission.lock().expect("ingest admission");
-                                for entry in admission.active.values() {
+                                let mut active_jobs = Vec::new();
+                                for (key, entry) in &admission.active {
                                     if entry.done.completed().is_none() {
                                         entry.progress.draining();
+                                        if handoff
+                                            && !entry.cancelling
+                                            && !entry.compacting
+                                            && !entry.reclaiming
+                                        {
+                                            active_jobs.push((key.clone(), entry.stop.clone()));
+                                        }
                                     }
                                     if !handoff {
                                         entry.stop.cancel();
@@ -627,9 +635,19 @@ impl IngestRuntime {
                                     .chain(admission.submissions.iter().cloned())
                                     .collect();
                                 let seals = admission.seals.clone();
-                                (tasks, seals)
+                                (active_jobs, tasks, seals)
                             };
                             if handoff {
+                                let reader = inner.detached_file_reader();
+                                for (key, entry_stop) in active_jobs {
+                                    let detachable = match &reader {
+                                        Some(reader) => reader.can_detach_for_handoff(&key).await,
+                                        None => false,
+                                    };
+                                    if !detachable {
+                                        entry_stop.cancel();
+                                    }
+                                }
                                 handoff_stop.cancel();
                             } else {
                                 generation_stop.cancel();
@@ -917,7 +935,11 @@ impl IngestRuntime {
         exclusion: TargetExclusion,
     ) -> Result<RunHandle> {
         let _ = self.inner.active_writer()?;
-        let claim = claim.with_target_exclusion(exclusion);
+        let claim = self
+            .inner
+            .public_jobs
+            .bind_lease_with_exclusion(&claim.lease_proof(), exclusion)
+            .await?;
         let snapshot = claim.snapshot().clone();
         let transfer = claim.transfer().clone();
         let key = snapshot.request.key.clone();
@@ -1960,34 +1982,59 @@ impl Inner {
 
     async fn remove_withdrawn_stages(&self, key: &JobKey, progress: &ProgressState) -> Result<()> {
         let mut after = String::new();
+        let mut first_error: Option<Error> = None;
         loop {
             let page = self
                 .jobs
                 .targets(key, &after, crate::jobs::MAX_PAGE)
                 .await?;
             if page.is_empty() {
-                return Ok(());
+                break;
             }
             for target in &page {
+                let mut transfer_settled = true;
                 if let Some(reader) = self.detached_file_reader()
                     && let Some(transfer_id) = reader.active_transfer_id(key, &target.key).await
                 {
-                    reader.abort_transfer(&transfer_id).await;
+                    let settled = if target.item_id.is_some() {
+                        // Already durably published: reconcile lost publication ack
+                        // instead of aborting a published transfer.
+                        reader.ack_published(&transfer_id).await
+                    } else {
+                        reader.abort_transfer(&transfer_id).await
+                    };
+                    if let Err(error) = settled {
+                        transfer_settled = false;
+                        first_error = Some(match first_error {
+                            None => error,
+                            Some(prev) => Error::combine(prev, error),
+                        });
+                    }
                 }
-                if let Some(name) = &target.stage_name {
+                if transfer_settled && let Some(name) = &target.stage_name {
                     let staging = self.staging()?;
                     let scoped = progress.for_target(&target.key);
-                    scoped
+                    if let Err(error) = scoped
                         .visible_stage(ProgressPhase::Cleanup, "withdraw")
                         .observe(
                             file_io::phase(Phase::Cleanup, WaitReason::BlockingIo)
                                 .observe(staging.remove(name)),
                         )
-                        .await?;
+                        .await
+                    {
+                        first_error = Some(match first_error {
+                            None => error,
+                            Some(prev) => Error::combine(prev, error),
+                        });
+                    }
                 }
             }
             after = page.last().expect("nonempty target page").key.clone();
         }
+        if let Some(error) = first_error {
+            return Err(error);
+        }
+        Ok(())
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -2005,34 +2052,89 @@ impl Inner {
         queued_stage: Stage,
         progress: &ProgressState,
     ) -> RunResult<JobSnapshot> {
-        let _permits = match queued_stage
+        let queue_result = queued_stage
             .observe(observation_phase.observe(async {
-                tokio::select! { biased;
+                if let Some(permits) = ready_permits {
+                    if self.stop.is_cancelled() || stop.is_cancelled() {
+                        return Err(Error::Cancelled);
+                    }
+                    if handoff_stop.is_cancelled() {
+                        return Err(Error::HandedOff);
+                    }
+                    return Ok(permits);
+                }
+                let queue_beat_stop = CancellationToken::new();
+                let beat_inner = self.clone();
+                let beat_claim = claim.clone();
+                let beat_stop = queue_beat_stop.clone();
+                let beat_task = tokio::spawn(async move {
+                    let period =
+                        Duration::from_millis(u64::from(beat_inner.config.lease_ms) / 3);
+                    // Renew immediately on queue entry in case part of the adopted
+                    // lease elapsed before `start_adopted_resumable`, then every lease/3.
+                    let mut deadline = tokio::time::Instant::now();
+                    loop {
+                        tokio::select! { biased;
+                            _ = beat_stop.cancelled() => return Ok::<(), Error>(()),
+                            _ = tokio::time::sleep_until(deadline) => {},
+                        }
+                        deadline = tokio::time::Instant::now() + period;
+                        beat_inner
+                            .jobs
+                            .heartbeat(&beat_claim, beat_inner.config.lease_ms)
+                            .await?;
+                    }
+                });
+                let beat_done = async move { beat_task.await? }.fuse();
+                tokio::pin!(beat_done);
+                let result = tokio::select! { biased;
                     _ = self.stop.cancelled() => Err(Error::Cancelled),
                     _ = stop.cancelled() => Err(Error::Cancelled),
                     _ = handoff_stop.cancelled() => Err(Error::HandedOff),
-                    permits = async {
-                        if let Some(permits) = ready_permits {
-                            return Ok(permits);
-                        }
-                        slots.acquire().await
-                    } => permits,
+                    beat = &mut beat_done => Err(beat.err().unwrap_or(Error::Cancelled)),
+                    permits = slots.acquire() => permits,
+                };
+                queue_beat_stop.cancel();
+                let beat_drain = if !beat_done.is_terminated() {
+                    file_io::phase(Phase::HeartbeatDrain, WaitReason::OwnedDrain)
+                        .observe(beat_done)
+                        .await
+                } else {
+                    Ok(())
+                };
+                match (result, beat_drain) {
+                    (Ok(permits), Ok(())) => Ok(permits),
+                    (Ok(_), Err(beat_err)) => Err(beat_err),
+                    (Err(err), Ok(())) => Err(err),
+                    (Err(err), Err(beat_err)) if !err.interrupted() && !beat_err.interrupted() => {
+                        Err(Error::combine(err, beat_err))
+                    }
+                    (Err(err), Err(beat_err)) if err.interrupted() && !beat_err.interrupted() => {
+                        Err(beat_err)
+                    }
+                    (Err(err), Err(_)) => Err(err),
                 }
             }))
-            .await
-        {
+            .await;
+        let _permits = match queue_result {
             Ok(permits) => permits,
             Err(Error::HandedOff) => {
-                let has_live = match self.detached_file_reader() {
-                    Some(reader) => reader.has_live_transfer(&claim.snapshot().request.key).await,
+                let can_handoff = match self.detached_file_reader() {
+                    Some(reader) => {
+                        let job_key = &claim.snapshot().request.key;
+                        reader.can_detach_for_handoff(job_key).await
+                            && reader.has_live_transfer(job_key).await
+                    }
                     None => false,
                 };
-                if has_live {
+                if can_handoff {
                     return Err(RunFailure::Settled(Error::HandedOff));
                 }
                 return Err(self.persist_failure(&claim, progress, Error::Cancelled).await);
             }
-            Err(error) => return Err(error.into()),
+            Err(error) => {
+                return Err(self.persist_failure(&claim, progress, error).await);
+            }
         };
         drop(waiting);
         file_io::current().claimed(claim.snapshot().attempt);
@@ -2149,9 +2251,11 @@ impl Inner {
         .map_err(Error::from)?;
         let disk_stop = weft_core::CancellationToken::new();
         let context_stop = CancellationToken::new();
-        // Only cancelled during in-flight ContextPreparation; never revokes a
-        // detached transfer after preparation has completed.
+        // Only cancelled during in-flight ContextPreparation; never revokes
+        // already-acquired route leases on handoff after preparation completes.
         let prepare_stop = context_stop.child_token();
+        let prepare_active = Arc::new(AtomicBool::new(false));
+        let work_prepare_active = prepare_active.clone();
         // Stopping sibling writers after a file failure must preserve the route
         // lease until the host observes that failure and joins the attempt.
         let writer_stop = context_stop.child_token();
@@ -2160,6 +2264,15 @@ impl Inner {
             let context = match context {
                 ContextInput::Fixed(bytes) => bytes,
                 ContextInput::Prepared(prepare) | ContextInput::Resumable(prepare, _) => {
+                    attempt.ensure_current()?;
+                    struct PrepareFlightGuard(Arc<AtomicBool>);
+                    impl Drop for PrepareFlightGuard {
+                        fn drop(&mut self) {
+                            self.0.store(false, Ordering::Release);
+                        }
+                    }
+                    work_prepare_active.store(true, Ordering::Release);
+                    let _prepare_guard = PrepareFlightGuard(work_prepare_active.clone());
                     progress
                         .stage(ProgressPhase::Resolve, "context")
                         .observe(async {
@@ -2244,7 +2357,9 @@ impl Inner {
                     handed_off = true;
                     progress.draining();
                     attempt.cancel();
-                    prepare_stop.cancel();
+                    if prepare_active.load(Ordering::Acquire) {
+                        prepare_stop.cancel();
+                    }
                     heartbeat_stop.cancel();
                     if self.detached_file_reader().is_none() {
                         disk_stop.cancel();
@@ -2276,17 +2391,26 @@ impl Inner {
         {
             interrupted = Some(error);
         }
-        let has_live_detached = match self.detached_file_reader() {
-            Some(reader) => reader.has_live_transfer(&claim.snapshot().request.key).await,
+        let can_handoff_detached = match self.detached_file_reader() {
+            Some(reader) => {
+                let job_key = &claim.snapshot().request.key;
+                reader.can_detach_for_handoff(job_key).await
+                    && reader.has_live_transfer(job_key).await
+            }
             None => false,
         };
         if interrupted.is_none()
-            && (matches!(result, Err(Error::HandedOff)) || (handed_off && has_live_detached))
+            && can_handoff_detached
+            && (handed_off || matches!(result, Err(Error::HandedOff)))
         {
             // Leave the durable PG claim Running for the replacement host to adopt;
             // neither pause nor fail the job on clean detached handoff.
             return Err(RunFailure::Settled(Error::HandedOff));
         }
+        let result = match result {
+            Err(Error::HandedOff) => Err(Error::Cancelled),
+            other => other,
+        };
         if interrupted.is_none() && matches!(result, Err(Error::ProviderLost)) {
             let paused = self.jobs.pause(claim).await?;
             progress.durable(paused.state);

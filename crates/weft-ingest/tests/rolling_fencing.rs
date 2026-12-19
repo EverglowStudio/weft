@@ -960,7 +960,10 @@ async fn seal_staged_file_verifies_size_sha256_and_enforces_fencing() {
 
 #[tokio::test]
 async fn reclaim_interrupted_handoff_lease_handles_secondary_takeover_and_rejects_invalid_states() {
-    use weft_ingest::jobs::{TargetExclusion, publish_job_target};
+    use weft_ingest::{
+        ExpectedClaimPrecondition,
+        jobs::{TargetExclusion, publish_job_target},
+    };
 
     let dir = tempfile::tempdir().unwrap();
     let url = format!("sqlite:{}", dir.path().join("secondary-takeover.db").display());
@@ -1025,37 +1028,78 @@ async fn reclaim_interrupted_handoff_lease_handles_secondary_takeover_and_reject
         Err(JobError::LeaseLost)
     ));
 
+    // Observe the interrupted claim snapshot from DB to form the atomic precondition.
+    let interrupted_snapshot = jobs_c
+        .current_claim_snapshot(&key)
+        .await
+        .unwrap()
+        .expect("running interrupted claim must have a snapshot");
+    assert_eq!(interrupted_snapshot.attempt, 1);
+    assert_eq!(interrupted_snapshot.worker_id, worker_b);
+    assert_eq!(interrupted_snapshot.revision, rev_after_b);
+    let expected_b = interrupted_snapshot.precondition();
+
     // Fenced Host B and ReadOnly store must be rejected with JobError::Fenced.
     assert!(matches!(
         jobs_b
-            .reclaim_interrupted_handoff_lease(&key, 1, "stale-b", 30_000)
+            .reclaim_interrupted_handoff_lease(&key, 1, &expected_b, "stale-b", 30_000)
             .await,
         Err(JobError::Fenced)
     ));
     assert!(matches!(
         jobs_ro
-            .reclaim_interrupted_handoff_lease(&key, 1, "ro", 30_000)
+            .reclaim_interrupted_handoff_lease(&key, 1, &expected_b, "ro", 30_000)
             .await,
         Err(JobError::Fenced)
     ));
 
-    // Wrong attempt (0 or 2) must fail closed with JobError::LeaseLost.
+    // Wrong attempt (0 or 2), wrong expected worker_id, or stale revision must fail closed.
     assert!(matches!(
         jobs_c
-            .reclaim_interrupted_handoff_lease(&key, 0, &worker_c, 30_000)
+            .reclaim_interrupted_handoff_lease(&key, 0, &expected_b, &worker_c, 30_000)
             .await,
         Err(JobError::LeaseLost)
     ));
     assert!(matches!(
         jobs_c
-            .reclaim_interrupted_handoff_lease(&key, 2, &worker_c, 30_000)
+            .reclaim_interrupted_handoff_lease(&key, 2, &expected_b, &worker_c, 30_000)
+            .await,
+        Err(JobError::LeaseLost)
+    ));
+    assert!(matches!(
+        jobs_c
+            .reclaim_interrupted_handoff_lease(
+                &key,
+                1,
+                &ExpectedClaimPrecondition {
+                    worker_id: worker_a.clone(),
+                    revision: rev_after_b,
+                },
+                &worker_c,
+                30_000,
+            )
+            .await,
+        Err(JobError::LeaseLost)
+    ));
+    assert!(matches!(
+        jobs_c
+            .reclaim_interrupted_handoff_lease(
+                &key,
+                1,
+                &ExpectedClaimPrecondition {
+                    worker_id: worker_b.clone(),
+                    revision: rev_after_b - 1,
+                },
+                &worker_c,
+                30_000,
+            )
             .await,
         Err(JobError::LeaseLost)
     ));
 
-    // Secondary takeover succeeds on matching expected_attempt = 1 without incrementing attempt!
+    // Secondary takeover succeeds on matching expected_attempt + precondition without incrementing attempt!
     let claim_c = jobs_c
-        .reclaim_interrupted_handoff_lease(&key, 1, &worker_c, 30_000)
+        .reclaim_interrupted_handoff_lease(&key, 1, &expected_b, &worker_c, 30_000)
         .await
         .unwrap();
     assert_eq!(claim_c.snapshot().state, JobState::Running);
@@ -1064,6 +1108,30 @@ async fn reclaim_interrupted_handoff_lease_handles_secondary_takeover_and_reject
     assert_eq!(claim_c.snapshot().revision, rev_after_b + 1);
     assert_ne!(claim_c.lease_proof().token, claim_b.lease_proof().token);
     assert_ne!(claim_c.lease_proof().token, claim_a.lease_proof().token);
+
+    // Replaying the stale `expected_b` precondition AFTER valid adoption/reclaim by worker_c
+    // MUST fail closed and MUST NOT supersede worker_c!
+    assert!(matches!(
+        jobs_c
+            .reclaim_interrupted_handoff_lease(&key, 1, &expected_b, "late-replay", 30_000)
+            .await,
+        Err(JobError::LeaseLost)
+    ));
+    assert!(matches!(
+        jobs_c
+            .reclaim_interrupted_handoff_lease(
+                &key,
+                1,
+                &ExpectedClaimPrecondition {
+                    worker_id: worker_c.clone(),
+                    revision: rev_after_b,
+                },
+                "late-replay-wrong-rev",
+                30_000,
+            )
+            .await,
+        Err(JobError::LeaseLost)
+    ));
 
     // Stage progress is completely preserved.
     let target = jobs_c.target(&key, &root.key).await.unwrap();
@@ -1112,9 +1180,19 @@ async fn reclaim_interrupted_handoff_lease_handles_secondary_takeover_and_reject
     let completed = jobs_c.complete(&claim_c).await.unwrap();
     assert_eq!(completed.state, JobState::Completed);
 
+    assert_eq!(jobs_c.current_claim_snapshot(&key).await.unwrap(), None);
     assert!(matches!(
         jobs_c
-            .reclaim_interrupted_handoff_lease(&key, 1, "after-complete", 30_000)
+            .reclaim_interrupted_handoff_lease(
+                &key,
+                1,
+                &ExpectedClaimPrecondition {
+                    worker_id: worker_c.clone(),
+                    revision: completed.revision,
+                },
+                "after-complete",
+                30_000,
+            )
             .await,
         Err(JobError::LeaseLost)
     ));
@@ -1234,10 +1312,60 @@ async fn reclaim_interrupted_handoff_lease_handles_secondary_takeover_and_reject
             .await
             .unwrap()
     );
-    jobs_c.pause(&adopted_excl).await.unwrap();
+    // Reclaiming with exclusion enforces the expected precondition AND preserves exclusion.
+    let adopted_precond = jobs_c
+        .current_claim_snapshot(&excl_req2.key)
+        .await
+        .unwrap()
+        .expect("adopted job is running")
+        .precondition();
     assert!(matches!(
         jobs_c
-            .reclaim_interrupted_handoff_lease(&excl_req2.key, 1, "worker-e", 30_000)
+            .reclaim_interrupted_handoff_lease_with_exclusion(
+                &excl_req2.key,
+                1,
+                &ExpectedClaimPrecondition {
+                    worker_id: worker_c.clone(),
+                    revision: adopted_precond.revision,
+                },
+                "stale-reclaim-excl",
+                30_000,
+                policy,
+            )
+            .await,
+        Err(JobError::LeaseLost)
+    ));
+    let reclaimed_excl = jobs_c
+        .reclaim_interrupted_handoff_lease_with_exclusion(
+            &excl_req2.key,
+            1,
+            &adopted_precond,
+            "worker-d2",
+            30_000,
+            policy,
+        )
+        .await
+        .unwrap();
+    assert!(
+        jobs_c
+            .exclude_if_needed(&reclaimed_excl, &files2[0])
+            .await
+            .unwrap()
+    );
+    let paused_excl = jobs_c.pause(&reclaimed_excl).await.unwrap();
+    assert_eq!(jobs_c.current_claim_snapshot(&excl_req2.key).await.unwrap(), None);
+    assert!(matches!(
+        jobs_c
+            .reclaim_interrupted_handoff_lease(
+                &excl_req2.key,
+                1,
+                &ExpectedClaimPrecondition {
+                    worker_id: "worker-d2".into(),
+                    revision: paused_excl.revision,
+                },
+                "worker-e",
+                30_000,
+            )
             .await,
         Err(JobError::LeaseLost)
     ));

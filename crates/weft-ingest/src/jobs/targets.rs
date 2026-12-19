@@ -338,6 +338,33 @@ impl JobStore {
             .collect()
     }
 
+    /// Scan already-published file targets in bounded keyset pages so retries
+    /// and adoptions with a detached reader can recover lost publication
+    /// acknowledgments and clean up residual stage files.
+    pub async fn published_files(
+        &self,
+        key: &JobKey,
+        after: &str,
+        limit: u32,
+    ) -> JobResult<Vec<TargetSnapshot>> {
+        key.validate()?;
+        if limit == 0 || limit > MAX_PAGE || after.len() > 64 {
+            return Err(JobError::Invalid("invalid target page"));
+        }
+        E::find()
+            .filter(target_key(key))
+            .filter(C::ItemId.is_not_null())
+            .filter(C::Directory.eq(false))
+            .filter(C::TargetKey.gt(after))
+            .order_by_asc(C::TargetKey)
+            .limit(u64::from(limit))
+            .all(&self.connection)
+            .await?
+            .into_iter()
+            .map(super::records::target)
+            .collect()
+    }
+
     pub async fn next_directory(&self, key: &JobKey) -> JobResult<Option<TargetSnapshot>> {
         key.validate()?;
         E::find()

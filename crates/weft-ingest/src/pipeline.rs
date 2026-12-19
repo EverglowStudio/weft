@@ -7,7 +7,7 @@ use crate::{Error, Result, disk::Verified, progress::ProgressState, runtime::Inn
 use futures::stream::{FuturesUnordered, StreamExt};
 use std::sync::{
     Arc,
-    atomic::{AtomicU64, Ordering},
+    atomic::{AtomicBool, AtomicU64, Ordering},
 };
 use tokio::sync::{OwnedSemaphorePermit, mpsc};
 use weft_core::diagnostics::file_io::{self, Counter, Phase, WaitReason};
@@ -210,6 +210,70 @@ impl Pipeline<'_> {
         }
     }
 
+    async fn reconcile_published_detached_targets(&self) -> Result<()> {
+        let Some(reader) = self.inner.detached_file_reader() else {
+            return Ok(());
+        };
+        let key = &self.claim.snapshot().request.key;
+        let staging = self.inner.staging()?;
+        let mut after = String::new();
+        let mut first_error: Option<Error> = None;
+        loop {
+            let page = sql(self.inner.jobs.published_files(key, &after, MAX_PAGE)).await?;
+            let Some(last) = page.last() else { break };
+            after.clone_from(&last.key);
+            for target in page {
+                if self.handoff_stop.is_cancelled() {
+                    return Err(
+                        if reader.can_detach_for_handoff(key).await
+                            && reader.has_live_transfer(key).await
+                        {
+                            Error::HandedOff
+                        } else {
+                            Error::Cancelled
+                        },
+                    );
+                }
+                self.attempt.ensure_current()?;
+                let active_tid = reader.active_transfer_id(key, &target.key).await;
+                let had_active_transfer = active_tid.is_some();
+                let mut settled = true;
+                if let Some(transfer_id) = active_tid
+                    && let Err(error) = reader.ack_published(&transfer_id).await
+                {
+                    settled = false;
+                    first_error = Some(match first_error {
+                        None => error,
+                        Some(prev) => Error::combine(prev, error),
+                    });
+                }
+                if settled
+                    && let Some(name) = &target.stage_name
+                    && (had_active_transfer || staging.has_reservation(name))
+                {
+                    let progress = self.progress.for_target(&target.key);
+                    if let Err(error) = progress
+                        .visible_stage(ProgressPhase::Cleanup, "cleanup")
+                        .observe(
+                            file_io::phase(Phase::Cleanup, WaitReason::BlockingIo)
+                                .observe(staging.remove(name)),
+                        )
+                        .await
+                    {
+                        first_error = Some(match first_error {
+                            None => error,
+                            Some(prev) => Error::combine(prev, error),
+                        });
+                    }
+                }
+            }
+        }
+        if let Some(error) = first_error {
+            return Err(error);
+        }
+        Ok(())
+    }
+
     async fn discover(
         &self,
         files: mpsc::Sender<PendingFile>,
@@ -223,6 +287,7 @@ impl Pipeline<'_> {
             self.progress.discovered_all();
             return Ok(());
         }
+        self.reconcile_published_detached_targets().await?;
         let key = &self.claim.snapshot().request.key;
         let mut after = String::new();
         loop {
@@ -685,7 +750,7 @@ impl Pipeline<'_> {
                 .active_transfer_id(&self.claim.snapshot().request.key, &target.key)
                 .await
         {
-            reader.abort_transfer(&transfer_id).await;
+            reader.abort_transfer(&transfer_id).await?;
         }
         if let Some(name) = &target.stage_name {
             let staging = self.inner.staging()?;
@@ -765,7 +830,7 @@ impl Pipeline<'_> {
             }
         };
         let detached_reader = self.inner.detached_file_reader();
-        let mut ack_error: Option<Error> = None;
+        let mut settlement_error: Option<Error> = None;
         for (entry, was_published) in entries.iter().zip(published_flags) {
             let target = &entry.target;
             let progress = self.progress.for_target(&target.key);
@@ -777,14 +842,19 @@ impl Pipeline<'_> {
             if let (Some(reader), Some(transfer_id)) =
                 (&detached_reader, entry.detached_transfer_id.as_deref())
             {
-                if was_published {
-                    if let Err(error) = reader.ack_published(transfer_id).await {
-                        transfer_settled = false;
-                        ack_error.get_or_insert(error);
-                    }
+                let settled = if was_published {
+                    reader.ack_published(transfer_id).await
                 } else {
-                    // Target was excluded during publication; permanently abort its worker.
-                    reader.abort_transfer(transfer_id).await;
+                    // Target was excluded during publication; require confirmed worker
+                    // settlement before removing scratch.
+                    reader.abort_transfer(transfer_id).await
+                };
+                if let Err(error) = settled {
+                    transfer_settled = false;
+                    settlement_error = Some(match settlement_error {
+                        None => error,
+                        Some(prev) => Error::combine(prev, error),
+                    });
                 }
             }
             if transfer_settled && let Some(name) = &target.stage_name {
@@ -798,7 +868,7 @@ impl Pipeline<'_> {
                     .await?;
             }
         }
-        if let Some(error) = ack_error {
+        if let Some(error) = settlement_error {
             return Err(error);
         }
         Ok(())
@@ -1320,21 +1390,13 @@ async fn prepare_file_detached(
     let staging = inner.staging()?;
 
     let existing_transfer = reader.active_transfer_id(job_key, &previous.key).await;
-    let (target, name, read_start, read_target) = if existing_transfer.is_some()
+    let (target, name, read_start) = if existing_transfer.is_some()
         && let Some(existing_stage) = previous.stage_name.clone()
     {
         // Re-attaching to an already-running or completed detached transfer on an
         // adopted claim: preserve its live stage file and durable staged_bytes
         // without re-describing or running staging.recover against an active writer.
-        let read_target = description
-            .take()
-            .unwrap_or_else(|| target_from_source(&previous.source));
-        (
-            previous.clone(),
-            existing_stage,
-            previous.staged_bytes,
-            read_target,
-        )
+        (previous.clone(), existing_stage, previous.staged_bytes)
     } else {
         let describe = || {
             resolve(
@@ -1475,13 +1537,10 @@ async fn prepare_file_detached(
         {
             return Ok(None);
         }
-        if !had_recovered && !reader.has_live_transfer(job_key).await {
+        if !had_recovered && reader.active_transfer_id(job_key, &previous.key).await.is_none() {
             remove_previous.await?;
         }
-        let read_target = description
-            .take()
-            .unwrap_or_else(|| target_from_source(&target.source));
-        (target, name, read_start, read_target)
+        (target, name, read_start)
     };
 
     let size = target.source.size;
@@ -1491,11 +1550,15 @@ async fn prepare_file_detached(
         progress.resolved_size(size);
     }
     if pipeline.handoff_stop.is_cancelled() {
-        return Err(if existing_transfer.is_some() {
-            Error::HandedOff
-        } else {
-            Error::Cancelled
-        });
+        return Err(
+            if reader.can_detach_for_handoff(job_key).await
+                && reader.has_live_transfer(job_key).await
+            {
+                Error::HandedOff
+            } else {
+                Error::Cancelled
+            },
+        );
     }
     attempt.ensure_current()?;
     staging.reserve_detached(&name, size.unwrap_or(read_start))?;
@@ -1515,6 +1578,13 @@ async fn prepare_file_detached(
         size,
         previous.high_water_bytes,
     );
+
+    // Retain `description` across every fallible pre-dispatch check above so
+    // `prepare_target` releases unused leases via `release_unused`. Consume it
+    // only once dispatch to `reader.read_file` is guaranteed.
+    let read_target = description
+        .take()
+        .unwrap_or_else(|| target_from_source(&target.source));
 
     let checkpoint_target: Arc<str> = Arc::from(target.key.as_str());
     let checkpoint_stage: Arc<str> = Arc::from(name.as_str());
@@ -1537,69 +1607,93 @@ async fn prepare_file_detached(
     };
 
     let (bytes_tx, mut bytes_rx) = tokio::sync::watch::channel(read_start);
-    let last_reported = Arc::new(AtomicU64::new(read_start));
-    let on_bytes_progress = progress.clone();
-    let on_bytes_last = last_reported.clone();
+    let live_reported_bytes = Arc::new(AtomicU64::new(read_start));
+    let capacity_exceeded = Arc::new(AtomicBool::new(false));
     let high_water = target.high_water_bytes;
-    let on_bytes: DetachedProgressSink = Arc::new(move |bytes| {
-        let mut current = on_bytes_last.load(Ordering::Relaxed);
-        while bytes > current {
-            match on_bytes_last.compare_exchange_weak(
-                current,
-                bytes,
-                Ordering::AcqRel,
-                Ordering::Relaxed,
-            ) {
-                Ok(_) => {
-                    on_bytes_progress.transfer(current, bytes, size, high_water);
-                    bytes_tx.send_replace(bytes);
-                    break;
+    let report_live = {
+        let progress = progress.clone();
+        let live_reported = live_reported_bytes.clone();
+        move |bytes: u64| -> bool {
+            let capped = bytes.min(max_file_bytes);
+            let mut current = live_reported.load(Ordering::Relaxed);
+            while capped > current {
+                match live_reported.compare_exchange_weak(
+                    current,
+                    capped,
+                    Ordering::AcqRel,
+                    Ordering::Relaxed,
+                ) {
+                    Ok(_) => {
+                        progress.transfer(current, capped, size, high_water);
+                        return true;
+                    }
+                    Err(observed) => current = observed,
                 }
-                Err(observed) => current = observed,
             }
+            false
         }
-    });
+    };
+    let on_bytes: DetachedProgressSink = {
+        let on_bytes_staging = staging.clone();
+        let on_bytes_stage_name = name.clone();
+        let on_bytes_capacity_exceeded = capacity_exceeded.clone();
+        let on_bytes_cancel = writer_stop.clone();
+        let on_bytes_report = report_live.clone();
+        Arc::new(move |bytes| {
+            if size.is_none()
+                && on_bytes_staging
+                    .try_reserve_incremental(&on_bytes_stage_name, bytes)
+                    .is_err()
+            {
+                on_bytes_capacity_exceeded.store(true, Ordering::Release);
+                on_bytes_cancel.cancel();
+                return;
+            }
+            if on_bytes_report(bytes) {
+                bytes_tx.send_replace(bytes.min(max_file_bytes));
+            }
+        })
+    };
 
     let read_done = CancellationToken::new();
     let pump_done = read_done.clone();
     let pump_handoff = pipeline.handoff_stop.clone();
     let pump_cancel = writer_stop.clone();
+    let pump_live_reported = live_reported_bytes.clone();
     let pump = async {
-        let mut reported = read_start;
+        let mut durable_checkpoint_bytes = read_start;
         loop {
             let next = tokio::select! {
                 biased;
-                _ = pump_done.cancelled() => break,
-                _ = pump_handoff.cancelled() => break,
-                _ = pump_cancel.cancelled() => break,
                 changed = bytes_rx.changed() => {
                     if changed.is_err() {
                         break;
                     }
                     *bytes_rx.borrow_and_update()
                 }
+                _ = pump_done.cancelled() => break,
             };
             let capped = next.min(max_file_bytes);
-            while reported < capped {
-                let step =
-                    (capped - reported).min(weft_plugin_sdk::MAX_CHUNK_BYTES as u64) as usize;
-                let credit = tokio::select! {
-                    biased;
-                    _ = pump_handoff.cancelled() => return Ok::<u64, Error>(reported),
-                    _ = pump_cancel.cancelled() => return Err(Error::Cancelled),
-                    credit = checkpoints.reserve(step) => match credit {
-                        Ok(credit) => credit,
-                        Err(error) => {
-                            if !pump_handoff.is_cancelled() {
-                                pump_cancel.cancel();
-                            }
-                            return Err(error);
+            while durable_checkpoint_bytes < capped {
+                let step = (capped - durable_checkpoint_bytes)
+                    .min(weft_plugin_sdk::MAX_CHUNK_BYTES as u64) as usize;
+                let credit = match checkpoints.reserve(step).await {
+                    Ok(credit) => credit,
+                    Err(error) => {
+                        if !pump_handoff.is_cancelled() {
+                            pump_cancel.cancel();
                         }
-                    },
+                        return Err(error);
+                    }
                 };
-                reported += step as u64;
+                durable_checkpoint_bytes += step as u64;
                 if let Err(error) = checkpoints
-                    .received(&checkpoint_target, &checkpoint_stage, reported, credit)
+                    .received(
+                        &checkpoint_target,
+                        &checkpoint_stage,
+                        durable_checkpoint_bytes,
+                        credit,
+                    )
                     .await
                 {
                     if !pump_handoff.is_cancelled() {
@@ -1609,7 +1703,27 @@ async fn prepare_file_detached(
                 }
             }
         }
-        Ok::<u64, Error>(reported)
+        // Drain the final reported progress frontier after `read_future` finishes
+        // (whether by completion, error, cancellation, or handoff) so pending
+        // checkpoints are never lost.
+        let final_frontier = (*bytes_rx.borrow_and_update())
+            .max(pump_live_reported.load(Ordering::Acquire))
+            .min(max_file_bytes);
+        while durable_checkpoint_bytes < final_frontier {
+            let step = (final_frontier - durable_checkpoint_bytes)
+                .min(weft_plugin_sdk::MAX_CHUNK_BYTES as u64) as usize;
+            let credit = checkpoints.reserve(step).await?;
+            durable_checkpoint_bytes += step as u64;
+            checkpoints
+                .received(
+                    &checkpoint_target,
+                    &checkpoint_stage,
+                    durable_checkpoint_bytes,
+                    credit,
+                )
+                .await?;
+        }
+        Ok::<u64, Error>(durable_checkpoint_bytes)
     };
 
     let transfer_stage = progress.stage(ProgressPhase::Transfer, "detached_transfer");
@@ -1628,22 +1742,70 @@ async fn prepare_file_detached(
     let (read_result, pump_result) = tokio::join!(read_future, pump);
     transfer_stage.result(&read_result);
 
+    let external_stop = pipeline.writer_stop.is_cancelled()
+        || pipeline.handoff_stop.is_cancelled()
+        || attempt.ensure_current().is_err();
+    if capacity_exceeded.load(Ordering::Acquire) && !external_stop {
+        let mut error = Error::Capacity;
+        let active_tid = match &read_result {
+            Ok(res) => Some(res.transfer_id.clone()),
+            Err(_) => reader.active_transfer_id(job_key, &target.key).await,
+        };
+        let mut settled = true;
+        if let Some(tid) = active_tid
+            && let Err(abort_err) = reader.abort_transfer(&tid).await
+        {
+            settled = false;
+            error = with_cleanup(error, Some(abort_err));
+        }
+        if settled {
+            staging.reconcile_detached_reservation(&name);
+        }
+        let flush = progress
+            .stage(ProgressPhase::Cleanup, "flush")
+            .observe(checkpoints.flush())
+            .await;
+        let error = with_cleanup(error, pump_result.err());
+        return Err(with_cleanup(error, flush.err()));
+    }
+
     if matches!(read_result, Err(Error::HandedOff))
         || (pipeline.handoff_stop.is_cancelled()
             && read_result.as_ref().is_err_and(Error::interrupted))
     {
-        return Err(Error::HandedOff);
+        if reader.can_detach_for_handoff(job_key).await
+            && reader.has_live_transfer(job_key).await
+        {
+            return Err(Error::HandedOff);
+        }
+        staging.reconcile_detached_reservation(&name);
+        let flush = progress
+            .stage(ProgressPhase::Cleanup, "flush")
+            .observe(checkpoints.flush())
+            .await;
+        let error = with_cleanup(Error::Cancelled, pump_result.err());
+        return Err(with_cleanup(error, flush.err()));
     }
     let res = match read_result {
         Ok(res) => res,
         Err(mut error) => {
-            staging.reconcile_detached_reservation(&name);
-            if untrusted_read(&error) {
-                let cleanup = progress
-                    .stage(ProgressPhase::Cleanup, "discard")
-                    .observe(staging.discard_untrusted_read(&name, read_start))
-                    .await;
-                error = with_cleanup(error, cleanup.err());
+            let mut settled = true;
+            if untrusted_read(&error)
+                && let Some(transfer_id) = reader.active_transfer_id(job_key, &target.key).await
+                && let Err(abort_err) = reader.abort_transfer(&transfer_id).await
+            {
+                settled = false;
+                error = with_cleanup(error, Some(abort_err));
+            }
+            if settled {
+                staging.reconcile_detached_reservation(&name);
+                if untrusted_read(&error) {
+                    let cleanup = progress
+                        .stage(ProgressPhase::Cleanup, "discard")
+                        .observe(staging.discard_untrusted_read(&name, read_start))
+                        .await;
+                    error = with_cleanup(error, cleanup.err());
+                }
             }
             let flush = progress
                 .stage(ProgressPhase::Cleanup, "flush")
@@ -1654,49 +1816,104 @@ async fn prepare_file_detached(
         }
     };
     if pipeline.handoff_stop.is_cancelled() {
-        return Err(if existing_transfer.is_some() {
-            Error::HandedOff
-        } else {
-            Error::Cancelled
-        });
+        if reader.can_detach_for_handoff(job_key).await
+            && reader.has_live_transfer(job_key).await
+        {
+            return Err(Error::HandedOff);
+        }
+        staging.reconcile_detached_reservation(&name);
+        let flush = progress
+            .stage(ProgressPhase::Cleanup, "flush")
+            .observe(checkpoints.flush())
+            .await;
+        let error = with_cleanup(Error::Cancelled, pump_result.err());
+        return Err(with_cleanup(error, flush.err()));
     }
-    let mut checkpointed = pump_result?;
+    let mut durable_checkpoint_bytes = pump_result?;
     attempt.ensure_current()?;
 
     if res.size > max_file_bytes {
-        reader.abort_transfer(&res.transfer_id).await;
-        staging.reconcile_detached_reservation(&name);
-        return Err(JobError::FileSizeLimit {
+        let mut error: Error = JobError::FileSizeLimit {
             observed: res.size,
             limit: max_file_bytes,
         }
-        .into());
+        .into();
+        match reader.abort_transfer(&res.transfer_id).await {
+            Ok(()) => staging.reconcile_detached_reservation(&name),
+            Err(abort_err) => error = with_cleanup(error, Some(abort_err)),
+        }
+        let flush = progress
+            .stage(ProgressPhase::Cleanup, "flush")
+            .observe(checkpoints.flush())
+            .await;
+        return Err(with_cleanup(error, flush.err()));
     }
-    if size.is_some_and(|expected| res.size != expected) || res.size < checkpointed {
-        reader.abort_transfer(&res.transfer_id).await;
-        staging.reconcile_detached_reservation(&name);
-        return Err(Error::SourceChanged);
+    let observed_live = live_reported_bytes.load(Ordering::Acquire);
+    if size.is_some_and(|expected| res.size != expected)
+        || res.size < durable_checkpoint_bytes
+        || res.size < observed_live
+    {
+        let mut error = Error::SourceChanged;
+        match reader.abort_transfer(&res.transfer_id).await {
+            Ok(()) => {
+                let cleanup = progress
+                    .stage(ProgressPhase::Cleanup, "discard")
+                    .observe(staging.discard_untrusted_read(&name, read_start))
+                    .await;
+                staging.reconcile_detached_reservation(&name);
+                error = with_cleanup(error, cleanup.err());
+            }
+            Err(abort_err) => error = with_cleanup(error, Some(abort_err)),
+        }
+        let flush = progress
+            .stage(ProgressPhase::Cleanup, "flush")
+            .observe(checkpoints.flush())
+            .await;
+        return Err(with_cleanup(error, flush.err()));
     }
-    if size.is_none() {
-        staging.reserve_detached(&name, res.size)?;
+    if size.is_none()
+        && let Err(mut error) = staging.reserve_detached(&name, res.size)
+    {
+        match reader.abort_transfer(&res.transfer_id).await {
+            Ok(()) => staging.reconcile_detached_reservation(&name),
+            Err(abort_err) => error = with_cleanup(error, Some(abort_err)),
+        }
+        let flush = progress
+            .stage(ProgressPhase::Cleanup, "flush")
+            .observe(checkpoints.flush())
+            .await;
+        return Err(with_cleanup(error, flush.err()));
     }
-    let final_prev = checkpointed;
-    while checkpointed < res.size {
-        let step = (res.size - checkpointed).min(weft_plugin_sdk::MAX_CHUNK_BYTES as u64) as usize;
+    while durable_checkpoint_bytes < res.size {
+        let step = (res.size - durable_checkpoint_bytes)
+            .min(weft_plugin_sdk::MAX_CHUNK_BYTES as u64) as usize;
         let credit = tokio::select! {
             biased;
-            _ = pipeline.handoff_stop.cancelled() => return Err(Error::HandedOff),
+            _ = pipeline.handoff_stop.cancelled() => {
+                return Err(
+                    if reader.can_detach_for_handoff(job_key).await
+                        && reader.has_live_transfer(job_key).await
+                    {
+                        Error::HandedOff
+                    } else {
+                        Error::Cancelled
+                    },
+                );
+            }
             _ = writer_stop.cancelled() => return Err(Error::Cancelled),
             credit = checkpoints.reserve(step) => credit?,
         };
-        checkpointed += step as u64;
+        durable_checkpoint_bytes += step as u64;
         checkpoints
-            .received(&checkpoint_target, &checkpoint_stage, checkpointed, credit)
+            .received(
+                &checkpoint_target,
+                &checkpoint_stage,
+                durable_checkpoint_bytes,
+                credit,
+            )
             .await?;
     }
-    if res.size > final_prev {
-        progress.transfer(final_prev, res.size, size, target.high_water_bytes);
-    }
+    report_live(res.size);
 
     let seal_stage = progress.visible_stage(ProgressPhase::Seal, "seal");
     let sealed_manifest = inner
@@ -1705,9 +1922,19 @@ async fn prepare_file_detached(
     seal_stage.result(&sealed_manifest);
     let manifest = match sealed_manifest {
         Ok(manifest) => manifest,
-        Err(error) => {
+        Err(mut error) => {
             if matches!(error, Error::SourceChanged) {
-                reader.abort_transfer(&res.transfer_id).await;
+                match reader.abort_transfer(&res.transfer_id).await {
+                    Ok(()) => {
+                        let cleanup = progress
+                            .stage(ProgressPhase::Cleanup, "discard")
+                            .observe(staging.discard_untrusted_read(&name, read_start))
+                            .await;
+                        staging.reconcile_detached_reservation(&name);
+                        error = with_cleanup(error, cleanup.err());
+                    }
+                    Err(abort_err) => error = with_cleanup(error, Some(abort_err)),
+                }
             }
             if !pipeline.handoff_stop.is_cancelled() {
                 let flush = progress

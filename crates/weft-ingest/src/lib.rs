@@ -25,10 +25,10 @@ pub use detached::{
 pub use disk::{DetachedStageWriter, DetachedStagedFile};
 pub use error::{Error, Result, provider_file_failure, target_failure_kind};
 pub use jobs::{
-    CompletedJobReceipt, FailureKind, HandoffClaimExpectation, IncrementalDiscovery, JobFailure,
-    JobKey, JobRecord, JobSnapshot, JobState, JobStore, MAX_OFFLINE_VERSION_PIN_BATCH,
-    OfflineVersionPinEntry, OfflineVersionPinOutcome, OfflineVersionPinReport,
-    OfflineVersionPinScope, SubmitJob,
+    CompletedJobReceipt, CurrentClaimSnapshot, ExpectedClaimPrecondition, FailureKind,
+    HandoffClaimExpectation, IncrementalDiscovery, JobFailure, JobKey, JobRecord, JobSnapshot,
+    JobState, JobStore, MAX_OFFLINE_VERSION_PIN_BATCH, OfflineVersionPinEntry,
+    OfflineVersionPinOutcome, OfflineVersionPinReport, OfflineVersionPinScope, SubmitJob,
 };
 pub use progress::{
     ActiveTargetProgress, ProgressOutcome, ProgressSnapshot, ProgressStream, StageSummary,
