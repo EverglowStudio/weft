@@ -15,7 +15,7 @@ use std::{
     collections::BTreeSet,
     sync::{
         Arc, RwLock,
-        atomic::{AtomicU32, Ordering},
+        atomic::{AtomicBool, AtomicU32, Ordering},
     },
 };
 use weft_storage::{Store, WriterFence};
@@ -30,6 +30,7 @@ pub struct JobStore {
     pub(super) connection: DatabaseConnection,
     budget: Arc<AtomicU32>,
     writer_fence: Arc<RwLock<WriterFence>>,
+    write_gate: Option<Arc<AtomicBool>>,
 }
 
 /// The database transaction stays reference-fenced from inspection until a ready worker
@@ -51,10 +52,32 @@ impl JobStore {
             connection: store.connection().clone(),
             budget: Arc::new(AtomicU32::new(budget.max_jobs())),
             writer_fence: store.writer_fence_handle(),
+            write_gate: None,
         }
     }
 
+    /// Derive a handle sharing connection, budget, and `Store` writer fence,
+    /// additionally gated by a runtime write-admission flag. When the flag is
+    /// `false`, all write transactions fail closed with `JobError::Fenced`.
+    pub(crate) fn with_write_gate(&self, gate: Arc<AtomicBool>) -> Self {
+        Self {
+            connection: self.connection.clone(),
+            budget: Arc::clone(&self.budget),
+            writer_fence: Arc::clone(&self.writer_fence),
+            write_gate: Some(gate),
+        }
+    }
+
+    fn write_allowed(&self) -> bool {
+        self.write_gate
+            .as_ref()
+            .is_none_or(|gate| gate.load(Ordering::Acquire))
+    }
+
     pub fn writer_fence(&self) -> WriterFence {
+        if !self.write_allowed() {
+            return WriterFence::ReadOnly;
+        }
         self.writer_fence
             .read()
             .expect("job store writer fence lock")
@@ -101,17 +124,17 @@ impl JobStore {
     }
 
     /// Metadata-only write transaction fenced by the store's `WriterFence`.
-    /// Rejects `ReadOnly` immediately before opening a transaction, and verifies
-    /// `Active` epochs against `weft_metadata` (`FOR SHARE` on PostgreSQL).
+    /// Rejects `ReadOnly` immediately before opening a transaction, and enforces
+    /// the writer fence against `weft_metadata` (`FOR SHARE` on PostgreSQL),
+    /// failing closed for reopened `Unfenced` handles once an epoch exists.
     pub(super) async fn begin_metadata(&self) -> JobResult<DatabaseTransaction> {
         let fence = self.writer_fence();
         if matches!(fence, WriterFence::ReadOnly) {
             return Err(JobError::Fenced);
         }
         let tx = begin_metadata_raw(&self.connection).await?;
-        if matches!(fence, WriterFence::Active { .. })
-            && let Err(error) =
-                weft_storage::file_lifecycle::lock_metadata_shared_fenced(&tx, &fence).await
+        if let Err(error) =
+            weft_storage::file_lifecycle::lock_metadata_shared_fenced(&tx, &fence).await
         {
             return finish_quiet(tx, Err(lock_error(error))).await;
         }
@@ -346,20 +369,52 @@ impl JobStore {
         &self,
         node: &str,
         worker: &str,
-        skip_commands: &BTreeSet<String>,
+        skip_jobs: &BTreeSet<JobKey>,
     ) -> JobResult<()> {
         validate_text(node, 256)?;
         super::types::validate_uuid(worker)?;
+        for key in skip_jobs {
+            key.validate()?;
+        }
         let tx = self.begin_metadata().await?;
         let result = async {
-            let mut update = clear_claim("paused")
-                .filter(C::State.eq("running"))
-                .filter(C::TargetNode.eq(node))
-                .filter(C::WorkerId.eq(worker));
-            if !skip_commands.is_empty() {
-                update = update.filter(C::CommandId.is_not_in(skip_commands.iter().cloned()));
+            if skip_jobs.is_empty() {
+                clear_claim("paused")
+                    .filter(C::State.eq("running"))
+                    .filter(C::TargetNode.eq(node))
+                    .filter(C::WorkerId.eq(worker))
+                    .exec(&tx)
+                    .await?;
+            } else {
+                let mut query = E::find()
+                    .select_only()
+                    .columns([C::Namespace, C::CommandId])
+                    .filter(C::State.eq("running"))
+                    .filter(C::TargetNode.eq(node))
+                    .filter(C::WorkerId.eq(worker))
+                    .order_by_asc(C::Namespace)
+                    .order_by_asc(C::CommandId);
+                if tx.get_database_backend() == DbBackend::Postgres {
+                    query = query.lock_exclusive();
+                }
+                let running = query.into_tuple::<(String, String)>().all(&tx).await?;
+                for (namespace, command_id) in running {
+                    let key = JobKey {
+                        namespace,
+                        command_id,
+                    };
+                    if skip_jobs.contains(&key) {
+                        continue;
+                    }
+                    clear_claim("paused")
+                        .filter(job_key(&key))
+                        .filter(C::State.eq("running"))
+                        .filter(C::TargetNode.eq(node))
+                        .filter(C::WorkerId.eq(worker))
+                        .exec(&tx)
+                        .await?;
+                }
             }
-            update.exec(&tx).await?;
             Ok(())
         }
         .await;
@@ -369,13 +424,20 @@ impl JobStore {
     /// Adopt a running job's lease onto a replacement worker during a rolling
     /// cutover without incrementing `attempt` or discarding target stage progress
     /// (`stage_name`, `staged_bytes`, `high_water_bytes`, `checkpoint`).
+    ///
+    /// Atomically verifies `expected.attempt`, `expected.worker_id`, and
+    /// `expected.claim_token` (when provided) under the `FOR UPDATE` job-row
+    /// lock, returning `JobError::LeaseLost` on any mismatch so a delayed
+    /// handoff can never supersede a newer claim.
     pub async fn adopt_lease_for_handoff(
         &self,
         key: &JobKey,
+        expected: &HandoffClaimExpectation,
         new_worker_id: &str,
         lease_ms: u64,
     ) -> JobResult<JobClaim> {
         key.validate()?;
+        validate_text(&expected.worker_id, 256)?;
         validate_text(new_worker_id, 256)?;
         let lease_ms = u32::try_from(lease_ms)
             .map_err(|_| JobError::Invalid("invalid lease duration"))?;
@@ -384,6 +446,14 @@ impl JobStore {
             .map_err(|_| JobError::Invalid("claim randomness unavailable"))?;
         let tx = self.begin_metadata().await?;
         let result = async {
+            if expected.attempt < 1 {
+                return Err(JobError::LeaseLost);
+            }
+            if let Some(expected_token) = &expected.claim_token
+                && !valid_digest(expected_token)
+            {
+                return Err(JobError::LeaseLost);
+            }
             let backend = tx.get_database_backend();
             let mut select = E::find().filter(job_key(key));
             if backend == DbBackend::Postgres {
@@ -399,10 +469,19 @@ impl JobStore {
             if current.attempt < 1 || current.lease_started_ms.is_none() {
                 return Err(JobError::Schema);
             }
+            if current.attempt != expected.attempt
+                || current.worker_id.as_deref() != Some(expected.worker_id.as_str())
+                || expected
+                    .claim_token
+                    .as_deref()
+                    .is_some_and(|tok| current.claim_token.as_deref() != Some(tok))
+            {
+                return Err(JobError::LeaseLost);
+            }
             if current.revision >= i64::MAX {
                 return Err(JobError::Capacity);
             }
-            let updated = E::update_many()
+            let mut update = E::update_many()
                 .col_expr(C::ClaimToken, Expr::val(token.clone()))
                 .col_expr(C::WorkerId, Expr::val(new_worker_id))
                 .col_expr(
@@ -412,7 +491,13 @@ impl JobStore {
                 .col_expr(C::Revision, Expr::col(C::Revision).add(1))
                 .filter(job_key(key))
                 .filter(C::State.eq("running"))
-                .filter(C::Revision.eq(current.revision))
+                .filter(C::Attempt.eq(expected.attempt))
+                .filter(C::WorkerId.eq(expected.worker_id.as_str()))
+                .filter(C::Revision.eq(current.revision));
+            if let Some(expected_token) = &expected.claim_token {
+                update = update.filter(C::ClaimToken.eq(expected_token.as_str()));
+            }
+            let updated = update
                 .exec_with_returning(&tx)
                 .await?
                 .into_iter()
@@ -462,6 +547,9 @@ impl JobStore {
         lease_ms: u32,
     ) -> JobResult<JobClaim> {
         let ClaimInspection { tx, job_filter } = inspected;
+        if !self.write_allowed() {
+            return finish(tx, Err(JobError::Fenced)).await;
+        }
         validate_text(node, 256)?;
         validate_text(worker, 256)?;
         validate_lease(lease_ms)?;

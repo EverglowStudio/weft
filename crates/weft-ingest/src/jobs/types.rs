@@ -41,7 +41,7 @@ impl Default for JobBudget {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub struct JobKey {
     pub namespace: String,
     pub command_id: String,
@@ -346,6 +346,26 @@ pub struct JobClaim {
     pub(super) transfer: JobTransfer,
     pub(super) token: String,
     pub(crate) exclusion: Option<TargetExclusion>,
+}
+
+/// Expected current claim identity checked atomically under the job row lock
+/// during `JobStore::adopt_lease_for_handoff`, ensuring a delayed handoff can
+/// never supersede a newer claim.
+#[derive(Clone, PartialEq, Eq)]
+pub struct HandoffClaimExpectation {
+    pub attempt: i64,
+    pub worker_id: String,
+    pub claim_token: Option<String>,
+}
+
+impl std::fmt::Debug for HandoffClaimExpectation {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("HandoffClaimExpectation")
+            .field("attempt", &self.attempt)
+            .field("worker_id", &self.worker_id)
+            .field("has_claim_token", &self.claim_token.is_some())
+            .finish()
+    }
 }
 
 /// Bearer proof for an authenticated transport. Never log or persist this value.

@@ -14,7 +14,8 @@ use weft_core::{
     managed_files::ManagedFiles,
 };
 use weft_ingest::{
-    Config, Error, IngestRuntime, JobKey, JobState, JobStore, ProviderCapacity, SubmitJob,
+    Config, Error, HandoffClaimExpectation, IngestRuntime, JobKey, JobState, JobStore,
+    ProviderCapacity, SubmitJob,
     jobs::{
         JobCheckpoints, JobError, SourceTarget, TransferCheckpoint, publish_job_target,
     },
@@ -33,10 +34,10 @@ fn runtime_config() -> Config {
     }
 }
 
-fn submit_request(node: &str, command_id: &str) -> SubmitJob {
+fn submit_request_in_namespace(namespace: &str, node: &str, command_id: &str) -> SubmitJob {
     SubmitJob {
         key: JobKey {
-            namespace: "rolling".into(),
+            namespace: namespace.into(),
             command_id: command_id.into(),
         },
         publication_scope: "scope-1".into(),
@@ -48,12 +49,16 @@ fn submit_request(node: &str, command_id: &str) -> SubmitJob {
             workspace_id: "ws-1".into(),
         },
         parent_item_id: None,
-        source: format!("source/{command_id}"),
+        source: format!("source/{namespace}/{command_id}"),
         incremental: None,
         expected_root: None,
         name: format!("file-{command_id}.bin"),
         max_file_bytes: 8 * 1024 * 1024,
     }
+}
+
+fn submit_request(node: &str, command_id: &str) -> SubmitJob {
+    submit_request_in_namespace("rolling", node, command_id)
 }
 
 fn file_source(id: &str, size: u64) -> SourceTarget {
@@ -111,6 +116,12 @@ async fn stale_epoch_fences_all_job_store_writes_with_zero_mutation() {
         .await
         .unwrap();
 
+    let expect_a = HandoffClaimExpectation {
+        attempt: claim_a.snapshot().attempt as i64,
+        worker_id: worker_a.clone(),
+        claim_token: Some(claim_a.lease_proof().token),
+    };
+
     // ReadOnly store rejects writes immediately with JobError::Fenced.
     assert!(matches!(
         jobs_ro.submit(submit_request(&node, "cmd-ro")).await,
@@ -125,9 +136,33 @@ async fn stale_epoch_fences_all_job_store_writes_with_zero_mutation() {
         Err(JobError::Fenced)
     ));
     assert!(matches!(
-        jobs_ro.adopt_lease_for_handoff(&key, "ro-worker", 30_000).await,
+        jobs_ro
+            .adopt_lease_for_handoff(&key, &expect_a, "ro-worker", 30_000)
+            .await,
         Err(JobError::Fenced)
     ));
+
+    // Reopened Unfenced Store + JobStore must fail closed once an epoch has been promoted (P0 #1).
+    let store_reopened = Store::open_existing(&url).await.unwrap();
+    assert_eq!(store_reopened.writer_fence(), WriterFence::Unfenced);
+    let jobs_reopened = JobStore::new(&store_reopened);
+    assert!(matches!(
+        jobs_reopened.submit(submit_request(&node, "cmd-reopen")).await,
+        Err(JobError::Fenced)
+    ));
+    assert!(matches!(
+        jobs_reopened.heartbeat(&claim_a, 30_000).await,
+        Err(JobError::Fenced)
+    ));
+    assert!(matches!(
+        jobs_reopened
+            .adopt_lease_for_handoff(&key, &expect_a, "reopen-worker", 30_000)
+            .await,
+        Err(JobError::Fenced)
+    ));
+    assert!(matches!(jobs_reopened.begin().await, Err(JobError::Fenced)));
+    drop(jobs_reopened);
+    store_reopened.close().await.unwrap();
 
     // Host B promotes epoch 2 -> 3, fencing Host A!
     let epoch_b = store_b
@@ -203,7 +238,7 @@ async fn stale_epoch_fences_all_job_store_writes_with_zero_mutation() {
     ));
     assert!(matches!(
         jobs_a
-            .adopt_lease_for_handoff(&key, "stale-worker", 30_000)
+            .adopt_lease_for_handoff(&key, &expect_a, "stale-worker", 30_000)
             .await,
         Err(JobError::Fenced)
     ));
@@ -228,7 +263,7 @@ async fn stale_epoch_fences_all_job_store_writes_with_zero_mutation() {
 
     // Host B (active epoch 3) adopts the lease and finishes the job cleanly.
     let adopted = jobs_b
-        .adopt_lease_for_handoff(&key, "host-b-worker", 30_000)
+        .adopt_lease_for_handoff(&key, &expect_a, "host-b-worker", 30_000)
         .await
         .unwrap();
     jobs_b
@@ -278,9 +313,14 @@ async fn adopt_lease_for_handoff_preserves_attempt_and_target_progress() {
     jobs_a.submit(req).await.unwrap();
 
     // Non-running (pending) job cannot be adopted.
+    let initial_expect = HandoffClaimExpectation {
+        attempt: 1,
+        worker_id: worker_a.clone(),
+        claim_token: None,
+    };
     assert!(matches!(
         jobs_a
-            .adopt_lease_for_handoff(&key, &worker_b, 30_000)
+            .adopt_lease_for_handoff(&key, &initial_expect, &worker_b, 30_000)
             .await,
         Err(JobError::LeaseLost)
     ));
@@ -317,10 +357,63 @@ async fn adopt_lease_for_handoff_preserves_attempt_and_target_progress() {
     assert_eq!(before_target.staged_bytes, 2048);
     assert_eq!(before_target.high_water_bytes, 4096);
 
-    // Cutover: Host B promotes epoch 2 -> 3 and adopts the running lease.
+    // Cutover: Host B promotes epoch 2 -> 3 and validates expected claim identity atomically.
     store_b.promote_writer_epoch(Some(2), "host-b").await.unwrap();
+
+    // Mismatched attempt, worker_id, or claim_token must fail with LeaseLost without mutating the row.
+    assert!(matches!(
+        jobs_b
+            .adopt_lease_for_handoff(
+                &key,
+                &HandoffClaimExpectation {
+                    attempt: 2,
+                    worker_id: worker_a.clone(),
+                    claim_token: None,
+                },
+                &worker_b,
+                45_000,
+            )
+            .await,
+        Err(JobError::LeaseLost)
+    ));
+    assert!(matches!(
+        jobs_b
+            .adopt_lease_for_handoff(
+                &key,
+                &HandoffClaimExpectation {
+                    attempt: 1,
+                    worker_id: "other-worker".into(),
+                    claim_token: None,
+                },
+                &worker_b,
+                45_000,
+            )
+            .await,
+        Err(JobError::LeaseLost)
+    ));
+    assert!(matches!(
+        jobs_b
+            .adopt_lease_for_handoff(
+                &key,
+                &HandoffClaimExpectation {
+                    attempt: 1,
+                    worker_id: worker_a.clone(),
+                    claim_token: Some("0".repeat(64)),
+                },
+                &worker_b,
+                45_000,
+            )
+            .await,
+        Err(JobError::LeaseLost)
+    ));
+
+    let expect_a = HandoffClaimExpectation {
+        attempt: before_job.attempt as i64,
+        worker_id: worker_a.clone(),
+        claim_token: Some(claim_a.lease_proof().token.clone()),
+    };
     let claim_b = jobs_b
-        .adopt_lease_for_handoff(&key, &worker_b, 45_000)
+        .adopt_lease_for_handoff(&key, &expect_a, &worker_b, 45_000)
         .await
         .unwrap();
 
@@ -350,6 +443,48 @@ async fn adopt_lease_for_handoff_preserves_attempt_and_target_progress() {
     let progressed = jobs_b.target(&key, &root.key).await.unwrap();
     assert_eq!(progressed.staged_bytes, 6144);
     assert_eq!(progressed.high_water_bytes, 6144);
+
+    // Reclaim scenario (P1 #11): pause and reclaim job on attempt 2; a delayed handoff
+    // expecting attempt 1 must fail with LeaseLost and leave attempt 2 untouched.
+    jobs_b.pause(&claim_b).await.unwrap();
+    let claim_attempt_2 = jobs_b.claim(&key, &node, &worker_b, 30_000).await.unwrap();
+    assert_eq!(claim_attempt_2.snapshot().attempt, 2);
+    assert!(matches!(
+        jobs_b
+            .adopt_lease_for_handoff(
+                &key,
+                &HandoffClaimExpectation {
+                    attempt: 1,
+                    worker_id: worker_b.clone(),
+                    claim_token: None,
+                },
+                "late-handoff-worker",
+                30_000,
+            )
+            .await,
+        Err(JobError::LeaseLost)
+    ));
+    let after_late = jobs_b.query(&key).await.unwrap().into_full().unwrap();
+    assert_eq!(after_late.attempt, 2);
+    assert_eq!(after_late.worker_id.as_deref(), Some(worker_b.as_str()));
+    jobs_b.heartbeat(&claim_attempt_2, 30_000).await.unwrap();
+
+    // Adopting attempt 2 with matching (attempt, worker_id) and claim_token: None succeeds.
+    let adopted_2 = jobs_b
+        .adopt_lease_for_handoff(
+            &key,
+            &HandoffClaimExpectation {
+                attempt: 2,
+                worker_id: worker_b.clone(),
+                claim_token: None,
+            },
+            "worker-c",
+            30_000,
+        )
+        .await
+        .unwrap();
+    assert_eq!(adopted_2.snapshot().attempt, 2);
+    assert_eq!(adopted_2.snapshot().worker_id.as_deref(), Some("worker-c"));
 
     drop((jobs_a, jobs_b));
     store_a.close().await.unwrap();
@@ -386,15 +521,22 @@ async fn standby_open_protected_activation_and_rollback_reactivation() {
         .unwrap()
         .to_string();
 
-    // Create two running jobs owned by this worker: one adopted (skipped from recovery),
-    // one not adopted (must be paused on activation).
-    let adopted_req = submit_request(&node, "cmd-adopted");
+    // Create running jobs owned by this worker, including two namespaces sharing
+    // the exact same `command_id` to prove P1 #12 preserves full `(namespace, command_id)`.
+    let adopted_req = submit_request_in_namespace("ns-a", &node, "cmd-shared");
+    let sibling_ns_req = submit_request_in_namespace("ns-b", &node, "cmd-shared");
     let paused_req = submit_request(&node, "cmd-unadopted");
     runtime_a.submit(adopted_req.clone()).await.unwrap();
+    runtime_a.submit(sibling_ns_req.clone()).await.unwrap();
     runtime_a.submit(paused_req.clone()).await.unwrap();
-    let _claim_adopted = runtime_a
+    let claim_adopted = runtime_a
         .jobs()
         .claim(&adopted_req.key, &node, &worker_id, 30_000)
+        .await
+        .unwrap();
+    let _claim_sibling_ns = runtime_a
+        .jobs()
+        .claim(&sibling_ns_req.key, &node, &worker_id, 30_000)
         .await
         .unwrap();
     let _claim_paused = runtime_a
@@ -404,17 +546,32 @@ async fn standby_open_protected_activation_and_rollback_reactivation() {
         .unwrap();
 
     // Seed staging files:
-    // 1. Orphan unrecoverable .part file (must be swept by activate_writer).
-    // 2. Protected .part file (must NOT be swept by activate_writer).
-    // 3. Protected non-UUID detached file (must NOT error or be swept).
-    // 4. staging/transfers/detached.bin (must NOT error or be swept).
-    let orphan_stage = format!("{}.part", uuid::Uuid::now_v7());
-    let protected_stage = format!("{}.part", uuid::Uuid::now_v7());
+    // 1. Orphan unrecoverable .part + .chunks family (must be swept by activate_writer).
+    // 2. Protected UUID stage passed via `.chunks` (BOTH `.chunks` AND `.part` must be preserved — P1 #13).
+    // 3. Protected UUID stage passed via bare stem (BOTH `.chunks` AND `.part` must be preserved — P1 #13).
+    // 4. Protected non-UUID `"abc.chunks"` + `"abc.part"` (BOTH must be preserved — P1 #13).
+    // 5. Protected custom detached file (must NOT error or be swept).
+    // 6. staging/transfers/detached.bin (must NOT error or be swept).
+    let orphan_id = uuid::Uuid::now_v7().to_string();
+    let orphan_stage = format!("{orphan_id}.part");
+    let orphan_chunks = format!("{orphan_id}.chunks");
+    let protected_uuid = uuid::Uuid::now_v7().to_string();
+    let protected_stage = format!("{protected_uuid}.part");
+    let protected_chunks = format!("{protected_uuid}.chunks");
+    let protected_stem_uuid = uuid::Uuid::now_v7().to_string();
+    let protected_stem_part = format!("{protected_stem_uuid}.part");
+    let protected_stem_chunks = format!("{protected_stem_uuid}.chunks");
     let protected_custom = "detached-job-42.stage".to_owned();
     let transfers_dir = staging_root.join("transfers");
     fs::create_dir_all(&transfers_dir).unwrap();
     fs::write(staging_root.join(&orphan_stage), b"orphan-bytes").unwrap();
+    fs::write(staging_root.join(&orphan_chunks), b"orphan-chunks").unwrap();
     fs::write(staging_root.join(&protected_stage), b"protected-part-bytes").unwrap();
+    fs::write(staging_root.join(&protected_chunks), b"protected-chunks-bytes").unwrap();
+    fs::write(staging_root.join(&protected_stem_part), b"stem-part").unwrap();
+    fs::write(staging_root.join(&protected_stem_chunks), b"stem-chunks").unwrap();
+    fs::write(staging_root.join("abc.part"), b"abc-part-bytes").unwrap();
+    fs::write(staging_root.join("abc.chunks"), b"abc-chunks-bytes").unwrap();
     fs::write(staging_root.join(&protected_custom), b"protected-custom-bytes").unwrap();
     fs::write(transfers_dir.join("detached.bin"), b"transfer-bytes").unwrap();
 
@@ -433,12 +590,39 @@ async fn standby_open_protected_activation_and_rollback_reactivation() {
     // Standby did NOT acquire writer.lock, sweep any file, or alter active jobs.
     assert!(staging_root.join(&orphan_stage).exists());
     assert!(staging_root.join(&protected_stage).exists());
+    assert!(staging_root.join(&protected_chunks).exists());
+    assert!(staging_root.join("abc.part").exists());
+    assert!(staging_root.join("abc.chunks").exists());
     assert!(staging_root.join(&protected_custom).exists());
     assert!(transfers_dir.join("detached.bin").exists());
+    // Read-only queries on standby runtime_b.jobs() remain allowed (P1 #8).
     assert_eq!(
         runtime_b
             .jobs()
             .query(&adopted_req.key)
+            .await
+            .unwrap()
+            .state(),
+        JobState::Running
+    );
+    assert!(
+        runtime_b
+            .jobs()
+            .query_with_transfer(&adopted_req.key)
+            .await
+            .is_ok()
+    );
+    assert!(
+        runtime_b
+            .jobs()
+            .pending_projections(&adopted_req.key, "", 16)
+            .await
+            .is_ok()
+    );
+    assert_eq!(
+        runtime_b
+            .jobs()
+            .query(&sibling_ns_req.key)
             .await
             .unwrap()
             .state(),
@@ -454,10 +638,53 @@ async fn standby_open_protected_activation_and_rollback_reactivation() {
         JobState::Running
     );
 
-    // Standby rejects writes with Error::Fenced.
+    // Standby rejects BOTH runtime writes AND direct runtime.jobs() writes with Fenced
+    // even when the underlying Store is Unfenced (P1 #8)!
     assert!(matches!(
         runtime_b.submit(submit_request(&node, "cmd-standby")).await,
         Err(Error::Fenced)
+    ));
+    assert!(matches!(
+        runtime_b
+            .jobs()
+            .submit(submit_request(&node, "cmd-standby-direct"))
+            .await,
+        Err(JobError::Fenced)
+    ));
+    assert!(matches!(
+        runtime_b
+            .jobs()
+            .claim(&paused_req.key, &node, &worker_id, 30_000)
+            .await,
+        Err(JobError::Fenced)
+    ));
+    assert!(matches!(
+        runtime_b.jobs().cancel(&paused_req.key).await,
+        Err(JobError::Fenced)
+    ));
+    assert!(matches!(
+        runtime_b.jobs().heartbeat(&claim_adopted, 30_000).await,
+        Err(JobError::Fenced)
+    ));
+    assert!(matches!(
+        runtime_b.jobs().compact_completed(&paused_req.key).await,
+        Err(JobError::Fenced)
+    ));
+    assert!(matches!(
+        runtime_b
+            .jobs()
+            .adopt_lease_for_handoff(
+                &adopted_req.key,
+                &HandoffClaimExpectation {
+                    attempt: 1,
+                    worker_id: worker_id.clone(),
+                    claim_token: None,
+                },
+                "standby-worker",
+                30_000,
+            )
+            .await,
+        Err(JobError::Fenced)
     ));
     // Activating Host B while Host A still holds staging/writer.lock fails cleanly.
     assert!(matches!(
@@ -473,25 +700,77 @@ async fn standby_open_protected_activation_and_rollback_reactivation() {
         runtime_a.submit(submit_request(&node, "cmd-after-deact")).await,
         Err(Error::Fenced)
     ));
+    // Deactivated runtime_a.jobs() ALSO rejects all write mutations with JobError::Fenced (P1 #8).
+    assert!(matches!(
+        runtime_a
+            .jobs()
+            .submit(submit_request(&node, "cmd-after-deact-direct"))
+            .await,
+        Err(JobError::Fenced)
+    ));
+    assert!(matches!(
+        runtime_a.jobs().cancel(&paused_req.key).await,
+        Err(JobError::Fenced)
+    ));
+    // Read-only queries still succeed on deactivated runtime_a.jobs().
+    assert_eq!(
+        runtime_a
+            .jobs()
+            .query(&adopted_req.key)
+            .await
+            .unwrap()
+            .state(),
+        JobState::Running
+    );
 
-    // Host B activates, protecting the detached stage names and skipping adopted command recovery.
-    let protected: BTreeSet<String> = [protected_stage.clone(), protected_custom.clone()]
-        .into_iter()
-        .collect();
-    let skip_recovery: BTreeSet<String> = ["cmd-adopted".to_owned()].into_iter().collect();
+    // Host B activates, protecting stage families via `.chunks` / bare stem and skipping
+    // ONLY the exact `(ns-a, cmd-shared)` JobKey (P1 #12 & P1 #13).
+    let protected: BTreeSet<String> = [
+        protected_chunks.clone(),
+        protected_stem_uuid.clone(),
+        "abc.chunks".to_owned(),
+        protected_custom.clone(),
+    ]
+    .into_iter()
+    .collect();
+    let skip_recovery: BTreeSet<JobKey> = [adopted_req.key.clone()].into_iter().collect();
     runtime_b
         .activate_writer(&protected, &skip_recovery)
         .await
         .unwrap();
 
-    // Verify sweeping and selective worker recovery!
+    // Verify sweeping and normalized stage-family protection (P1 #13)!
     assert!(
         !staging_root.join(&orphan_stage).exists(),
-        "unrecoverable orphan stage must be swept"
+        "unrecoverable orphan .part stage must be swept"
+    );
+    assert!(
+        !staging_root.join(&orphan_chunks).exists(),
+        "unrecoverable orphan .chunks stage must be swept"
     );
     assert!(
         staging_root.join(&protected_stage).exists(),
-        "protected .part stage must be preserved"
+        "protecting <uuid>.chunks must preserve <uuid>.part"
+    );
+    assert!(
+        staging_root.join(&protected_chunks).exists(),
+        "protecting <uuid>.chunks must preserve <uuid>.chunks"
+    );
+    assert!(
+        staging_root.join(&protected_stem_part).exists(),
+        "protecting bare <uuid> stem must preserve <uuid>.part"
+    );
+    assert!(
+        staging_root.join(&protected_stem_chunks).exists(),
+        "protecting bare <uuid> stem must preserve <uuid>.chunks"
+    );
+    assert!(
+        staging_root.join("abc.part").exists(),
+        "protecting abc.chunks must preserve abc.part"
+    );
+    assert!(
+        staging_root.join("abc.chunks").exists(),
+        "protecting abc.chunks must preserve abc.chunks"
     );
     assert!(
         staging_root.join(&protected_custom).exists(),
@@ -501,6 +780,7 @@ async fn standby_open_protected_activation_and_rollback_reactivation() {
         transfers_dir.join("detached.bin").exists(),
         "staging/transfers/ contents must be preserved"
     );
+    // Verify namespace-aware selective worker recovery (P1 #12)!
     assert_eq!(
         runtime_b
             .jobs()
@@ -509,7 +789,17 @@ async fn standby_open_protected_activation_and_rollback_reactivation() {
             .unwrap()
             .state(),
         JobState::Running,
-        "command in skip_worker_recovery_commands must remain running"
+        "exact JobKey (ns-a, cmd-shared) in skip_worker_recovery must remain running"
+    );
+    assert_eq!(
+        runtime_b
+            .jobs()
+            .query(&sibling_ns_req.key)
+            .await
+            .unwrap()
+            .state(),
+        JobState::Paused,
+        "sibling namespace (ns-b, cmd-shared) with same command_id must be recovered to Paused"
     );
     assert_eq!(
         runtime_b
@@ -519,7 +809,7 @@ async fn standby_open_protected_activation_and_rollback_reactivation() {
             .unwrap()
             .state(),
         JobState::Paused,
-        "command not in skip_worker_recovery_commands must be paused"
+        "command not in skip_worker_recovery must be paused"
     );
 
     // Rollback check: Host B deactivates and Host A re-activates on the SAME IngestRuntime!
@@ -599,7 +889,8 @@ async fn seal_staged_file_verifies_size_sha256_and_enforces_fencing() {
         runtime.seal_staged_file(&symlink, 3, expected_sha256).await,
         Err(Error::Invalid(_))
     ));
-    // Wrong size or wrong sha256 returns Error::SourceChanged without importing.
+    // Wrong size or wrong sha256 returns Error::SourceChanged without publishing any CAS object
+    // or leaking staging temps (P0 #3).
     assert!(matches!(
         runtime.seal_staged_file(&staged, 4, expected_sha256).await,
         Err(Error::SourceChanged)
@@ -610,6 +901,21 @@ async fn seal_staged_file_verifies_size_sha256_and_enforces_fencing() {
             .await,
         Err(Error::SourceChanged)
     ));
+    assert_eq!(
+        fs::read_dir(cas_root.join("objects")).unwrap().count(),
+        0,
+        "failed seal_staged_file must never publish a CAS object"
+    );
+    assert_eq!(
+        fs::read_dir(cas_root.join("manifests")).unwrap().count(),
+        0,
+        "failed seal_staged_file must never publish a CAS manifest"
+    );
+    assert_eq!(
+        fs::read_dir(cas_root.join("staging")).unwrap().count(),
+        0,
+        "failed seal_staged_file must discard its owned staging temp cleanly"
+    );
 
     // Matching size + sha256 seals cleanly into CAS and returns FileManifest.
     let manifest = runtime
@@ -617,6 +923,11 @@ async fn seal_staged_file_verifies_size_sha256_and_enforces_fencing() {
         .await
         .unwrap();
     assert_eq!(manifest.size, 3);
+    assert_eq!(
+        fs::read_dir(cas_root.join("staging")).unwrap().count(),
+        0,
+        "successful seal_staged_file must leave CAS staging clean"
+    );
     let mut reader = file_store.open_reader(&manifest.hash).unwrap();
     assert_eq!(reader.read_at(0, 3).unwrap().as_ref(), payload);
     drop(reader);

@@ -20,9 +20,10 @@ mod sha256;
 
 pub use error::{Error, Result, provider_file_failure, target_failure_kind};
 pub use jobs::{
-    CompletedJobReceipt, FailureKind, IncrementalDiscovery, JobFailure, JobKey, JobRecord,
-    JobSnapshot, JobState, JobStore, MAX_OFFLINE_VERSION_PIN_BATCH, OfflineVersionPinEntry,
-    OfflineVersionPinOutcome, OfflineVersionPinReport, OfflineVersionPinScope, SubmitJob,
+    CompletedJobReceipt, FailureKind, HandoffClaimExpectation, IncrementalDiscovery, JobFailure,
+    JobKey, JobRecord, JobSnapshot, JobState, JobStore, MAX_OFFLINE_VERSION_PIN_BATCH,
+    OfflineVersionPinEntry, OfflineVersionPinOutcome, OfflineVersionPinReport,
+    OfflineVersionPinScope, SubmitJob,
 };
 pub use progress::{
     ActiveTargetProgress, ProgressOutcome, ProgressSnapshot, ProgressStream, StageSummary,

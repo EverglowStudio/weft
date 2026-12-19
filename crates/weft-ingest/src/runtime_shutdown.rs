@@ -371,3 +371,198 @@ async fn local_integrity_failure_after_changed_provider_still_blocks_shutdown() 
         Err(Error::SourceChanged)
     ));
 }
+
+fn install_seal_barrier(
+    runtime: &IngestRuntime,
+) -> (
+    tokio::sync::oneshot::Receiver<()>,
+    tokio::sync::oneshot::Sender<()>,
+) {
+    let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
+    let (release_tx, release_rx) = tokio::sync::oneshot::channel();
+    let entered = Mutex::new(Some(entered_tx));
+    let release = Mutex::new(Some(release_rx));
+    *runtime.inner.seal_hook.lock().unwrap() = Some(Arc::new(move || {
+        if let Some(tx) = entered.lock().unwrap().take() {
+            let _ = tx.send(());
+        }
+        if let Some(rx) = release.lock().unwrap().take() {
+            let _ = rx.blocking_recv();
+        }
+    }));
+    (entered_rx, release_tx)
+}
+
+fn try_lock_staging_writer(root: &std::path::Path) -> std::result::Result<weft_core::files::FileLock, std::fs::TryLockError> {
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(root.join("staging").join("writer.lock"))
+        .unwrap();
+    weft_core::files::FileLock::try_exclusive(file)
+}
+
+#[tokio::test]
+async fn seal_staged_file_seals_from_single_descriptor_despite_path_swap() {
+    let (root, runtime) = setup(None).await;
+    let transfers = root.path().join("staging").join("transfers");
+    std::fs::create_dir_all(&transfers).unwrap();
+    let staged = transfers.join("swap-target.bin");
+
+    // Original content ("abc") and its FIPS 180-4 SHA-256.
+    let original = b"abc";
+    let expected_sha256 = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
+    std::fs::write(&staged, original).unwrap();
+
+    let (entered_rx, release_tx) = install_seal_barrier(&runtime);
+    let mut seal = Box::pin(runtime.seal_staged_file(&staged, 3, expected_sha256));
+    assert!(futures::poll!(seal.as_mut()).is_pending());
+    entered_rx.await.unwrap();
+
+    // Swap the pathname to an entirely different inode of identical length after open!
+    // Single-descriptor streaming must ignore the replaced path and seal the original bytes.
+    std::fs::remove_file(&staged).unwrap();
+    std::fs::write(&staged, b"XYZ").unwrap();
+    release_tx.send(()).unwrap();
+
+    let manifest = seal.await.unwrap();
+    assert_eq!(manifest.size, 3);
+    let mut reader = runtime.inner.files.store().open_reader(&manifest.hash).unwrap();
+    assert_eq!(reader.read_at(0, 3).unwrap().as_ref(), original);
+    drop(reader);
+    assert_eq!(
+        std::fs::read_dir(root.path().join("cas").join("staging"))
+            .unwrap()
+            .count(),
+        0
+    );
+
+    *runtime.inner.seal_hook.lock().unwrap() = None;
+    runtime.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn deactivate_writer_waits_for_in_flight_seal_before_releasing_writer_lock() {
+    let (root, runtime) = setup(None).await;
+    let transfers = root.path().join("staging").join("transfers");
+    std::fs::create_dir_all(&transfers).unwrap();
+    let staged = transfers.join("drain-target.bin");
+    let payload = b"abc";
+    let expected_sha256 = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
+    std::fs::write(&staged, payload).unwrap();
+
+    // Drop the observer future after the seal is admitted and executing; the runtime
+    // must STILL track and drain the owned seal before releasing staging/writer.lock.
+    let (entered_rx, release_tx) = install_seal_barrier(&runtime);
+    {
+        let mut seal = Box::pin(runtime.seal_staged_file(&staged, 3, expected_sha256));
+        assert!(futures::poll!(seal.as_mut()).is_pending());
+        entered_rx.await.unwrap();
+        // Drop `seal` observer intentionally while blocking work is paused at barrier.
+    }
+
+    let mut deactivate = Box::pin(runtime.deactivate_writer());
+    assert!(futures::poll!(deactivate.as_mut()).is_pending());
+
+    // While the in-flight seal is still blocked, staging/writer.lock MUST remain held
+    // and new seal admissions must be fenced immediately.
+    assert!(matches!(
+        try_lock_staging_writer(root.path()),
+        Err(std::fs::TryLockError::WouldBlock)
+    ));
+    assert!(matches!(
+        runtime.seal_staged_file(&staged, 3, expected_sha256).await,
+        Err(Error::Fenced)
+    ));
+
+    // Unblock the in-flight seal; deactivate_writer completes and releases writer.lock.
+    release_tx.send(()).unwrap();
+    deactivate.await.unwrap();
+
+    let lock = try_lock_staging_writer(root.path()).expect("writer.lock must be released");
+    drop(lock);
+    let expected_blake3 = blake3::hash(payload).to_hex().to_string();
+    assert_eq!(
+        runtime
+            .inner
+            .files
+            .store()
+            .manifest(&expected_blake3)
+            .unwrap()
+            .size,
+        3
+    );
+
+    *runtime.inner.seal_hook.lock().unwrap() = None;
+    runtime.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn deactivate_writer_is_cancellation_safe_when_dropped_mid_drain() {
+    let (root, runtime) = setup(None).await;
+    let transfers = root.path().join("staging").join("transfers");
+    std::fs::create_dir_all(&transfers).unwrap();
+    let staged = transfers.join("cancel-deact.bin");
+    let expected_sha256 = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
+    std::fs::write(&staged, b"abc").unwrap();
+
+    // Case 1: Drop deactivate_writer() mid-drain, then retry while drain is still active.
+    let (entered_rx, release_tx) = install_seal_barrier(&runtime);
+    let mut seal = Box::pin(runtime.seal_staged_file(&staged, 3, expected_sha256));
+    assert!(futures::poll!(seal.as_mut()).is_pending());
+    entered_rx.await.unwrap();
+
+    {
+        let mut first_deactivate = Box::pin(runtime.deactivate_writer());
+        assert!(futures::poll!(first_deactivate.as_mut()).is_pending());
+        // Drop first_deactivate mid-drain!
+    }
+    assert!(matches!(
+        try_lock_staging_writer(root.path()),
+        Err(std::fs::TryLockError::WouldBlock)
+    ));
+
+    // Retry joins the exact same shared background drain cleanly.
+    let mut retry_deactivate = Box::pin(runtime.deactivate_writer());
+    assert!(futures::poll!(retry_deactivate.as_mut()).is_pending());
+
+    release_tx.send(()).unwrap();
+    assert_eq!(seal.await.unwrap().size, 3);
+    retry_deactivate.await.unwrap();
+
+    let lock = try_lock_staging_writer(root.path())
+        .expect("retry deactivate_writer must release writer.lock");
+    drop(lock);
+
+    // Re-activate cleanly to prove writer_state is Standby (not stranded Deactivating).
+    runtime
+        .activate_writer(&BTreeSet::new(), &BTreeSet::new())
+        .await
+        .unwrap();
+
+    // Case 2: Drop deactivate_writer() mid-drain and unblock BEFORE any retry.
+    let (entered_rx_2, release_tx_2) = install_seal_barrier(&runtime);
+    let mut seal_2 = Box::pin(runtime.seal_staged_file(&staged, 3, expected_sha256));
+    assert!(futures::poll!(seal_2.as_mut()).is_pending());
+    entered_rx_2.await.unwrap();
+
+    {
+        let mut dropped_deactivate = Box::pin(runtime.deactivate_writer());
+        assert!(futures::poll!(dropped_deactivate.as_mut()).is_pending());
+    }
+    release_tx_2.send(()).unwrap();
+    assert_eq!(seal_2.await.unwrap().size, 3);
+
+    // Background drain completes on its own; subsequent deactivate_writer and activate_writer succeed.
+    runtime.deactivate_writer().await.unwrap();
+    let lock = try_lock_staging_writer(root.path())
+        .expect("background drain must release writer.lock");
+    drop(lock);
+    runtime
+        .activate_writer(&BTreeSet::new(), &BTreeSet::new())
+        .await
+        .unwrap();
+
+    *runtime.inner.seal_hook.lock().unwrap() = None;
+    runtime.close().await.unwrap();
+}

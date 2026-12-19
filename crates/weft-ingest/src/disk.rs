@@ -99,6 +99,7 @@ impl Staging {
                 id
             }
             .to_string();
+            let protected_stems = normalize_protected_stems(&protected_stage_names);
             let mut reservations = BTreeMap::new();
             // Bounded by file count even when an interrupted process left
             // unpublished files. No file's bytes are read into this catalog.
@@ -120,8 +121,7 @@ impl Staging {
                     .map_err(|_| Error::Invalid("unknown staging entry"))?;
                 let raw = name.strip_suffix(".chunks").map(|id| format!("{id}.part"));
                 let stage = raw.as_ref().unwrap_or(&name);
-                let is_protected = protected_stage_names.contains(&name)
-                    || protected_stage_names.contains(stage);
+                let is_protected = protected_stems.contains(stage_stem(&name));
                 if is_protected {
                     regular_or_missing(&entry.path())?;
                     if validate_name(stage).is_err() {
@@ -440,6 +440,22 @@ impl Writer {
             })
             .await
     }
+}
+
+/// Normalize a stage file name to its family stem by stripping a trailing
+/// `.part` or `.chunks` suffix so protecting any sibling protects the entire family.
+pub(crate) fn stage_stem(name: &str) -> &str {
+    name.strip_suffix(".part")
+        .or_else(|| name.strip_suffix(".chunks"))
+        .filter(|stem| !stem.is_empty())
+        .unwrap_or(name)
+}
+
+pub(crate) fn normalize_protected_stems(names: &BTreeSet<String>) -> BTreeSet<String> {
+    names
+        .iter()
+        .map(|name| stage_stem(name).to_owned())
+        .collect()
 }
 
 fn validate_name(name: &str) -> Result<()> {

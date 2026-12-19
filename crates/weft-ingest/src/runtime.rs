@@ -15,9 +15,11 @@ use futures::{
 use std::{
     collections::{BTreeSet, HashMap},
     io::Read,
-    os::unix::fs::MetadataExt,
     path::{Path, PathBuf},
-    sync::{Arc, Mutex, Weak},
+    sync::{
+        Arc, Mutex, Weak,
+        atomic::{AtomicBool, Ordering},
+    },
     time::Duration,
 };
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
@@ -37,6 +39,8 @@ tokio::task_local! { static IN_COMPLETION_OBSERVER: (); }
 
 type RunResult<T> = std::result::Result<T, RunFailure>;
 type Completion = Owned<RunResult<JobRecord>>;
+type SealCompletion = Owned<Result<weft_core::files::FileManifest>>;
+type Deactivation = Owned<Result<()>>;
 
 // Keep the claim's settlement proof on the shared result. A later join, reap
 // or withdrawal must never infer settlement from the current state of a job.
@@ -264,17 +268,20 @@ enum WriterState {
     },
     Deactivating {
         staging: Arc<Staging>,
+        done: Deactivation,
     },
 }
 
 pub(crate) struct Inner {
     pub store: Arc<Store>,
     pub jobs: JobStore,
+    public_jobs: JobStore,
+    write_gate: Arc<AtomicBool>,
     pub progress_writes: pipeline::ProgressWrites,
     pub files: Arc<ManagedFiles>,
     staging_root: PathBuf,
     writer_state: Mutex<WriterState>,
-    writer_lifecycle: tokio::sync::Mutex<()>,
+    writer_lifecycle: Arc<tokio::sync::Mutex<()>>,
     pub config: Config,
     completion: Option<CompletionObserver>,
     node: String,
@@ -283,6 +290,8 @@ pub(crate) struct Inner {
     processing: WorkPool,
     admission: Mutex<Admission>,
     failures: Mutex<Failures>,
+    #[cfg(test)]
+    seal_hook: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
 }
 
 #[derive(Default)]
@@ -291,6 +300,7 @@ struct Admission {
     publication_slots: HashMap<(String, String, String), Weak<Semaphore>>,
     active: HashMap<JobKey, Active>,
     submissions: Vec<Completion>,
+    seals: Vec<SealCompletion>,
     pending_submissions: Option<SubmissionBatch>,
 }
 
@@ -428,16 +438,20 @@ impl IngestRuntime {
         config.validate()?;
         JobStore::validate_schema(store.connection()).await?;
         let jobs = JobStore::new(&store);
+        let write_gate = Arc::new(AtomicBool::new(false));
+        let public_jobs = jobs.with_write_gate(Arc::clone(&write_gate));
         let node = store.identity().await?;
         Ok(Self {
             inner: Arc::new(Inner {
                 store,
                 progress_writes: pipeline::ProgressWrites::new(jobs.clone()),
                 jobs,
+                public_jobs,
+                write_gate,
                 files,
                 staging_root: staging_root.into(),
                 writer_state: Mutex::new(WriterState::Standby),
-                writer_lifecycle: tokio::sync::Mutex::new(()),
+                writer_lifecycle: Arc::new(tokio::sync::Mutex::new(())),
                 completion,
                 node,
                 stop: CancellationToken::new(),
@@ -450,18 +464,23 @@ impl IngestRuntime {
                 processing: WorkPool::new(PROCESSING_SLOTS, PROCESSING_QUEUE, None),
                 admission: Mutex::new(Admission::default()),
                 failures: Mutex::default(),
+                #[cfg(test)]
+                seal_hook: Mutex::new(None),
             }),
         })
     }
 
     /// Acquire exclusive staging ownership (`staging/writer.lock`), preserve protected
-    /// stage files and `staging/transfers/`, sweep only truly unrecoverable orphan
-    /// stages, and recover non-adopted worker jobs before accepting runs.
+    /// stage families (`.part` and `.chunks`) and `staging/transfers/`, sweep only truly
+    /// unrecoverable orphan stages, and recover non-adopted worker jobs before accepting runs.
     pub async fn activate_writer(
         &self,
         protected_stage_names: &BTreeSet<String>,
-        skip_worker_recovery_commands: &BTreeSet<String>,
+        skip_worker_recovery: &BTreeSet<JobKey>,
     ) -> Result<()> {
+        for key in skip_worker_recovery {
+            key.validate()?;
+        }
         let _lifecycle = self.inner.writer_lifecycle.lock().await;
         if self.inner.stop.is_cancelled() {
             return Err(Error::Closed);
@@ -472,6 +491,7 @@ impl IngestRuntime {
                 return Err(Error::Invalid("ingest writer is already active"));
             }
         }
+        let protected_stems = crate::disk::normalize_protected_stems(protected_stage_names);
         let staging = Staging::open_with_protected(
             self.inner.staging_root.clone(),
             self.inner.config.max_staging_bytes,
@@ -481,7 +501,7 @@ impl IngestRuntime {
         .await?;
         let setup = async {
             for name in staging.names() {
-                if protected_stage_names.contains(&name) {
+                if protected_stems.contains(crate::disk::stage_stem(&name)) {
                     continue;
                 }
                 if !self.inner.jobs.stage_recoverable(&name).await? {
@@ -494,7 +514,7 @@ impl IngestRuntime {
                 .recover_worker_excluding(
                     &self.inner.node,
                     &staging.worker_id,
-                    skip_worker_recovery_commands,
+                    skip_worker_recovery,
                 )
                 .await?;
             Ok::<(), Error>(())
@@ -512,80 +532,123 @@ impl IngestRuntime {
             worker_id,
             generation_stop,
         };
+        self.inner.write_gate.store(true, Ordering::Release);
         Ok(())
     }
 
-    /// Stop accepting new ingest runs, drain in-flight tasks for this generation,
-    /// and release `staging/writer.lock` cleanly without permanently closing the
-    /// runtime (allowing rollback to re-activate).
+    /// Stop accepting new ingest runs, drain in-flight tasks and seals for this
+    /// generation, and release `staging/writer.lock` cleanly without permanently
+    /// closing the runtime (allowing rollback to re-activate). Cancellation-safe:
+    /// dropping this future lets the owned background drain complete and release
+    /// `staging/writer.lock`, and any concurrent or retry call awaits the same drain.
     pub async fn deactivate_writer(&self) -> Result<()> {
-        let _lifecycle = self.inner.writer_lifecycle.lock().await;
-        let generation_stop = {
+        {
+            let state = self.inner.writer_state.lock().expect("ingest writer state");
+            if let WriterState::Deactivating { done, .. } = &*state {
+                let wait = done.clone();
+                drop(state);
+                return wait.wait().await;
+            }
+        }
+        let lifecycle = self.inner.writer_lifecycle.clone().lock_owned().await;
+        let done = {
             let mut state = self.inner.writer_state.lock().expect("ingest writer state");
             match std::mem::replace(&mut *state, WriterState::Standby) {
-                WriterState::Standby => return Ok(()),
+                WriterState::Standby => {
+                    self.inner.write_gate.store(false, Ordering::Release);
+                    return Ok(());
+                }
+                WriterState::Deactivating { staging, done } => {
+                    let wait = done.clone();
+                    *state = WriterState::Deactivating { staging, done };
+                    drop(state);
+                    drop(lifecycle);
+                    return wait.wait().await;
+                }
                 WriterState::Active {
                     staging,
                     generation_stop,
                     ..
                 } => {
-                    *state = WriterState::Deactivating { staging };
-                    generation_stop
-                }
-                WriterState::Deactivating { staging } => {
-                    *state = WriterState::Deactivating { staging };
-                    return Err(Error::Invalid("ingest writer is already deactivating"));
+                    self.inner.write_gate.store(false, Ordering::Release);
+                    let inner = self.inner.clone();
+                    let drain_staging = staging.clone();
+                    let done: Deactivation = Owned::observe(
+                        async move {
+                            let _lifecycle = lifecycle;
+                            generation_stop.cancel();
+                            let (done_tasks, done_seals) = {
+                                let admission =
+                                    inner.admission.lock().expect("ingest admission");
+                                for entry in admission.active.values() {
+                                    if entry.done.completed().is_none() {
+                                        entry.progress.draining();
+                                    }
+                                    entry.stop.cancel();
+                                }
+                                let tasks: Vec<_> = admission
+                                    .active
+                                    .values()
+                                    .map(|entry| entry.done.clone())
+                                    .chain(admission.submissions.iter().cloned())
+                                    .collect();
+                                let seals = admission.seals.clone();
+                                (tasks, seals)
+                            };
+                            for done in done_tasks {
+                                if let Err(error) = done.await
+                                    && !error.interrupted()
+                                {
+                                    inner.retain_failure(error);
+                                }
+                            }
+                            for seal in done_seals {
+                                let _ = seal.await;
+                            }
+                            {
+                                let mut admission =
+                                    inner.admission.lock().expect("ingest admission");
+                                inner.reap_completed(&mut admission.active, None);
+                                admission
+                                    .submissions
+                                    .retain(|done| done.completed().is_none());
+                                admission.seals.retain(|done| done.completed().is_none());
+                            }
+                            let closed_staging = {
+                                let mut state =
+                                    inner.writer_state.lock().expect("ingest writer state");
+                                match std::mem::replace(&mut *state, WriterState::Standby) {
+                                    WriterState::Deactivating { staging, .. }
+                                    | WriterState::Active { staging, .. } => Some(staging),
+                                    WriterState::Standby => None,
+                                }
+                            };
+                            if let Some(staging) = closed_staging {
+                                staging.close();
+                            } else {
+                                drain_staging.close();
+                            }
+                            drop(_lifecycle);
+                            Ok(())
+                        },
+                        || Err(Error::Closed),
+                    );
+                    *state = WriterState::Deactivating {
+                        staging,
+                        done: done.clone(),
+                    };
+                    done
                 }
             }
         };
-        generation_stop.cancel();
-        let done: Vec<_> = {
-            let admission = self.inner.admission.lock().expect("ingest admission");
-            for entry in admission.active.values() {
-                if entry.done.completed().is_none() {
-                    entry.progress.draining();
-                }
-                entry.stop.cancel();
-            }
-            admission
-                .active
-                .values()
-                .map(|entry| entry.done.clone())
-                .chain(admission.submissions.iter().cloned())
-                .collect()
-        };
-        for done in done {
-            if let Err(error) = done.await
-                && !error.interrupted()
-            {
-                self.inner.retain_failure(error);
-            }
-        }
-        {
-            let mut admission = self.inner.admission.lock().expect("ingest admission");
-            self.inner.reap_completed(&mut admission.active, None);
-            admission
-                .submissions
-                .retain(|done| done.completed().is_none());
-        }
-        let staging = {
-            let mut state = self.inner.writer_state.lock().expect("ingest writer state");
-            match std::mem::replace(&mut *state, WriterState::Standby) {
-                WriterState::Deactivating { staging } | WriterState::Active { staging, .. } => {
-                    Some(staging)
-                }
-                WriterState::Standby => None,
-            }
-        };
-        if let Some(staging) = staging {
-            staging.close();
-        }
-        Ok(())
+        done.wait().await
     }
 
-    /// Verify a detached worker's staged file matches `expected_size` and
-    /// `expected_sha256` under `FileUse`, then seal/import it into the epoch-fenced
-    /// `ManagedFiles` CAS and return its `FileManifest`.
+    /// Open `path` once with `O_NOFOLLOW`, stream its exact bytes directly into an
+    /// owned CAS staging writer while computing SHA-256 and byte count, and seal
+    /// into CAS only when `observed_size == expected_size && observed_sha256 == expected_sha256`.
+    /// Registered under the writer admission gate so `deactivate_writer` and `close`
+    /// drain all active seals before releasing `staging/writer.lock`.
     pub async fn seal_staged_file(
         &self,
         path: &Path,
@@ -611,89 +674,32 @@ impl IngestRuntime {
         if expected_size > weft_core::files::MAX_FILE_SIZE {
             return Err(Error::Invalid("staged file size exceeds maximum"));
         }
-        let _file_use = self.inner.files.acquire_use().await?;
-        let verify_path = path.to_path_buf();
-        let expected_hash = expected_sha256.to_owned();
-        let before = tokio::task::spawn_blocking(move || -> Result<(u64, u64, u64, i64, i64)> {
-            let link_meta = std::fs::symlink_metadata(&verify_path)?;
-            if !link_meta.is_file() || link_meta.file_type().is_symlink() {
-                return Err(Error::Invalid("staged path is not a regular file"));
+        let done = {
+            let mut admission = self.inner.admission.lock().expect("ingest admission");
+            if self.inner.stop.is_cancelled() {
+                return Err(Error::Closed);
             }
-            let mut file = std::fs::File::open(&verify_path)?;
-            let open_meta = file.metadata()?;
-            if !open_meta.is_file()
-                || (open_meta.dev(), open_meta.ino()) != (link_meta.dev(), link_meta.ino())
-            {
-                return Err(Error::SourceChanged);
+            self.inner.ensure_writer_active()?;
+            admission.seals.retain(|done| done.completed().is_none());
+            if admission.seals.len() >= self.inner.config.max_active() {
+                return Err(Error::Capacity);
             }
-            if open_meta.len() != expected_size {
-                return Err(Error::SourceChanged);
-            }
-            let mut hasher = crate::sha256::Sha256::new();
-            let mut buf = vec![0u8; 64 * 1024];
-            let mut total = 0u64;
-            loop {
-                let n = file.read(&mut buf)?;
-                if n == 0 {
-                    break;
-                }
-                total = total
-                    .checked_add(n as u64)
-                    .ok_or(Error::SourceChanged)?;
-                if total > expected_size {
-                    return Err(Error::SourceChanged);
-                }
-                hasher.update(&buf[..n]);
-            }
-            if total != expected_size || hasher.finalize_hex() != expected_hash {
-                return Err(Error::SourceChanged);
-            }
-            let identity = (
-                open_meta.dev(),
-                open_meta.ino(),
-                open_meta.len(),
-                open_meta.mtime(),
-                open_meta.mtime_nsec(),
-            );
-            let after_meta = std::fs::symlink_metadata(&verify_path)?;
-            if !after_meta.is_file()
-                || after_meta.file_type().is_symlink()
-                || (
-                    after_meta.dev(),
-                    after_meta.ino(),
-                    after_meta.len(),
-                    after_meta.mtime(),
-                    after_meta.mtime_nsec(),
-                ) != identity
-            {
-                return Err(Error::SourceChanged);
-            }
-            Ok(identity)
-        })
-        .await??;
-        let manifest = self.inner.files.import_file(path).await?;
-        if manifest.size != expected_size {
-            return Err(Error::SourceChanged);
-        }
-        let check_path = path.to_path_buf();
-        tokio::task::spawn_blocking(move || -> Result<()> {
-            let meta = std::fs::symlink_metadata(&check_path)?;
-            if !meta.is_file()
-                || meta.file_type().is_symlink()
-                || (
-                    meta.dev(),
-                    meta.ino(),
-                    meta.len(),
-                    meta.mtime(),
-                    meta.mtime_nsec(),
-                ) != before
-            {
-                return Err(Error::SourceChanged);
-            }
-            Ok(())
-        })
-        .await??;
-        Ok(manifest)
+            let inner = self.inner.clone();
+            let path = path.to_path_buf();
+            let expected_hash = expected_sha256.to_owned();
+            let task = tokio::spawn(async move {
+                inner
+                    .run_seal_staged_file(path, expected_size, expected_hash)
+                    .await
+            });
+            let done: SealCompletion =
+                Owned::observe(async move { task.await? }, || Err(Error::Closed));
+            admission.seals.push(done.clone());
+            done
+        };
+        // Admission and registration share the deactivation/close gate. Dropping this
+        // observer leaves the owned seal task tracked until drain completes.
+        done.await
     }
 
     /// Current admitted run only. Durable query remains authoritative; after
@@ -720,14 +726,14 @@ impl IngestRuntime {
     }
 
     pub fn jobs(&self) -> &JobStore {
-        &self.inner.jobs
+        &self.inner.public_jobs
     }
 
     /// Bytes currently reserved by unsealed staging files in this runtime.
     pub fn reserved_staging_bytes(&self) -> u64 {
         let state = self.inner.writer_state.lock().expect("ingest writer state");
         match &*state {
-            WriterState::Active { staging, .. } | WriterState::Deactivating { staging } => {
+            WriterState::Active { staging, .. } | WriterState::Deactivating { staging, .. } => {
                 staging.reserved_bytes()
             }
             WriterState::Standby => 0,
@@ -1361,6 +1367,7 @@ impl IngestRuntime {
     }
 
     pub fn begin_close(&self) {
+        self.inner.write_gate.store(false, Ordering::Release);
         let admission = self.inner.admission.lock().expect("ingest admission");
         for entry in admission.active.values() {
             if entry.done.completed().is_none() {
@@ -1393,28 +1400,33 @@ impl IngestRuntime {
                 observed
                     .phase(Phase::Close, WaitReason::OwnedDrain)
                     .observe(async {
-                        let done: Vec<_> = {
+                        let (done_tasks, done_seals) = {
                             let admission = self.inner.admission.lock().expect("ingest admission");
-                            admission
+                            let tasks: Vec<_> = admission
                                 .active
                                 .values()
                                 .map(|entry| entry.done.clone())
                                 .chain(admission.submissions.iter().cloned())
-                                .collect()
+                                .collect();
+                            let seals = admission.seals.clone();
+                            (tasks, seals)
                         };
-                        for done in done {
+                        for done in done_tasks {
                             if let Err(error) = done.await
                                 && !error.interrupted()
                             {
                                 self.inner.retain_failure(error);
                             }
                         }
+                        for seal in done_seals {
+                            let _ = seal.await;
+                        }
                         let staging = {
                             let mut state =
                                 self.inner.writer_state.lock().expect("ingest writer state");
                             match std::mem::replace(&mut *state, WriterState::Standby) {
                                 WriterState::Active { staging, .. }
-                                | WriterState::Deactivating { staging } => Some(staging),
+                                | WriterState::Deactivating { staging, .. } => Some(staging),
                                 WriterState::Standby => None,
                             }
                         };
@@ -1443,11 +1455,120 @@ impl Inner {
     pub(crate) fn staging(&self) -> Result<Arc<Staging>> {
         let state = self.writer_state.lock().expect("ingest writer state");
         match &*state {
-            WriterState::Active { staging, .. } | WriterState::Deactivating { staging } => {
+            WriterState::Active { staging, .. } | WriterState::Deactivating { staging, .. } => {
                 Ok(staging.clone())
             }
             WriterState::Standby => Err(Error::Fenced),
         }
+    }
+
+    async fn run_seal_staged_file(
+        self: Arc<Self>,
+        path: PathBuf,
+        expected_size: u64,
+        expected_hash: String,
+    ) -> Result<weft_core::files::FileManifest> {
+        let cas_stop = weft_core::CancellationToken::new();
+        let watcher_done = CancellationToken::new();
+        let stop_watcher = {
+            let runtime_stop = self.stop.clone();
+            let cas_stop = cas_stop.clone();
+            let watcher_stop = watcher_done.clone();
+            tokio::spawn(async move {
+                tokio::select! {
+                    biased;
+                    _ = watcher_stop.cancelled() => {}
+                    _ = runtime_stop.cancelled() => {
+                        cas_stop.cancel();
+                    }
+                }
+            })
+        };
+
+        let recovery_path = self
+            .files
+            .store()
+            .root()
+            .join("staging")
+            .join(format!("seal-{}.tmp", uuid::Uuid::now_v7()));
+        let cleanup = RecoveryFileCleanup::new(recovery_path.clone());
+
+        let result = async {
+            let files = self.files.clone();
+            let stream_stop = cas_stop.clone();
+            let stream_recovery = recovery_path.clone();
+            #[cfg(test)]
+            let test_hook = self.seal_hook.lock().expect("ingest seal hook").clone();
+
+            let owned =
+                tokio::task::spawn_blocking(move || -> Result<weft_core::files::OwnedFile> {
+                    if stream_stop.is_cancelled() {
+                        return Err(Error::Cancelled);
+                    }
+                    let mut file = weft_core::files::open_regular_nofollow(&path)
+                        .map_err(seal_open_error)?;
+                    let open_meta = file.metadata()?;
+                    if open_meta.len() != expected_size {
+                        return Err(Error::SourceChanged);
+                    }
+                    let mut writer = files.create_owned_file(&stream_recovery, expected_size)?;
+                    #[cfg(test)]
+                    if let Some(hook) = test_hook {
+                        hook();
+                    }
+                    let mut hasher = crate::sha256::Sha256::new();
+                    let mut buf = vec![0u8; 64 * 1024];
+                    let mut observed_size = 0u64;
+                    loop {
+                        if stream_stop.is_cancelled() {
+                            return Err(Error::Cancelled);
+                        }
+                        let n = match file.read(&mut buf) {
+                            Ok(n) => n,
+                            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {
+                                continue;
+                            }
+                            Err(error) => return Err(error.into()),
+                        };
+                        if n == 0 {
+                            break;
+                        }
+                        let next = observed_size
+                            .checked_add(n as u64)
+                            .ok_or(Error::SourceChanged)?;
+                        if next > expected_size {
+                            return Err(Error::SourceChanged);
+                        }
+                        writer
+                            .write(&buf[..n], &stream_stop)
+                            .map_err(seal_file_error)?;
+                        hasher.update(&buf[..n]);
+                        observed_size = next;
+                    }
+                    if observed_size != expected_size || hasher.finalize_hex() != expected_hash {
+                        return Err(Error::SourceChanged);
+                    }
+                    let owned = writer.finish(&stream_stop).map_err(seal_file_error)?;
+                    Ok(owned)
+                })
+                .await??;
+
+            let manifest = self
+                .files
+                .seal_owned_stream_cancellable(owned, cas_stop.clone())
+                .await
+                .map_err(seal_managed_error)?;
+            if manifest.size != expected_size {
+                return Err(Error::SourceChanged);
+            }
+            Ok(manifest)
+        }
+        .await;
+
+        cleanup.remove().await;
+        watcher_done.cancel();
+        let _ = stop_watcher.await;
+        result
     }
 
     fn active_writer(&self) -> Result<(Arc<Staging>, String, CancellationToken)> {
@@ -1884,6 +2005,55 @@ impl Inner {
             progress.durable(snapshot.state);
         }
         RunFailure::after_persistence(error, persisted)
+    }
+}
+
+struct RecoveryFileCleanup(Option<PathBuf>);
+
+impl RecoveryFileCleanup {
+    fn new(path: PathBuf) -> Self {
+        Self(Some(path))
+    }
+
+    async fn remove(mut self) {
+        if let Some(path) = self.0.take() {
+            let _ = tokio::task::spawn_blocking(move || {
+                let _ = std::fs::remove_file(&path);
+            })
+            .await;
+        }
+    }
+}
+
+impl Drop for RecoveryFileCleanup {
+    fn drop(&mut self) {
+        if let Some(path) = self.0.take() {
+            let _ = std::fs::remove_file(&path);
+        }
+    }
+}
+
+fn seal_open_error(error: weft_core::files::FileError) -> Error {
+    match error {
+        weft_core::files::FileError::Invalid(message) => Error::Invalid(message),
+        weft_core::files::FileError::Io(io_err) => io_err.into(),
+        other => seal_file_error(other),
+    }
+}
+
+fn seal_file_error(error: weft_core::files::FileError) -> Error {
+    match error {
+        weft_core::files::FileError::Cancelled => Error::Cancelled,
+        other => Error::from(weft_core::managed_files::ManagedFileError::from(other)),
+    }
+}
+
+fn seal_managed_error(error: weft_core::managed_files::ManagedFileError) -> Error {
+    match error {
+        weft_core::managed_files::ManagedFileError::File(weft_core::files::FileError::Cancelled) => {
+            Error::Cancelled
+        }
+        other => Error::from(other),
     }
 }
 
