@@ -151,7 +151,7 @@ async fn full_refresh_reports_overlapping_pull_pauses_without_exposing_identifie
         })
         .collect();
     assert_eq!(events.len(), 4);
-    for (pair, overlap) in events.chunks_exact(2).zip([true, false]) {
+    for (pair, overlap) in events.as_chunks::<2>().0.iter().zip([true, false]) {
         assert_eq!(pair[0]["stage"], "requested");
         assert_eq!(pair[0]["already_paused"], overlap);
         assert_eq!(pair[1]["stage"], "released");
