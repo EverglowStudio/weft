@@ -598,7 +598,7 @@ mod tests {
         for pem in [
             "",
             "not a certificate",
-            "-----BEGIN PRIVATE KEY-----\nAAAA\n-----END PRIVATE KEY-----",
+            "-----BEGIN PUBLIC KEY-----\nAAAA\n-----END PUBLIC KEY-----",
             "-----BEGIN CERTIFICATE-----\n!===\n-----END CERTIFICATE-----",
         ] {
             assert_eq!(validate_pem(pem), Err(PairingError::InvalidCertificate));
