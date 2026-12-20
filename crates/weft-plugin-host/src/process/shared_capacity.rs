@@ -455,9 +455,7 @@ pub(super) fn generate_incarnation_id() -> String {
         .is_err()
     {
         let pid = u64::from(std::process::id());
-        let mix = seq
-            .wrapping_mul(0x9E37_79B9_7F4A_7C15)
-            .rotate_left(17)
+        let mix = seq.wrapping_mul(0x9E37_79B9_7F4A_7C15).rotate_left(17)
             ^ pid.wrapping_mul(0xBF58_476D_1CE4_E5B9);
         rand_bytes[..8].copy_from_slice(&mix.to_be_bytes());
         rand_bytes[8..10].copy_from_slice(&(seq as u16).to_be_bytes());
@@ -733,9 +731,7 @@ fn probe_and_reap_incarnation(
                 // OS flock is actively held by a live holder (cross-container safe).
                 return Ok(true);
             }
-            Err(fs::TryLockError::Error(error))
-                if error.kind() == io::ErrorKind::Interrupted =>
-            {
+            Err(fs::TryLockError::Error(error)) if error.kind() == io::ErrorKind::Interrupted => {
                 continue;
             }
             Err(fs::TryLockError::Error(error)) => return Err(error),
@@ -1367,7 +1363,7 @@ mod tests {
 
     #[test]
     fn external_slot_guards_isolate_same_holder_label_by_incarnation_and_reject_duplicate_live_incarnation()
-    {
+     {
         let dir = tempfile::tempdir().unwrap();
         let ledger = SharedCapacityLedger::open(dir.path(), 4).unwrap();
 

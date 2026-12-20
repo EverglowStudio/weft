@@ -170,15 +170,11 @@ fn cas_readonly_and_monotonic_epoch_fencing() {
     // Pre-create two live OwnedFileWriters on Host A at epoch=1 to prove both
     // `write()` and `finish()` fail closed once Host B installs epoch=2 (P1 #7).
     let in_flight_write_path = stage_dir.join("in-flight-write.part");
-    let mut in_flight_write = host_a
-        .create_owned_file(&in_flight_write_path, 16)
-        .unwrap();
+    let mut in_flight_write = host_a.create_owned_file(&in_flight_write_path, 16).unwrap();
     in_flight_write.write(b"first-8!", &stop).unwrap();
 
     let in_flight_finish_path = stage_dir.join("in-flight-finish.part");
-    let mut in_flight_finish = host_a
-        .create_owned_file(&in_flight_finish_path, 8)
-        .unwrap();
+    let mut in_flight_finish = host_a.create_owned_file(&in_flight_finish_path, 8).unwrap();
     in_flight_finish.write(b"complete", &stop).unwrap();
 
     // ReadOnly store can read published blobs but cannot perform any CAS mutation.
@@ -332,7 +328,9 @@ fn cas_readonly_and_monotonic_epoch_fencing() {
     let mut writer_b = host_b.create_owned_file(&owned_b_path, 13).unwrap();
     writer_b.write(b"gamma-payload", &stop).unwrap();
     let owned_b = writer_b.finish(&stop).unwrap();
-    let manifest_c = host_b.seal_owned_stream_cancellable(owned_b, &stop).unwrap();
+    let manifest_c = host_b
+        .seal_owned_stream_cancellable(owned_b, &stop)
+        .unwrap();
     assert_eq!(manifest_c.size, 13);
 
     // Host B can release manifest_a cleanly.
@@ -829,8 +827,8 @@ async fn peer_service_with_generation_and_graceful_servers() {
     };
 
     // Valid custom generation propagates to identity and Bonjour TXT record.
-    let peer = PeerService::with_generation(owner.clone(), scope.clone(), "gen-epoch-2".into())
-        .unwrap();
+    let peer =
+        PeerService::with_generation(owner.clone(), scope.clone(), "gen-epoch-2".into()).unwrap();
     assert_eq!(peer.identity().service_generation, "gen-epoch-2");
     let txt = peer.bonjour_txt();
     assert!(
@@ -1079,7 +1077,11 @@ async fn loopback_http_request(
     let req = Request::builder()
         .method(method)
         .uri(uri)
-        .body(Empty::<Bytes>::new().map_err(|never| match never {}).boxed())
+        .body(
+            Empty::<Bytes>::new()
+                .map_err(|never| match never {})
+                .boxed(),
+        )
         .unwrap();
     let resp = client.send(req).await.unwrap();
     let status = resp.status();
@@ -1169,8 +1171,14 @@ async fn cross_host_scoped_signed_tickets_enforce_live_authz_revocation_and_grac
 
     // Bind the exact same blobs as Ready in Workspace B as well, to prove cross-workspace
     // tickets are rejected even when Workspace B independently owns those CAS blobs.
-    let _direct_item_b =
-        bind_ready_file(&host_a, &space_b, "b-direct-1", "direct-b", &direct_manifest).await;
+    let _direct_item_b = bind_ready_file(
+        &host_a,
+        &space_b,
+        "b-direct-1",
+        "direct-b",
+        &direct_manifest,
+    )
+    .await;
     let derived_item_b = bind_ready_file(
         &host_a,
         &space_b,
@@ -1468,8 +1476,16 @@ async fn cross_host_scoped_signed_tickets_enforce_live_authz_revocation_and_grac
     // MUST finish cleanly without premature begin_close() truncation during `grace`!
     let active_req = Request::builder()
         .method(Method::GET)
-        .uri(format!("{url_a}{}", direct_ticket_v2.path).parse::<Uri>().unwrap())
-        .body(Empty::<Bytes>::new().map_err(|never| match never {}).boxed())
+        .uri(
+            format!("{url_a}{}", direct_ticket_v2.path)
+                .parse::<Uri>()
+                .unwrap(),
+        )
+        .body(
+            Empty::<Bytes>::new()
+                .map_err(|never| match never {})
+                .boxed(),
+        )
         .unwrap();
     let active_resp = http.send(active_req).await.unwrap();
     assert_eq!(active_resp.status(), StatusCode::OK);
@@ -1509,8 +1525,16 @@ async fn cross_host_scoped_signed_tickets_enforce_live_authz_revocation_and_grac
     // expires, Host B force-closes, aborts the connection, and drains all CAS reader permits.
     let stalled_req = Request::builder()
         .method(Method::GET)
-        .uri(format!("{url_b}{}", direct_ticket_v2.path).parse::<Uri>().unwrap())
-        .body(Empty::<Bytes>::new().map_err(|never| match never {}).boxed())
+        .uri(
+            format!("{url_b}{}", direct_ticket_v2.path)
+                .parse::<Uri>()
+                .unwrap(),
+        )
+        .body(
+            Empty::<Bytes>::new()
+                .map_err(|never| match never {})
+                .boxed(),
+        )
         .unwrap();
     let stalled_resp = http.send(stalled_req).await.unwrap();
     assert_eq!(stalled_resp.status(), StatusCode::OK);
@@ -1570,11 +1594,18 @@ async fn cross_host_scoped_signed_tickets_enforce_live_authz_revocation_and_grac
         let uds_client = Client::unix(sock_active.to_str().unwrap()).unwrap();
         let (tu, cu) = uds_client.connection().unwrap();
         let uds_files = FileClient::new(tu.clone(), cu);
-        let uds_ticket = uds_files.open_read(&direct_manifest.hash, 60).await.unwrap();
+        let uds_ticket = uds_files
+            .open_read(&direct_manifest.hash, 60)
+            .await
+            .unwrap();
         let uds_req = Request::builder()
             .method(Method::GET)
             .uri(format!("http://weft.local{}", uds_ticket.path))
-            .body(Empty::<Bytes>::new().map_err(|never| match never {}).boxed())
+            .body(
+                Empty::<Bytes>::new()
+                    .map_err(|never| match never {})
+                    .boxed(),
+            )
             .unwrap();
         let uds_resp = tu.send(uds_req).await.unwrap();
         assert_eq!(uds_resp.status(), StatusCode::OK);
@@ -1626,7 +1657,11 @@ async fn cross_host_scoped_signed_tickets_enforce_live_authz_revocation_and_grac
         let uds_req_s = Request::builder()
             .method(Method::GET)
             .uri(format!("http://weft.local{}", uds_ticket_s.path))
-            .body(Empty::<Bytes>::new().map_err(|never| match never {}).boxed())
+            .body(
+                Empty::<Bytes>::new()
+                    .map_err(|never| match never {})
+                    .boxed(),
+            )
             .unwrap();
         let uds_resp_s = tus.send(uds_req_s).await.unwrap();
         assert_eq!(uds_resp_s.status(), StatusCode::OK);

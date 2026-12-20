@@ -439,8 +439,8 @@ impl JobStore {
         key.validate()?;
         validate_text(&expected.worker_id, 256)?;
         validate_text(new_worker_id, 256)?;
-        let lease_ms = u32::try_from(lease_ms)
-            .map_err(|_| JobError::Invalid("invalid lease duration"))?;
+        let lease_ms =
+            u32::try_from(lease_ms).map_err(|_| JobError::Invalid("invalid lease duration"))?;
         validate_lease(lease_ms)?;
         let token = weft_storage::random_secret_hex()
             .map_err(|_| JobError::Invalid("claim randomness unavailable"))?;
@@ -484,10 +484,7 @@ impl JobStore {
             let mut update = E::update_many()
                 .col_expr(C::ClaimToken, Expr::val(token.clone()))
                 .col_expr(C::WorkerId, Expr::val(new_worker_id))
-                .col_expr(
-                    C::LeaseUntilMs,
-                    now_ms(backend).add(i64::from(lease_ms)),
-                )
+                .col_expr(C::LeaseUntilMs, now_ms(backend).add(i64::from(lease_ms)))
                 .col_expr(C::Revision, Expr::col(C::Revision).add(1))
                 .filter(job_key(key))
                 .filter(C::State.eq("running"))
@@ -580,8 +577,8 @@ impl JobStore {
         key.validate()?;
         validate_text(&expected.worker_id, 256)?;
         validate_text(new_worker_id, 256)?;
-        let lease_ms = u32::try_from(lease_ms)
-            .map_err(|_| JobError::Invalid("invalid lease duration"))?;
+        let lease_ms =
+            u32::try_from(lease_ms).map_err(|_| JobError::Invalid("invalid lease duration"))?;
         validate_lease(lease_ms)?;
         let expected_attempt = i64::try_from(expected_attempt).map_err(|_| JobError::LeaseLost)?;
         let expected_revision =
@@ -620,10 +617,7 @@ impl JobStore {
             let updated = E::update_many()
                 .col_expr(C::ClaimToken, Expr::val(token.clone()))
                 .col_expr(C::WorkerId, Expr::val(new_worker_id))
-                .col_expr(
-                    C::LeaseUntilMs,
-                    now_ms(backend).add(i64::from(lease_ms)),
-                )
+                .col_expr(C::LeaseUntilMs, now_ms(backend).add(i64::from(lease_ms)))
                 .col_expr(C::Revision, Expr::col(C::Revision).add(1))
                 .filter(job_key(key))
                 .filter(C::State.eq("running"))

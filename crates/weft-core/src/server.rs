@@ -139,14 +139,8 @@ pub async fn serve_unix_service_with_files(
     files: Option<UnixFileAccess>,
     stop: CancellationToken,
 ) -> io::Result<()> {
-    serve_unix_service_with_files_with_grace(
-        listener,
-        service,
-        files,
-        stop,
-        Duration::from_secs(2),
-    )
-    .await
+    serve_unix_service_with_files_with_grace(listener, service, files, stop, Duration::from_secs(2))
+        .await
 }
 
 /// Serve local Connect RPC alongside authorized CAS FileService and FileHttp with an explicit

@@ -486,7 +486,11 @@ async fn standby_activation_and_route_mutations_fail_closed_when_store_is_fenced
             .await
             .unwrap();
         assert_eq!(standby.catalog().generation, 0);
-        let err = standby.activate().await.err().expect("ReadOnly activate must fail");
+        let err = standby
+            .activate()
+            .await
+            .err()
+            .expect("ReadOnly activate must fail");
         assert_eq!(err.code, weft_core::ErrorCode::Aborted);
         assert_eq!(observer.route_catalog().await.unwrap().generation, 0);
         assert!(owner.close().await.is_err());
@@ -661,7 +665,12 @@ async fn repromoted_host_reload_preserves_direct_disabled_across_pool_change_and
     .unwrap();
     let direct_permit_a = runtime_a
         .acquire(
-            request("provider", "direct-before-demote", 1, RouteSelection::Direct),
+            request(
+                "provider",
+                "direct-before-demote",
+                1,
+                RouteSelection::Direct,
+            ),
             CancellationToken::new(),
         )
         .await
@@ -911,7 +920,10 @@ async fn failed_reload_on_direct_only_host_suspends_admission_until_valid_reload
         .await
         .unwrap();
 
-    assert_eq!(runtime_a.reload_from_store().await, Err(RouteError::Unavailable));
+    assert_eq!(
+        runtime_a.reload_from_store().await,
+        Err(RouteError::Unavailable)
+    );
     assert!(
         active_direct_cancel.is_cancelled(),
         "stale active direct lease must be cancelled when fresh catalog disables direct"
@@ -922,7 +934,12 @@ async fn failed_reload_on_direct_only_host_suspends_admission_until_valid_reload
     assert_eq!(
         runtime_a
             .acquire(
-                request("provider", "direct-while-suspended-1", 1, RouteSelection::Direct),
+                request(
+                    "provider",
+                    "direct-while-suspended-1",
+                    1,
+                    RouteSelection::Direct
+                ),
                 CancellationToken::new(),
             )
             .await
@@ -938,11 +955,19 @@ async fn failed_reload_on_direct_only_host_suspends_admission_until_valid_reload
         Err(RouteError::Unavailable)
     );
     // Repeated failed reload keeps admission suspended.
-    assert_eq!(runtime_a.reload_from_store().await, Err(RouteError::Unavailable));
+    assert_eq!(
+        runtime_a.reload_from_store().await,
+        Err(RouteError::Unavailable)
+    );
     assert_eq!(
         runtime_a
             .acquire(
-                request("provider", "direct-while-suspended-2", 1, RouteSelection::Direct),
+                request(
+                    "provider",
+                    "direct-while-suspended-2",
+                    1,
+                    RouteSelection::Direct
+                ),
                 CancellationToken::new(),
             )
             .await
@@ -993,7 +1018,12 @@ async fn failed_reload_on_direct_only_host_suspends_admission_until_valid_reload
     runtime_a.reload_from_store().await.unwrap();
     let restored = runtime_a
         .acquire(
-            request("provider", "direct-after-recovery", 1, RouteSelection::Direct),
+            request(
+                "provider",
+                "direct-after-recovery",
+                1,
+                RouteSelection::Direct,
+            ),
             CancellationToken::new(),
         )
         .await

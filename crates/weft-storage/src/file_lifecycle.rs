@@ -192,8 +192,7 @@ pub async fn lock_metadata_shared_fenced(
     if tx.get_database_backend() == DbBackend::Postgres {
         query = query.lock_shared();
     }
-    let rows = db!(query.into_tuple::<(i64, String)>().all(tx))
-        .map_err(LockError::Database)?;
+    let rows = db!(query.into_tuple::<(i64, String)>().all(tx)).map_err(LockError::Database)?;
     if rows.len() != 1 {
         return Err(LockError::MetadataRowCount);
     }

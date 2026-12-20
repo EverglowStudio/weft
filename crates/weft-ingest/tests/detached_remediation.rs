@@ -107,7 +107,12 @@ impl Plugin for RemediationPlugin {
         request: DiscoverRequest,
     ) -> Result<DiscoveryStream, ConnectError> {
         if request.describe_only {
-            let mut entry = if self.dir_entries.lock().unwrap().contains_key(&request.target) {
+            let mut entry = if self
+                .dir_entries
+                .lock()
+                .unwrap()
+                .contains_key(&request.target)
+            {
                 Target {
                     id: request.target.clone(),
                     display_name: request.target.clone(),
@@ -284,9 +289,7 @@ enum ReadPlan {
         cancel_observed: Arc<AtomicBool>,
     },
     /// Complete without calling `on_bytes`, returning `size` directly.
-    SilentComplete {
-        data: Vec<u8>,
-    },
+    SilentComplete { data: Vec<u8> },
     /// Return `Err(Error::HandedOff)` WITHOUT recording any live transfer.
     BogusHandedOff,
     /// Write `prefix_len` bytes, call `on_bytes(prefix_len)`, then return error.
@@ -338,10 +341,10 @@ impl ScriptedReader {
     }
 
     fn insert_live(&self, job_key: JobKey, target_key: String, transfer_id: String) {
-        self.live.lock().unwrap().insert(
-            (job_key, target_key),
-            LiveEntry { transfer_id },
-        );
+        self.live
+            .lock()
+            .unwrap()
+            .insert((job_key, target_key), LiveEntry { transfer_id });
     }
 
     fn mark_non_detachable(&self, key: JobKey) {
@@ -554,10 +557,10 @@ impl DetachedFileReader for ScriptedReader {
                     w.write_chunk(&data[start..prefix_len])?;
                     on_bytes(prefix_len as u64);
                     if mark_live {
-                        self.live.lock().unwrap().insert(
-                            live_key,
-                            LiveEntry { transfer_id: tid },
-                        );
+                        self.live
+                            .lock()
+                            .unwrap()
+                            .insert(live_key, LiveEntry { transfer_id: tid });
                     }
                     let err = if retryable {
                         ConnectError::unavailable("transient mid-file disconnect")
@@ -651,13 +654,7 @@ impl DetachedFileReader for ScriptedReader {
 
     fn has_live_transfer(&self, job_key: &JobKey) -> BoxFuture<'_, bool> {
         let key = job_key.clone();
-        Box::pin(async move {
-            self.live
-                .lock()
-                .unwrap()
-                .keys()
-                .any(|(k, _)| k == &key)
-        })
+        Box::pin(async move { self.live.lock().unwrap().keys().any(|(k, _)| k == &key) })
     }
 
     fn active_transfer_id(
@@ -756,11 +753,21 @@ async fn handoff_cancels_prepare_stop_only_while_context_preparation_is_in_fligh
     let started_wait = started.notified();
     let stuck_wait = stuck_entered.notified();
     let run_ready = runtime
-        .start_resumable(&req_ready.key, plugin.clone(), ready_prepare, empty_policy())
+        .start_resumable(
+            &req_ready.key,
+            plugin.clone(),
+            ready_prepare,
+            empty_policy(),
+        )
         .await
         .unwrap();
     let run_stuck = runtime
-        .start_resumable(&req_stuck.key, plugin.clone(), stuck_prepare, empty_policy())
+        .start_resumable(
+            &req_stuck.key,
+            plugin.clone(),
+            stuck_prepare,
+            empty_policy(),
+        )
         .await
         .unwrap();
     tokio::time::timeout(WAIT, started_wait).await.unwrap();
@@ -774,12 +781,7 @@ async fn handoff_cancels_prepare_stop_only_while_context_preparation_is_in_fligh
     ));
     assert!(!cancel_observed.load(Ordering::SeqCst));
     assert!(
-        !ready_token
-            .lock()
-            .unwrap()
-            .as_ref()
-            .unwrap()
-            .is_cancelled(),
+        !ready_token.lock().unwrap().as_ref().unwrap().is_cancelled(),
         "completed ContextPreparation token (route lease) must NOT be cancelled on handoff"
     );
 
@@ -789,12 +791,7 @@ async fn handoff_cancels_prepare_stop_only_while_context_preparation_is_in_fligh
         .unwrap_err();
     assert!(!matches!(stuck_err, Error::HandedOff));
     assert!(
-        stuck_token
-            .lock()
-            .unwrap()
-            .as_ref()
-            .unwrap()
-            .is_cancelled(),
+        stuck_token.lock().unwrap().as_ref().unwrap().is_cancelled(),
         "in-flight ContextPreparation token MUST be cancelled on handoff"
     );
     assert_eq!(
@@ -836,7 +833,10 @@ async fn adopted_resumable_rebinds_proof_renews_in_queue_and_persists_pause_on_q
     let store = Arc::new(Store::open_existing(&url).await.unwrap());
     let store_fenced = Arc::new(Store::open_existing(&url).await.unwrap());
     assert_eq!(
-        store.promote_writer_epoch(Some(1), "host-active").await.unwrap(),
+        store
+            .promote_writer_epoch(Some(1), "host-active")
+            .await
+            .unwrap(),
         2
     );
     store_fenced.set_writer_fence(WriterFence::ReadOnly);
@@ -908,7 +908,10 @@ async fn adopted_resumable_rebinds_proof_renews_in_queue_and_persists_pause_on_q
     // Supersede epoch on a second store handle so `store` becomes fenced.
     let store_next = Store::open_existing(&url).await.unwrap();
     assert_eq!(
-        store_next.promote_writer_epoch(Some(2), "host-next").await.unwrap(),
+        store_next
+            .promote_writer_epoch(Some(2), "host-next")
+            .await
+            .unwrap(),
         3
     );
     let err = runtime
@@ -925,7 +928,10 @@ async fn adopted_resumable_rebinds_proof_renews_in_queue_and_persists_pause_on_q
     assert_eq!(prep_calls.load(Ordering::SeqCst), 0);
     // Re-promote `store` 3 -> 4 and pause `req_fenced` to keep test clean.
     assert_eq!(
-        store.promote_writer_epoch(Some(3), "host-active").await.unwrap(),
+        store
+            .promote_writer_epoch(Some(3), "host-active")
+            .await
+            .unwrap(),
         4
     );
     runtime.jobs().pause(&live_claim_for_fence).await.unwrap();
@@ -947,7 +953,12 @@ async fn adopted_resumable_rebinds_proof_renews_in_queue_and_persists_pause_on_q
     runtime.submit(req_blocker.clone()).await.unwrap();
     let blocker_wait = hold_started.notified();
     let run_blocker = runtime
-        .start_resumable(&req_blocker.key, plugin.clone(), ok_prepare(), empty_policy())
+        .start_resumable(
+            &req_blocker.key,
+            plugin.clone(),
+            ok_prepare(),
+            empty_policy(),
+        )
         .await
         .unwrap();
     tokio::time::timeout(WAIT, blocker_wait).await.unwrap();
@@ -1040,7 +1051,12 @@ async fn adopted_resumable_rebinds_proof_renews_in_queue_and_persists_pause_on_q
         .await
         .unwrap();
     assert_eq!(
-        runtime.jobs().query(&req_q_pause.key).await.unwrap().state(),
+        runtime
+            .jobs()
+            .query(&req_q_pause.key)
+            .await
+            .unwrap()
+            .state(),
         JobState::Paused,
         "pause_and_wait on queued adopted claim MUST persist Paused in DB"
     );
@@ -1073,7 +1089,12 @@ async fn adopted_resumable_rebinds_proof_renews_in_queue_and_persists_pause_on_q
     host.close().await.unwrap();
     server.close().await;
     files.close().await.unwrap();
-    Arc::try_unwrap(store_fenced).ok().unwrap().close().await.unwrap();
+    Arc::try_unwrap(store_fenced)
+        .ok()
+        .unwrap()
+        .close()
+        .await
+        .unwrap();
     Arc::try_unwrap(store).ok().unwrap().close().await.unwrap();
 }
 
@@ -1130,7 +1151,11 @@ async fn lost_ack_reconciled_abort_settlement_gated_and_non_detachable_pauses() 
     .unwrap_err();
     assert!(err.is_provider_failure());
     let target_key = blake3::hash(b"lost-ack-file").to_hex().to_string();
-    let target_after_fail = runtime.jobs().target(&req_ack.key, &target_key).await.unwrap();
+    let target_after_fail = runtime
+        .jobs()
+        .target(&req_ack.key, &target_key)
+        .await
+        .unwrap();
     assert!(
         target_after_fail.item_id.is_some(),
         "DB publication must already be durable when ack_published fails"
@@ -1164,7 +1189,11 @@ async fn lost_ack_reconciled_abort_settlement_gated_and_non_detachable_pauses() 
 
     // --- Part B (P1 #9): Compaction reconciles unacked published transfer with ack_published ---
     std::fs::write(&stage_path, b"residual").unwrap();
-    reader.insert_live(req_ack.key.clone(), target_key.clone(), "tx-compact-ack".into());
+    reader.insert_live(
+        req_ack.key.clone(),
+        target_key.clone(),
+        "tx-compact-ack".into(),
+    );
     // Inject ack failure: compaction must fail closed, keep stage file, and never abort.
     reader.fail_ack_count.store(1, Ordering::SeqCst);
     assert!(runtime.compact_completed(&req_ack.key).await.is_err());
@@ -1175,7 +1204,13 @@ async fn lost_ack_reconciled_abort_settlement_gated_and_non_detachable_pauses() 
     let receipt = runtime.compact_completed(&req_ack.key).await.unwrap();
     assert_eq!(receipt.key, req_ack.key);
     assert!(!stage_path.exists());
-    assert!(reader.acked.lock().unwrap().contains(&"tx-compact-ack".into()));
+    assert!(
+        reader
+            .acked
+            .lock()
+            .unwrap()
+            .contains(&"tx-compact-ack".into())
+    );
     assert!(reader.aborted.lock().unwrap().is_empty());
 
     // --- Part C (P1 #10): Confirmed `abort_transfer` required before scratch deletion ---
@@ -1225,7 +1260,12 @@ async fn lost_ack_reconciled_abort_settlement_gated_and_non_detachable_pauses() 
     // while still completing durable cancellation and scratch cleanup.
     let _ = runtime.cancel_and_wait(&req_withdraw.key).await;
     assert_eq!(
-        runtime.jobs().query(&req_withdraw.key).await.unwrap().state(),
+        runtime
+            .jobs()
+            .query(&req_withdraw.key)
+            .await
+            .unwrap()
+            .state(),
         JobState::Cancelled
     );
     assert!(!w_path.exists());
@@ -1249,7 +1289,12 @@ async fn lost_ack_reconciled_abort_settlement_gated_and_non_detachable_pauses() 
     );
     let nd_wait = nd_started.notified();
     let run_nd = runtime
-        .start_resumable(&req_nodetach.key, plugin.clone(), ok_prepare(), empty_policy())
+        .start_resumable(
+            &req_nodetach.key,
+            plugin.clone(),
+            ok_prepare(),
+            empty_policy(),
+        )
         .await
         .unwrap();
     tokio::time::timeout(WAIT, nd_wait).await.unwrap();
@@ -1427,7 +1472,9 @@ async fn pre_dispatch_failure_releases_unused_description_lease() {
     .unwrap();
 
     let plugin_impl = RemediationPlugin::new("p1-12-plugin");
-    plugin_impl.release_on_describe.store(true, Ordering::SeqCst);
+    plugin_impl
+        .release_on_describe
+        .store(true, Ordering::SeqCst);
     plugin_impl.set_target(target_file_spec("too-big-stage", Some(4096)));
     let released = plugin_impl.released_leases.clone();
     let server = DevPluginServer::start(plugin_impl).await;
@@ -1881,7 +1928,12 @@ async fn detached_progress_never_double_counts_and_drains_final_checkpoint_on_in
         tokio::time::timeout(
             WAIT,
             runtime
-                .start_resumable(&req_excl.key, excl_plugin.clone(), ok_prepare(), excl_policy)
+                .start_resumable(
+                    &req_excl.key,
+                    excl_plugin.clone(),
+                    ok_prepare(),
+                    excl_policy
+                )
                 .await
                 .unwrap()
                 .wait(),

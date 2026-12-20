@@ -1254,7 +1254,11 @@ fn inspect_detached_process(
     else {
         return ProcessMatch::Invalid;
     };
-    let Some(directory) = lease.directory.as_deref().filter(|d| !d.as_os_str().is_empty()) else {
+    let Some(directory) = lease
+        .directory
+        .as_deref()
+        .filter(|d| !d.as_os_str().is_empty())
+    else {
         return ProcessMatch::Invalid;
     };
 
@@ -1369,9 +1373,7 @@ fn validate_owned_generation_dir(
         return None;
     }
     let mut raw = Vec::new();
-    file.take(MAX_MARKER_BYTES + 1)
-        .read_to_end(&mut raw)
-        .ok()?;
+    file.take(MAX_MARKER_BYTES + 1).read_to_end(&mut raw).ok()?;
     if raw.len() as u64 > MAX_MARKER_BYTES {
         return None;
     }
@@ -1418,17 +1420,14 @@ pub(super) async fn cleanup_detached(
     lease: &DetachedRouteLease,
     launcher: Option<&dyn RouteEngineLauncher>,
 ) {
-    let canonical_dir = lease
-        .directory
-        .as_deref()
-        .and_then(|dir| {
-            validate_owned_generation_dir(
-                dir,
-                lease.trusted_root.as_deref(),
-                lease.marker_token.as_deref(),
-                false,
-            )
-        });
+    let canonical_dir = lease.directory.as_deref().and_then(|dir| {
+        validate_owned_generation_dir(
+            dir,
+            lease.trusted_root.as_deref(),
+            lease.marker_token.as_deref(),
+            false,
+        )
+    });
 
     let process_settled = if let Some(remote) = lease.remote_engine.as_ref() {
         if let Some(launcher) = launcher {
@@ -1519,17 +1518,14 @@ pub(super) fn cleanup_detached_blocking(lease: &DetachedRouteLease) {
     if lease.remote_engine.is_some() && lease.engine_pid.is_none() {
         return;
     }
-    let canonical_dir = lease
-        .directory
-        .as_deref()
-        .and_then(|dir| {
-            validate_owned_generation_dir(
-                dir,
-                lease.trusted_root.as_deref(),
-                lease.marker_token.as_deref(),
-                false,
-            )
-        });
+    let canonical_dir = lease.directory.as_deref().and_then(|dir| {
+        validate_owned_generation_dir(
+            dir,
+            lease.trusted_root.as_deref(),
+            lease.marker_token.as_deref(),
+            false,
+        )
+    });
 
     if !terminate_verified_local_process_blocking(lease, canonical_dir.as_deref()) {
         return;

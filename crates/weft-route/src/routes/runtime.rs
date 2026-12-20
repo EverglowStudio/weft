@@ -119,7 +119,9 @@ impl Drop for PendingDetachedLease {
                     lease.cleanup_with_launcher(launcher.as_deref()).await;
                 });
             } else {
-                if let (Some(launcher), Some(remote)) = (launcher.as_ref(), lease.remote_engine.as_ref()) {
+                if let (Some(launcher), Some(remote)) =
+                    (launcher.as_ref(), lease.remote_engine.as_ref())
+                {
                     launcher.start_stop(remote);
                 }
                 std::thread::spawn(move || {
@@ -161,7 +163,11 @@ impl RoutePermit {
     /// responsible for invoking [`DetachedRouteLease::cleanup`] once the
     /// transferred work settles.
     pub async fn detach_for_handoff(mut self) -> Result<DetachedRouteLease, RouteError> {
-        let tx = self.release.as_ref().ok_or(RouteError::Unavailable)?.clone();
+        let tx = self
+            .release
+            .as_ref()
+            .ok_or(RouteError::Unavailable)?
+            .clone();
         let (reply, receive) = oneshot::channel();
         tx.send(Command::DetachForHandoff {
             id: self.lease.lease_id.clone(),

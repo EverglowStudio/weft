@@ -626,7 +626,10 @@ mod writer_fence_tests {
 
         let root_id = uuid::Uuid::now_v7().to_string();
         assert_eq!(
-            store_a.promote_writer_epoch(Some(1), "host-a").await.unwrap(),
+            store_a
+                .promote_writer_epoch(Some(1), "host-a")
+                .await
+                .unwrap(),
             2
         );
 
@@ -655,7 +658,10 @@ mod writer_fence_tests {
         ));
 
         assert_eq!(
-            store_b.promote_writer_epoch(Some(2), "host-b").await.unwrap(),
+            store_b
+                .promote_writer_epoch(Some(2), "host-b")
+                .await
+                .unwrap(),
             3
         );
         assert!(matches!(
@@ -663,21 +669,30 @@ mod writer_fence_tests {
             Err(Error::Store(StoreError::Fenced))
         ));
 
-        let journal_b = Journal::open(
-            store_b.clone(),
-            root_id,
-            node,
-            limits,
-            false,
-        )
-        .await
-        .unwrap();
+        let journal_b = Journal::open(store_b.clone(), root_id, node, limits, false)
+            .await
+            .unwrap();
         let tx_b = journal_b.begin().await.unwrap();
         tx_b.rollback().await.unwrap();
 
         drop((journal_a, journal_b));
-        Arc::try_unwrap(store_ro).ok().unwrap().close().await.unwrap();
-        Arc::try_unwrap(store_a).ok().unwrap().close().await.unwrap();
-        Arc::try_unwrap(store_b).ok().unwrap().close().await.unwrap();
+        Arc::try_unwrap(store_ro)
+            .ok()
+            .unwrap()
+            .close()
+            .await
+            .unwrap();
+        Arc::try_unwrap(store_a)
+            .ok()
+            .unwrap()
+            .close()
+            .await
+            .unwrap();
+        Arc::try_unwrap(store_b)
+            .ok()
+            .unwrap()
+            .close()
+            .await
+            .unwrap();
     }
 }

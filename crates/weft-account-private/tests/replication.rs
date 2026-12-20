@@ -1922,7 +1922,10 @@ async fn private_sync_empty_bindings_advances_across_consecutive_writer_epoch_pr
     let directory = tempfile::tempdir().unwrap();
     let database = format!(
         "sqlite://{}?mode=rwc",
-        directory.path().join("empty-bindings-epoch.sqlite").display()
+        directory
+            .path()
+            .join("empty-bindings-epoch.sqlite")
+            .display()
     );
     let bootstrap = fixture_store::open(&database).await.unwrap();
     bootstrap.close().await.unwrap();

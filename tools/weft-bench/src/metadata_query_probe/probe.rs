@@ -323,6 +323,7 @@ fn item_error(error: ItemError) -> &'static str {
         ItemError::PropertyNotIndexed { .. } => "property_not_indexed",
         ItemError::RebuildRequired => "rebuild_required",
         ItemError::Crdt => "crdt",
+        ItemError::Fenced => "fenced",
         ItemError::Database(_) => "database",
     }
 }
@@ -331,6 +332,7 @@ fn store_error(error: StoreError) -> Value {
     match error {
         StoreError::InvalidDatabase => json!("invalid_database"),
         StoreError::Schema => json!("schema"),
+        StoreError::Fenced => json!("fenced"),
         StoreError::Database(_) => json!("database"),
         StoreError::BrowserStorage => json!("browser_storage"),
         StoreError::Cleanup { primary, cleanup } => {

@@ -398,10 +398,7 @@ impl Staging {
                             .create_new(true)
                             .open(&path)?;
                         (
-                            Output::Streaming(Box::new(Streamed::new(
-                                file,
-                                blake3::Hasher::new(),
-                            ))),
+                            Output::Streaming(Box::new(Streamed::new(file, blake3::Hasher::new()))),
                             log,
                         )
                     }
@@ -520,9 +517,7 @@ impl DetachedStageWriter {
         if expected_size.is_some_and(|size| resume_from > size) {
             return Err(Error::SourceChanged);
         }
-        if resume_from > 0
-            && !resume_from.is_multiple_of(weft_core::files::CHUNK_SIZE as u64)
-        {
+        if resume_from > 0 && !resume_from.is_multiple_of(weft_core::files::CHUNK_SIZE as u64) {
             return Err(Error::Invalid("resume offset must align to chunk boundary"));
         }
         let part_path = stage_dir.join(stage_name);

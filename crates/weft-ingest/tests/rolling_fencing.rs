@@ -3,12 +3,7 @@
 #[path = "support/store.rs"]
 mod fixture_store;
 
-use std::{
-    collections::BTreeSet,
-    fs,
-    sync::Arc,
-    time::Duration,
-};
+use std::{collections::BTreeSet, fs, sync::Arc, time::Duration};
 use weft_core::{
     files::{FileStore, FileWriterFence},
     managed_files::ManagedFiles,
@@ -16,9 +11,7 @@ use weft_core::{
 use weft_ingest::{
     Config, Error, HandoffClaimExpectation, IngestRuntime, JobKey, JobState, JobStore,
     ProviderCapacity, SubmitJob,
-    jobs::{
-        JobCheckpoints, JobError, SourceTarget, TransferCheckpoint, publish_job_target,
-    },
+    jobs::{JobCheckpoints, JobError, SourceTarget, TransferCheckpoint, publish_job_target},
 };
 use weft_storage::{
     Store, WriterFence,
@@ -147,7 +140,9 @@ async fn stale_epoch_fences_all_job_store_writes_with_zero_mutation() {
     assert_eq!(store_reopened.writer_fence(), WriterFence::Unfenced);
     let jobs_reopened = JobStore::new(&store_reopened);
     assert!(matches!(
-        jobs_reopened.submit(submit_request(&node, "cmd-reopen")).await,
+        jobs_reopened
+            .submit(submit_request(&node, "cmd-reopen"))
+            .await,
         Err(JobError::Fenced)
     ));
     assert!(matches!(
@@ -212,7 +207,13 @@ async fn stale_epoch_fences_all_job_store_writes_with_zero_mutation() {
     ));
     assert!(matches!(
         jobs_a
-            .prepare_with_progress(&claim_a, &root.key, item_file.clone(), &progress_update, 30_000)
+            .prepare_with_progress(
+                &claim_a,
+                &root.key,
+                item_file.clone(),
+                &progress_update,
+                30_000
+            )
             .await,
         Err(JobError::Fenced)
     ));
@@ -224,10 +225,7 @@ async fn stale_epoch_fences_all_job_store_writes_with_zero_mutation() {
         jobs_a.complete(&claim_a).await,
         Err(JobError::Fenced)
     ));
-    assert!(matches!(
-        jobs_a.cancel(&key).await,
-        Err(JobError::Fenced)
-    ));
+    assert!(matches!(jobs_a.cancel(&key).await, Err(JobError::Fenced)));
     assert!(matches!(
         jobs_a.pause(&claim_a).await,
         Err(JobError::Fenced)
@@ -258,7 +256,10 @@ async fn stale_epoch_fences_all_job_store_writes_with_zero_mutation() {
     assert_eq!(after_job.state, before_job.state);
     assert_eq!(after_job.revision, before_job.revision);
     assert_eq!(after_target.staged_bytes, before_target.staged_bytes);
-    assert_eq!(after_target.high_water_bytes, before_target.high_water_bytes);
+    assert_eq!(
+        after_target.high_water_bytes,
+        before_target.high_water_bytes
+    );
     assert!(after_target.intent.is_none());
 
     // Host B (active epoch 3) adopts the lease and finishes the job cleanly.
@@ -304,7 +305,10 @@ async fn adopt_lease_for_handoff_preserves_attempt_and_target_progress() {
     let worker_a = uuid::Uuid::now_v7().to_string();
     let worker_b = uuid::Uuid::now_v7().to_string();
 
-    store_a.promote_writer_epoch(Some(1), "host-a").await.unwrap();
+    store_a
+        .promote_writer_epoch(Some(1), "host-a")
+        .await
+        .unwrap();
     let jobs_a = JobStore::new(&store_a);
     let jobs_b = JobStore::new(&store_b);
 
@@ -353,12 +357,18 @@ async fn adopt_lease_for_handoff_preserves_attempt_and_target_progress() {
         .unwrap();
     let before_job = jobs_a.query(&key).await.unwrap().into_full().unwrap();
     let before_target = jobs_a.target(&key, &root.key).await.unwrap();
-    assert_eq!(before_target.stage_name.as_deref(), Some(stage_name.as_str()));
+    assert_eq!(
+        before_target.stage_name.as_deref(),
+        Some(stage_name.as_str())
+    );
     assert_eq!(before_target.staged_bytes, 2048);
     assert_eq!(before_target.high_water_bytes, 4096);
 
     // Cutover: Host B promotes epoch 2 -> 3 and validates expected claim identity atomically.
-    store_b.promote_writer_epoch(Some(2), "host-b").await.unwrap();
+    store_b
+        .promote_writer_epoch(Some(2), "host-b")
+        .await
+        .unwrap();
 
     // Mismatched attempt, worker_id, or claim_token must fail with LeaseLost without mutating the row.
     assert!(matches!(
@@ -419,7 +429,10 @@ async fn adopt_lease_for_handoff_preserves_attempt_and_target_progress() {
 
     assert_eq!(claim_b.snapshot().state, JobState::Running);
     assert_eq!(claim_b.snapshot().attempt, before_job.attempt);
-    assert_eq!(claim_b.snapshot().worker_id.as_deref(), Some(worker_b.as_str()));
+    assert_eq!(
+        claim_b.snapshot().worker_id.as_deref(),
+        Some(worker_b.as_str())
+    );
     assert_eq!(claim_b.snapshot().revision, before_job.revision + 1);
     assert_ne!(claim_b.lease_proof().token, claim_a.lease_proof().token);
 
@@ -567,12 +580,20 @@ async fn standby_open_protected_activation_and_rollback_reactivation() {
     fs::write(staging_root.join(&orphan_stage), b"orphan-bytes").unwrap();
     fs::write(staging_root.join(&orphan_chunks), b"orphan-chunks").unwrap();
     fs::write(staging_root.join(&protected_stage), b"protected-part-bytes").unwrap();
-    fs::write(staging_root.join(&protected_chunks), b"protected-chunks-bytes").unwrap();
+    fs::write(
+        staging_root.join(&protected_chunks),
+        b"protected-chunks-bytes",
+    )
+    .unwrap();
     fs::write(staging_root.join(&protected_stem_part), b"stem-part").unwrap();
     fs::write(staging_root.join(&protected_stem_chunks), b"stem-chunks").unwrap();
     fs::write(staging_root.join("abc.part"), b"abc-part-bytes").unwrap();
     fs::write(staging_root.join("abc.chunks"), b"abc-chunks-bytes").unwrap();
-    fs::write(staging_root.join(&protected_custom), b"protected-custom-bytes").unwrap();
+    fs::write(
+        staging_root.join(&protected_custom),
+        b"protected-custom-bytes",
+    )
+    .unwrap();
     fs::write(transfers_dir.join("detached.bin"), b"transfer-bytes").unwrap();
 
     // Host B opens in standby while Host A STILL holds staging/writer.lock!
@@ -697,7 +718,9 @@ async fn standby_open_protected_activation_and_rollback_reactivation() {
     // Cutover: Host A deactivates (releases staging/writer.lock without closing permanently).
     runtime_a.deactivate_writer().await.unwrap();
     assert!(matches!(
-        runtime_a.submit(submit_request(&node, "cmd-after-deact")).await,
+        runtime_a
+            .submit(submit_request(&node, "cmd-after-deact"))
+            .await,
         Err(Error::Fenced)
     ));
     // Deactivated runtime_a.jobs() ALSO rejects all write mutations with JobError::Fenced (P1 #8).
@@ -829,8 +852,18 @@ async fn standby_open_protected_activation_and_rollback_reactivation() {
     drop((runtime_a, runtime_b));
     files_a.close().await.unwrap();
     files_b.close().await.unwrap();
-    Arc::try_unwrap(store_a).ok().unwrap().close().await.unwrap();
-    Arc::try_unwrap(store_b).ok().unwrap().close().await.unwrap();
+    Arc::try_unwrap(store_a)
+        .ok()
+        .unwrap()
+        .close()
+        .await
+        .unwrap();
+    Arc::try_unwrap(store_b)
+        .ok()
+        .unwrap()
+        .close()
+        .await
+        .unwrap();
 }
 
 #[tokio::test]
@@ -896,9 +929,7 @@ async fn seal_staged_file_verifies_size_sha256_and_enforces_fencing() {
         Err(Error::SourceChanged)
     ));
     assert!(matches!(
-        runtime
-            .seal_staged_file(&staged, 3, &"0".repeat(64))
-            .await,
+        runtime.seal_staged_file(&staged, 3, &"0".repeat(64)).await,
         Err(Error::SourceChanged)
     ));
     assert_eq!(
@@ -934,7 +965,9 @@ async fn seal_staged_file_verifies_size_sha256_and_enforces_fencing() {
 
     // When CAS writer epoch is superseded (1 -> 2), seal_staged_file fails with Error::Fenced!
     let other_cas = FileStore::open(&cas_root).unwrap();
-    other_cas.advance_writer_epoch(Some(1), 2, "host-b").unwrap();
+    other_cas
+        .advance_writer_epoch(Some(1), 2, "host-b")
+        .unwrap();
 
     let staged_2 = transfers.join("detached-def.bin");
     // Empty file FIPS 180-4 SHA-256:
@@ -966,7 +999,10 @@ async fn reclaim_interrupted_handoff_lease_handles_secondary_takeover_and_reject
     };
 
     let dir = tempfile::tempdir().unwrap();
-    let url = format!("sqlite:{}", dir.path().join("secondary-takeover.db").display());
+    let url = format!(
+        "sqlite:{}",
+        dir.path().join("secondary-takeover.db").display()
+    );
     fixture_store::migrate(&url).await.unwrap();
 
     let store_a = Store::open_existing(&url).await.unwrap();
@@ -981,7 +1017,13 @@ async fn reclaim_interrupted_handoff_lease_handles_secondary_takeover_and_reject
     let worker_c = uuid::Uuid::now_v7().to_string();
 
     // Host A promotes 1 -> 2, claims job on attempt 1, stages partial bytes.
-    assert_eq!(store_a.promote_writer_epoch(Some(1), "host-a").await.unwrap(), 2);
+    assert_eq!(
+        store_a
+            .promote_writer_epoch(Some(1), "host-a")
+            .await
+            .unwrap(),
+        2
+    );
     let jobs_a = JobStore::new(&store_a);
     let jobs_b = JobStore::new(&store_b);
     let jobs_c = JobStore::new(&store_c);
@@ -998,12 +1040,24 @@ async fn reclaim_interrupted_handoff_lease_handles_secondary_takeover_and_reject
         .unwrap();
     jobs_a.pin_publication(&claim_a, &root.key).await.unwrap();
     let stage_name = format!("{}.part", uuid::Uuid::now_v7());
-    jobs_a.start_staging(&claim_a, &root.key, &stage_name).await.unwrap();
-    jobs_a.progress(&claim_a, &root.key, &stage_name, 1024).await.unwrap();
+    jobs_a
+        .start_staging(&claim_a, &root.key, &stage_name)
+        .await
+        .unwrap();
+    jobs_a
+        .progress(&claim_a, &root.key, &stage_name, 1024)
+        .await
+        .unwrap();
 
     // Host B promotes 2 -> 3 and rotates the DB lease via adopt_lease_for_handoff,
     // then crashes BEFORE updating TransferWorker credentials!
-    assert_eq!(store_b.promote_writer_epoch(Some(2), "host-b").await.unwrap(), 3);
+    assert_eq!(
+        store_b
+            .promote_writer_epoch(Some(2), "host-b")
+            .await
+            .unwrap(),
+        3
+    );
     let expect_a = HandoffClaimExpectation {
         attempt: 1,
         worker_id: worker_a.clone(),
@@ -1015,10 +1069,19 @@ async fn reclaim_interrupted_handoff_lease_handles_secondary_takeover_and_reject
         .unwrap();
     let rev_after_b = claim_b.snapshot().revision;
     assert_eq!(claim_b.snapshot().attempt, 1);
-    assert_eq!(claim_b.snapshot().worker_id.as_deref(), Some(worker_b.as_str()));
+    assert_eq!(
+        claim_b.snapshot().worker_id.as_deref(),
+        Some(worker_b.as_str())
+    );
 
     // Host C promotes 3 -> 4 to take over after Host B crashed.
-    assert_eq!(store_c.promote_writer_epoch(Some(3), "host-c").await.unwrap(), 4);
+    assert_eq!(
+        store_c
+            .promote_writer_epoch(Some(3), "host-c")
+            .await
+            .unwrap(),
+        4
+    );
 
     // Normal adopt_lease_for_handoff expecting worker_a fails because Host B already rotated DB.
     assert!(matches!(
@@ -1104,7 +1167,10 @@ async fn reclaim_interrupted_handoff_lease_handles_secondary_takeover_and_reject
         .unwrap();
     assert_eq!(claim_c.snapshot().state, JobState::Running);
     assert_eq!(claim_c.snapshot().attempt, 1);
-    assert_eq!(claim_c.snapshot().worker_id.as_deref(), Some(worker_c.as_str()));
+    assert_eq!(
+        claim_c.snapshot().worker_id.as_deref(),
+        Some(worker_c.as_str())
+    );
     assert_eq!(claim_c.snapshot().revision, rev_after_b + 1);
     assert_ne!(claim_c.lease_proof().token, claim_b.lease_proof().token);
     assert_ne!(claim_c.lease_proof().token, claim_a.lease_proof().token);
@@ -1219,8 +1285,14 @@ async fn reclaim_interrupted_handoff_lease_handles_secondary_takeover_and_reject
         )
         .await
         .unwrap();
-    jobs_c.pin_publication(&excl_claim, &dir_root.key).await.unwrap();
-    jobs_c.prepare(&excl_claim, &dir_root.key, None).await.unwrap();
+    jobs_c
+        .pin_publication(&excl_claim, &dir_root.key)
+        .await
+        .unwrap();
+    jobs_c
+        .prepare(&excl_claim, &dir_root.key, None)
+        .await
+        .unwrap();
     publish_job_target(&store_c, &excl_claim, &dir_root.key)
         .await
         .unwrap();
@@ -1274,8 +1346,14 @@ async fn reclaim_interrupted_handoff_lease_handles_secondary_takeover_and_reject
         )
         .await
         .unwrap();
-    jobs_c.pin_publication(&excl_claim2, &dir_root2.key).await.unwrap();
-    jobs_c.prepare(&excl_claim2, &dir_root2.key, None).await.unwrap();
+    jobs_c
+        .pin_publication(&excl_claim2, &dir_root2.key)
+        .await
+        .unwrap();
+    jobs_c
+        .prepare(&excl_claim2, &dir_root2.key, None)
+        .await
+        .unwrap();
     publish_job_target(&store_c, &excl_claim2, &dir_root2.key)
         .await
         .unwrap();
@@ -1353,7 +1431,10 @@ async fn reclaim_interrupted_handoff_lease_handles_secondary_takeover_and_reject
             .unwrap()
     );
     let paused_excl = jobs_c.pause(&reclaimed_excl).await.unwrap();
-    assert_eq!(jobs_c.current_claim_snapshot(&excl_req2.key).await.unwrap(), None);
+    assert_eq!(
+        jobs_c.current_claim_snapshot(&excl_req2.key).await.unwrap(),
+        None
+    );
     assert!(matches!(
         jobs_c
             .reclaim_interrupted_handoff_lease(

@@ -142,8 +142,7 @@ impl Store {
         };
         let transaction = db!(connection.begin_with_config(isolation, access))?;
         let result = async {
-            db!(metadata::Entity::find_by_id(1).one(&transaction))?
-                .ok_or(RelayError::Schema)?;
+            db!(metadata::Entity::find_by_id(1).one(&transaction))?.ok_or(RelayError::Schema)?;
             let candidates = db!(ledger::sequence_page(
                 for_target(&request.target),
                 C::Revision,
@@ -191,10 +190,7 @@ impl Store {
         ledger::finish(transaction, result, RelayError::from, RelayError::Rollback).await
     }
     async fn relay_scope(&self) -> RelayResult<ledger::Scope<metadata::Entity>> {
-        Ok(
-            ledger::Scope::open_fenced(self, metadata::Entity, metadata::Column::Id, 1)
-                .await?,
-        )
+        Ok(ledger::Scope::open_fenced(self, metadata::Entity, metadata::Column::Id, 1).await?)
     }
 }
 

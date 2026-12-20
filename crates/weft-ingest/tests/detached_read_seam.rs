@@ -32,7 +32,9 @@ use weft_storage::{Store, items::ItemSpaceKey};
 const WAIT: Duration = Duration::from_secs(15);
 
 fn payload_for(id: &str) -> Vec<u8> {
-    let seed = id.bytes().fold(17u8, |acc, b| acc.wrapping_mul(31).wrapping_add(b));
+    let seed = id
+        .bytes()
+        .fold(17u8, |acc, b| acc.wrapping_mul(31).wrapping_add(b));
     (0..4096usize)
         .map(|i| seed.wrapping_add((i % 251) as u8))
         .collect()
@@ -365,56 +367,50 @@ impl DetachedFileReader for MockDetachedReader {
                 })
             };
 
-            let (transfer_id, mut writer, already_finished) = if let Some((tid, path, size, sha, true)) =
-                existing
-            {
-                on_bytes(size);
-                return Ok(DetachedReadResult {
-                    transfer_id: tid,
-                    stage_path: path,
-                    size,
-                    sha256: sha,
-                });
-            } else if let Some((tid, _, _, _, false)) = existing {
-                // Re-attached to in-flight transfer after handoff: rewrite/complete cleanly.
-                let w = DetachedStageWriter::open(
-                    &req.stage_dir,
-                    &req.stage_name,
-                    &req.target_key,
-                    &req.target.version,
-                    req.expected_size,
-                    0,
-                )?;
-                (tid, Some(w), false)
-            } else {
-                let tid = format!("tx-{}-{}", req.target.id, uuid::Uuid::now_v7());
-                let w = DetachedStageWriter::open(
-                    &req.stage_dir,
-                    &req.stage_name,
-                    &req.target_key,
-                    &req.target.version,
-                    req.expected_size,
-                    req.read_start,
-                )?;
-                self.state.lock().unwrap().live.insert(
-                    live_key.clone(),
-                    LiveTransfer {
-                        transfer_id: tid.clone(),
-                        stage_path: req.stage_dir.join(&req.stage_name),
-                        size: data.len() as u64,
-                        sha256: String::new(),
-                        finished: false,
-                    },
-                );
-                (tid, Some(w), false)
-            };
+            let (transfer_id, mut writer, already_finished) =
+                if let Some((tid, path, size, sha, true)) = existing {
+                    on_bytes(size);
+                    return Ok(DetachedReadResult {
+                        transfer_id: tid,
+                        stage_path: path,
+                        size,
+                        sha256: sha,
+                    });
+                } else if let Some((tid, _, _, _, false)) = existing {
+                    // Re-attached to in-flight transfer after handoff: rewrite/complete cleanly.
+                    let w = DetachedStageWriter::open(
+                        &req.stage_dir,
+                        &req.stage_name,
+                        &req.target_key,
+                        &req.target.version,
+                        req.expected_size,
+                        0,
+                    )?;
+                    (tid, Some(w), false)
+                } else {
+                    let tid = format!("tx-{}-{}", req.target.id, uuid::Uuid::now_v7());
+                    let w = DetachedStageWriter::open(
+                        &req.stage_dir,
+                        &req.stage_name,
+                        &req.target_key,
+                        &req.target.version,
+                        req.expected_size,
+                        req.read_start,
+                    )?;
+                    self.state.lock().unwrap().live.insert(
+                        live_key.clone(),
+                        LiveTransfer {
+                            transfer_id: tid.clone(),
+                            stage_path: req.stage_dir.join(&req.stage_name),
+                            size: data.len() as u64,
+                            sha256: String::new(),
+                            finished: false,
+                        },
+                    );
+                    (tid, Some(w), false)
+                };
 
-            let held = self
-                .hold_target
-                .lock()
-                .unwrap()
-                .as_deref()
-                == Some(req.target.id.as_str());
+            let held = self.hold_target.lock().unwrap().as_deref() == Some(req.target.id.as_str());
             let half = data.len() / 2;
             if let Some(w) = writer.as_mut()
                 && !already_finished
@@ -632,7 +628,10 @@ async fn detached_reader_multipage_multi_attachment_empty_skip_and_last_item_fai
     assert_eq!(snap.state, JobState::Completed);
     assert_eq!(snap.published_files, 3);
     assert_eq!(snap.confirmed_skips, 2);
-    assert_eq!(snap.candidate_checkpoint.as_deref(), Some(b"ckpt-final".as_slice()));
+    assert_eq!(
+        snap.candidate_checkpoint.as_deref(),
+        Some(b"ckpt-final".as_slice())
+    );
     assert_eq!(reader.read_target_ids(), vec!["att-1", "att-2", "att-3"]);
     assert_eq!(reader.acked_ids().len(), 3);
     // Verify authorized invocation identity matches job_key.request_id() and attempt 1.
@@ -708,7 +707,11 @@ async fn detached_reader_multipage_multi_attachment_empty_skip_and_last_item_fai
     assert_eq!(failed_snap.published_files, 2);
     assert_eq!(reader.acked_ids().len(), 2);
     let att3_key = blake3::hash(b"att-3").to_hex().to_string();
-    let att3_before = runtime.jobs().target(&req_fail.key, &att3_key).await.unwrap();
+    let att3_before = runtime
+        .jobs()
+        .target(&req_fail.key, &att3_key)
+        .await
+        .unwrap();
     assert!(att3_before.publication.is_none());
     assert!(att3_before.failure.is_some());
 
@@ -792,7 +795,10 @@ async fn deletion_suppression_enforced_on_start_resumable_and_start_adopted_resu
     let store_a = Arc::new(Store::open_existing(&url).await.unwrap());
     let store_b = Arc::new(Store::open_existing(&url).await.unwrap());
     assert_eq!(
-        store_a.promote_writer_epoch(Some(1), "host-a").await.unwrap(),
+        store_a
+            .promote_writer_epoch(Some(1), "host-a")
+            .await
+            .unwrap(),
         2
     );
 
@@ -813,11 +819,9 @@ async fn deletion_suppression_enforced_on_start_resumable_and_start_adopted_resu
     let policy = TargetExclusion {
         identity: |_, source| Ok(Some(source.id.clone())),
         excluded: |_, _, id| {
-            Box::pin(async move {
-                Ok(id
-                    .starts_with("deleted-")
-                    .then_some(SkipReason::Suppressed))
-            })
+            Box::pin(
+                async move { Ok(id.starts_with("deleted-").then_some(SkipReason::Suppressed)) },
+            )
         },
         before_publish: None,
     };
@@ -886,7 +890,10 @@ async fn deletion_suppression_enforced_on_start_resumable_and_start_adopted_resu
     // Host B promotes 2 -> 3, activates writer protecting the in-flight stage & job,
     // adopts raw lease, and runs start_adopted_resumable with TargetExclusion!
     assert_eq!(
-        store_b.promote_writer_epoch(Some(2), "host-b").await.unwrap(),
+        store_b
+            .promote_writer_epoch(Some(2), "host-b")
+            .await
+            .unwrap(),
         3
     );
     let runtime_b = IngestRuntime::open_standby(
@@ -940,10 +947,7 @@ async fn deletion_suppression_enforced_on_start_resumable_and_start_adopted_resu
     assert_eq!(snap2.confirmed_skips, 1);
     // deleted-2 must NEVER have been passed to DetachedFileReader::read_file!
     assert!(
-        !reader
-            .read_target_ids()
-            .iter()
-            .any(|id| id == "deleted-2"),
+        !reader.read_target_ids().iter().any(|id| id == "deleted-2"),
         "excluded target on adopted claim must never invoke read_file"
     );
     let del2_key = blake3::hash(b"deleted-2").to_hex().to_string();
@@ -958,14 +962,27 @@ async fn deletion_suppression_enforced_on_start_resumable_and_start_adopted_resu
     server.close().await;
     files_a.close().await.unwrap();
     files_b.close().await.unwrap();
-    Arc::try_unwrap(store_a).ok().unwrap().close().await.unwrap();
-    Arc::try_unwrap(store_b).ok().unwrap().close().await.unwrap();
+    Arc::try_unwrap(store_a)
+        .ok()
+        .unwrap()
+        .close()
+        .await
+        .unwrap();
+    Arc::try_unwrap(store_b)
+        .ok()
+        .unwrap()
+        .close()
+        .await
+        .unwrap();
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn handoff_stop_detaches_without_cancelling_worker_and_adopted_host_publishes_before_ack() {
     let dir = tempfile::tempdir().unwrap();
-    let url = format!("sqlite:{}", dir.path().join("detached-handoff.db").display());
+    let url = format!(
+        "sqlite:{}",
+        dir.path().join("detached-handoff.db").display()
+    );
     let bootstrap = fixture_store::open(&url).await.unwrap();
     let node = bootstrap.identity().await.unwrap();
     bootstrap.close().await.unwrap();
@@ -985,7 +1002,10 @@ async fn handoff_stop_detaches_without_cancelling_worker_and_adopted_host_publis
     let store_a = Arc::new(Store::open_existing(&url).await.unwrap());
     let store_b = Arc::new(Store::open_existing(&url).await.unwrap());
     assert_eq!(
-        store_a.promote_writer_epoch(Some(1), "host-a").await.unwrap(),
+        store_a
+            .promote_writer_epoch(Some(1), "host-a")
+            .await
+            .unwrap(),
         2
     );
 
@@ -1035,7 +1055,12 @@ async fn handoff_stop_detaches_without_cancelling_worker_and_adopted_host_publis
         .await
         .unwrap();
     let run_non_detached = runtime_a
-        .start_resumable(&non_detached_req.key, plugin_a.clone(), blocking_prepare, policy)
+        .start_resumable(
+            &non_detached_req.key,
+            plugin_a.clone(),
+            blocking_prepare,
+            policy,
+        )
         .await
         .unwrap();
     tokio::time::timeout(WAIT, started_notified).await.unwrap();
@@ -1104,7 +1129,10 @@ async fn handoff_stop_detaches_without_cancelling_worker_and_adopted_host_publis
 
     // Host B promotes 2 -> 3, activates writer preserving the live stage & job, adopts lease.
     assert_eq!(
-        store_b.promote_writer_epoch(Some(2), "host-b").await.unwrap(),
+        store_b
+            .promote_writer_epoch(Some(2), "host-b")
+            .await
+            .unwrap(),
         3
     );
     let runtime_b = IngestRuntime::open_standby(
@@ -1196,8 +1224,18 @@ async fn handoff_stop_detaches_without_cancelling_worker_and_adopted_host_publis
     server.close().await;
     files_a.close().await.unwrap();
     files_b.close().await.unwrap();
-    Arc::try_unwrap(store_a).ok().unwrap().close().await.unwrap();
-    Arc::try_unwrap(store_b).ok().unwrap().close().await.unwrap();
+    Arc::try_unwrap(store_a)
+        .ok()
+        .unwrap()
+        .close()
+        .await
+        .unwrap();
+    Arc::try_unwrap(store_b)
+        .ok()
+        .unwrap()
+        .close()
+        .await
+        .unwrap();
 }
 
 static PUBLISH_HOOK_ATTEMPTS: AtomicUsize = AtomicUsize::new(0);
@@ -1207,7 +1245,10 @@ async fn transient_publish_failure_skips_ack_and_retry_publishes_once_then_acks(
     PUBLISH_HOOK_ATTEMPTS.store(0, Ordering::SeqCst);
 
     let dir = tempfile::tempdir().unwrap();
-    let url = format!("sqlite:{}", dir.path().join("detached-pub-retry.db").display());
+    let url = format!(
+        "sqlite:{}",
+        dir.path().join("detached-pub-retry.db").display()
+    );
     let store = Arc::new(fixture_store::open(&url).await.unwrap());
     let node = store.identity().await.unwrap();
     let files = Arc::new(ManagedFiles::new(

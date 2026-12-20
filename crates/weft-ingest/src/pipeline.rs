@@ -1524,20 +1524,22 @@ async fn prepare_file_detached(
         {
             return Err(failure.clone());
         }
-        let target = sql(inner.jobs.resolve_for_transfer(
-            claim,
-            &previous.key,
-            pinned,
-            &name,
-            read_start,
-        ))
-        .await?;
+        let target =
+            sql(inner
+                .jobs
+                .resolve_for_transfer(claim, &previous.key, pinned, &name, read_start))
+            .await?;
         if resolved.public_metadata != previous.source.public_metadata
             && pipeline.excluded(&target).await?
         {
             return Ok(None);
         }
-        if !had_recovered && reader.active_transfer_id(job_key, &previous.key).await.is_none() {
+        if !had_recovered
+            && reader
+                .active_transfer_id(job_key, &previous.key)
+                .await
+                .is_none()
+        {
             remove_previous.await?;
         }
         (target, name, read_start)
@@ -1676,7 +1678,8 @@ async fn prepare_file_detached(
             let capped = next.min(max_file_bytes);
             while durable_checkpoint_bytes < capped {
                 let step = (capped - durable_checkpoint_bytes)
-                    .min(weft_plugin_sdk::MAX_CHUNK_BYTES as u64) as usize;
+                    .min(weft_plugin_sdk::MAX_CHUNK_BYTES as u64)
+                    as usize;
                 let credit = match checkpoints.reserve(step).await {
                     Ok(credit) => credit,
                     Err(error) => {
@@ -1773,9 +1776,7 @@ async fn prepare_file_detached(
         || (pipeline.handoff_stop.is_cancelled()
             && read_result.as_ref().is_err_and(Error::interrupted))
     {
-        if reader.can_detach_for_handoff(job_key).await
-            && reader.has_live_transfer(job_key).await
-        {
+        if reader.can_detach_for_handoff(job_key).await && reader.has_live_transfer(job_key).await {
             return Err(Error::HandedOff);
         }
         staging.reconcile_detached_reservation(&name);
@@ -1816,9 +1817,7 @@ async fn prepare_file_detached(
         }
     };
     if pipeline.handoff_stop.is_cancelled() {
-        if reader.can_detach_for_handoff(job_key).await
-            && reader.has_live_transfer(job_key).await
-        {
+        if reader.can_detach_for_handoff(job_key).await && reader.has_live_transfer(job_key).await {
             return Err(Error::HandedOff);
         }
         staging.reconcile_detached_reservation(&name);

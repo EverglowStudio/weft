@@ -64,6 +64,7 @@ fn store_error(error: StoreError) -> Value {
     match error {
         StoreError::InvalidDatabase => json!("invalid_database"),
         StoreError::Schema => json!("schema"),
+        StoreError::Fenced => json!("fenced"),
         StoreError::Database(_) => json!("database"),
         StoreError::BrowserStorage => json!("browser_storage"),
         StoreError::Cleanup { primary, cleanup } => {

@@ -741,7 +741,10 @@ async fn route_persistence_enforces_writer_fence_for_read_only_and_superseded_ep
     );
 
     // Promote primary to an active writer epoch; all writes succeed under the active fence.
-    let epoch = primary.promote_writer_epoch(None, "host-blue").await.unwrap();
+    let epoch = primary
+        .promote_writer_epoch(None, "host-blue")
+        .await
+        .unwrap();
     let mut staged = catalog();
     staged.nodes[0].revision = "node-r2".into();
     primary.route_stage_catalog(staged.clone()).await.unwrap();
@@ -788,7 +791,9 @@ async fn route_persistence_enforces_writer_fence_for_read_only_and_superseded_ep
         Err(RouteStoreError::StaleAttempt)
     ));
     assert_eq!(
-        primary.route_claim_attempt("provider", "stale-req", 1).await,
+        primary
+            .route_claim_attempt("provider", "stale-req", 1)
+            .await,
         Err(RouteStoreError::StaleAttempt)
     );
     assert_eq!(

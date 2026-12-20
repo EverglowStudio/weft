@@ -610,8 +610,7 @@ impl IngestRuntime {
                         async move {
                             let _lifecycle = lifecycle;
                             let (active_jobs, done_tasks, done_seals) = {
-                                let admission =
-                                    inner.admission.lock().expect("ingest admission");
+                                let admission = inner.admission.lock().expect("ingest admission");
                                 let mut active_jobs = Vec::new();
                                 for (key, entry) in &admission.active {
                                     if entry.done.completed().is_none() {
@@ -664,8 +663,7 @@ impl IngestRuntime {
                             }
                             if handoff {
                                 generation_stop.cancel();
-                                let admission =
-                                    inner.admission.lock().expect("ingest admission");
+                                let admission = inner.admission.lock().expect("ingest admission");
                                 for entry in admission.active.values() {
                                     entry.stop.cancel();
                                 }
@@ -1746,8 +1744,8 @@ impl Inner {
                     if stream_stop.is_cancelled() {
                         return Err(Error::Cancelled);
                     }
-                    let mut file = weft_core::files::open_regular_nofollow(&path)
-                        .map_err(seal_open_error)?;
+                    let mut file =
+                        weft_core::files::open_regular_nofollow(&path).map_err(seal_open_error)?;
                     let open_meta = file.metadata()?;
                     if open_meta.len() != expected_size {
                         return Err(Error::SourceChanged);
@@ -2068,8 +2066,7 @@ impl Inner {
                 let beat_claim = claim.clone();
                 let beat_stop = queue_beat_stop.clone();
                 let beat_task = tokio::spawn(async move {
-                    let period =
-                        Duration::from_millis(u64::from(beat_inner.config.lease_ms) / 3);
+                    let period = Duration::from_millis(u64::from(beat_inner.config.lease_ms) / 3);
                     // Renew immediately on queue entry in case part of the adopted
                     // lease elapsed before `start_adopted_resumable`, then every lease/3.
                     let mut deadline = tokio::time::Instant::now();
@@ -2130,7 +2127,9 @@ impl Inner {
                 if can_handoff {
                     return Err(RunFailure::Settled(Error::HandedOff));
                 }
-                return Err(self.persist_failure(&claim, progress, Error::Cancelled).await);
+                return Err(self
+                    .persist_failure(&claim, progress, Error::Cancelled)
+                    .await);
             }
             Err(error) => {
                 return Err(self.persist_failure(&claim, progress, error).await);
@@ -2182,7 +2181,9 @@ impl Inner {
                 .stage(ProgressPhase::Queued, "admission")
                 .observe(async {
                     let result = tokio::task::spawn_blocking(move || check()).await?;
-                    if self.stop.is_cancelled() || stop.is_cancelled() || handoff_stop.is_cancelled()
+                    if self.stop.is_cancelled()
+                        || stop.is_cancelled()
+                        || handoff_stop.is_cancelled()
                     {
                         return Err(Error::Cancelled);
                     }
@@ -2514,9 +2515,9 @@ fn seal_file_error(error: weft_core::files::FileError) -> Error {
 
 fn seal_managed_error(error: weft_core::managed_files::ManagedFileError) -> Error {
     match error {
-        weft_core::managed_files::ManagedFileError::File(weft_core::files::FileError::Cancelled) => {
-            Error::Cancelled
-        }
+        weft_core::managed_files::ManagedFileError::File(
+            weft_core::files::FileError::Cancelled,
+        ) => Error::Cancelled,
         other => Error::from(other),
     }
 }

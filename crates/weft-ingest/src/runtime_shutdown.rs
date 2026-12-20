@@ -393,7 +393,9 @@ fn install_seal_barrier(
     (entered_rx, release_tx)
 }
 
-fn try_lock_staging_writer(root: &std::path::Path) -> std::result::Result<weft_core::files::FileLock, std::fs::TryLockError> {
+fn try_lock_staging_writer(
+    root: &std::path::Path,
+) -> std::result::Result<weft_core::files::FileLock, std::fs::TryLockError> {
     let file = std::fs::OpenOptions::new()
         .read(true)
         .write(true)
@@ -427,7 +429,12 @@ async fn seal_staged_file_seals_from_single_descriptor_despite_path_swap() {
 
     let manifest = seal.await.unwrap();
     assert_eq!(manifest.size, 3);
-    let mut reader = runtime.inner.files.store().open_reader(&manifest.hash).unwrap();
+    let mut reader = runtime
+        .inner
+        .files
+        .store()
+        .open_reader(&manifest.hash)
+        .unwrap();
     assert_eq!(reader.read_at(0, 3).unwrap().as_ref(), original);
     drop(reader);
     assert_eq!(
@@ -555,8 +562,8 @@ async fn deactivate_writer_is_cancellation_safe_when_dropped_mid_drain() {
 
     // Background drain completes on its own; subsequent deactivate_writer and activate_writer succeed.
     runtime.deactivate_writer().await.unwrap();
-    let lock = try_lock_staging_writer(root.path())
-        .expect("background drain must release writer.lock");
+    let lock =
+        try_lock_staging_writer(root.path()).expect("background drain must release writer.lock");
     drop(lock);
     runtime
         .activate_writer(&BTreeSet::new(), &BTreeSet::new())

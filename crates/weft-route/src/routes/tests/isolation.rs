@@ -302,7 +302,12 @@ async fn detached_handoff_lease_survives_runtime_close_and_cleans_up_once() {
         .unwrap();
     let sibling = runtime
         .acquire(
-            request("provider-sibling", "transfer-2", 1, RouteSelection::Node(node)),
+            request(
+                "provider-sibling",
+                "transfer-2",
+                1,
+                RouteSelection::Node(node),
+            ),
             CancellationToken::new(),
         )
         .await
@@ -334,7 +339,10 @@ async fn detached_handoff_lease_survives_runtime_close_and_cleans_up_once() {
     assert_eq!(detached.lease, expected_lease);
     assert_eq!(detached.engine_pid, Some(engine_pid as u32));
     assert_eq!(detached.engine_pgid, Some(engine_pid as u32));
-    assert_eq!(detached.directory.as_deref(), Some(generation_dir.as_path()));
+    assert_eq!(
+        detached.directory.as_deref(),
+        Some(generation_dir.as_path())
+    );
     assert_eq!(
         nix::unistd::getpgid(Some(nix::unistd::Pid::from_raw(engine_pid))),
         Ok(nix::unistd::Pid::from_raw(engine_pid))
@@ -402,7 +410,10 @@ async fn detached_handoff_cleanup_handles_sigkill_fallback_direct_lease_and_unsa
         let generation_dir = lease_directory(directory.path(), &permit);
         let engine_pid = pid(&generation_dir);
         let client = RouteClient::new(permit.lease().clone(), CancellationToken::new()).unwrap();
-        let mut socket = client.connect_tcp("handoff-kill.invalid", 443).await.unwrap();
+        let mut socket = client
+            .connect_tcp("handoff-kill.invalid", 443)
+            .await
+            .unwrap();
         echo(&mut socket, b"ignore-term before close").await;
 
         let detached = permit.detach_for_handoff().await.unwrap();
@@ -740,8 +751,14 @@ async fn detached_cleanup_never_signals_unrelated_or_recycled_process() {
         remote_engine: None,
     };
     missing_start_id.cleanup().await;
-    assert!(child.try_wait().unwrap().is_none(), "unrelated child must stay alive");
-    assert!(gen_dir.exists(), "dir must not be removed when process validation fails");
+    assert!(
+        child.try_wait().unwrap().is_none(),
+        "unrelated child must stay alive"
+    );
+    assert!(
+        gen_dir.exists(),
+        "dir must not be removed when process validation fails"
+    );
 
     // 2. PGID-only lease (no verifiable PID) -> must never call killpg and never delete dir.
     let pgid_only = DetachedRouteLease {
@@ -756,7 +773,10 @@ async fn detached_cleanup_never_signals_unrelated_or_recycled_process() {
         remote_engine: None,
     };
     pgid_only.cleanup().await;
-    assert!(child.try_wait().unwrap().is_none(), "PGID-only must never signal");
+    assert!(
+        child.try_wait().unwrap().is_none(),
+        "PGID-only must never signal"
+    );
     assert!(gen_dir.exists());
 
     // 3. Matching birth identity of an unrelated process whose cmdline does NOT match `gen_dir`
@@ -847,7 +867,12 @@ async fn cancelling_detach_for_handoff_cleans_up_detached_proxy_instead_of_orpha
     let (directory, owner, runtime, node) = fixture("normal").await;
     let permit = runtime
         .acquire(
-            request("provider-cancel", "cancel-detach-1", 1, RouteSelection::Node(node)),
+            request(
+                "provider-cancel",
+                "cancel-detach-1",
+                1,
+                RouteSelection::Node(node),
+            ),
             CancellationToken::new(),
         )
         .await
@@ -901,6 +926,9 @@ async fn cancelling_detach_for_handoff_cleans_up_detached_proxy_instead_of_orpha
 
 #[tokio::test]
 async fn route_engine_launcher_drives_remote_lifecycle_and_detached_cleanup() {
+    use crate::routes::{
+        LaunchEngineRequest, LaunchedEngine, RemoteRouteEngineHandle, RouteEngineLauncher,
+    };
     use std::{
         future::Future,
         pin::Pin,
@@ -908,9 +936,6 @@ async fn route_engine_launcher_drives_remote_lifecycle_and_detached_cleanup() {
             Arc, Mutex,
             atomic::{AtomicUsize, Ordering},
         },
-    };
-    use crate::routes::{
-        LaunchEngineRequest, LaunchedEngine, RemoteRouteEngineHandle, RouteEngineLauncher,
     };
 
     struct FixtureLauncher {
@@ -1069,7 +1094,12 @@ async fn route_engine_launcher_drives_remote_lifecycle_and_detached_cleanup() {
 
     let permit = runtime
         .acquire(
-            request("provider-remote", "remote-1", 1, RouteSelection::Node(node_id)),
+            request(
+                "provider-remote",
+                "remote-1",
+                1,
+                RouteSelection::Node(node_id),
+            ),
             CancellationToken::new(),
         )
         .await
@@ -1088,7 +1118,9 @@ async fn route_engine_launcher_drives_remote_lifecycle_and_detached_cleanup() {
     assert!(generation_dir.exists());
 
     // Cleanup WITH launcher stops remote engine and removes verified generation_dir.
-    detached.cleanup_with_launcher(Some(launcher.as_ref())).await;
+    detached
+        .cleanup_with_launcher(Some(launcher.as_ref()))
+        .await;
     assert!(!generation_dir.exists());
     assert!(launcher.check_calls.load(Ordering::SeqCst) >= 2);
     assert!(launcher.start_calls.load(Ordering::SeqCst) >= 2);

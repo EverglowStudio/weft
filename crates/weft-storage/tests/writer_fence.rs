@@ -2,9 +2,7 @@
 
 use weft_storage::{
     Store, StoreError, WriterFence,
-    file_lifecycle::{
-        LockError, lock_file_lifecycle_for, lock_metadata_shared_for,
-    },
+    file_lifecycle::{LockError, lock_file_lifecycle_for, lock_metadata_shared_for},
     items::*,
     ledger,
     pairings::{PairingError, PairingRecord, PairingRoute},
@@ -186,11 +184,17 @@ async fn readonly_fence_rejects_all_writes_with_zero_mutation() {
 
     // Pure reads continue to work under ReadOnly fence.
     assert_eq!(
-        ro.item_state_without_recovery(&key).await.unwrap().item_count,
+        ro.item_state_without_recovery(&key)
+            .await
+            .unwrap()
+            .item_count,
         2
     );
     assert!(ro.item_get(&key, &doc_id).await.unwrap().is_some());
-    assert_eq!(ro.pairing_list("fence-test", "ws-1").await.unwrap().len(), 1);
+    assert_eq!(
+        ro.pairing_list("fence-test", "ws-1").await.unwrap().len(),
+        1
+    );
     let pulled = ro
         .relay_pull(&PullRelay {
             target: relay_target.clone(),
@@ -201,8 +205,14 @@ async fn readonly_fence_rejects_all_writes_with_zero_mutation() {
         .unwrap();
     assert_eq!(pulled.entries.len(), 1);
     assert_eq!(pulled.entries[0].receipt, seeded_receipt);
-    assert_eq!(pulled.entries[0].payload.as_deref(), Some(&b"seed-body"[..]));
-    assert_eq!(ro.relay_query(&seeded_relay.command).await.unwrap(), seeded_receipt);
+    assert_eq!(
+        pulled.entries[0].payload.as_deref(),
+        Some(&b"seed-body"[..])
+    );
+    assert_eq!(
+        ro.relay_query(&seeded_relay.command).await.unwrap(),
+        seeded_receipt
+    );
     let body_key = ItemBodyKey {
         space: key.clone(),
         item_id: doc_id.clone(),
@@ -272,7 +282,10 @@ async fn readonly_fence_rejects_all_writes_with_zero_mutation() {
     );
 
     // Pairing writes fail with PairingError::Fenced.
-    assert_eq!(ro.pairing_save(pairing("p2")).await, Err(PairingError::Fenced));
+    assert_eq!(
+        ro.pairing_save(pairing("p2")).await,
+        Err(PairingError::Fenced)
+    );
     assert_eq!(
         ro.pairing_delete("fence-test", "ws-1", "p1").await,
         Err(PairingError::Fenced)
@@ -305,7 +318,10 @@ async fn readonly_fence_rejects_all_writes_with_zero_mutation() {
     );
 
     // Direct ledger::begin_fenced and file_lifecycle locks fail with Fenced.
-    assert!(matches!(ledger::begin_fenced(&ro).await, Err(StoreError::Fenced)));
+    assert!(matches!(
+        ledger::begin_fenced(&ro).await,
+        Err(StoreError::Fenced)
+    ));
     let raw_tx = ledger::begin(ro.connection()).await.unwrap();
     assert!(matches!(
         lock_file_lifecycle_for(&ro, &raw_tx).await,
@@ -323,12 +339,21 @@ async fn readonly_fence_rejects_all_writes_with_zero_mutation() {
 
     // Verify zero DB mutations occurred.
     assert_eq!(
-        ro.item_state_without_recovery(&key).await.unwrap().item_count,
+        ro.item_state_without_recovery(&key)
+            .await
+            .unwrap()
+            .item_count,
         2
     );
-    assert_eq!(ro.item_body_get(&body_key).await.unwrap().text.as_deref(), Some(""));
+    assert_eq!(
+        ro.item_body_get(&body_key).await.unwrap().text.as_deref(),
+        Some("")
+    );
     assert!(ro.item_local_file(&key, &file_id).await.unwrap().is_none());
-    assert_eq!(ro.pairing_list("fence-test", "ws-1").await.unwrap().len(), 1);
+    assert_eq!(
+        ro.pairing_list("fence-test", "ws-1").await.unwrap().len(),
+        1
+    );
     let pulled = ro
         .relay_pull(&PullRelay {
             target: relay_target.clone(),
@@ -339,8 +364,14 @@ async fn readonly_fence_rejects_all_writes_with_zero_mutation() {
         .unwrap();
     assert_eq!(pulled.entries.len(), 1);
     assert_eq!(pulled.entries[0].receipt, seeded_receipt);
-    assert_eq!(pulled.entries[0].payload.as_deref(), Some(&b"seed-body"[..]));
-    assert_eq!(ro.relay_query(&seeded_relay.command).await.unwrap(), seeded_receipt);
+    assert_eq!(
+        pulled.entries[0].payload.as_deref(),
+        Some(&b"seed-body"[..])
+    );
+    assert_eq!(
+        ro.relay_query(&seeded_relay.command).await.unwrap(),
+        seeded_receipt
+    );
     ro.close().await.unwrap();
 }
 
@@ -458,12 +489,27 @@ async fn stale_active_store_is_fenced_with_zero_mutation_after_promotion() {
     // Host B observes zero mutation from stale Host A and can write cleanly under epoch 3.
     assert_eq!(host_b.item_state(&key).await.unwrap().item_count, 2);
     assert_eq!(
-        host_b.item_body_get(&body_key).await.unwrap().text.as_deref(),
+        host_b
+            .item_body_get(&body_key)
+            .await
+            .unwrap()
+            .text
+            .as_deref(),
         Some("from-a")
     );
-    assert!(host_b.item_local_file(&key, &file_id).await.unwrap().is_none());
+    assert!(
+        host_b
+            .item_local_file(&key, &file_id)
+            .await
+            .unwrap()
+            .is_none()
+    );
     assert_eq!(
-        host_b.pairing_list("fence-test", "ws-1").await.unwrap().len(),
+        host_b
+            .pairing_list("fence-test", "ws-1")
+            .await
+            .unwrap()
+            .len(),
         1
     );
 
@@ -486,7 +532,12 @@ async fn stale_active_store_is_fenced_with_zero_mutation_after_promotion() {
         .await
         .unwrap();
     assert_eq!(
-        host_b.item_body_get(&body_key).await.unwrap().text.as_deref(),
+        host_b
+            .item_body_get(&body_key)
+            .await
+            .unwrap()
+            .text
+            .as_deref(),
         Some("from-b")
     );
     assert_eq!(
@@ -593,7 +644,9 @@ async fn reopened_unfenced_store_is_fenced_after_epoch_promotion() {
         Err(PairingError::Fenced)
     );
     assert_eq!(
-        reopened.pairing_delete("fence-test", "ws-1", "p-seed").await,
+        reopened
+            .pairing_delete("fence-test", "ws-1", "p-seed")
+            .await,
         Err(PairingError::Fenced)
     );
     let envelope = RelayEnvelope::new(
@@ -641,12 +694,27 @@ async fn reopened_unfenced_store_is_fenced_after_epoch_promotion() {
         2
     );
     assert_eq!(
-        reopened.item_body_get(&body_key).await.unwrap().text.as_deref(),
+        reopened
+            .item_body_get(&body_key)
+            .await
+            .unwrap()
+            .text
+            .as_deref(),
         Some("initial")
     );
-    assert!(reopened.item_local_file(&key, &file_id).await.unwrap().is_none());
+    assert!(
+        reopened
+            .item_local_file(&key, &file_id)
+            .await
+            .unwrap()
+            .is_none()
+    );
     assert_eq!(
-        reopened.pairing_list("fence-test", "ws-1").await.unwrap().len(),
+        reopened
+            .pairing_list("fence-test", "ws-1")
+            .await
+            .unwrap()
+            .len(),
         1
     );
 
