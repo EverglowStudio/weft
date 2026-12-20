@@ -59,6 +59,109 @@ fn expected_key(value: &str) -> u64 {
     u64::from_le_bytes(hash.as_bytes()[..8].try_into().unwrap())
 }
 
+#[tokio::test]
+async fn full_refresh_reports_overlapping_pull_pauses_without_exposing_identifiers() {
+    let (_temp, host, mount, next) = candidate(false, RefreshLane::Background).await;
+    let inner = &mount.inner;
+    let config = &inner.options.catalog;
+    let previous = inner
+        .catalog
+        .applied_lookup(&next.mount_id, next.parent, &next.name)
+        .await
+        .unwrap()
+        .unwrap();
+    settle_switch(
+        inner.catalog.clone(),
+        GenerationSwitch {
+            operation_id: id(),
+            next: next.clone(),
+            expected: Some(previous.stamp()),
+        },
+    )
+    .await
+    .unwrap();
+    while inner.retire_derived().await.unwrap() {}
+    let temp = tempfile::tempdir().unwrap();
+    let logging = Logging::open(temp.path(), "weft::mount_derived=info").unwrap();
+    for overlap in [true, false] {
+        let external = if overlap {
+            Some(inner.owner.pause_remote_item_pull(&config.space).await)
+        } else {
+            None
+        };
+        let edit = inner
+            .store
+            .item_mutate(
+                &config.space,
+                &id(),
+                None,
+                &[ItemMutation::SetTitle {
+                    item: ItemRef::Id(config.root_item_id.clone()),
+                    title: format!("private-edit-{overlap}"),
+                }],
+            )
+            .await
+            .unwrap();
+        let step = inner
+            .refresh_derived(&mut RefreshLane::Background.round())
+            .with_subscriber(logging.dispatch())
+            .await
+            .unwrap();
+        assert!(matches!(step, DerivedRefreshStep::More));
+        assert_eq!(
+            inner.owner.is_remote_item_pull_paused(&config.space),
+            overlap
+        );
+        drop(external);
+        let current = inner
+            .catalog
+            .current_derived_generation(&next.mount_id, &next.boundary_id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(current.binding.generation_id, next.generation_id);
+        assert_eq!(
+            current.binding.input.version.change_head,
+            edit.state.change_head
+        );
+        while inner.retire_derived().await.unwrap() {}
+    }
+    let counts = logging.close().await.unwrap();
+    assert_eq!((counts.oversized, counts.dropped), (0, 0));
+    let output = std::fs::read_to_string(temp.path().join(ACTIVE_FILE)).unwrap();
+    for private in [
+        &next.mount_id,
+        &next.boundary_id,
+        &next.generation_id,
+        &config.space.workspace_id,
+    ] {
+        assert!(!output.contains(private));
+    }
+    assert!(!output.contains("private-"));
+    let events: Vec<_> = output
+        .lines()
+        .map(|line| {
+            let event: Value = serde_json::from_str(line).unwrap();
+            assert_eq!(event["redacted_fields"], 0);
+            let fields = &event["fields"];
+            assert_eq!(fields["operation"], "derived_pull_pause");
+            assert_eq!(fields["view_key"], expected_key(&next.boundary_id));
+            assert_eq!(fields["reason"], "full");
+            fields.clone()
+        })
+        .collect();
+    assert_eq!(events.len(), 4);
+    for (pair, overlap) in events.chunks_exact(2).zip([true, false]) {
+        assert_eq!(pair[0]["stage"], "requested");
+        assert_eq!(pair[0]["already_paused"], overlap);
+        assert_eq!(pair[1]["stage"], "released");
+        assert_eq!(pair[1]["still_paused"], overlap);
+        assert_eq!(pair[1]["drained"], true);
+        assert!(pair[1]["held_ms"].is_u64() && pair[1]["drain_ms"].is_u64());
+    }
+    host.close().await.unwrap();
+}
+
 async fn candidate(
     live: bool,
     lane: RefreshLane,

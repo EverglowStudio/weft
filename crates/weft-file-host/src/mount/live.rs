@@ -38,6 +38,95 @@ impl Pending {
 #[derive(Default)]
 pub(super) struct Publications(Mutex<BTreeMap<String, Pending>>);
 
+/// Watch receivers can skip intermediate revisions. Keep the latest change
+/// per active root, so a slow receiver sees the union without an event log.
+#[derive(Default, Clone)]
+pub(super) struct DirectoryChanges {
+    pub(super) revision: u64,
+    roots: BTreeMap<u64, u64>,
+}
+
+impl DirectoryChanges {
+    fn publish(&mut self, root: u64, active: &[u64]) -> bool {
+        let Some(revision) = self.revision.checked_add(1) else {
+            return false;
+        };
+        self.revision = revision;
+        self.roots.retain(|anchor, _| active.contains(anchor));
+        self.roots.insert(root, revision);
+        true
+    }
+
+    pub(super) fn since(&self, after: u64, inner: &Inner) -> wire::LiveDirectoryChanges {
+        let mount = &inner.options.catalog.mount_id;
+        let roots = if after > self.revision {
+            inner.catalog.live_derived_roots(mount)
+        } else {
+            self.roots
+                .iter()
+                .filter_map(|(&root, &changed)| (changed > after).then_some(root))
+                .collect()
+        };
+        let held = if roots.is_empty() {
+            Vec::new()
+        } else {
+            inner.held_directory_occurrences()
+        };
+        let aliases = held
+            .into_iter()
+            .filter(|id| id.0 >= catalog::FIRST_DIRECTORY_ALIAS as u64)
+            .filter_map(|id| {
+                inner
+                    .catalog
+                    .live_directory_anchor(mount, id)
+                    .map(|root| (id.0, root.0))
+            });
+        notification(self.revision, roots, aliases)
+    }
+}
+
+// The bridge invalidates exact occurrences plus the suffix starting at
+// first_alias. NativeItems supplies unique aliases in ascending order.
+fn notification(
+    revision: u64,
+    mut roots: Vec<u64>,
+    aliases: impl Iterator<Item = (u64, u64)>,
+) -> wire::LiveDirectoryChanges {
+    let mut first_alias = u64::MAX;
+    let anchors = roots.len();
+    for (alias, root) in aliases {
+        if roots[..anchors].binary_search(&root).is_ok() {
+            if roots.len() == catalog::MAX_DERIVED_BOUNDARIES {
+                first_alias = alias;
+                break;
+            }
+            roots.push(alias);
+        }
+    }
+    wire::LiveDirectoryChanges {
+        revision,
+        roots,
+        first_alias,
+    }
+}
+
+#[test]
+fn bounded_notifications_cover_every_changed_alias_and_exclude_unrelated_roots() {
+    let first = catalog::FIRST_DIRECTORY_ALIAS as u64;
+    for changed in [0, 30, 31, 32, 80] {
+        let aliases = (0..changed * 2).map(|i| (first + i, 2 + i % 2));
+        let notice = notification(7, vec![2], aliases.clone());
+        assert_eq!(notice.roots.len(), (1 + changed as usize).min(32));
+        assert!(!notice.roots.contains(&3));
+        for (alias, root) in aliases {
+            let matches = notice.roots.contains(&alias) || alias >= notice.first_alias;
+            if root == 2 || changed <= 31 {
+                assert_eq!(matches, root == 2);
+            }
+        }
+    }
+}
+
 struct Registration<'a> {
     owner: &'a Publications,
     operation: String,
@@ -137,6 +226,7 @@ impl Inner {
         publication: &mut Publication,
     ) -> Result<()> {
         let mount = &self.options.catalog.mount_id;
+        let root = switch.expected.ok_or(Error::Conflict)?.occurrence_id;
         let (deferred, changes) = {
             let _use = self.acquire_writeback_use().await?;
             let _order = self.snapshots.write().await;
@@ -174,15 +264,8 @@ impl Inner {
                 .await?;
         }
         publication.stage = "notify";
-        let roots = self.catalog.live_derived_roots(mount);
         let notified = self.directory_changes.send_if_modified(|changes| {
-            let Some(revision) = changes.revision.checked_add(1) else {
-                return false;
-            };
-            changes.revision = revision;
-            changes.roots = roots;
-            changes.first_alias = catalog::FIRST_DIRECTORY_ALIAS as u64;
-            true
+            changes.publish(root.0, &self.catalog.live_derived_roots(mount))
         });
         notified.then_some(()).ok_or(Error::Capacity)
     }

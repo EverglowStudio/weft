@@ -382,10 +382,22 @@ pub(super) async fn compile(
     binding: &DerivedBinding,
     reuse: Option<&Reuse<'_>>,
     version_source: Option<(i64, i64)>,
-    namespace: &dyn crate::DerivedNamespace,
+    snapshot: Option<&DerivedSnapshot<'_>>,
     check: &(dyn Fn() -> CatalogResult<()> + Sync),
     metrics: &mut BuildMetrics,
 ) -> CatalogResult<CompileResult> {
+    let namespace = snapshot
+        .map(|source| source.reader.as_ref())
+        .or(catalog.derived_namespace.as_deref())
+        .ok_or(CatalogError::Unsupported)?;
+    // Planning a pinned refresh can take long enough for an edit to invalidate
+    // the snapshot before reservation. Reject it before reading product pages.
+    let mut checked = binding.input.clone();
+    if header.dirty_head != header.input_head {
+        let tx = catalog.attribute_read_snapshot().await?;
+        let result = check_input(&tx, &checked, snapshot.is_some()).await;
+        checked.version = sql::finish(tx, result).await?;
+    }
     let db = catalog.read_connection()?;
     let root = sql::entry(db, &header.mount_id, OccurrenceId(header.root_inode as u64)).await?;
     let depth = graph::ancestors(db, &header.mount_id, OccurrenceId(header.parent as u64))
@@ -499,6 +511,9 @@ pub(super) async fn compile(
                 if active.as_deref() != Some("preparing") {
                     return Err(CatalogError::Conflict);
                 }
+                // Reuse the batch transaction and inspect only changes since
+                // the last successful check, before allocating any more rows.
+                checked.version = check_input(&tx, &checked, snapshot.is_some()).await?;
                 let mut next_inode =
                     catalog::allocate_many(&tx, &header.mount_id, count as i64).await?;
                 let revision = sql::number(sql::revision(&tx).await?)?;

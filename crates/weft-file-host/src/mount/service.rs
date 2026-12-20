@@ -565,7 +565,7 @@ impl MountService for MountHost {
                         }
                     }
                     let observed = changes.borrow().clone();
-                    Ok(observed)
+                    Ok(observed.since(request.after, &inner))
                 }
                 .boxed()
             },

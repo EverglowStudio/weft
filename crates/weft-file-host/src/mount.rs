@@ -205,7 +205,7 @@ struct Inner {
     derived_refresh: tokio::sync::RwLock<()>,
     derived_boundaries: Mutex<BTreeMap<String, Weak<DerivedBoundary>>>,
     derived_failure: watch::Sender<Option<Error>>,
-    directory_changes: watch::Sender<weft_mount_bridge::LiveDirectoryChanges>,
+    directory_changes: watch::Sender<live::DirectoryChanges>,
     live_publications: live::Publications,
     derived_blocked: Mutex<BTreeMap<String, weft_mount_catalog::CatalogCursor>>,
     #[cfg(test)]
@@ -777,6 +777,7 @@ impl Inner {
     async fn run_foreground_refresh(&self, mut mounted: watch::Receiver<bool>) {
         let mut changes = self.owner.changes();
         let mut slots = self.catalog.derived_slot_available();
+        let mut round = derived::RefreshLane::Foreground.round();
         loop {
             tokio::select! {
                 biased;
@@ -790,7 +791,6 @@ impl Inner {
                     if changes.borrow_and_update().is_err() { return; }
                 }
             }
-            let mut round = derived::RefreshLane::Foreground.round();
             loop {
                 let active = *mounted.borrow();
                 if !active
@@ -837,6 +837,7 @@ impl Inner {
     async fn run_maintenance(self: &Arc<Self>, mount_state: Option<watch::Sender<bool>>) {
         let mut changes = self.owner.changes();
         let mut slots = self.catalog.derived_slot_available();
+        let mut round = derived::RefreshLane::Background.round();
         let inspector = self.inspector();
         loop {
             tokio::select! {
@@ -883,10 +884,7 @@ impl Inner {
                                 changed
                             });
                         }
-                        let derived_more = mounted
-                            && self
-                                .refresh_step(&mut derived::RefreshLane::Background.round())
-                                .await;
+                        let derived_more = mounted && self.refresh_step(&mut round).await;
                         if mounted && (more || derived_more) {
                             tokio::task::yield_now().await;
                         } else {

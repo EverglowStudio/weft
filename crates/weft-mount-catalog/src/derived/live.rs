@@ -394,6 +394,13 @@ impl CatalogStore {
         self.live_derived.get(mount, id).is_some()
     }
 
+    /// The public occurrence that owns this session's live directory alias.
+    pub fn live_directory_anchor(&self, mount: &str, id: OccurrenceId) -> Option<OccurrenceId> {
+        self.live_derived
+            .get(mount, id)
+            .map(|dir| OccurrenceId(dir.anchor as u64))
+    }
+
     pub fn live_derived_roots(&self, mount: &str) -> Vec<u64> {
         let mut roots: Vec<u64> = self
             .live_derived

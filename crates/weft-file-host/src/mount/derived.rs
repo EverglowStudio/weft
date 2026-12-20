@@ -62,11 +62,14 @@ impl RefreshLane {
 }
 
 impl RefreshRound {
-    // Keep the shortest lag first within a foreground round. A new sync can
-    // dirty its leader again before the next step. Give the remaining siblings
-    // their turns first, retaining only identities, never plans or generations.
+    // A sync can dirty the leader during publication or while the lane waits
+    // for a slot. Keep only boundary IDs across those waits. The remaining
+    // siblings get their turns before the leader can win on shortest lag again.
     fn order(&mut self, rows: &mut [&DerivedGeneration]) {
-        if self.lane == RefreshLane::Foreground
+        if rows.is_empty() {
+            return;
+        }
+        if self.lane != RefreshLane::Manual
             && !rows
                 .iter()
                 .any(|row| self.waiting.contains(&row.boundary_id))
@@ -85,6 +88,14 @@ impl RefreshRound {
                 .cmp(&key(b))
                 .then_with(|| a.boundary_id.cmp(&b.boundary_id))
         });
+    }
+
+    // Another lane can take the last slot before we reserve the boundary
+    // or while we plan it. Preserve this turn across the slot wakeup.
+    fn defer_for_slot(&mut self) {
+        if let Some(id) = self.last.take() {
+            self.waiting.insert(id);
+        }
     }
 }
 
@@ -109,7 +120,9 @@ fn prune_blocked(blocked: &mut BTreeMap<String, CatalogCursor>, rows: &[DerivedG
         rows.iter().any(|row| {
             row.phase == DerivedPhase::Current
                 && row.boundary_id == *boundary_id
-                && row.dirty == *cursor
+                // Another lane may have scanned before a retry took a newer pin.
+                && row.dirty.epoch == cursor.epoch
+                && row.dirty.through <= cursor.through
                 && boundary_is_dirty(row)
         })
     });
@@ -429,7 +442,7 @@ impl MountHost {
                             biased;
                             _ = stop.cancelled() => return Err(Error::Closed),
                             _ = inner.scheduler_stop.cancelled() => return Err(Error::Closed),
-                            pause = inner.owner.pause_remote_item_pull(&inner.options.catalog.space) => pause,
+                            pause = observation::PullPause::acquire(&inner, &desired.boundary_id, "rule_switch", 1) => pause,
                         };
                         (None, Some(pause))
                     };
@@ -618,17 +631,18 @@ impl Inner {
     async fn pause_remote_item_pull(
         &self,
         lane: RefreshLane,
-    ) -> std::result::Result<weft_core::item_sync::RemoteItemPullPauseGuard, CatalogError> {
+        request: &DerivedMount,
+        reason: &'static str,
+        attempt: u8,
+    ) -> std::result::Result<observation::PullPause<'_>, CatalogError> {
+        let pause = observation::PullPause::acquire(self, &request.boundary_id, reason, attempt);
         if lane == RefreshLane::Manual {
-            return Ok(self
-                .owner
-                .pause_remote_item_pull(&self.options.catalog.space)
-                .await);
+            return Ok(pause.await);
         }
         tokio::select! {
             biased;
             _ = self.scheduler_stop.cancelled() => Err(CatalogError::Closed),
-            guard = self.owner.pause_remote_item_pull(&self.options.catalog.space) => Ok(guard),
+            guard = pause => Ok(guard),
         }
     }
 
@@ -660,9 +674,18 @@ impl Inner {
     async fn compile_derived(
         &self,
         request: &DerivedMount,
-        current: Option<&DerivedBinding>,
+        refresh: Option<(&DerivedBinding, &mut CatalogCursor)>,
         lane: RefreshLane,
     ) -> Result<Compilation> {
+        // A paced pin, a stale retry or draining an in-flight pull for a full
+        // rebuild can all move beyond the head seen by the scheduling scan.
+        let (current, mut attempted) = refresh.unzip();
+        let mut record_input = |input: &DerivedInputVersion| {
+            if let Some(cursor) = attempted.as_deref_mut() {
+                cursor.epoch.clone_from(&input.version.epoch);
+                cursor.through = input.version.change_head;
+            }
+        };
         let check = || {
             if self.stopping_refresh(lane) {
                 Err(CatalogError::Closed)
@@ -692,8 +715,12 @@ impl Inner {
                 // retry that drains pulls before the new pin. Both guards end
                 // with the attempt, before cleanup or publication.
                 let guarded = guarded_retry == Some(attempt);
-                let mut _pull_pause = if current.is_none() || guarded {
-                    Some(self.pause_remote_item_pull(lane).await?)
+                let mut pull_pause = if current.is_none() || guarded {
+                    let reason = if guarded { "stale_retry" } else { "initial" };
+                    Some(
+                        self.pause_remote_item_pull(lane, request, reason, attempt)
+                            .await?,
+                    )
                 } else {
                     None
                 };
@@ -726,13 +753,20 @@ impl Inner {
                         Some(source) => source.input.clone(),
                         None => self.catalog.derived_input(&old.input.space).await?,
                     };
+                    record_input(&target);
                     let decision = reader.plan_refresh(old, &target).await?;
                     check()?;
                     match decision {
                         DerivedRefresh::Unchanged(plan) => {
                             if self
                                 .catalog
-                                .advance_derived_unchanged(mount, old, &target, &plan)
+                                .advance_derived_unchanged_using(
+                                    mount,
+                                    old,
+                                    &target,
+                                    &plan,
+                                    snapshot.as_ref(),
+                                )
                                 .await?
                             {
                                 return Ok(Compilation::Unchanged);
@@ -755,8 +789,11 @@ impl Inner {
                             // WAL pages and in-flight pulls can finish without blocking.
                             snapshot = None;
                             pinned_incremental = false;
-                            if _pull_pause.is_none() {
-                                _pull_pause = Some(self.pause_remote_item_pull(lane).await?);
+                            if pull_pause.is_none() {
+                                pull_pause = Some(
+                                    self.pause_remote_item_pull(lane, request, "full", attempt)
+                                        .await?,
+                                );
                             }
                             check()?;
                             Some((target, plan, None))
@@ -778,19 +815,16 @@ impl Inner {
                     .map_or(namespace.as_ref(), |source| source.reader.as_ref());
                 let (plan, reuse) = match planned {
                     Some((target, plan, reuse)) if target == next.binding.input => (plan, reuse),
-                    Some((_, _, None)) => (
-                        reader
-                            .prepare(&next.binding.plan, &next.binding.input)
-                            .await?,
-                        None,
-                    ),
+                    Some((_, _, None)) | None => {
+                        record_input(&next.binding.input);
+                        (
+                            reader
+                                .prepare(&next.binding.plan, &next.binding.input)
+                                .await?,
+                            None,
+                        )
+                    }
                     Some(_) => return Err(CatalogError::StaleDirectory),
-                    None => (
-                        reader
-                            .prepare(&next.binding.plan, &next.binding.input)
-                            .await?,
-                        None,
-                    ),
                 };
                 let root = self
                     .catalog
@@ -812,6 +846,9 @@ impl Inner {
                         &check,
                     )
                     .await?;
+                // Comparing two immutable trees needs neither a WAL read mark
+                // nor a pull pause. The discard transaction retains newer dirt.
+                drop((snapshot, pull_pause));
                 if let Some(previous) = current
                     && self
                         .catalog
@@ -970,6 +1007,7 @@ impl Inner {
             .has_derived_refresh_work(&self.options.catalog.mount_id)
             .await?
         {
+            *round = lane.round();
             self.derived_blocked
                 .lock()
                 .expect("derived blocked")
@@ -1067,6 +1105,7 @@ impl Inner {
             {
                 continue;
             }
+            let mut attempted = current.dirty.clone();
             let next = match candidate {
                 Some(candidate) if candidate.phase == DerivedPhase::Ready => {
                     self.catalog
@@ -1077,7 +1116,10 @@ impl Inner {
                         .await?
                 }
                 Some(_) => continue,
-                None if rows.len() >= MAX_DERIVED_GENERATIONS as usize => continue,
+                None if rows.len() >= MAX_DERIVED_GENERATIONS as usize => {
+                    round.defer_for_slot();
+                    continue;
+                }
                 None if !boundary_is_dirty(current) => {
                     continue;
                 }
@@ -1089,13 +1131,16 @@ impl Inner {
                             name: current.name.clone(),
                             plan: current.binding.plan.clone(),
                         },
-                        Some(&current.binding),
+                        Some((&current.binding, &mut attempted)),
                         lane,
                     )
                     .await
                 {
                     Ok(Compilation::Ready(next)) => *next,
-                    Ok(Compilation::NoSlot) => continue,
+                    Ok(Compilation::NoSlot) => {
+                        round.defer_for_slot();
+                        continue;
+                    }
                     Ok(Compilation::Unchanged) => {
                         self.derived_blocked
                             .lock()
@@ -1112,7 +1157,7 @@ impl Inner {
                         // bounded prune wakeups must not spin a failing plan.
                         let more = {
                             let mut blocked = self.derived_blocked.lock().expect("derived blocked");
-                            blocked.insert(current.boundary_id.clone(), current.dirty.clone());
+                            blocked.insert(current.boundary_id.clone(), attempted);
                             rows.iter()
                                 .filter(|row| eligible(row, &pending))
                                 .any(|row| boundary_needs_work(&rows, row, &blocked))
@@ -1202,6 +1247,7 @@ mod tests {
     mod capacity;
     mod observation;
     mod pinned_retry;
+    mod pressure;
     mod recovery;
 
     fn id() -> String {
@@ -1578,6 +1624,15 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn foreground_publishes_the_waiting_sibling_before_refreshing_the_leader_again() {
+        waiting_sibling_progress(b"view-b").await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn background_publishes_the_waiting_sibling_before_refreshing_the_leader_again() {
+        waiting_sibling_progress(b"view-a").await;
+    }
+
+    async fn waiting_sibling_progress(key: &[u8]) {
         let views = Arc::new(SiblingViews::default());
         let (temporary, host, mount) = open_derived_mount(views.clone()).await;
         seed_sibling_file(&temporary, &host, &mount, &views, b"refresh").await;
@@ -1592,9 +1647,7 @@ mod tests {
                         format: 1,
                         bytes: name.as_bytes().to_vec(),
                         digest: "a".repeat(64),
-                        root: DerivedDirectory {
-                            key: b"view-b".to_vec(),
-                        },
+                        root: DerivedDirectory { key: key.to_vec() },
                     },
                 })
                 .await
@@ -1648,7 +1701,7 @@ mod tests {
             change("first change").await;
             mount.inner.wake.notify_one();
             let a = installed.recv().await.unwrap();
-            // Another sync arrives before the foreground loop selects its next boundary.
+            // Another sync arrives before the lane selects its next boundary.
             change("second change").await;
             resume.notify_one();
             let b = installed.recv().await.unwrap();

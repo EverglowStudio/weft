@@ -170,6 +170,22 @@ async fn advance_unchanged(
     Ok(())
 }
 
+async fn check_input(
+    tx: &DatabaseTransaction,
+    input: &DerivedInputVersion,
+    pinned: bool,
+) -> CatalogResult<ItemReadVersion> {
+    let state = Store::item_state_in_transaction(tx, &input.space).await?;
+    let live = ItemReadVersion::from(&state);
+    if live != input.version
+        && (!pinned
+            || !Store::item_can_publish_pinned(tx, &input.space, &input.version, &live).await?)
+    {
+        return Err(CatalogError::StaleDirectory);
+    }
+    Ok(live)
+}
+
 impl CatalogStore {
     pub async fn derived_root_access_key(
         &self,
@@ -519,6 +535,20 @@ impl CatalogStore {
         target: &DerivedInputVersion,
         plan: &DerivedPlan,
     ) -> CatalogResult<bool> {
+        self.advance_derived_unchanged_using(mount, current, target, plan, None)
+            .await
+    }
+
+    /// A pinned no-op can retain its generation across proven additions just
+    /// like a newly compiled tree. Only the captured prefix becomes clean.
+    pub async fn advance_derived_unchanged_using(
+        &self,
+        mount: &str,
+        current: &DerivedBinding,
+        target: &DerivedInputVersion,
+        plan: &DerivedPlan,
+        snapshot: Option<&DerivedSnapshot<'_>>,
+    ) -> CatalogResult<bool> {
         let started = Instant::now();
         plan.validate()?;
         if plan.digest != current.plan.digest
@@ -527,21 +557,33 @@ impl CatalogStore {
             || target.space != current.input.space
             || target.version.epoch != current.input.version.epoch
             || target.version.change_head <= current.input.version.change_head
+            || snapshot.is_some_and(|pin| pin.input != *target)
         {
             return Err(CatalogError::Conflict);
         }
+        // An unchanged plan cannot replace the retained root's authority.
+        // Resolve the product key outside the catalog transaction.
+        let access = if snapshot.is_some() {
+            self.derived_namespace
+                .as_ref()
+                .ok_or(CatalogError::Unsupported)?
+                .root_access_key(plan)?
+        } else {
+            None
+        };
         let tx = self.begin().await?;
         let result = async {
             let row = load(&tx, mount, &current.generation_id).await?;
             if row.phase != "current" || decode(&row)?.binding != *current {
                 return Ok(None);
             }
-            let state = Store::item_state_in_transaction(&tx, &target.space).await?;
-            if ItemReadVersion::from(&state) != target.version {
-                return Err(CatalogError::StaleDirectory);
+            if snapshot.is_some() && row.root_access_key != access {
+                return Err(CatalogError::Conflict);
             }
+            let pinned = snapshot.is_some() && row.root_access_key.is_none();
+            let live = check_input(&tx, target, pinned).await?;
             let retained = (view_key(&row), row.gen_ordinal);
-            advance_unchanged(&tx, row, target, &target.version, plan).await?;
+            advance_unchanged(&tx, row, target, &live, plan).await?;
             Ok(Some(retained))
         }
         .await;
@@ -825,7 +867,6 @@ impl CatalogStore {
         {
             return Err(CatalogError::Invalid);
         }
-        let reader = snapshot.map_or(namespace.as_ref(), |snapshot| snapshot.reader.as_ref());
         let decision = match &prior {
             Some(source) if source.root_append.is_some() => DerivedBuildDecision::RootAppend,
             Some(_) => DerivedBuildDecision::Partial,
@@ -844,7 +885,7 @@ impl CatalogStore {
                 &prepared,
                 prior.as_ref(),
                 version_source,
-                reader,
+                snapshot,
                 check,
                 &mut metrics,
             )
@@ -860,20 +901,9 @@ impl CatalogStore {
                 if row.phase != "preparing" {
                     return Err(CatalogError::Conflict);
                 }
-                let state = Store::item_state_in_transaction(&tx, &binding.input.space).await?;
-                let live = ItemReadVersion::from(&state);
-                if live != binding.input.version
-                    && (snapshot.is_none()
-                        || !Store::item_can_publish_pinned(
-                            &tx,
-                            &binding.input.space,
-                            &binding.input.version,
-                            &live,
-                        )
-                        .await?)
-                {
-                    return Err(CatalogError::StaleDirectory);
-                }
+                // Batch checks only avoid wasted work. Seal against the original
+                // input so the full publication proof and its budgets still apply.
+                let live = check_input(&tx, &binding.input, snapshot.is_some()).await?;
                 let prev_reuse = if let Some(reuse) = reuse {
                     let src =
                         checked_previous(&tx, &row, reuse.previous, allow_digest_change).await?;

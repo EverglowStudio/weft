@@ -1,8 +1,11 @@
 //! Refresh publication runs independently of the host's explicit publish call.
 //! Keep only anonymous correlation keys and aggregate live change counts.
-use super::{GenerationPublication, GenerationPublicationPhase, GenerationSwitch, RefreshLane};
+use super::{
+    GenerationPublication, GenerationPublicationPhase, GenerationSwitch, Inner, RefreshLane,
+};
 use crate::{Error, mount::snapshot};
 use std::time::Instant;
+use weft_core::item_sync::RemoteItemPullPauseGuard;
 
 fn key(id: &str) -> u64 {
     let digest = blake3::hash(id.as_bytes());
@@ -11,6 +14,60 @@ fn key(id: &str) -> u64 {
             .try_into()
             .expect("eight digest bytes"),
     )
+}
+
+/// Pause admission starts before active pulls drain. Other boundaries may hold
+/// overlapping guards, so the durations are per attempt, never cumulative lag.
+pub(super) struct PullPause<'a> {
+    inner: &'a Inner,
+    view_key: u64,
+    reason: &'static str,
+    attempt: u8,
+    started: Instant,
+    acquired: Option<(Instant, RemoteItemPullPauseGuard)>,
+}
+
+impl<'a> PullPause<'a> {
+    pub(super) async fn acquire(
+        inner: &'a Inner,
+        boundary: &str,
+        reason: &'static str,
+        attempt: u8,
+    ) -> Self {
+        let view_key = key(boundary);
+        let space = &inner.options.catalog.space;
+        let already_paused = inner.owner.is_remote_item_pull_paused(space);
+        tracing::info!(target: "weft::mount_derived", operation = "derived_pull_pause",
+            stage = "requested", view_key, reason, attempt, already_paused);
+        let mut pause = Self {
+            inner,
+            view_key,
+            reason,
+            attempt,
+            started: Instant::now(),
+            acquired: None,
+        };
+        let guard = inner.owner.pause_remote_item_pull(space).await;
+        pause.acquired = Some((Instant::now(), guard));
+        pause
+    }
+}
+
+impl Drop for PullPause<'_> {
+    fn drop(&mut self) {
+        let acquired = self.acquired.take().map(|(at, _guard)| at);
+        let now = Instant::now();
+        let still_paused = self
+            .inner
+            .owner
+            .is_remote_item_pull_paused(&self.inner.options.catalog.space);
+        tracing::info!(target: "weft::mount_derived", operation = "derived_pull_pause",
+            stage = "released", view_key = self.view_key, reason = self.reason, attempt = self.attempt,
+            drained = acquired.is_some(), still_paused,
+            drain_ms = acquired.unwrap_or(now).duration_since(self.started).as_millis(),
+            held_ms = acquired.map(|at| now.duration_since(at).as_millis()),
+            elapsed_ms = now.duration_since(self.started).as_millis());
+    }
 }
 
 pub(in crate::mount) struct Publication {
