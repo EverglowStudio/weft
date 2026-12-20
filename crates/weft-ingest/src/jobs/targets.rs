@@ -52,7 +52,8 @@ impl JobStore {
     }
 
     /// True when the job exists and can never be claimed again because it was
-    /// permanently settled as unsuccessful (`archived_unsuccessful` / `settled_full`)
+    /// permanently settled as unsuccessful (`archived_unsuccessful`, `settled_full`,
+    /// `compacting_settled_full`, `compacting_archived`, `compacted_unsuccessful`)
     /// or cancelled. Absent or still-claimable jobs return `Ok(false)`.
     pub async fn is_settled_unsuccessful(&self, key: &JobKey) -> JobResult<bool> {
         self.is_settled_unsuccessful_inner(key, None).await
@@ -99,7 +100,11 @@ impl JobStore {
         };
         let settled = matches!(
             row.details.as_str(),
-            super::compact::ARCHIVED | super::compact::SETTLED_FULL
+            super::compact::ARCHIVED
+                | super::compact::SETTLED_FULL
+                | super::compact::COMPACTING_SETTLED_FULL
+                | super::compact::COMPACTING_ARCHIVED
+                | super::compact::COMPACTED_UNSUCCESSFUL
         );
         let same_node = node.is_none_or(|expected| row.target_node == expected);
         let record = super::records::record(row)?;

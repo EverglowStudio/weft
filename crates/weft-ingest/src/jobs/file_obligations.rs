@@ -234,10 +234,20 @@ impl JobStore {
             .into_tuple::<(String, String, String)>()
             .all(tx)
             .await?;
+        // Settled/compacted unsuccessful jobs with root_target IS NULL recorded zero
+        // targets, published zero files, and can never be claimed again. Excluding
+        // them keeps historical failures from saturating the bounded lookahead.
         let unrooted = job::Entity::find()
             .select_only()
             .columns([job::Column::Namespace, job::Column::CommandId])
             .filter(job::Column::RootTarget.is_null())
+            .filter(job::Column::Details.is_not_in([
+                super::compact::ARCHIVED,
+                super::compact::SETTLED_FULL,
+                super::compact::COMPACTING_SETTLED_FULL,
+                super::compact::COMPACTING_ARCHIVED,
+                super::compact::COMPACTED_UNSUCCESSFUL,
+            ]))
             .order_by_asc(job::Column::Namespace)
             .order_by_asc(job::Column::CommandId)
             .limit(bound)
@@ -284,7 +294,10 @@ impl JobStore {
                 .await?
                 .ok_or(JobError::Schema)?;
             let job = records::record(row.clone()).map_err(|_| JobError::Schema)?;
-            if matches!(job, JobRecord::Compacted(_)) {
+            if matches!(
+                job,
+                JobRecord::Compacted(_) | JobRecord::CompactedUnsuccessful(_)
+            ) {
                 return Err(JobError::Schema);
             }
             let scope = checked_scope(tx, &row.namespace, &row.publication_scope).await?;

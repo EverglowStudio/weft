@@ -129,16 +129,7 @@ impl JobStore {
     /// failing closed for reopened `Unfenced` handles once an epoch exists.
     pub(super) async fn begin_metadata(&self) -> JobResult<DatabaseTransaction> {
         let fence = self.writer_fence();
-        if matches!(fence, WriterFence::ReadOnly) {
-            return Err(JobError::Fenced);
-        }
-        let tx = begin_metadata_raw(&self.connection).await?;
-        if let Err(error) =
-            weft_storage::file_lifecycle::lock_metadata_shared_fenced(&tx, &fence).await
-        {
-            return finish_quiet(tx, Err(lock_error(error))).await;
-        }
-        Ok(tx)
+        begin_metadata_fenced(&self.connection, &fence).await
     }
 
     /// Read a command and its retained transfer counters at the same revision,
@@ -201,6 +192,100 @@ impl JobStore {
             .await?
             .into_iter()
             .map(super::records::record)
+            .collect()
+    }
+
+    /// Read current persisted admission and archive quota usage against `budget`.
+    pub async fn quota_usage(&self, budget: JobBudget) -> JobResult<JobQuotaUsage> {
+        Self::quota_usage_connection(&self.connection, budget).await
+    }
+
+    /// Read current persisted admission and archive quota usage within a caller-owned
+    /// transaction.
+    pub async fn quota_usage_in_transaction(
+        tx: &DatabaseTransaction,
+        budget: JobBudget,
+    ) -> JobResult<JobQuotaUsage> {
+        Self::quota_usage_connection(tx, budget).await
+    }
+
+    /// Read current persisted admission and archive quota usage on any SQL connection.
+    pub async fn quota_usage_connection(
+        connection: &impl ConnectionTrait,
+        budget: JobBudget,
+    ) -> JobResult<JobQuotaUsage> {
+        let row = quota::Entity::find_by_id(1)
+            .one(connection)
+            .await?
+            .ok_or(JobError::Schema)?;
+        if !(0..=MAX_JOBS as i32).contains(&row.accepted)
+            || !(0..=MAX_ARCHIVE_ROWS as i32).contains(&row.archived_rows)
+        {
+            return Err(JobError::Schema);
+        }
+        Ok(JobQuotaUsage {
+            accepted: row.accepted as usize,
+            max_jobs: budget.max_jobs() as usize,
+            archived_rows: row.archived_rows as usize,
+            max_archive_rows: MAX_ARCHIVE_ROWS as usize,
+        })
+    }
+
+    /// Page job keys in `namespace` matching `details`, ordered by `command_id ASC`.
+    pub async fn list_jobs_by_details(
+        &self,
+        namespace: &str,
+        details: JobDetailsState,
+        after_command_id: &str,
+        limit: u32,
+    ) -> JobResult<Vec<JobKey>> {
+        Self::list_jobs_by_details_connection(
+            &self.connection,
+            namespace,
+            details,
+            after_command_id,
+            limit,
+        )
+        .await
+    }
+
+    /// Page job keys in `namespace` matching `details`, ordered by `command_id ASC`,
+    /// using a caller-owned connection or transaction.
+    pub async fn list_jobs_by_details_connection(
+        connection: &impl ConnectionTrait,
+        namespace: &str,
+        details: JobDetailsState,
+        after_command_id: &str,
+        limit: u32,
+    ) -> JobResult<Vec<JobKey>> {
+        validate_text(namespace, 128)?;
+        if limit == 0
+            || limit > MAX_PAGE
+            || after_command_id.len() > 128
+            || after_command_id.contains('\0')
+        {
+            return Err(JobError::Invalid("invalid job page"));
+        }
+        let rows = E::find()
+            .select_only()
+            .columns([C::Namespace, C::CommandId])
+            .filter(C::Namespace.eq(namespace))
+            .filter(C::Details.eq(details.as_str()))
+            .filter(C::CommandId.gt(after_command_id))
+            .order_by_asc(C::CommandId)
+            .limit(u64::from(limit))
+            .into_tuple::<(String, String)>()
+            .all(connection)
+            .await?;
+        rows.into_iter()
+            .map(|(namespace, command_id)| {
+                let key = JobKey {
+                    namespace,
+                    command_id,
+                };
+                key.validate().map_err(|_| JobError::Schema)?;
+                Ok(key)
+            })
             .collect()
     }
 
@@ -1135,6 +1220,50 @@ pub(super) async fn begin_fenced(
         return finish(tx, Err(primary)).await;
     }
     Ok(tx)
+}
+
+pub(super) async fn begin_metadata_fenced(
+    connection: &DatabaseConnection,
+    fence: &WriterFence,
+) -> JobResult<DatabaseTransaction> {
+    if matches!(fence, WriterFence::ReadOnly) {
+        return Err(JobError::Fenced);
+    }
+    let tx = begin_metadata_raw(connection).await?;
+    if let Err(error) = weft_storage::file_lifecycle::lock_metadata_shared_fenced(&tx, fence).await
+    {
+        return finish_quiet(tx, Err(lock_error(error))).await;
+    }
+    Ok(tx)
+}
+
+/// Read-only verification of `fence` against persisted `weft_metadata` without
+/// starting a write transaction (so SQLite `?mode=ro` checks remain read-only).
+pub(super) async fn verify_fence_readonly(
+    connection: &impl ConnectionTrait,
+    fence: &WriterFence,
+) -> JobResult<()> {
+    let (expected_epoch, expected_holder) = match fence {
+        WriterFence::ReadOnly => return Err(JobError::Fenced),
+        WriterFence::Unfenced => (1_i64, ""),
+        WriterFence::Active { epoch, holder_id } => (*epoch, holder_id.as_str()),
+    };
+    let query = Query::select()
+        .columns([Alias::new("writer_epoch"), Alias::new("writer_holder_id")])
+        .from(Alias::new("weft_metadata"))
+        .and_where(Expr::col(Alias::new("id")).eq(1))
+        .limit(2)
+        .to_owned();
+    let rows = connection.query_all(&query).await?;
+    if rows.len() != 1 {
+        return Err(JobError::Schema);
+    }
+    let epoch: i64 = rows[0].try_get("", "writer_epoch")?;
+    let holder: String = rows[0].try_get("", "writer_holder_id")?;
+    if epoch != expected_epoch || holder != expected_holder {
+        return Err(JobError::Fenced);
+    }
+    Ok(())
 }
 
 async fn begin_metadata_raw(connection: &DatabaseConnection) -> JobResult<DatabaseTransaction> {

@@ -528,6 +528,9 @@ async fn completed(
             .map(DerivationOutcome::Ready),
         JobRecord::Compacting(receipt) => Ok(DerivationOutcome::Compacting(receipt)),
         JobRecord::Compacted(receipt) => Ok(DerivationOutcome::Compacted(receipt)),
+        JobRecord::CompactingUnsuccessful(_) | JobRecord::CompactedUnsuccessful(_) => {
+            Err(Error::Media("derivation is not durably completed"))
+        }
     }
 }
 

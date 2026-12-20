@@ -41,6 +41,46 @@ impl Default for JobBudget {
     }
 }
 
+/// Snapshot of the durable job admission and unsuccessful-archive quota usage.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct JobQuotaUsage {
+    pub accepted: usize,
+    pub max_jobs: usize,
+    pub archived_rows: usize,
+    pub max_archive_rows: usize,
+}
+
+/// Persisted detail-retention state stored on `weft_ingest_job.details`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum JobDetailsState {
+    Full,
+    FullRetained,
+    ArchivedUnsuccessful,
+    SettledFull,
+    Compacting,
+    Compacted,
+    CompactingSettledFull,
+    CompactingArchived,
+    CompactedUnsuccessful,
+}
+
+impl JobDetailsState {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Full => "full",
+            Self::FullRetained => super::compact::RETAINED,
+            Self::ArchivedUnsuccessful => super::compact::ARCHIVED,
+            Self::SettledFull => super::compact::SETTLED_FULL,
+            Self::Compacting => "compacting",
+            Self::Compacted => "compacted",
+            Self::CompactingSettledFull => super::compact::COMPACTING_SETTLED_FULL,
+            Self::CompactingArchived => super::compact::COMPACTING_ARCHIVED,
+            Self::CompactedUnsuccessful => super::compact::COMPACTED_UNSUCCESSFUL,
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub struct JobKey {
     pub namespace: String,
@@ -803,6 +843,29 @@ pub struct CompletedJobReceipt {
     pub published_bytes: u64,
 }
 
+/// Bounded durable receipt retained after compacting a permanently settled
+/// `Failed` or `Cancelled` command. Preserves identity digest, skip attribution,
+/// counters, and failure diagnostic without retaining the full request or target rows.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(remote = "Self", deny_unknown_fields)]
+pub struct SettledJobReceipt {
+    pub key: JobKey,
+    pub request_digest: String,
+    pub state: JobState,
+    pub attempt: u64,
+    pub revision: u64,
+    pub root_target: Option<String>,
+    pub candidate_checkpoint: Option<Vec<u8>>,
+    pub confirmed_skips: u64,
+    #[serde(default)]
+    pub skip_counts: SkipCounts,
+    pub targets: u64,
+    pub placements: u64,
+    pub published_files: u64,
+    pub published_bytes: u64,
+    pub failure: Option<JobFailure>,
+}
+
 /// Compaction preserves a command's exact digest and result, not its full request.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "details", content = "value", rename_all = "snake_case")]
@@ -810,6 +873,8 @@ pub enum JobRecord {
     Full(Box<JobSnapshot>),
     Compacting(CompletedJobReceipt),
     Compacted(CompletedJobReceipt),
+    CompactingUnsuccessful(Box<SettledJobReceipt>),
+    CompactedUnsuccessful(Box<SettledJobReceipt>),
 }
 
 impl JobRecord {
@@ -817,18 +882,23 @@ impl JobRecord {
         match self {
             Self::Full(value) => &value.request.key,
             Self::Compacting(value) | Self::Compacted(value) => &value.key,
+            Self::CompactingUnsuccessful(value) | Self::CompactedUnsuccessful(value) => &value.key,
         }
     }
     pub fn request_digest(&self) -> &str {
         match self {
             Self::Full(value) => &value.request_digest,
             Self::Compacting(value) | Self::Compacted(value) => &value.request_digest,
+            Self::CompactingUnsuccessful(value) | Self::CompactedUnsuccessful(value) => {
+                &value.request_digest
+            }
         }
     }
     pub fn state(&self) -> JobState {
         match self {
             Self::Full(value) => value.state,
-            _ => JobState::Completed,
+            Self::Compacting(_) | Self::Compacted(_) => JobState::Completed,
+            Self::CompactingUnsuccessful(value) | Self::CompactedUnsuccessful(value) => value.state,
         }
     }
     /// Explicitly require retained details; a compacted command never becomes a new job.

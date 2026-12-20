@@ -5,7 +5,7 @@ mod fixture_store;
 use std::{collections::BTreeMap, fs, path::Path, time::SystemTime};
 use weft_ingest::jobs::*;
 use weft_storage::{
-    Store, StoreError,
+    Store, StoreError, WriterFence,
     items::ItemSpaceKey,
     sea_orm::{
         ConnectOptions, ConnectionTrait, Database, TransactionTrait,
@@ -188,9 +188,10 @@ async fn retained_projection_survives_rollback_reopen_and_every_compactor() {
     store.close().await.unwrap();
 
     let store = Arc::new(Store::open_existing(&url).await.unwrap());
-    let page = resume_offline_job_compactions(store.connection(), None, 128)
-        .await
-        .unwrap();
+    let page =
+        resume_offline_job_compactions(store.connection(), &WriterFence::Unfenced, None, 128)
+            .await
+            .unwrap();
     assert!(page.jobs.is_empty() && page.exhausted);
     let files = Arc::new(ManagedFiles::new(
         FileStore::open(root.path().join("cas")).unwrap(),
@@ -377,7 +378,13 @@ async fn interrupted_compaction_ro_admission_and_borrowed_pool_continuation() {
     assert!(fixture_store::check(&tx).await.is_err());
     tx.rollback().await.unwrap();
     assert!(matches!(
-        weft_ingest::jobs::resume_offline_job_compactions(&connection, None, 128).await,
+        weft_ingest::jobs::resume_offline_job_compactions(
+            &connection,
+            &WriterFence::Unfenced,
+            None,
+            128,
+        )
+        .await,
         Err(JobError::Database(_))
     ));
     assert_eq!(
@@ -395,9 +402,14 @@ async fn interrupted_compaction_ro_admission_and_borrowed_pool_continuation() {
 
     // The new API needs only this existing pool: no Store/Owner/JobStore owner.
     let connection = Database::connect(format!("{url}?mode=rw")).await.unwrap();
-    let page = weft_ingest::jobs::resume_offline_job_compactions(&connection, None, 128)
-        .await
-        .unwrap();
+    let page = weft_ingest::jobs::resume_offline_job_compactions(
+        &connection,
+        &WriterFence::Unfenced,
+        None,
+        128,
+    )
+    .await
+    .unwrap();
     assert_eq!(page.jobs, vec![r.key.clone()]);
     assert_eq!(page.through, Some(r.key.clone()));
     assert!(page.exhausted);
@@ -416,11 +428,16 @@ async fn interrupted_compaction_ro_admission_and_borrowed_pool_continuation() {
     );
     assert_eq!(accepted(&connection).await, 1);
     assert!(
-        weft_ingest::jobs::resume_offline_job_compactions(&connection, None, 128)
-            .await
-            .unwrap()
-            .jobs
-            .is_empty()
+        weft_ingest::jobs::resume_offline_job_compactions(
+            &connection,
+            &WriterFence::Unfenced,
+            None,
+            128,
+        )
+        .await
+        .unwrap()
+        .jobs
+        .is_empty()
     );
     assert_eq!(accepted(&connection).await, 1);
     fixture_store::check(&connection).await.unwrap();
@@ -465,13 +482,20 @@ async fn compaction_recovery_pages_129_real_jobs_and_rejects_invalid_inputs() {
     assert_eq!(accepted(connection).await, 129);
     for limit in [0, 129] {
         assert!(matches!(
-            weft_ingest::jobs::resume_offline_job_compactions(connection, None, limit).await,
+            weft_ingest::jobs::resume_offline_job_compactions(
+                connection,
+                &WriterFence::Unfenced,
+                None,
+                limit,
+            )
+            .await,
             Err(JobError::Invalid(_))
         ));
     }
     assert!(
         weft_ingest::jobs::resume_offline_job_compactions(
             connection,
+            &WriterFence::Unfenced,
             Some(JobKey {
                 namespace: String::new(),
                 command_id: "bad".into()
@@ -482,24 +506,38 @@ async fn compaction_recovery_pages_129_real_jobs_and_rejects_invalid_inputs() {
         .is_err()
     );
     assert_eq!(accepted(connection).await, 129);
-    let first = weft_ingest::jobs::resume_offline_job_compactions(connection, None, 128)
-        .await
-        .unwrap();
+    let first = weft_ingest::jobs::resume_offline_job_compactions(
+        connection,
+        &WriterFence::Unfenced,
+        None,
+        128,
+    )
+    .await
+    .unwrap();
     assert_eq!(first.jobs, keys[..128]);
     assert_eq!(first.through, Some(keys[127].clone()));
     assert!(!first.exhausted);
     assert_eq!(accepted(connection).await, 1);
     assert!(fixture_store::check(connection).await.is_err());
-    let second = weft_ingest::jobs::resume_offline_job_compactions(connection, first.through, 128)
-        .await
-        .unwrap();
+    let second = weft_ingest::jobs::resume_offline_job_compactions(
+        connection,
+        &WriterFence::Unfenced,
+        first.through,
+        128,
+    )
+    .await
+    .unwrap();
     assert_eq!(second.jobs, keys[128..]);
     assert_eq!(second.through, Some(keys[128].clone()));
     assert!(second.exhausted);
-    let repeated =
-        weft_ingest::jobs::resume_offline_job_compactions(connection, second.through.clone(), 128)
-            .await
-            .unwrap();
+    let repeated = weft_ingest::jobs::resume_offline_job_compactions(
+        connection,
+        &WriterFence::Unfenced,
+        second.through.clone(),
+        128,
+    )
+    .await
+    .unwrap();
     assert!(repeated.jobs.is_empty());
     assert_eq!(repeated.through, second.through);
     assert!(repeated.exhausted);
@@ -525,7 +563,13 @@ async fn rejected_without_progress(
     let connection = store.connection();
     assert!(fixture_store::check_recoverable(connection).await.is_err());
     assert!(matches!(
-        weft_ingest::jobs::resume_offline_job_compactions(connection, None, 1).await,
+        weft_ingest::jobs::resume_offline_job_compactions(
+            connection,
+            &WriterFence::Unfenced,
+            None,
+            1,
+        )
+        .await,
         Err(JobError::Schema)
     ));
     assert_eq!(
@@ -635,9 +679,14 @@ async fn malformed_original_proofs_and_foreign_compaction_reject_before_local_wr
     rejected_without_progress(&store, &local_receipt, 2).await;
     // A cursor cannot bypass the required whole-database admission either.
     assert!(
-        weft_ingest::jobs::resume_offline_job_compactions(connection, Some(other.key), 1)
-            .await
-            .is_err()
+        weft_ingest::jobs::resume_offline_job_compactions(
+            connection,
+            &WriterFence::Unfenced,
+            Some(other.key),
+            1,
+        )
+        .await
+        .is_err()
     );
     assert_eq!(accepted(connection).await, 2);
     store.close().await.unwrap();
@@ -666,9 +715,14 @@ async fn final_quota_failure(store: &Store) {
     );
     assert!(fixture_store::check(connection).await.is_err());
     fixture_store::check_recoverable(connection).await.unwrap();
-    let page = weft_ingest::jobs::resume_offline_job_compactions(connection, None, 1)
-        .await
-        .unwrap();
+    let page = weft_ingest::jobs::resume_offline_job_compactions(
+        connection,
+        &WriterFence::Unfenced,
+        None,
+        1,
+    )
+    .await
+    .unwrap();
     assert_eq!(page.jobs, vec![r.key.clone()]);
     assert_eq!(accepted(connection).await, before - 1);
     assert_eq!(
@@ -678,11 +732,16 @@ async fn final_quota_failure(store: &Store) {
         JobRecord::Compacted(terminal)
     );
     assert!(
-        weft_ingest::jobs::resume_offline_job_compactions(connection, None, 1)
-            .await
-            .unwrap()
-            .jobs
-            .is_empty()
+        weft_ingest::jobs::resume_offline_job_compactions(
+            connection,
+            &WriterFence::Unfenced,
+            None,
+            1,
+        )
+        .await
+        .unwrap()
+        .jobs
+        .is_empty()
     );
     assert_eq!(accepted(connection).await, before - 1);
     fixture_store::check(connection).await.unwrap();

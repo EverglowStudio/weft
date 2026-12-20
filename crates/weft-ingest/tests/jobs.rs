@@ -1371,6 +1371,8 @@ async fn skip_counts_are_optional_in_job_json_and_checked_when_present() {
         let counts = match decoded {
             JobRecord::Full(job) => job.skip_counts,
             JobRecord::Compacting(receipt) | JobRecord::Compacted(receipt) => receipt.skip_counts,
+            JobRecord::CompactingUnsuccessful(receipt)
+            | JobRecord::CompactedUnsuccessful(receipt) => receipt.skip_counts,
         };
         assert_eq!(counts, SkipCounts::unknown(3));
         json["value"]["skip_counts"] = serde_json::Value::Null;

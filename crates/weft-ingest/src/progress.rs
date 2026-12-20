@@ -153,6 +153,9 @@ impl ProgressSnapshot {
                 JobRecord::Compacting(job) | JobRecord::Compacted(job) => {
                     (job.published_files, true)
                 }
+                JobRecord::CompactingUnsuccessful(job) | JobRecord::CompactedUnsuccessful(job) => {
+                    (job.published_files, job.root_target.is_some())
+                }
             };
             s.durable_state = Some(record.state());
             s.restored = has_root;

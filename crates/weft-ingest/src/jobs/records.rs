@@ -119,8 +119,69 @@ pub(super) fn record(row: job::Model) -> JobResult<JobRecord> {
                 JobRecord::Compacted(v)
             })
         }
+        super::compact::COMPACTING_SETTLED_FULL | super::compact::COMPACTING_ARCHIVED => Ok(
+            JobRecord::CompactingUnsuccessful(Box::new(settled_receipt(row)?)),
+        ),
+        super::compact::COMPACTED_UNSUCCESSFUL => Ok(JobRecord::CompactedUnsuccessful(Box::new(
+            settled_receipt(row)?,
+        ))),
         _ => Err(JobError::Schema),
     }
+}
+
+fn settled_receipt(row: job::Model) -> JobResult<SettledJobReceipt> {
+    let state = match row.state.as_str() {
+        "failed" => JobState::Failed,
+        "cancelled" => JobState::Cancelled,
+        _ => return Err(JobError::Schema),
+    };
+    if row.request.is_some()
+        || row.paused_by_user
+        || row.claim_token.is_some()
+        || row.lease_started_ms.is_some()
+        || row.lease_until_ms.is_some()
+        || row.pending_metadata_projections != 0
+    {
+        return Err(JobError::Schema);
+    }
+    if let Some(worker) = &row.worker_id {
+        validate_text(worker, 256)?;
+    }
+    if let Some(root) = &row.root_target {
+        if !valid_digest(root) {
+            return Err(JobError::Schema);
+        }
+    } else if row.targets != 0 || row.placements != 0 || row.candidate_checkpoint.is_some() {
+        return Err(JobError::Schema);
+    }
+    let confirmed_skips = u64::try_from(row.confirmed_skips).map_err(|_| JobError::Schema)?;
+    let skip_counts = pending_skip_counts(confirmed_skips, row.result.as_deref())?;
+    let failure: Option<JobFailure> = row.failure.as_deref().map(decode).transpose()?;
+    if failure
+        .as_ref()
+        .is_some_and(|v| v.operation.len() > 64 || v.detail.len() > 4096)
+    {
+        return Err(JobError::Schema);
+    }
+    Ok(SettledJobReceipt {
+        key: JobKey {
+            namespace: row.namespace,
+            command_id: row.command_id,
+        },
+        request_digest: row.request_digest,
+        state,
+        attempt: row.attempt as u64,
+        revision: row.revision as u64,
+        root_target: row.root_target,
+        candidate_checkpoint: row.candidate_checkpoint,
+        confirmed_skips,
+        skip_counts,
+        targets: row.targets as u64,
+        placements: row.placements as u64,
+        published_files: row.published_files as u64,
+        published_bytes: row.published_bytes as u64,
+        failure,
+    })
 }
 pub(super) fn completion(row: &job::Model) -> JobResult<Option<CompletedJobReceipt>> {
     (row.state == "completed")

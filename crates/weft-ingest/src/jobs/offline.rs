@@ -47,7 +47,12 @@ async fn inspect(connection: &impl ConnectionTrait, recovery_node: Option<&str>)
             break;
         };
         let record = records::record(row.clone())?;
-        let compacting = row.details == "compacting";
+        let compacting = matches!(
+            row.details.as_str(),
+            "compacting"
+                | super::compact::COMPACTING_SETTLED_FULL
+                | super::compact::COMPACTING_ARCHIVED
+        );
         if (compacting || row.state == "running") && recovery_node != Some(row.target_node.as_str())
         {
             return Err(JobError::Schema);
@@ -65,13 +70,24 @@ async fn inspect(connection: &impl ConnectionTrait, recovery_node: Option<&str>)
         {
             return Err(JobError::Schema);
         }
-        if row.details == super::compact::ARCHIVED {
-            archived_rows += 1 + row.targets + row.placements;
-            if archived_rows > i64::from(MAX_ARCHIVE_ROWS) {
-                return Err(JobError::Schema);
+        match row.details.as_str() {
+            super::compact::ARCHIVED | super::compact::COMPACTING_ARCHIVED => {
+                archived_rows = archived_rows
+                    .checked_add(1 + row.targets + row.placements)
+                    .ok_or(JobError::Schema)?;
+                if archived_rows > i64::from(MAX_ARCHIVE_ROWS) {
+                    return Err(JobError::Schema);
+                }
             }
-        } else if row.details != "compacted" {
-            retained = retained.checked_add(1).ok_or(JobError::Schema)?;
+            "compacted" | super::compact::COMPACTED_UNSUCCESSFUL => {}
+            "full"
+            | super::compact::RETAINED
+            | "compacting"
+            | super::compact::SETTLED_FULL
+            | super::compact::COMPACTING_SETTLED_FULL => {
+                retained = retained.checked_add(1).ok_or(JobError::Schema)?;
+            }
+            _ => return Err(JobError::Schema),
         }
         let key = record.key().clone();
         if row.pending_metadata_projections < 0 {
@@ -100,6 +116,9 @@ async fn inspect(connection: &impl ConnectionTrait, recovery_node: Option<&str>)
             if let Some(id) = &raw.edge_id {
                 item_reference(connection, &scope, "weft_item_edge", "edge_id", id).await?;
             }
+            let has_unreclaimed_obligation = (raw.file_hash.is_some()
+                && (raw.item_id.is_none() || raw.publication.is_none()))
+                || (raw.intent.is_some() && raw.item_id.is_none());
             let value = records::target(raw)?;
             if value.source.directory
                 && value.source.is_projectable()
@@ -110,10 +129,20 @@ async fn inspect(connection: &impl ConnectionTrait, recovery_node: Option<&str>)
             }
             if matches!(
                 row.details.as_str(),
-                super::compact::ARCHIVED | super::compact::SETTLED_FULL
+                super::compact::ARCHIVED
+                    | super::compact::SETTLED_FULL
+                    | super::compact::COMPACTING_SETTLED_FULL
+                    | super::compact::COMPACTING_ARCHIVED
             ) && value.source.is_projectable()
                 && value.publication.is_some()
                 && !value.projected
+            {
+                return Err(JobError::Schema);
+            }
+            if matches!(
+                row.details.as_str(),
+                super::compact::COMPACTING_SETTLED_FULL | super::compact::COMPACTING_ARCHIVED
+            ) && has_unreclaimed_obligation
             {
                 return Err(JobError::Schema);
             }
@@ -137,8 +166,14 @@ async fn inspect(connection: &impl ConnectionTrait, recovery_node: Option<&str>)
             }
         }
         let targets_valid = match row.details.as_str() {
-            "compacting" => count <= row.targets as u64 && row.pending_metadata_projections == 0,
-            "compacted" => count == 0 && row.pending_metadata_projections == 0,
+            "compacting"
+            | super::compact::COMPACTING_SETTLED_FULL
+            | super::compact::COMPACTING_ARCHIVED => {
+                count <= row.targets as u64 && row.pending_metadata_projections == 0
+            }
+            "compacted" | super::compact::COMPACTED_UNSUCCESSFUL => {
+                count == 0 && row.pending_metadata_projections == 0
+            }
             _ => {
                 count == row.targets as u64
                     && row.pending_metadata_projections as u64 == unprojected_metadata
@@ -206,11 +241,13 @@ async fn inspect(connection: &impl ConnectionTrait, recovery_node: Option<&str>)
         // Compaction removes placements before targets, in committed pages.
         // Every remaining row still passed its original decoder/reference checks.
         let placements_valid = match row.details.as_str() {
-            "compacting" => {
+            "compacting"
+            | super::compact::COMPACTING_SETTLED_FULL
+            | super::compact::COMPACTING_ARCHIVED => {
                 count <= row.placements as u64
                     && (count == 0 || retained_targets == row.targets as u64)
             }
-            "compacted" => count == 0,
+            "compacted" | super::compact::COMPACTED_UNSUCCESSFUL => count == 0,
             _ => count == row.placements as u64,
         };
         if !placements_valid {

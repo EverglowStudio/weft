@@ -122,6 +122,9 @@ job_serde!(JobSnapshot, request, request_digest, state, paused_by_user, attempt,
     targets, placements, published_files, published_bytes, failure);
 job_serde!(CompletedJobReceipt, key, request_digest, root, root_item_id, root_object_revision,
     candidate_checkpoint, confirmed_skips; targets, placements, published_files, published_bytes);
+job_serde!(SettledJobReceipt, key, request_digest, state, attempt, revision, root_target,
+    candidate_checkpoint, confirmed_skips; targets, placements, published_files, published_bytes,
+    failure);
 
 // A postcard receipt is the fixed control body plus an optional, canonical
 // attribution tail. Human-readable JobRecord projections include it inline.

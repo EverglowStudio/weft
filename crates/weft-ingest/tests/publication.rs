@@ -1058,9 +1058,14 @@ async fn compact_more_than_one_page_and_resume_compacting_preserves_objects() {
     fixture_store::check_recoverable(store.connection())
         .await
         .unwrap();
-    let page = weft_ingest::jobs::resume_offline_job_compactions(store.connection(), None, 128)
-        .await
-        .unwrap();
+    let page = weft_ingest::jobs::resume_offline_job_compactions(
+        store.connection(),
+        &weft_storage::WriterFence::Unfenced,
+        None,
+        128,
+    )
+    .await
+    .unwrap();
     assert_eq!(page.jobs, vec![r.key.clone()]);
     assert_eq!(page.through, Some(r.key.clone()));
     assert!(page.exhausted);

@@ -86,9 +86,7 @@ fn finish_attempt(runtime: &IngestRuntime, claim: JobClaim, error: Error) -> Run
         Active {
             stop: stop.clone(),
             done: done.clone(),
-            cancelling: false,
-            compacting: false,
-            reclaiming: false,
+            mode: ActiveMode::Run,
             observation_task_id: 0,
             progress: progress.clone(),
         },

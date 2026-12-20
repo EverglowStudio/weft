@@ -1,6 +1,7 @@
 use crate::jobs::{
     ClaimInspection, CompletedJobReceipt, JobClaim, JobError, JobKey, JobRecord, JobResult,
-    JobSnapshot, JobState, JobStore, SubmitJob, TargetExclusion, validate_lease,
+    JobSnapshot, JobState, JobStore, SettledJobReceipt, SubmitJob, TargetExclusion,
+    UnsuccessfulCompactionPrecheck, validate_lease,
 };
 use crate::{
     Error, ProgressSnapshot, ProgressStream, Result,
@@ -19,7 +20,7 @@ use std::{
     path::{Path, PathBuf},
     sync::{
         Arc, Mutex, RwLock, Weak,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
     },
     time::Duration,
 };
@@ -263,12 +264,14 @@ pub struct IngestRuntime {
 enum WriterState {
     Standby,
     Active {
+        generation: u64,
         staging: Arc<Staging>,
         worker_id: String,
         generation_stop: CancellationToken,
         handoff_stop: CancellationToken,
     },
     Deactivating {
+        generation: u64,
         staging: Arc<Staging>,
         done: Deactivation,
     },
@@ -283,6 +286,7 @@ pub(crate) struct Inner {
     pub files: Arc<ManagedFiles>,
     staging_root: PathBuf,
     writer_state: Mutex<WriterState>,
+    next_writer_generation: AtomicU64,
     writer_lifecycle: Arc<tokio::sync::Mutex<()>>,
     detached_file_reader: RwLock<Option<Arc<dyn DetachedFileReader>>>,
     pub config: Config,
@@ -339,12 +343,19 @@ impl Admission {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ActiveMode {
+    Run,
+    Cancelling,
+    CompactingCompleted,
+    CompactingUnsuccessful,
+    ReclaimingStages,
+}
+
 struct Active {
     stop: CancellationToken,
     done: Completion,
-    cancelling: bool,
-    compacting: bool,
-    reclaiming: bool,
+    mode: ActiveMode,
     observation_task_id: u64,
     progress: ProgressState,
 }
@@ -454,6 +465,7 @@ impl IngestRuntime {
                 files,
                 staging_root: staging_root.into(),
                 writer_state: Mutex::new(WriterState::Standby),
+                next_writer_generation: AtomicU64::new(1),
                 writer_lifecycle: Arc::new(tokio::sync::Mutex::new(())),
                 detached_file_reader: RwLock::new(None),
                 completion,
@@ -531,8 +543,13 @@ impl IngestRuntime {
         let worker_id = staging.worker_id.clone();
         let generation_stop = self.inner.stop.child_token();
         let handoff_stop = self.inner.stop.child_token();
+        let generation = self
+            .inner
+            .next_writer_generation
+            .fetch_add(1, Ordering::AcqRel);
         let mut state = self.inner.writer_state.lock().expect("ingest writer state");
         *state = WriterState::Active {
+            generation,
             staging,
             worker_id,
             generation_stop,
@@ -591,13 +608,22 @@ impl IngestRuntime {
                     self.inner.write_gate.store(false, Ordering::Release);
                     None
                 }
-                WriterState::Deactivating { staging, done } => {
+                WriterState::Deactivating {
+                    generation,
+                    staging,
+                    done,
+                } => {
                     let wait = done.clone();
-                    *state = WriterState::Deactivating { staging, done };
+                    *state = WriterState::Deactivating {
+                        generation,
+                        staging,
+                        done,
+                    };
                     drop(lifecycle);
                     Some(wait)
                 }
                 WriterState::Active {
+                    generation,
                     staging,
                     generation_stop,
                     handoff_stop,
@@ -615,11 +641,7 @@ impl IngestRuntime {
                                 for (key, entry) in &admission.active {
                                     if entry.done.completed().is_none() {
                                         entry.progress.draining();
-                                        if handoff
-                                            && !entry.cancelling
-                                            && !entry.compacting
-                                            && !entry.reclaiming
-                                        {
+                                        if handoff && entry.mode == ActiveMode::Run {
                                             active_jobs.push((key.clone(), entry.stop.clone()));
                                         }
                                     }
@@ -697,6 +719,7 @@ impl IngestRuntime {
                         || Err(Error::Closed),
                     );
                     *state = WriterState::Deactivating {
+                        generation,
                         staging,
                         done: done.clone(),
                     };
@@ -1046,9 +1069,7 @@ impl IngestRuntime {
             Active {
                 stop: stop.clone(),
                 done: done.clone(),
-                cancelling: false,
-                compacting: false,
-                reclaiming: false,
+                mode: ActiveMode::Run,
                 observation_task_id,
                 progress: progress.clone(),
             },
@@ -1213,9 +1234,7 @@ impl IngestRuntime {
             Active {
                 stop: stop.clone(),
                 done: done.clone(),
-                cancelling: false,
-                compacting: false,
-                reclaiming: false,
+                mode: ActiveMode::Run,
                 observation_task_id,
                 progress: progress.clone(),
             },
@@ -1269,13 +1288,17 @@ impl IngestRuntime {
             }
             self.inner.ensure_writer_active()?;
             let active = &mut admission.active;
-            if active
-                .get(key)
-                .is_some_and(|entry| entry.compacting && entry.done.completed().is_none())
-            {
+            if active.get(key).is_some_and(|entry| {
+                matches!(
+                    entry.mode,
+                    ActiveMode::CompactingCompleted | ActiveMode::CompactingUnsuccessful
+                ) && entry.done.completed().is_none()
+            }) {
                 return Err(JobError::Conflict.into());
             }
-            if let Some(entry) = active.get(key).filter(|entry| entry.cancelling)
+            if let Some(entry) = active
+                .get(key)
+                .filter(|entry| entry.mode == ActiveMode::Cancelling)
                 && !matches!(entry.done.completed(), Some(Err(_)))
             {
                 entry.done.clone()
@@ -1327,9 +1350,7 @@ impl IngestRuntime {
                     Active {
                         stop,
                         done: done.clone(),
-                        cancelling: true,
-                        compacting: false,
-                        reclaiming: false,
+                        mode: ActiveMode::Cancelling,
                         observation_task_id,
                         progress,
                     },
@@ -1359,7 +1380,9 @@ impl IngestRuntime {
             }
             self.inner.ensure_writer_active()?;
             let active = &mut admission.active;
-            if let Some(entry) = active.get(key).filter(|e| e.compacting)
+            if let Some(entry) = active
+                .get(key)
+                .filter(|e| e.mode == ActiveMode::CompactingCompleted)
                 && matches!(
                     entry.done.completed(),
                     None | Some(Ok(JobRecord::Compacted(_)))
@@ -1382,7 +1405,7 @@ impl IngestRuntime {
                 // Each previous compaction already joined the original worker.
                 let previous = active
                     .get(key)
-                    .filter(|e| !e.compacting)
+                    .filter(|e| e.mode != ActiveMode::CompactingCompleted)
                     .map(|e| e.done.clone());
                 let observation_task_id = active.get(key).map_or(0, |e| e.observation_task_id);
                 let inner = self.inner.clone();
@@ -1407,7 +1430,11 @@ impl IngestRuntime {
                                     .await?
                             }
                             JobRecord::Compacting(_) | JobRecord::Compacted(_) => {}
-                            _ => {
+                            JobRecord::CompactingUnsuccessful(_)
+                            | JobRecord::CompactedUnsuccessful(_) => {
+                                return Err(JobError::Conflict.into());
+                            }
+                            JobRecord::Full(_) => {
                                 return Err(Error::Invalid("only completed jobs can be compacted"));
                             }
                         }
@@ -1438,9 +1465,7 @@ impl IngestRuntime {
                     Active {
                         stop: CancellationToken::new(),
                         done: done.clone(),
-                        cancelling: false,
-                        compacting: true,
-                        reclaiming: false,
+                        mode: ActiveMode::CompactingCompleted,
                         observation_task_id,
                         progress,
                     },
@@ -1451,6 +1476,145 @@ impl IngestRuntime {
         match done.await? {
             JobRecord::Compacted(v) => Ok(v),
             JobRecord::Full(_) => Err(JobError::Invalid("file projections are pending").into()),
+            _ => Err(JobError::Schema.into()),
+        }
+    }
+
+    /// Explicit owned compaction for a permanently settled unsuccessful job
+    /// (`settled_full`, `archived_unsuccessful`, or an interrupted `compacting_*`
+    /// / already `compacted_unsuccessful` replay). Joins any active local worker,
+    /// removes withdrawn local stage files when `target_node == local_node`, and
+    /// then compacts SQL detail rows and releases the job's quota charge.
+    ///
+    /// Rejects re-entry from `CompletionObserver`, and explicitly rejects `"full"`
+    /// and `"full_retained"` jobs with `JobError::Conflict` without disturbing any
+    /// live worker or local stage files.
+    pub async fn compact_unsuccessful(&self, key: &JobKey) -> Result<SettledJobReceipt> {
+        if IN_COMPLETION_OBSERVER.try_with(|_| ()).is_ok() {
+            return Err(Error::Invalid(
+                "compaction cannot join from a completion observer",
+            ));
+        }
+        key.validate()?;
+        if self.inner.stop.is_cancelled() {
+            return Err(Error::Closed);
+        }
+        let expected_generation = self.inner.active_writer_generation()?;
+        let (precheck, verified_fence) = self
+            .inner
+            .public_jobs
+            .unsuccessful_compaction_precheck(key, &self.inner.node)
+            .await?;
+        match precheck {
+            UnsuccessfulCompactionPrecheck::Eligible { .. } => {}
+            UnsuccessfulCompactionPrecheck::Ineligible => return Err(JobError::Conflict.into()),
+        }
+        let done = {
+            let mut admission = self.inner.admission.lock().expect("ingest admission");
+            if self.inner.stop.is_cancelled() {
+                return Err(Error::Closed);
+            }
+            if self.inner.active_writer_generation()? != expected_generation
+                || self.inner.public_jobs.writer_fence() != verified_fence
+            {
+                return Err(Error::Fenced);
+            }
+            let active = &mut admission.active;
+            if let Some(entry) = active
+                .get(key)
+                .filter(|e| e.mode == ActiveMode::CompactingUnsuccessful)
+                && matches!(
+                    entry.done.completed(),
+                    None | Some(Ok(JobRecord::CompactedUnsuccessful(_)))
+                )
+            {
+                entry.done.clone()
+            } else {
+                self.inner.reap_completed(active, Some(key));
+                if !active.contains_key(key) && active.len() >= self.inner.config.max_active() {
+                    return Err(Error::Capacity);
+                }
+                let progress = ProgressState::with_capacity(
+                    key.clone(),
+                    self.inner.node.clone(),
+                    true,
+                    self.inner.config.provider_capacity.per_provider(),
+                );
+                progress.draining();
+                let task_progress = progress.clone();
+                let previous = active
+                    .get(key)
+                    .filter(|e| e.mode != ActiveMode::CompactingUnsuccessful)
+                    .map(|entry| {
+                        if entry.mode == ActiveMode::Run {
+                            entry.stop.cancel();
+                        }
+                        entry.done.clone()
+                    });
+                let observation_task_id = active.get(key).map_or(0, |e| e.observation_task_id);
+                let inner = self.inner.clone();
+                let task_key = key.clone();
+                let task = tokio::spawn(async move {
+                    if let Some(previous) = previous
+                        && let Err(error) = previous.await
+                        && !error.interrupted()
+                    {
+                        inner.retain_failure(error);
+                    }
+                    let result: RunResult<JobRecord> = async {
+                        if !inner.writer_generation_matches(expected_generation)
+                            || inner.store.writer_fence() != verified_fence
+                        {
+                            return Err(JobError::Fenced.into());
+                        }
+                        if let UnsuccessfulCompactionPrecheck::Eligible {
+                            target_node,
+                            compacted: false,
+                        } = inner
+                            .jobs
+                            .unsuccessful_compaction_precheck_with_fence(
+                                &task_key,
+                                &inner.node,
+                                &verified_fence,
+                            )
+                            .await?
+                            && target_node == inner.node
+                        {
+                            inner
+                                .remove_withdrawn_stages(&task_key, &task_progress)
+                                .await?;
+                        }
+                        let receipt = inner
+                            .jobs
+                            .compact_unsuccessful_with_fence(&task_key, &verified_fence)
+                            .await?;
+                        Ok(JobRecord::CompactedUnsuccessful(Box::new(receipt)))
+                    }
+                    .await;
+                    if let Err(error) = &result
+                        && !error.interrupted()
+                    {
+                        inner.retain_failure(error.clone());
+                    }
+                    task_progress.finish(public_result(&result));
+                    result
+                });
+                let done = tracked_completion(task, progress.clone(), &self.inner);
+                active.insert(
+                    key.clone(),
+                    Active {
+                        stop: CancellationToken::new(),
+                        done: done.clone(),
+                        mode: ActiveMode::CompactingUnsuccessful,
+                        observation_task_id,
+                        progress,
+                    },
+                );
+                done
+            }
+        };
+        match done.await? {
+            JobRecord::CompactedUnsuccessful(v) => Ok(*v),
             _ => Err(JobError::Schema.into()),
         }
     }
@@ -1490,7 +1654,9 @@ impl IngestRuntime {
             }
             self.inner.ensure_writer_active()?;
             let active = &mut admission.active;
-            if let Some(entry) = active.get(key).filter(|e| e.reclaiming)
+            if let Some(entry) = active
+                .get(key)
+                .filter(|e| e.mode == ActiveMode::ReclaimingStages)
                 && matches!(entry.done.completed(), None | Some(Ok(_)))
             {
                 entry.done.clone()
@@ -1551,9 +1717,7 @@ impl IngestRuntime {
                     Active {
                         stop,
                         done: done.clone(),
-                        cancelling: false,
-                        compacting: false,
-                        reclaiming: true,
+                        mode: ActiveMode::ReclaimingStages,
                         observation_task_id,
                         progress,
                     },
@@ -1810,6 +1974,26 @@ impl Inner {
         result
     }
 
+    fn active_writer_generation(&self) -> Result<u64> {
+        if self.stop.is_cancelled() {
+            return Err(Error::Closed);
+        }
+        let state = self.writer_state.lock().expect("ingest writer state");
+        match &*state {
+            WriterState::Active { generation, .. } => Ok(*generation),
+            WriterState::Standby | WriterState::Deactivating { .. } => Err(Error::Fenced),
+        }
+    }
+
+    fn writer_generation_matches(&self, expected: u64) -> bool {
+        let state = self.writer_state.lock().expect("ingest writer state");
+        matches!(
+            *state,
+            WriterState::Active { generation, .. } | WriterState::Deactivating { generation, .. }
+                if generation == expected
+        )
+    }
+
     fn active_writer(
         &self,
     ) -> Result<(Arc<Staging>, String, CancellationToken, CancellationToken)> {
@@ -1823,6 +2007,7 @@ impl Inner {
                 worker_id,
                 generation_stop,
                 handoff_stop,
+                ..
             } => Ok((
                 staging.clone(),
                 worker_id.clone(),

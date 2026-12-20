@@ -8,7 +8,8 @@ use super::{
     *,
 };
 use sea_orm::{
-    ColumnTrait, ConnectionTrait, EntityTrait, QueryFilter, QueryOrder, QuerySelect, Select,
+    ColumnTrait, Condition, ConnectionTrait, EntityTrait, QueryFilter, QueryOrder, QuerySelect,
+    Select,
     sea_query::{Expr, ExprTrait},
 };
 
@@ -58,6 +59,36 @@ impl JobStore {
         Ok(pending(key)
             .select_only()
             .column(C::TargetKey)
+            .into_tuple::<String>()
+            .one(connection)
+            .await?
+            .is_some())
+    }
+
+    /// True when any target still carries an unpublished file hash or publish
+    /// intent (`RetainedWork` CAS obligation) that must not be dropped by
+    /// unsuccessful-job compaction.
+    pub(super) async fn unreclaimed_file_obligations(
+        connection: &impl ConnectionTrait,
+        key: &JobKey,
+    ) -> JobResult<bool> {
+        let unpublished_hash = Condition::all().add(C::FileHash.is_not_null()).add(
+            Condition::any()
+                .add(C::ItemId.is_null())
+                .add(C::Publication.is_null()),
+        );
+        let unpublished_intent = Condition::all()
+            .add(C::Intent.is_not_null())
+            .add(C::ItemId.is_null());
+        Ok(E::find()
+            .select_only()
+            .column(C::TargetKey)
+            .filter(target_key(key))
+            .filter(
+                Condition::any()
+                    .add(unpublished_hash)
+                    .add(unpublished_intent),
+            )
             .into_tuple::<String>()
             .one(connection)
             .await?

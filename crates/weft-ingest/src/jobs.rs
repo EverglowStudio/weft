@@ -1,6 +1,7 @@
 //! Durable native ingest claims, discovery frontiers and publication intents.
 //! No provider transport, credentials, worker loop or simulated work lives here.
 mod compact;
+pub(crate) use compact::UnsuccessfulCompactionPrecheck;
 mod delivery;
 mod entities;
 mod file_obligations;
