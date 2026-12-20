@@ -388,6 +388,91 @@ fn owned_stream_dedup_verifies_the_existing_object_exactly_once() {
 }
 
 #[test]
+fn owned_stream_dedup_survives_prior_manifest_link_cleanup() {
+    use tracing_subscriber::{Layer, Registry, layer::SubscriberExt};
+    use weft_core::diagnostics::{
+        Outcome,
+        file_io::{self, Counter, Phase, Task, TaskKind},
+    };
+
+    // Phase completion runs synchronously before control returns to the seal.
+    // Unlink the previous publisher's scratch at each identity check in turn.
+    struct Cleanup(Phase, PathBuf);
+    impl Layer<Registry> for Cleanup {
+        fn on_event(
+            &self,
+            event: &tracing::Event<'_>,
+            _: tracing_subscriber::layer::Context<'_, Registry>,
+        ) {
+            if event.metadata().target() != "weft.file_io"
+                || *event.metadata().level() != tracing::Level::DEBUG
+            {
+                return;
+            }
+            event.record(
+                &mut |field: &tracing::field::Field, value: &dyn std::fmt::Debug| {
+                    if field.name() == "phase" && format!("{value:?}") == format!("{:?}", self.0) {
+                        fs::remove_file(&self.1).unwrap();
+                    }
+                },
+            );
+        }
+    }
+
+    for phase in [Phase::ManifestPublish, Phase::ObjectPublish] {
+        let temp = tempfile::tempdir().unwrap();
+        let store = FileStore::open(temp.path().join("cas")).unwrap();
+        let bytes = vec![73; CHUNK_SIZE + 17];
+        let seed = temp.path().join("seed");
+        fs::write(&seed, &bytes).unwrap();
+        let expected = store.import_file(seed).unwrap();
+        let table = store
+            .root()
+            .join("manifests")
+            .join(&expected.hash[..2])
+            .join(&expected.hash[2..4])
+            .join(&expected.hash);
+        let alias = store.root().join("staging").join("prior-manifest.tmp");
+        fs::hard_link(&table, &alias).unwrap();
+        let before = fs::metadata(&table).unwrap();
+        assert_eq!(before.nlink(), 2);
+
+        let stop = CancellationToken::new();
+        let recovery = temp.path().join("duplicate");
+        let mut writer = store.create_owned_file(&recovery, expected.size).unwrap();
+        writer.write(&bytes, &stop).unwrap();
+        let owned = writer.finish(&stop).unwrap();
+        let subscriber = Registry::default().with(Cleanup(phase, alias.clone()));
+        let task =
+            tracing::subscriber::with_default(subscriber, || Task::begin(TaskKind::Ingest, None));
+        let run = task.run_id();
+        let sealed = task
+            .context()
+            .scope_sync(|| store.seal_owned_stream_cancellable(owned, &stop));
+        assert!(!alias.exists());
+        let after = fs::metadata(&table).unwrap();
+        assert_eq!(after.nlink(), 1);
+        assert_eq!((after.dev(), after.ino()), (before.dev(), before.ino()));
+        assert_eq!(sealed.unwrap(), expected);
+        task.finish(Outcome::Succeeded, true);
+        let observed = file_io::snapshot()
+            .completed
+            .into_iter()
+            .find(|value| value.run_id == run)
+            .unwrap();
+        assert_eq!(observed.count(Counter::ReadBytes), expected.size);
+        assert_eq!(observed.count(Counter::WholeHashBytes), expected.size);
+        assert_eq!(observed.count(Counter::ChunkHashBytes), expected.size);
+        assert_eq!(observed.count(Counter::DedupHits), 1);
+        assert_eq!(fs::read(recovery).unwrap(), bytes);
+        assert_eq!(
+            fs::read(store.ready_path(&expected.hash).unwrap()).unwrap(),
+            bytes
+        );
+    }
+}
+
+#[test]
 fn owned_stream_only_completes_partial_pairs_with_valid_surviving_bytes() {
     #[derive(Clone, Copy)]
     enum Damage {
