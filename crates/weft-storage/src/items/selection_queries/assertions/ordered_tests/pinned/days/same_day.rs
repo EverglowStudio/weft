@@ -1,6 +1,11 @@
 //! Many distinct dated members, each bound directly to one File.
 use super::*;
 
+mod projected;
+
+const PER_PARENT: usize = 32;
+type Expected = (usize, String, String, String);
+
 fn property(path: &str, value: &str) -> ItemFilter {
     ItemFilter {
         types: vec![],
@@ -98,8 +103,7 @@ fn file_member(parent: &str, n: usize) -> [ItemMutation; 4] {
     ]
 }
 
-async fn measure(count: usize, compare_every_page: bool) {
-    const PER_PARENT: usize = 32;
+async fn measure(count: usize, projection_only: bool) {
     let seed_start = Instant::now();
     let (_dir, store, key, mut req) = channel(0, 1).await;
     let total = count + 2;
@@ -129,8 +133,9 @@ async fn measure(count: usize, compare_every_page: bool) {
     }
     let mut expected = Vec::with_capacity(count);
     let mut next_day = Vec::new();
-    for start in (0..total).step_by(128) {
-        let range = start..(start + 128).min(total);
+    let full = if projection_only { 128 } else { total };
+    for start in (0..full).step_by(128) {
+        let range = start..(start + 128).min(full);
         let commands: Vec<_> = range
             .clone()
             .flat_map(|n| file_member(&parents[&format!("parent-{}", n / PER_PARENT)], n))
@@ -154,9 +159,17 @@ async fn measure(count: usize, compare_every_page: bool) {
             ));
         }
     }
-    eprintln!("seeded {total} file bindings in {:?}", seed_start.elapsed());
-    // The integer ties span window boundaries. Use mutation receipts as the
-    // independent oracle for every (ordinal, unit, edge) and its target.
+    if projection_only {
+        projected::extend(&store, &key, full..total, &mut expected)
+            .await
+            .unwrap();
+    }
+    eprintln!(
+        "seeded {total} file bindings ({full} via mutations) in {:?}",
+        seed_start.elapsed()
+    );
+    // The integer ties span window boundaries. Check every identity and target
+    // against the mutation receipts and the generated projection inputs.
     expected.sort_unstable();
     select_files(&mut req);
     let pin = store.pin_item_reads(&key).await.unwrap();
@@ -170,9 +183,8 @@ async fn measure(count: usize, compare_every_page: bool) {
         if pages == 0 {
             eprintln!("{count} same-day file bindings, first page {pinned_time:?}");
         }
-        // The large benchmarks verify every identity against receipts. Keep
-        // independent live SQL outside the timed path and sample both ends.
-        if compare_every_page || pages == 0 || !got.has_more {
+        // Sample both ends for the larger projection-only measurements.
+        if !projection_only || pages == 0 || !got.has_more {
             assert_eq!(
                 got,
                 store.item_selection_assertions(&key, &req).await.unwrap()
@@ -231,7 +243,7 @@ async fn measure(count: usize, compare_every_page: bool) {
 
 #[tokio::test]
 async fn same_day_files_cross_three_windows() {
-    measure(2_200, true).await;
+    measure(2_200, false).await;
 }
 
 #[tokio::test]
@@ -241,7 +253,13 @@ async fn same_day_files_ten_thousand() {
 }
 
 #[tokio::test]
-#[ignore = "large SQLite same-day pagination measurement"]
-async fn same_day_files_over_forty_thousand() {
-    measure(40_961, false).await;
+#[ignore = "large SQLite projection-only pagination measurement"]
+async fn projected_day_files_ten_thousand() {
+    measure(10_000, true).await;
+}
+
+#[tokio::test]
+#[ignore = "large SQLite projection-only pagination measurement"]
+async fn projected_day_files_over_forty_thousand() {
+    measure(40_961, true).await;
 }
