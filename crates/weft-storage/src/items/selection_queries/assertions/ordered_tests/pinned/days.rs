@@ -1,5 +1,7 @@
 use super::*;
 
+mod same_day;
+
 const FIELDS: [&str; 5] = ["recorded", "modified", "created", "published", "imported"];
 const DAY_MS: i64 = 86_400_000;
 
