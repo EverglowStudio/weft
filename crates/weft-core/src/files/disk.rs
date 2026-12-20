@@ -522,14 +522,14 @@ impl FileStore {
             // cannot create a table. Compare the held descriptor even if its name moves.
             if let Some(table) = compare_only {
                 let mut existing = ManifestFile::from_file(&mut *table, &summary.hash)?;
-                compare_manifests(&mut candidate, &mut existing, stop)?;
+                compare_manifests(&mut candidate, &mut existing, Some(stop))?;
                 table.sync_all()?;
             } else {
                 match publish_staged(staged, &destination) {
                     Ok(()) => {}
                     Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
                         let mut existing = self.load_manifest(&summary.hash)?;
-                        compare_manifests(&mut candidate, &mut existing, stop)?;
+                        compare_manifests(&mut candidate, &mut existing, Some(stop))?;
                         File::open(&destination)?.sync_all()?;
                     }
                     Err(error) => return Err(error.into()),
@@ -544,14 +544,16 @@ impl FileStore {
 fn compare_manifests(
     candidate: &mut ManifestFile,
     existing: &mut ManifestFile<impl std::borrow::BorrowMut<File>>,
-    stop: &CancellationToken,
+    stop: Option<&CancellationToken>,
 ) -> FileResult<()> {
     if existing.summary != candidate.summary {
         return Err(FileError::Integrity("immutable manifest changed"));
     }
     let mut start = 0;
     while start < candidate.summary.chunk_count() {
-        check_cancelled(stop)?;
+        if let Some(stop) = stop {
+            check_cancelled(stop)?;
+        }
         let page = candidate.page(start)?;
         if page != existing.page(start)? {
             return Err(FileError::Integrity("immutable manifest changed"));
@@ -559,6 +561,37 @@ fn compare_manifests(
         start = start
             .checked_add(page.chunk_hashes.len() as u64)
             .ok_or(FileError::Invalid("manifest page offset overflow"))?;
+    }
+    Ok(())
+}
+
+/// A previous publisher can unlink its staging alias after releasing the writer
+/// lock. Only the held, already compared table may tolerate that metadata change.
+pub(super) fn recheck_held_manifest(
+    path: &Path,
+    table: &mut File,
+    before: &mut fs::Metadata,
+    candidate: &mut ManifestFile,
+    stop: Option<&CancellationToken>,
+) -> FileResult<()> {
+    let held = table.metadata()?;
+    let named = fs::symlink_metadata(path)?;
+    for current in [&held, &named] {
+        if !current.is_file()
+            || current.dev() != before.dev()
+            || current.ino() != before.ino()
+            || current.len() != before.len()
+            || current.modified()? != before.modified()?
+        {
+            return Err(FileError::Integrity("source changed during import"));
+        }
+    }
+    let stamp = |m: &fs::Metadata| (m.ctime(), m.ctime_nsec(), m.nlink());
+    if stamp(&held) != stamp(before) || stamp(&named) != stamp(before) {
+        let mut existing = ManifestFile::from_file(&mut *table, &candidate.summary.hash)?;
+        compare_manifests(candidate, &mut existing, stop)?;
+        check_source(path, table, &named)?;
+        *before = named;
     }
     Ok(())
 }
@@ -683,8 +716,9 @@ mod tests {
             file.write_all(&[last; 32]).unwrap();
             ManifestFile::from_file(file, &summary.hash).unwrap()
         };
+        let stop = CancellationToken::new();
         assert!(matches!(
-            compare_manifests(&mut table(1), &mut table(2), &CancellationToken::new()),
+            compare_manifests(&mut table(1), &mut table(2), Some(&stop)),
             Err(FileError::Integrity("immutable manifest changed"))
         ));
     }

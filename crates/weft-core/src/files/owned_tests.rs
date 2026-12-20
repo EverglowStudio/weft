@@ -137,6 +137,34 @@ fn held_manifest_cannot_be_recreated_and_input_identities_cannot_change() {
 }
 
 #[test]
+fn manifest_link_cleanup_cannot_hide_an_in_place_chunk_change() {
+    let cas = Duplicate::new();
+    let alias = cas.table.with_extension("prior");
+    fs::hard_link(&cas.table, &alias).unwrap();
+    fs::copy(&cas.table, &cas.recovery).unwrap();
+    let mut candidate = ManifestFile::open(&cas.recovery, &cas.summary.hash).unwrap();
+    let writer = OpenOptions::new().write(true).open(&alias).unwrap();
+    writer.set_modified(std::time::UNIX_EPOCH).unwrap();
+    let mut held = File::open(&cas.table).unwrap();
+    let mut before = held.metadata().unwrap();
+
+    // Even if length, inode and mtime still match, the page must match too.
+    let mut changed = fs::read(&alias).unwrap();
+    *changed.last_mut().unwrap() ^= 1;
+    fs::write(&alias, &changed).unwrap();
+    writer.set_modified(before.modified().unwrap()).unwrap();
+    drop(writer);
+    fs::remove_file(alias).unwrap();
+    assert_eq!(held.metadata().unwrap().nlink(), before.nlink() - 1);
+    assert!(matches!(
+        recheck_held_manifest(&cas.table, &mut held, &mut before, &mut candidate, None),
+        Err(FileError::Integrity("immutable manifest changed"))
+    ));
+    assert_eq!(fs::read(&cas.table).unwrap(), changed);
+    assert_eq!(fs::read(&cas.object).unwrap(), CONTENT);
+}
+
+#[test]
 fn raced_object_is_reopened_verified_and_never_overwritten() {
     let cas = Duplicate::new();
     fs::remove_file(&cas.object).unwrap();

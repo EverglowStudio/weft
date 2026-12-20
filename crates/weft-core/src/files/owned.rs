@@ -1,7 +1,7 @@
 use super::{
     CHUNK_SIZE, FileError, FileResult, FileStore, FileUse, MAX_FILE_SIZE, Manifest,
     check_cancelled,
-    disk::check_source,
+    disk::{check_source, recheck_held_manifest},
     layout::{
         StagedFile, ensure_directory, open_regular_nofollow, regular_or_missing,
         sync_before_directory_flush,
@@ -327,8 +327,8 @@ impl FileStore {
             existing.as_mut().map(|(_, file)| file),
             stop,
         )?;
-        if let Some((before, file)) = &existing {
-            check_source(&destination, file, before)?;
+        if let Some((before, file)) = &mut existing {
+            recheck_held_manifest(&destination, file, before, &mut manifest, Some(stop))?;
             check_source(
                 &owned.table.path,
                 &owned.table.file,
@@ -343,8 +343,9 @@ impl FileStore {
         check_cancelled(stop)?;
         check_cancelled(&owned.lifetime)?;
         self.publish_object(&owned.blob.path, &owned.summary, stop)?;
-        if let Some((before, file)) = &existing {
-            check_source(&destination, file, before)?;
+        if let Some((before, file)) = &mut existing {
+            // Publication is committed. Finish the identity check even if cancellation races it.
+            recheck_held_manifest(&destination, file, before, &mut manifest, None)?;
         }
         Ok(owned.summary.clone())
     }
