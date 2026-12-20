@@ -233,6 +233,14 @@ pub(crate) struct PinnedAssertionWindow {
     pub(super) through: String,
     pub(super) complete: bool,
     pub(super) rows: std::collections::VecDeque<AssertionKey>,
+    pub(super) scan: Option<PinnedDayScan>,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+pub(super) struct PinnedDayScan {
+    pub through: i64,
+    pub end: i64,
+    pub capped: bool,
 }
 
 #[cfg(not(target_arch = "wasm32"))]

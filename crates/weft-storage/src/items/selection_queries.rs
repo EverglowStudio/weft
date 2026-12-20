@@ -294,20 +294,32 @@ impl Store {
         request: &ItemAssertionRequest,
     ) -> ItemResult<ItemAssertionPage> {
         request.validate()?;
-        self.read_item_query(key, Some(&request.selection.expected), async |read| {
-            let prepared = request.query().prepare(read).await?;
-            #[cfg(not(target_arch = "wasm32"))]
-            if let Some(pin) = &self.item_read_snapshot
-                && request.identity.is_none()
-                && request.limit >= MAX_ITEM_PAGE - 1
-                && !prepared.cursor.done
-            {
-                return pin.assertion_page(read, request, prepared).await;
-            }
-            let rows = read.all(&prepared.select).await?;
-            request.page(prepared, rows)
-        })
-        .await
+        #[cfg(not(target_arch = "wasm32"))]
+        let mut pending = None;
+        let page = self
+            .read_item_query(key, Some(&request.selection.expected), async |read| {
+                let prepared = request.query().prepare(read).await?;
+                #[cfg(not(target_arch = "wasm32"))]
+                if let Some(pin) = &self.item_read_snapshot
+                    && request.identity.is_none()
+                    && request.limit >= MAX_ITEM_PAGE - 1
+                    && !prepared.cursor.done
+                {
+                    let (page, state) = pin.assertion_page(read, request, prepared).await?;
+                    pending = Some((pin, state));
+                    return Ok(page);
+                }
+                let rows = read.all(&prepared.select).await?;
+                request.page(prepared, rows)
+            })
+            .await?;
+        // A failed or cancelled savepoint cannot publish a continuation
+        // referencing TEMP keys that SQLite may have rolled back.
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some((pin, state)) = pending {
+            *pin.assertions.lock().unwrap_or_else(|e| e.into_inner()) = state;
+        }
+        Ok(page)
     }
 
     /// Use the same snapshot, expected version, cursor and production statement as the corresponding read.

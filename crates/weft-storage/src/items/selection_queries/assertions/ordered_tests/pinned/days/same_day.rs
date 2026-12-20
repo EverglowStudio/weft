@@ -182,6 +182,7 @@ async fn measure(count: usize, projection_only: bool) {
         pinned_time += start.elapsed();
         if pages == 0 {
             eprintln!("{count} same-day file bindings, first page {pinned_time:?}");
+            assert_eq!(stored_keys(&pin).await, count.min(day_scan::SCAN_ROWS));
         }
         // Sample both ends for the larger projection-only measurements.
         if !projection_only || pages == 0 || !got.has_more {
@@ -214,7 +215,8 @@ async fn measure(count: usize, projection_only: bool) {
     eprintln!("{count} same-day file bindings, {pages} pages");
     report(&pin, "pinned", pinned_time).await;
     assert_eq!(remaining, 0);
-    assert!(scans <= count.div_ceil(WINDOW_ROWS - 1), "{scans} scans");
+    assert_eq!(scans, count.div_ceil(day_scan::SCAN_ROWS));
+    assert_eq!(stored_keys(&pin).await, 0);
     let done = page(&pin, &key, &req).await.unwrap();
     assert_eq!(
         done,
@@ -262,4 +264,10 @@ async fn projected_day_files_ten_thousand() {
 #[ignore = "large SQLite projection-only pagination measurement"]
 async fn projected_day_files_over_forty_thousand() {
     measure(40_961, true).await;
+}
+
+#[tokio::test]
+#[ignore = "large SQLite projection crossing the per-pin TEMP budget"]
+async fn projected_day_exhausts_scan_budget_and_seeks_from_last_emitted_key() {
+    measure(day_scan::SCAN_ROWS + 1, true).await;
 }

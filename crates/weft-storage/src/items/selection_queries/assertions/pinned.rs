@@ -3,6 +3,8 @@ use super::*;
 use crate::repository::PinnedItemReads;
 use std::collections::VecDeque;
 
+pub(super) mod day_scan;
+
 // Eight pages and one lookahead, each holding three UUIDs and a date priority.
 // Keep potentially large edge properties out of the window.
 pub(super) const WINDOW_ROWS: usize = MAX_ITEM_PAGE as usize * 8 + 1;
@@ -111,18 +113,21 @@ impl PinnedItemReads {
         read: Snapshot<'_>,
         request: &ItemAssertionRequest,
         prepared: Prepared,
-    ) -> ItemResult<ItemAssertionPage> {
+    ) -> ItemResult<(ItemAssertionPage, PinnedAssertions)> {
         // Preparation already checked the normalized binding and snapshot stamp.
         // Match the raw inputs too, allowing only the page length to change.
         let fingerprint = query_dsl::fingerprint(&(read.key, &request.selection, &request.order))?;
         let limit = request.limit as usize;
         let mut state =
             std::mem::take(&mut *self.assertions.lock().unwrap_or_else(|e| e.into_inner()));
-        let cached = state.window.take().filter(|window| {
-            window.fingerprint == fingerprint
-                && window.through == request.after
-                && (window.complete || window.rows.len() > limit)
-        });
+        let cached = match state.window.take() {
+            Some(window) => {
+                window
+                    .resume(read, &fingerprint, &request.after, limit)
+                    .await?
+            }
+            None => None,
+        };
         let mut window = match cached {
             Some(window) => window,
             None => {
@@ -143,7 +148,12 @@ impl PinnedItemReads {
                     .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 #[cfg(test)]
                 let start = std::time::Instant::now();
-                let rows = read.all(&keys).await?;
+                let (rows, scan) = if PinnedDayScan::applies(&request.selection) {
+                    let scan = PinnedDayScan::capture(read, keys).await?;
+                    (scan.window(read).await?, Some(scan))
+                } else {
+                    (read.all(&keys).await?, None)
+                };
                 #[cfg(test)]
                 self.assertion_scan_ns.fetch_add(
                     start.elapsed().as_nanos() as u64,
@@ -151,18 +161,27 @@ impl PinnedItemReads {
                 );
                 // A malformed future key must not fail an earlier page. Leave
                 // error ordering to the normal page reader in that case.
-                let Some(window) = PinnedAssertionWindow::new(fingerprint, rows) else {
+                let Some(window) = PinnedAssertionWindow::new(fingerprint, rows, scan) else {
+                    if PinnedDayScan::applies(&request.selection) {
+                        PinnedDayScan::clear(read).await?;
+                    }
                     let rows = read.all(&prepared.select).await?;
-                    return request.page(prepared, rows);
+                    return Ok((request.page(prepared, rows)?, state));
                 };
                 window
             }
         };
         let rows = window.hydrate(read, request).await?;
         let page = request.page(prepared, rows)?;
+        if window.complete && window.scan.take().is_some() {
+            PinnedDayScan::clear(read).await?;
+        }
         if page.has_more {
             // The byte budget can split a page before the requested row count.
             window.rows.drain(..page.entries.len());
+            if let Some(scan) = &mut window.scan {
+                scan.through += page.entries.len() as i64;
+            }
             window.through.clone_from(&page.through);
             // A continuation always takes precedence within this pin's budget.
             if let Some((_, days)) = &mut state.days
@@ -174,13 +193,44 @@ impl PinnedItemReads {
             }
             state.window = Some(window);
         }
-        *self.assertions.lock().unwrap_or_else(|e| e.into_inner()) = state;
-        Ok(page)
+        Ok((page, state))
     }
 }
 
 impl PinnedAssertionWindow {
-    fn new(fingerprint: String, keys: Vec<QueryResult>) -> Option<Self> {
+    async fn resume(
+        mut self,
+        read: Snapshot<'_>,
+        fingerprint: &str,
+        after: &str,
+        limit: usize,
+    ) -> ItemResult<Option<Self>> {
+        if self.fingerprint != fingerprint || self.through != after {
+            if self.scan.is_some() {
+                PinnedDayScan::clear(read).await?;
+            }
+            return Ok(None);
+        }
+        if self.complete || self.rows.len() > limit {
+            return Ok(Some(self));
+        }
+        let Some(scan) = self.scan.take() else {
+            return Ok(None);
+        };
+        // Without a lookahead, a capped prefix cannot prove the final page.
+        if scan.capped && scan.remaining() <= limit {
+            return Ok(None);
+        }
+        drop(self);
+        let rows = scan.window(read).await?;
+        Ok(Self::new(fingerprint.to_owned(), rows, Some(scan)))
+    }
+
+    fn new(
+        fingerprint: String,
+        keys: Vec<QueryResult>,
+        scan: Option<PinnedDayScan>,
+    ) -> Option<Self> {
         let mut rows = VecDeque::with_capacity(keys.len());
         for key in keys {
             rows.push_back(AssertionKey::from_row(key)?);
@@ -188,7 +238,10 @@ impl PinnedAssertionWindow {
         Some(Self {
             fingerprint,
             through: String::new(),
-            complete: rows.len() < WINDOW_ROWS,
+            complete: scan.as_ref().map_or(rows.len() < WINDOW_ROWS, |scan| {
+                !scan.capped && scan.remaining() == rows.len()
+            }),
+            scan,
             rows,
         })
     }

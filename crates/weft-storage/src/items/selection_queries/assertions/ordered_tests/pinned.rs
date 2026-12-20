@@ -1,4 +1,4 @@
-use super::super::pinned::WINDOW_ROWS;
+use super::super::pinned::{WINDOW_ROWS, day_scan};
 use super::*;
 use crate::ItemReadSnapshot;
 use crate::items::entities::edge;
@@ -126,6 +126,19 @@ async fn stats(pin: &ItemReadSnapshot) -> (usize, usize) {
     .await
 }
 
+async fn stored_keys(pin: &ItemReadSnapshot) -> usize {
+    pin.read(async |store| {
+        let state = store.item_read_snapshot.as_ref().unwrap();
+        let query = Query::select()
+            .expr_as(Expr::col("seq").count(), "n")
+            .from(("temp", day_scan::TABLE))
+            .take();
+        let row = state.tx.query_one(&query).await.unwrap().unwrap();
+        row.try_get::<i64>("", "n").unwrap() as usize
+    })
+    .await
+}
+
 #[tokio::test]
 async fn tied_same_day_pages_match_live_cursors_across_a_writer_commit() {
     let (_dir, store, key, mut req) = fixture(513).await;
@@ -212,6 +225,118 @@ async fn tied_same_day_pages_match_live_cursors_across_a_writer_commit() {
     eprintln!(
         "513 same-day assertions, 5 pages, 1 ordered pin scan, live {live_time:?}, pin {pinned_time:?}"
     );
+    drop(pin);
+    store.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn day_scan_resumes_after_cancellation_and_rechecks_membership_on_reopen() {
+    const COUNT: usize = WINDOW_ROWS + 256;
+    let (dir, store, key, mut req) = fixture(COUNT).await;
+    let pin = store.pin_item_reads(&key).await.unwrap();
+    let first = page(&pin, &key, &req).await.unwrap();
+    assert_eq!(stored_keys(&pin).await, COUNT);
+    let mut expected = first.entries;
+    req.after = first.through;
+    req.limit = MAX_ITEM_PAGE;
+
+    // Cancel a replacement scan after its SQL and hydration but before the
+    // savepoint can commit. The next request must restart at the public key.
+    let mut unordered = req.clone();
+    unordered.order.clear();
+    unordered.after.clear();
+    pin.read(async |store| {
+        let snapshot = store.item_read_snapshot.as_ref().unwrap();
+        let (started, ready) = tokio::sync::oneshot::channel();
+        let replacement = store.read_item_query(&key, None, async |read| {
+            let prepared = unordered.query().prepare(read).await?;
+            let (page, _state) = snapshot.assertion_page(read, &unordered, prepared).await?;
+            started.send(page).unwrap();
+            std::future::pending::<ItemResult<()>>().await
+        });
+        tokio::select! {
+            page = ready => assert!(page.unwrap().has_more),
+            result = replacement => panic!("unexpected completion: {result:?}"),
+        }
+    })
+    .await;
+    assert_eq!(stats(&pin).await, (2, 0));
+    assert_eq!(stored_keys(&pin).await, COUNT);
+    let mut live = req.clone();
+    let mut pages = Vec::new();
+    loop {
+        let page = store.item_selection_assertions(&key, &live).await.unwrap();
+        expected.extend_from_slice(&page.entries);
+        live.after.clone_from(&page.through);
+        let done = !page.has_more;
+        pages.push(page);
+        if done {
+            break;
+        }
+    }
+    assert_eq!(expected.len(), COUNT);
+    let revoked = expected.last().unwrap().unit_id.clone();
+    let mut retained = expected.iter().filter(|row| row.unit_id != revoked);
+    let moved = retained.next().unwrap().edge.id.clone();
+    let unlinked = retained.next().unwrap().edge.id.clone();
+    let changed = store
+        .item_mutate(
+            &key,
+            "change-membership",
+            None,
+            &[
+                ItemMutation::SetProperty {
+                    item: ItemRef::Id(revoked.clone()),
+                    key: "rating".into(),
+                    value: Some(json!(0)),
+                },
+                create("outside", "work", json!({"rating": 70})),
+                ItemMutation::MoveEdge {
+                    edge_id: moved.clone(),
+                    parent: ItemRef::Temp("outside".into()),
+                    order: ItemOrderTarget::End,
+                },
+                ItemMutation::Unlink {
+                    edge_id: unlinked.clone(),
+                },
+            ],
+        )
+        .await
+        .unwrap();
+    let mut old = req.clone();
+    for want in pages {
+        let got = page(&pin, &key, &old).await.unwrap();
+        assert_eq!(got, want);
+        old.after = got.through;
+    }
+    assert_eq!(stats(&pin).await, (3, 0));
+    assert_eq!(stored_keys(&pin).await, 0);
+    drop(pin);
+    store.close().await.unwrap();
+
+    let url = format!("sqlite://{}", dir.path().join("items.db").display());
+    let store = Store::open_existing(&url).await.unwrap();
+    let pin = store.pin_item_reads(&key).await.unwrap();
+    assert_eq!(page(&pin, &key, &req).await, Err(ItemError::StaleVersion));
+    req.selection.expected = ItemReadVersion::from(&changed.state);
+    assert_eq!(page(&pin, &key, &req).await, Err(ItemError::StaleVersion));
+    req.after.clear();
+    expected
+        .retain(|row| row.unit_id != revoked && row.edge.id != moved && row.edge.id != unlinked);
+    let mut visible = Vec::new();
+    loop {
+        let got = page(&pin, &key, &req).await.unwrap();
+        assert_eq!(
+            got,
+            store.item_selection_assertions(&key, &req).await.unwrap()
+        );
+        visible.extend(got.entries);
+        if !got.has_more {
+            break;
+        }
+        req.after = got.through;
+    }
+    assert_eq!(visible, expected);
     drop(pin);
     store.close().await.unwrap();
 }
