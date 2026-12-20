@@ -388,6 +388,78 @@ fn owned_stream_dedup_verifies_the_existing_object_exactly_once() {
 }
 
 #[test]
+fn owned_stream_only_completes_partial_pairs_with_valid_surviving_bytes() {
+    #[derive(Clone, Copy)]
+    enum Damage {
+        Head,
+        LastByte,
+        Truncate,
+    }
+
+    for keep_object in [true, false] {
+        for damage in [
+            None,
+            Some(Damage::Head),
+            Some(Damage::LastByte),
+            Some(Damage::Truncate),
+        ] {
+            let temp = tempfile::tempdir().unwrap();
+            let store = FileStore::open(temp.path().join("cas")).unwrap();
+            let bytes = vec![43; CHUNK_SIZE + 13];
+            let seed = temp.path().join("seed");
+            fs::write(&seed, &bytes).unwrap();
+            let expected = store.import_file(seed).unwrap();
+            let object = store.ready_path(&expected.hash).unwrap();
+            let table = store
+                .root()
+                .join("manifests")
+                .join(&expected.hash[..2])
+                .join(&expected.hash[2..4])
+                .join(&expected.hash);
+            let (survivor, missing) = if keep_object {
+                (&object, &table)
+            } else {
+                (&table, &object)
+            };
+            fs::remove_file(missing).unwrap();
+            let inode = fs::metadata(survivor).unwrap().ino();
+            let mut retained = fs::read(survivor).unwrap();
+            if let Some(damage) = damage {
+                match damage {
+                    Damage::Head => retained[8] ^= 1,
+                    Damage::LastByte => *retained.last_mut().unwrap() ^= 1,
+                    Damage::Truncate => retained.truncate(retained.len() - 1),
+                }
+                fs::write(survivor, &retained).unwrap();
+            }
+
+            let recovery = temp.path().join("duplicate");
+            let stop = CancellationToken::new();
+            let mut writer = store.create_owned_file(&recovery, expected.size).unwrap();
+            writer.write(&bytes, &stop).unwrap();
+            let result = store.seal_owned_stream_cancellable(writer.finish(&stop).unwrap(), &stop);
+            if damage.is_none() {
+                assert_eq!(result.unwrap(), expected);
+                assert_eq!(store.ready_path(&expected.hash).unwrap(), object);
+            } else {
+                if !keep_object && matches!(damage, Some(Damage::Truncate)) {
+                    assert!(matches!(
+                        result,
+                        Err(FileError::Invalid("persisted manifest bounds"))
+                    ));
+                } else {
+                    assert!(matches!(result, Err(FileError::Integrity(_))));
+                }
+                assert!(!missing.exists());
+            }
+            assert_eq!(fs::metadata(survivor).unwrap().ino(), inode);
+            assert_eq!(fs::read(survivor).unwrap(), retained);
+            assert_eq!(fs::read(recovery).unwrap(), bytes);
+        }
+    }
+}
+
+#[test]
 fn owned_stream_dedup_corruption_and_store_binding_keep_immutable_identity() {
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path().join("cas");

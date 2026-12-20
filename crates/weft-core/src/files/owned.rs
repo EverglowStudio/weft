@@ -2,7 +2,10 @@ use super::{
     CHUNK_SIZE, FileError, FileResult, FileStore, FileUse, MAX_FILE_SIZE, Manifest,
     check_cancelled,
     disk::check_source,
-    layout::{StagedFile, ensure_directory, regular_or_missing, sync_before_directory_flush},
+    layout::{
+        StagedFile, ensure_directory, open_regular_nofollow, regular_or_missing,
+        sync_before_directory_flush,
+    },
     manifest::{ManifestFile, ManifestWriter, write_header},
 };
 use crate::diagnostics::file_io::{Io, IoKind};
@@ -13,6 +16,10 @@ use std::{
     path::{Path, PathBuf},
     sync::Arc,
 };
+
+#[cfg(test)]
+#[path = "owned_tests.rs"]
+mod tests;
 
 /// An exclusive sequential CAS writer. The caller owns its blocking worker and
 /// staging-directory exclusion until publication/cleanup, just as for `weft-writeback` sealing.
@@ -47,6 +54,8 @@ pub struct OwnedFile {
     durable_table: Option<fs::Metadata>,
     summary: Manifest,
     lifetime: CancellationToken,
+    #[cfg(test)]
+    fault: Option<tests::Fault>,
     _file_use: FileUse,
 }
 
@@ -175,6 +184,8 @@ impl OwnedFileWriter {
             durable_table,
             summary,
             lifetime: self.lifetime,
+            #[cfg(test)]
+            fault: None,
             _file_use: self.file_use,
         })
     }
@@ -290,20 +301,51 @@ impl FileStore {
         if manifest.summary != owned.summary {
             return Err(FileError::Integrity("owned manifest identity"));
         }
-        self.verify_existing_object(&owned.summary, &mut manifest, stop)?;
+        // Only a missing table can make an existing blob newly readable. Verify
+        // that blob before linking. With a held table, the final no-clobber
+        // collision will reopen and fully verify the actual winner once.
+        let destination = self.manifest_path(&owned.summary.hash)?;
+        let mut existing = match open_regular_nofollow(&destination) {
+            Ok(file) => Some((file.metadata()?, file)),
+            Err(FileError::Io(error)) if error.kind() == io::ErrorKind::NotFound => {
+                self.verify_existing_object(&owned.summary, &mut manifest, stop)?;
+                None
+            }
+            Err(error) => return Err(error),
+        };
         owned.check_sources()?;
         check_cancelled(stop)?;
         check_cancelled(&owned.lifetime)?;
+        #[cfg(test)]
+        if let Some(fault) = owned.fault {
+            fault.before_manifest(&destination, &owned.table.path);
+        }
         self.link_manifest(
             &owned.table.path,
             &owned.summary,
             owned.durable_table.as_ref(),
+            existing.as_mut().map(|(_, file)| file),
             stop,
         )?;
+        if let Some((before, file)) = &existing {
+            check_source(&destination, file, before)?;
+            check_source(
+                &owned.table.path,
+                &owned.table.file,
+                &owned.table.file.metadata()?,
+            )?;
+        }
+        #[cfg(test)]
+        if let Some(fault) = owned.fault {
+            fault.before_object(self, &owned, stop);
+        }
         owned.check_sources()?;
         check_cancelled(stop)?;
         check_cancelled(&owned.lifetime)?;
         self.publish_object(&owned.blob.path, &owned.summary, stop)?;
+        if let Some((before, file)) = &existing {
+            check_source(&destination, file, before)?;
+        }
         Ok(owned.summary.clone())
     }
 }

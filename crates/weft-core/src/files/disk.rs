@@ -492,7 +492,7 @@ impl FileStore {
         summary: &Manifest,
         stop: &CancellationToken,
     ) -> FileResult<()> {
-        self.link_manifest(staged, summary, None, stop)
+        self.link_manifest(staged, summary, None, None, stop)
     }
 
     pub(super) fn link_manifest(
@@ -500,6 +500,7 @@ impl FileStore {
         staged: &Path,
         summary: &Manifest,
         durable_table: Option<&fs::Metadata>,
+        compare_only: Option<&mut File>,
         stop: &CancellationToken,
     ) -> FileResult<()> {
         file_io::phase(Phase::ManifestPublish, WaitReason::BlockingIo).observe_sync(|| {
@@ -517,33 +518,49 @@ impl FileStore {
             let destination = self.manifest_path(&summary.hash)?;
             let directory = self.publication_directory(&destination)?;
             check_cancelled(stop)?;
-            match publish_staged(staged, &destination) {
-                Ok(()) => {}
-                Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
-                    let mut existing = self.load_manifest(&summary.hash)?;
-                    if existing.summary != *summary {
-                        return Err(FileError::Integrity("immutable manifest changed"));
+            // A live stream may defer object verification only when this operation
+            // cannot create a table. Compare the held descriptor even if its name moves.
+            if let Some(table) = compare_only {
+                let mut existing = ManifestFile::from_file(&mut *table, &summary.hash)?;
+                compare_manifests(&mut candidate, &mut existing, stop)?;
+                table.sync_all()?;
+            } else {
+                match publish_staged(staged, &destination) {
+                    Ok(()) => {}
+                    Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
+                        let mut existing = self.load_manifest(&summary.hash)?;
+                        compare_manifests(&mut candidate, &mut existing, stop)?;
+                        File::open(&destination)?.sync_all()?;
                     }
-                    let mut start = 0;
-                    while start < summary.chunk_count() {
-                        check_cancelled(stop)?;
-                        let page = candidate.page(start)?;
-                        if page != existing.page(start)? {
-                            return Err(FileError::Integrity("immutable manifest changed"));
-                        }
-                        start = start
-                            .checked_add(page.chunk_hashes.len() as u64)
-                            .ok_or(FileError::Invalid("manifest page offset overflow"))?;
-                    }
-                    File::open(&destination)?.sync_all()?;
+                    Err(error) => return Err(error.into()),
                 }
-                Err(error) => return Err(error.into()),
             }
-            // The new hard link names the verified durable inode.
             directory.sync_all()?;
             check_cancelled(stop)
         })
     }
+}
+
+fn compare_manifests(
+    candidate: &mut ManifestFile,
+    existing: &mut ManifestFile<impl std::borrow::BorrowMut<File>>,
+    stop: &CancellationToken,
+) -> FileResult<()> {
+    if existing.summary != candidate.summary {
+        return Err(FileError::Integrity("immutable manifest changed"));
+    }
+    let mut start = 0;
+    while start < candidate.summary.chunk_count() {
+        check_cancelled(stop)?;
+        let page = candidate.page(start)?;
+        if page != existing.page(start)? {
+            return Err(FileError::Integrity("immutable manifest changed"));
+        }
+        start = start
+            .checked_add(page.chunk_hashes.len() as u64)
+            .ok_or(FileError::Invalid("manifest page offset overflow"))?;
+    }
+    Ok(())
 }
 
 pub(super) fn check_source(path: &Path, input: &File, before: &fs::Metadata) -> FileResult<()> {
@@ -650,6 +667,27 @@ pub(super) fn verify_file(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn manifest_comparison_checks_the_short_last_page() {
+        use crate::files::MAX_MANIFEST_PAGE_CHUNKS;
+
+        let summary = Manifest {
+            hash: blake3::hash(b"table comparison").to_hex().to_string(),
+            size: (MAX_MANIFEST_PAGE_CHUNKS * CHUNK_SIZE + 1) as u64,
+        };
+        let table = |last: u8| {
+            let mut file = tempfile::tempfile().unwrap();
+            write_header(&mut file, &summary).unwrap();
+            file.write_all(&[0; MAX_MANIFEST_PAGE_CHUNKS * 32]).unwrap();
+            file.write_all(&[last; 32]).unwrap();
+            ManifestFile::from_file(file, &summary.hash).unwrap()
+        };
+        assert!(matches!(
+            compare_manifests(&mut table(1), &mut table(2), &CancellationToken::new()),
+            Err(FileError::Integrity("immutable manifest changed"))
+        ));
+    }
 
     #[cfg(any(target_os = "android", target_vendor = "apple", target_os = "linux"))]
     #[test]
