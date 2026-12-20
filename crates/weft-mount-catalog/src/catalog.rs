@@ -1164,11 +1164,16 @@ mod file_lifecycle_contract {
         (root, store, url)
     }
 
-    async fn metadata(db: &impl ConnectionTrait) -> (i32, String) {
+    async fn metadata(db: &impl ConnectionTrait) -> (i32, String, i64, String) {
         let row = db
             .query_one(
                 Query::select()
-                    .columns([Alias::new("schema_version"), Alias::new("owner_id")])
+                    .columns([
+                        Alias::new("schema_version"),
+                        Alias::new("owner_id"),
+                        Alias::new("writer_epoch"),
+                        Alias::new("writer_holder_id"),
+                    ])
                     .from(Alias::new("weft_metadata"))
                     .and_where(Expr::col(Alias::new("id")).eq(1)),
             )
@@ -1178,6 +1183,8 @@ mod file_lifecycle_contract {
         (
             row.try_get("", "schema_version").unwrap(),
             row.try_get("", "owner_id").unwrap(),
+            row.try_get("", "writer_epoch").unwrap(),
+            row.try_get("", "writer_holder_id").unwrap(),
         )
     }
 
@@ -1221,8 +1228,16 @@ mod file_lifecycle_contract {
                         Alias::new("id"),
                         Alias::new("schema_version"),
                         Alias::new("owner_id"),
+                        Alias::new("writer_epoch"),
+                        Alias::new("writer_holder_id"),
                     ])
-                    .values_panic([1.into(), original.0.into(), original.1.clone().into()]),
+                    .values_panic([
+                        1.into(),
+                        original.0.into(),
+                        original.1.clone().into(),
+                        original.2.into(),
+                        original.3.clone().into(),
+                    ]),
             )
             .await
             .unwrap();
