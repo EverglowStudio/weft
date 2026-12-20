@@ -333,6 +333,61 @@ fn owned_stream_incomplete_overflow_cancel_and_mutated_candidates_never_publish(
 }
 
 #[test]
+fn owned_stream_dedup_verifies_the_existing_object_exactly_once() {
+    use weft_core::diagnostics::{
+        Outcome,
+        file_io::{self, Counter, Task, TaskKind},
+    };
+
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("cas");
+    let store = FileStore::open(&root).unwrap();
+    let bytes: Vec<u8> = (0..2 * CHUNK_SIZE + 193).map(|n| (n % 251) as u8).collect();
+    let seed = temp.path().join("seed");
+    fs::write(&seed, &bytes).unwrap();
+    let expected = store.import_file(&seed).unwrap();
+    let path = store.ready_path(&expected.hash).unwrap();
+    let inode = fs::metadata(&path).unwrap().ino();
+    let recovery = temp.path().join("duplicate");
+    let stop = CancellationToken::new();
+    let mut writer = store.create_owned_file(&recovery, expected.size).unwrap();
+    writer.write(&bytes, &stop).unwrap();
+    let owned = writer.finish(&stop).unwrap();
+    assert_eq!(owned.manifest(), &expected);
+
+    // Isolate sealing from the writer's incremental hashes and the final readiness check.
+    let task = Task::begin(TaskKind::Ingest, None);
+    let run = task.run_id();
+    let sealed = task
+        .context()
+        .scope_sync(|| store.seal_owned_stream_cancellable(owned, &stop))
+        .unwrap();
+    task.finish(Outcome::Succeeded, true);
+    let observed = file_io::snapshot()
+        .completed
+        .into_iter()
+        .find(|value| value.run_id == run)
+        .unwrap();
+    assert_eq!(sealed, expected);
+    assert_eq!(observed.count(Counter::DedupHits), 1);
+    assert_eq!(observed.count(Counter::ReadBytes), expected.size);
+    assert_eq!(observed.count(Counter::WholeHashBytes), expected.size);
+    assert_eq!(observed.count(Counter::ChunkHashBytes), expected.size);
+    assert_eq!(observed.count(Counter::WholeHashPasses), 1);
+    assert_eq!(observed.count(Counter::WholeHashCompleted), 1);
+    assert_eq!(observed.count(Counter::ChunkHashPasses), 1);
+    assert_eq!(observed.count(Counter::ChunkHashCompleted), 1);
+    assert_eq!(observed.count(Counter::CopyPasses), 0);
+    assert_eq!(observed.count(Counter::WriteBytes), 0);
+    assert_eq!(fs::metadata(&path).unwrap().ino(), inode);
+    assert_eq!(fs::read(recovery).unwrap(), bytes);
+    drop(store);
+    let reopened = FileStore::open(&root).unwrap();
+    assert_eq!(reopened.ready_path(&expected.hash).unwrap(), path);
+    assert_eq!(fs::read(path).unwrap(), bytes);
+}
+
+#[test]
 fn owned_stream_dedup_corruption_and_store_binding_keep_immutable_identity() {
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path().join("cas");
