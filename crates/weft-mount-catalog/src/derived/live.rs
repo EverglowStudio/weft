@@ -15,7 +15,11 @@ mod unlink;
 
 /// Runtime directory aliases cannot collide with persisted occurrences or each other.
 pub const FIRST_DIRECTORY_ALIAS: i64 = 1 << 62;
+/// Bits 0..37 identify the physical anchor. Bits 37..62 hold the alias
+/// ordinal within that anchor, so native clients can filter a whole root.
+pub const DIRECTORY_ALIAS_ROOT_MASK: u64 = shared::SHARED_INODE_MASK;
 const MAX_DIRECTORY_ALIASES: usize = 1_000_000;
+const _: () = assert!(MAX_DIRECTORY_ALIASES <= 1 << (62 - shared::SHARED_INODE_BITS));
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum LiveChangeKind {
@@ -50,9 +54,9 @@ struct DeferredDirectory {
 struct Aliases {
     directories: BTreeMap<(String, i64), Directory>,
     active_roots: BTreeMap<(String, String), i64>,
-    occurrences: BTreeMap<(String, i64, i64), i64>,
+    occurrences: BTreeMap<(String, i64), BTreeMap<i64, i64>>,
     deferred: BTreeMap<(String, OccurrenceId), DeferredDirectory>,
-    next: i64,
+    alias_count: usize,
 }
 
 #[derive(Clone, Default)]
@@ -121,9 +125,9 @@ impl Boundaries {
             aliases
                 .directories
                 .retain(|(m, _), dir| !(m == mount && dir.boundary == boundary));
-            aliases
-                .occurrences
-                .retain(|(m, a, _), _| !(m == mount && *a == anchor));
+            if let Some(group) = aliases.occurrences.remove(&(mount.to_owned(), anchor)) {
+                aliases.alias_count -= group.len();
+            }
         }
     }
 
@@ -139,18 +143,28 @@ impl Boundaries {
 
     fn occurrence(&self, mount: &str, dir: &Directory, file: i64) -> CatalogResult<OccurrenceId> {
         let mut aliases = self.0.lock().expect("live directory aliases");
-        let key = (mount.to_owned(), dir.anchor, file);
-        if let Some(alias) = aliases.occurrences.get(&key) {
+        let key = (mount.to_owned(), dir.anchor);
+        if let Some(alias) = aliases
+            .occurrences
+            .get(&key)
+            .and_then(|group| group.get(&file))
+        {
             return Ok(OccurrenceId(*alias as u64));
         }
-        if aliases.occurrences.len() >= MAX_DIRECTORY_ALIASES {
+        if aliases.alias_count >= MAX_DIRECTORY_ALIASES {
             return Err(CatalogError::Capacity);
         }
+        if dir.anchor < 2 || dir.anchor as u64 > DIRECTORY_ALIAS_ROOT_MASK {
+            return Err(CatalogError::Schema);
+        }
+        // Groups are removed only as a whole, when their physical anchor
+        // is unpublished. Physical occurrences are never reused.
+        let group = aliases.occurrences.entry(key).or_default();
         let alias = FIRST_DIRECTORY_ALIAS
-            .checked_add(aliases.next)
-            .ok_or(CatalogError::Capacity)?;
-        aliases.next = aliases.next.checked_add(1).ok_or(CatalogError::Capacity)?;
-        aliases.occurrences.insert(key, alias);
+            | ((group.len() as i64) << shared::SHARED_INODE_BITS)
+            | dir.anchor;
+        group.insert(file, alias);
+        aliases.alias_count += 1;
         aliases.directories.insert(
             (mount.into(), alias),
             Directory {
@@ -162,6 +176,46 @@ impl Boundaries {
         );
         Ok(OccurrenceId(alias as u64))
     }
+}
+
+#[test]
+fn interleaved_directory_aliases_retain_their_exact_anchor_and_budget() {
+    let registry = Boundaries::default();
+    let roots = [3, DIRECTORY_ALIAS_ROOT_MASK as i64].map(|anchor| Directory {
+        boundary: anchor.to_string(),
+        anchor,
+        anchor_file: FileId(anchor as u64),
+        file: None,
+    });
+    for root in &roots {
+        registry
+            .0
+            .lock()
+            .unwrap()
+            .active_roots
+            .insert(("mount".to_owned(), root.boundary.clone()), root.anchor);
+    }
+    let mut previous = None;
+    for file in 100..132 {
+        for root in &roots {
+            let id = registry.occurrence("mount", root, file).unwrap();
+            assert!(id.0 >= FIRST_DIRECTORY_ALIAS as u64);
+            assert!(previous.is_none_or(|last| id.0 > last));
+            previous = Some(id.0);
+            assert_eq!(id.0 & DIRECTORY_ALIAS_ROOT_MASK, root.anchor as u64);
+            assert_eq!(registry.occurrence("mount", root, file).unwrap(), id);
+            assert_eq!(registry.get("mount", id).unwrap().file, Some(file));
+        }
+    }
+    assert_eq!(registry.0.lock().unwrap().alias_count, 64);
+    registry.remove_root("mount", &roots[0].boundary);
+    assert_eq!(registry.0.lock().unwrap().alias_count, 32);
+    assert_eq!(
+        registry.occurrence("mount", &roots[1], 131).unwrap().0,
+        previous.unwrap()
+    );
+    registry.remove_root("mount", &roots[1].boundary);
+    assert_eq!(registry.0.lock().unwrap().alias_count, 0);
 }
 
 fn model_to_native_row(model: &vfs_entry::Model) -> read::NativeRow {
@@ -392,13 +446,6 @@ impl CatalogStore {
 
     pub fn is_live_derived_directory(&self, mount: &str, id: OccurrenceId) -> bool {
         self.live_derived.get(mount, id).is_some()
-    }
-
-    /// The public occurrence that owns this session's live directory alias.
-    pub fn live_directory_anchor(&self, mount: &str, id: OccurrenceId) -> Option<OccurrenceId> {
-        self.live_derived
-            .get(mount, id)
-            .map(|dir| OccurrenceId(dir.anchor as u64))
     }
 
     pub fn live_derived_roots(&self, mount: &str) -> Vec<u64> {

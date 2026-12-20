@@ -32,7 +32,10 @@ mod types;
 pub use active::{ActiveEntries, EntryLease, OpenFile};
 pub use catalog::CatalogStore;
 pub use derived::MAX_DERIVED_GENERATIONS;
-pub use derived::live::{DeferredLiveChanges, FIRST_DIRECTORY_ALIAS, LiveChange, LiveChangeKind};
+pub use derived::live::{
+    DIRECTORY_ALIAS_ROOT_MASK, DeferredLiveChanges, FIRST_DIRECTORY_ALIAS, LiveChange,
+    LiveChangeKind,
+};
 pub use derived::retirement::RETIRING_BATCH_LIMIT;
 pub use derived::shared::shared_occurrence_ordinal;
 pub use derived_types::*;

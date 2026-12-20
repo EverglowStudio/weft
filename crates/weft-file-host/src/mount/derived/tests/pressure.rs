@@ -311,17 +311,17 @@ async fn duplicate_dirt_drains_after_ten_minutes_of_hot_and_cold_writes() {
     }
     // A slow watcher needs both roots and both aliases, while a current
     // watcher must leave the other view's cached names alone.
-    assert_eq!(
-        notices.since(0, inner).roots,
-        [roots.clone(), aliases.clone()].concat()
-    );
+    let both = notices.since(0, inner);
+    assert_eq!(both.roots, roots);
+    assert!(aliases.iter().all(|&alias| both.affects_directory(alias)));
     let last = notices.since(after - 1, inner);
     let index = roots
         .iter()
         .position(|root| *root == last.roots[0])
         .unwrap();
-    assert_eq!(last.roots, [roots[index], aliases[index]]);
-    assert_eq!(last.first_alias, u64::MAX);
+    assert_eq!(last.roots, [roots[index]]);
+    assert!(last.affects_directory(aliases[index]));
+    assert!(!last.affects_directory(aliases[1 - index]));
     inner.items.lock().unwrap().clear();
     {
         let builds = titles.builds.lock().unwrap();

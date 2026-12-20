@@ -659,14 +659,15 @@ impl MountBridge {
                         after,
                     }) => result?,
                 };
+                // Swift advances its watch revision on receipt. Resolve the
+                // entire batch under one native item snapshot before returning.
                 let native_ids = if change.revision != after && change.first_alias != 0 {
                     lock(&inner.state)
                         .items
                         .iter()
                         .filter(|(_, item)| {
                             item.kind == EntryKind::Directory
-                                && (item.identity.occurrence_id >= change.first_alias
-                                    || change.roots.contains(&item.identity.occurrence_id))
+                                && change.affects_directory(item.identity.occurrence_id)
                         })
                         .map(|(&id, _)| id)
                         .collect()

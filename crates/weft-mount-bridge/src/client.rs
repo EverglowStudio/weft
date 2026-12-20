@@ -369,7 +369,13 @@ impl Validate for WatchLiveDirectoriesRequest {
 }
 impl Validate for LiveDirectoryChanges {
     fn validate(&self) -> Result<()> {
-        bound(self.roots.len() <= 32 && self.roots.iter().all(|id| *id >= 2))
+        bound(
+            self.roots.len() <= 32
+                && self
+                    .roots
+                    .iter()
+                    .all(|id| (2..=Self::ALIAS_ROOT_MASK).contains(id)),
+        )
     }
 }
 impl Validate for DirectoryPage {

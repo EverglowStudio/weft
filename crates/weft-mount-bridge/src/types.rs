@@ -333,8 +333,27 @@ pub struct WatchLiveDirectoriesRequest {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct LiveDirectoryChanges {
     pub revision: u64,
+    /// Physical anchors changed since the requested revision.
     pub roots: Vec<u64>,
+    /// Beginning of the session-local directory alias range.
     pub first_alias: u64,
+}
+
+impl LiveDirectoryChanges {
+    // The host checks this against the catalog's physical inode encoding.
+    pub const ALIAS_ROOT_MASK: u64 = (1 << 37) - 1;
+
+    pub fn affects_directory(&self, occurrence: u64) -> bool {
+        if self.first_alias == 0 {
+            return false;
+        }
+        let anchor = if occurrence >= self.first_alias {
+            occurrence & Self::ALIAS_ROOT_MASK
+        } else {
+            occurrence
+        };
+        self.roots.contains(&anchor)
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]

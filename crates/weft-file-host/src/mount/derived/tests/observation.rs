@@ -293,18 +293,23 @@ async fn scheduler_logs_both_refresh_lanes_to_the_host_without_a_global_subscrib
 
 #[tokio::test]
 async fn live_refresh_distinguishes_no_native_work_from_failure_after_catalog_commit() {
-    for held in [false, true] {
+    for (held, retire_error) in [(false, false), (true, false), (false, true)] {
         let (_temp, host, mount, next) = candidate(true, RefreshLane::Background).await;
         let inner = &mount.inner;
+        let anchor = inner
+            .catalog
+            .applied_lookup(&next.mount_id, next.parent, &next.name)
+            .await
+            .unwrap()
+            .unwrap();
+        let mut receiver = inner.directory_changes.subscribe();
+        let before = receiver.borrow_and_update().revision;
+        inner
+            .test_fail_retire_unlinks
+            .store(retire_error, Ordering::SeqCst);
         if held {
             // A real held directory requires native changes. The detached publisher
             // rejects them after the catalog has already committed the new root.
-            let anchor = inner
-                .catalog
-                .applied_lookup(&next.mount_id, next.parent, &next.name)
-                .await
-                .unwrap()
-                .unwrap();
             let session = wire::MountSession {
                 mount_id: next.mount_id.clone(),
                 session_id: id(),
@@ -317,6 +322,20 @@ async fn live_refresh_distinguishes_no_native_work_from_failure_after_catalog_co
                 .unwrap();
         }
         let (result, records) = observed_refresh(&mount, &next, RefreshLane::Background).await;
+        assert!(receiver.has_changed().unwrap());
+        let observed = receiver.borrow_and_update().clone();
+        assert_eq!(observed.revision, before + 1);
+        assert_eq!(
+            observed.since(before, inner).roots,
+            [anchor.occurrence_id.0]
+        );
+        assert!(
+            inner
+                .catalog
+                .deferred_live_generations(&next.mount_id)
+                .is_empty()
+        );
+        assert!(!receiver.has_changed().unwrap());
         inner.items.lock().unwrap().clear();
         assert_eq!(records.len(), 3);
         assert_eq!(records[1]["stage"], "catalog_committed");
@@ -337,6 +356,13 @@ async fn live_refresh_distinguishes_no_native_work_from_failure_after_catalog_co
             ));
             assert_eq!(end["stage"], "failed");
             assert_eq!(end["failed_at"], "native_changes");
+        } else if retire_error {
+            assert!(matches!(
+                result,
+                Err(Error::Catalog(CatalogError::Conflict))
+            ));
+            assert_eq!(end["stage"], "failed");
+            assert_eq!(end["failed_at"], "retire_unlinks");
         } else {
             assert!(matches!(result, Ok(DerivedRefreshStep::More)));
             assert_eq!(end["stage"], "completed");

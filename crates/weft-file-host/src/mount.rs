@@ -207,7 +207,9 @@ struct Inner {
     derived_failure: watch::Sender<Option<Error>>,
     directory_changes: watch::Sender<live::DirectoryChanges>,
     live_publications: live::Publications,
-    derived_blocked: Mutex<BTreeMap<String, weft_mount_catalog::CatalogCursor>>,
+    derived_blocked: Mutex<derived::BlockedInputs>,
+    #[cfg(test)]
+    test_fail_retire_unlinks: std::sync::atomic::AtomicBool,
     #[cfg(test)]
     test_derived_switch: Mutex<Option<TestDerivedSwitch>>,
     /// Ordinary snapshots and dirty mutations share one ordering point. No
@@ -397,6 +399,8 @@ impl MountHost {
             directory_changes: watch::channel(Default::default()).0,
             live_publications: live::Publications::default(),
             derived_blocked: Mutex::new(BTreeMap::new()),
+            #[cfg(test)]
+            test_fail_retire_unlinks: Default::default(),
             #[cfg(test)]
             test_derived_switch: Mutex::new(None),
             snapshots: Arc::new(tokio::sync::RwLock::new(())),

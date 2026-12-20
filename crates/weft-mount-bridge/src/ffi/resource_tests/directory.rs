@@ -36,6 +36,7 @@ struct DirectoryFixture {
     leases: Mutex<BTreeMap<String, ItemRequest>>,
     release_ids: Mutex<Vec<String>>,
     retains: Mutex<BTreeMap<String, ItemRequest>>,
+    changes: Mutex<LiveDirectoryChanges>,
     pages: AtomicUsize,
     filtered_prefix: bool,
     dot_cursors: Mutex<Vec<String>>,
@@ -118,6 +119,7 @@ impl DirectoryFixture {
             leases: Mutex::default(),
             release_ids: Mutex::default(),
             retains: Mutex::default(),
+            changes: Mutex::default(),
             pages: AtomicUsize::new(0),
             filtered_prefix: false,
             dot_cursors: Mutex::default(),
@@ -288,11 +290,16 @@ impl MountService for DirectoryFixture {
     unsupported!(disconnect, MountSession, ());
     unsupported!(synchronize, MountSession, ());
     unsupported!(statistics, MountSession, VolumeStatistics);
-    unsupported!(
-        watch_live_directories,
-        WatchLiveDirectoriesRequest,
-        LiveDirectoryChanges
-    );
+    fn watch_live_directories(
+        &self,
+        request: WatchLiveDirectoriesRequest,
+    ) -> MountFuture<'_, LiveDirectoryChanges> {
+        async move {
+            assert_eq!(request.session, self.info.session);
+            Ok(lock(&self.changes).clone())
+        }
+        .boxed()
+    }
     unsupported!(readlink, ItemRequest, String);
     unsupported!(set_attributes, SetAttributesRequest, Snapshot);
     unsupported!(get_xattr, XattrRequest, Vec<u8>);
@@ -398,6 +405,83 @@ impl Server {
         let _ = self.stop.send(());
         self.task.await.unwrap();
     }
+}
+
+#[tokio::test]
+async fn live_watch_returns_all_and_only_the_changed_roots_native_aliases() {
+    let fixture = DirectoryFixture::with_count(67);
+    let server = Server::start(fixture.clone()).await;
+    let bridge = MountBridge::new(server.client.clone(), fixture.info.clone());
+    let root = bridge
+        .retain_item(bridge.root_item().await.unwrap())
+        .unwrap();
+    let first_alias = 1_u64 << 62;
+    let mut expected = [Vec::new(), Vec::new()];
+    let mut retained = Vec::new();
+    for (i, mut row) in fixture.rows.iter().cloned().enumerate() {
+        let anchor = 10 + (i % 2) as u64;
+        let occurrence = match i {
+            0 | 1 => anchor,
+            // A shared (non-live) occurrence also has the same low bits.
+            66 => (1 << 61) | anchor,
+            _ => first_alias | (((i / 2 - 1) as u64) << 37) | anchor,
+        };
+        row.entry.occurrence_id = occurrence;
+        row.native_incarnation = occurrence;
+        let token = uuid();
+        lock(&fixture.retains).insert(
+            token.clone(),
+            ItemRequest {
+                session: fixture.info.session.clone(),
+                item: row.entry.identity(),
+                native_incarnation: occurrence,
+            },
+        );
+        row.retain_id = Some(token);
+        bridge
+            .inner
+            .reserve_retain()
+            .unwrap()
+            .receive(&row)
+            .unwrap();
+        let native = bridge.retain_item(row).unwrap();
+        retained.push(native);
+        if i < 66 {
+            expected[i % 2].push(native);
+        }
+    }
+    // One Swift watch completion must include the root and all 32 aliases.
+    // The next request immediately carries the returned revision.
+    let mut after = 0;
+    for (index, matches) in expected.iter().enumerate() {
+        *lock(&fixture.changes) = LiveDirectoryChanges {
+            revision: after + 1,
+            roots: vec![10 + index as u64],
+            first_alias,
+        };
+        let update = bridge.watch_live_directories(after).await.unwrap();
+        assert_eq!(update.revision, after + 1);
+        assert_eq!(update.native_ids.len(), 33);
+        assert_eq!(&update.native_ids, matches);
+        assert!(
+            expected[1 - index]
+                .iter()
+                .all(|id| !update.native_ids.contains(id))
+        );
+        after = update.revision;
+        assert!(
+            bridge
+                .watch_live_directories(after)
+                .await
+                .unwrap()
+                .native_ids
+                .is_empty()
+        );
+    }
+    for native in retained {
+        bridge.reclaim_item(native).await.unwrap();
+    }
+    server.close(&bridge, root).await;
 }
 
 #[tokio::test]

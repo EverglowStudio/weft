@@ -4,7 +4,10 @@ pub(super) mod observation;
 use super::{Inner, MountHost};
 use crate::{Error, Result};
 use futures::FutureExt;
-use std::collections::{BTreeMap, BTreeSet};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    sync::Arc,
+};
 use tokio_util::sync::CancellationToken;
 use weft_mount_catalog::{
     CatalogCursor, CatalogError, DerivedBinding, DerivedGeneration, DerivedInputVersion,
@@ -49,6 +52,11 @@ pub(super) struct RefreshRound {
     lane: RefreshLane,
     waiting: BTreeSet<String>,
     last: Option<String>,
+    #[cfg(test)]
+    after_scan: Option<(
+        tokio::sync::oneshot::Sender<bool>,
+        tokio::sync::oneshot::Receiver<()>,
+    )>,
 }
 
 impl RefreshLane {
@@ -57,11 +65,21 @@ impl RefreshLane {
             lane: self,
             waiting: BTreeSet::new(),
             last: None,
+            #[cfg(test)]
+            after_scan: None,
         }
     }
 }
 
 impl RefreshRound {
+    #[cfg(test)]
+    async fn scanned(&mut self, has_work: bool) {
+        if let Some((reached, resume)) = self.after_scan.take() {
+            reached.send(has_work).unwrap();
+            resume.await.unwrap();
+        }
+    }
+
     // A sync can dirty the leader during publication or while the lane waits
     // for a slot. Keep only boundary IDs across those waits. The remaining
     // siblings get their turns before the leader can win on shortest lag again.
@@ -115,8 +133,18 @@ fn derived_refresh_lag(row: &DerivedGeneration) -> u64 {
     }
 }
 
-fn prune_blocked(blocked: &mut BTreeMap<String, CatalogCursor>, rows: &[DerivedGeneration]) {
+// A failure belongs to one attempt, even if a manual retry blocks the same
+// cursor again. A scan can retire only the exact entries it started with.
+pub(super) type BlockedInputs = BTreeMap<String, Arc<CatalogCursor>>;
+
+fn prune_blocked(blocked: &mut BlockedInputs, before: &BlockedInputs, rows: &[DerivedGeneration]) {
     blocked.retain(|boundary_id, cursor| {
+        if !before
+            .get(boundary_id)
+            .is_some_and(|prior| Arc::ptr_eq(prior, cursor))
+        {
+            return true;
+        }
         rows.iter().any(|row| {
             row.phase == DerivedPhase::Current
                 && row.boundary_id == *boundary_id
@@ -131,14 +159,14 @@ fn prune_blocked(blocked: &mut BTreeMap<String, CatalogCursor>, rows: &[DerivedG
 fn boundary_needs_work(
     rows: &[DerivedGeneration],
     current: &DerivedGeneration,
-    blocked: &BTreeMap<String, CatalogCursor>,
+    blocked: &BlockedInputs,
 ) -> bool {
     let candidate = publication_candidate(rows, current);
     // A failed cleanup can leave a preparation at the blocked head.
     if candidate.is_some_and(|row| row.phase == DerivedPhase::Preparing) {
         return true;
     }
-    if blocked.get(&current.boundary_id) == Some(&current.dirty) {
+    if blocked.get(&current.boundary_id).map(Arc::as_ref) == Some(&current.dirty) {
         return false;
     }
     candidate.is_some()
@@ -939,12 +967,9 @@ impl Inner {
     }
 
     fn clear_derived_failure_if_unblocked(&self) {
-        if self
-            .derived_blocked
-            .lock()
-            .expect("derived blocked")
-            .is_empty()
-        {
+        // Keep the empty check and watch clear ordered against a new failure.
+        let blocked = self.derived_blocked.lock().expect("derived blocked");
+        if blocked.is_empty() {
             self.derived_failure.send_if_modified(|current| {
                 if current.is_some() {
                     *current = None;
@@ -999,6 +1024,11 @@ impl Inner {
         if lane != RefreshLane::Foreground && self.retire_derived().await? {
             return Ok(DerivedRefreshStep::More);
         }
+        let before = self
+            .derived_blocked
+            .lock()
+            .expect("derived blocked")
+            .clone();
         self.catalog
             .dirty_derived(&self.options.catalog.mount_id)
             .await?;
@@ -1007,11 +1037,14 @@ impl Inner {
             .has_derived_refresh_work(&self.options.catalog.mount_id)
             .await?
         {
+            #[cfg(test)]
+            round.scanned(false).await;
             *round = lane.round();
-            self.derived_blocked
-                .lock()
-                .expect("derived blocked")
-                .clear();
+            prune_blocked(
+                &mut self.derived_blocked.lock().expect("derived blocked"),
+                &before,
+                &[],
+            );
             self.clear_derived_failure_if_unblocked();
             return Ok(DerivedRefreshStep::Idle);
         }
@@ -1019,6 +1052,8 @@ impl Inner {
             .catalog
             .derived_generations(&self.options.catalog.mount_id)
             .await?;
+        #[cfg(test)]
+        round.scanned(true).await;
         // Real native recovery owns every existing intent, including a lost
         // observer after rename. Never invent a new operation for that candidate.
         let pending = self
@@ -1027,7 +1062,7 @@ impl Inner {
             .await?;
         {
             let mut blocked = self.derived_blocked.lock().expect("derived blocked");
-            prune_blocked(&mut blocked, &rows);
+            prune_blocked(&mut blocked, &before, &rows);
         }
         let eligible = |row: &DerivedGeneration, pending: &[GenerationPublication]| {
             row.phase == DerivedPhase::Current
@@ -1101,6 +1136,7 @@ impl Inner {
                 .lock()
                 .expect("derived blocked")
                 .get(&current.boundary_id)
+                .map(Arc::as_ref)
                 == Some(&current.dirty)
             {
                 continue;
@@ -1157,7 +1193,7 @@ impl Inner {
                         // bounded prune wakeups must not spin a failing plan.
                         let more = {
                             let mut blocked = self.derived_blocked.lock().expect("derived blocked");
-                            blocked.insert(current.boundary_id.clone(), attempted);
+                            blocked.insert(current.boundary_id.clone(), Arc::new(attempted));
                             rows.iter()
                                 .filter(|row| eligible(row, &pending))
                                 .any(|row| boundary_needs_work(&rows, row, &blocked))
@@ -1630,6 +1666,122 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn background_publishes_the_waiting_sibling_before_refreshing_the_leader_again() {
         waiting_sibling_progress(b"view-a").await;
+    }
+
+    #[tokio::test]
+    async fn foreground_scan_cannot_clear_a_later_background_failure() {
+        for has_work in [false, true] {
+            let views = Arc::new(SiblingViews::default());
+            let (_temp, host, mount) = open_derived_mount(views.clone()).await;
+            let inner = &mount.inner;
+            let config = &inner.options.catalog;
+            let request = |name: &str| DerivedMount {
+                boundary_id: id(),
+                parent: OccurrenceId::ROOT,
+                name: name.into(),
+                plan: DerivedPlan {
+                    format: 1,
+                    bytes: b"empty-recent".to_vec(),
+                    digest: "a".repeat(64),
+                    root: DerivedDirectory {
+                        key: name.as_bytes().to_vec(),
+                    },
+                },
+            };
+            let background = request("view-a");
+            let next = mount.prepare_derived(background.clone()).await.unwrap();
+            settle_switch(
+                inner.catalog.clone(),
+                GenerationSwitch {
+                    operation_id: id(),
+                    next,
+                    expected: None,
+                },
+            )
+            .await
+            .unwrap();
+            // An unrelated first preparation forces the rows scan. Without
+            // it the same interleaving exercises the no-work fast path.
+            let preparing = if has_work {
+                Some(
+                    inner
+                        .catalog
+                        .begin_derived(&config.mount_id, &request("view-b"))
+                        .await
+                        .unwrap(),
+                )
+            } else {
+                None
+            };
+            let (scanned, reached) = tokio::sync::oneshot::channel();
+            let (release, resume) = tokio::sync::oneshot::channel();
+            let current = inner
+                .catalog
+                .current_derived_generation(&config.mount_id, &background.boundary_id)
+                .await
+                .unwrap()
+                .unwrap();
+            assert!(!boundary_is_dirty(&current));
+            if has_work {
+                // The other lane replaces an older entry under the same key.
+                inner.derived_blocked.lock().unwrap().insert(
+                    background.boundary_id.clone(),
+                    Arc::new(current.dirty.clone()),
+                );
+            }
+            let mut foreground = RefreshLane::Foreground.round();
+            foreground.after_scan = Some((scanned, resume));
+            let mut scan = Box::pin(inner.refresh_derived(&mut foreground));
+            tokio::select! {
+                result = reached => assert_eq!(result.unwrap(), has_work),
+                _ = &mut scan => panic!("foreground skipped scan barrier"),
+            }
+            let head = inner
+                .store
+                .item_mutate(
+                    &config.space,
+                    &id(),
+                    None,
+                    &[ItemMutation::SetTitle {
+                        item: ItemRef::Id(config.root_item_id.clone()),
+                        title: "newer head".into(),
+                    }],
+                )
+                .await
+                .unwrap()
+                .state
+                .change_head;
+            assert_eq!(head, current.dirty.through + 1);
+            views.fail_a.store(true, Ordering::SeqCst);
+            views.finish_a.notify_one();
+            let mut lane = RefreshLane::Background.round();
+            assert!(!inner.refresh_step(&mut lane).await);
+            let failed = inner.derived_blocked.lock().unwrap()[&background.boundary_id].clone();
+            assert_eq!(failed.through, head);
+            release.send(()).unwrap();
+            assert!(matches!(scan.await.unwrap(), DerivedRefreshStep::Idle));
+            assert!(Arc::ptr_eq(
+                &failed,
+                &inner.derived_blocked.lock().unwrap()[&background.boundary_id]
+            ));
+            assert!(matches!(
+                mount.derived_failure().borrow().as_ref(),
+                Some(Error::Catalog(CatalogError::Unsupported))
+            ));
+            assert!(matches!(
+                inner.refresh_derived(&mut lane).await.unwrap(),
+                DerivedRefreshStep::Idle
+            ));
+            assert_eq!(views.a_plan_calls.load(Ordering::SeqCst), 1);
+            if let Some(row) = preparing {
+                inner
+                    .catalog
+                    .release_derived(&config.mount_id, &row.binding.generation_id)
+                    .await
+                    .unwrap();
+            }
+            host.close().await.unwrap();
+        }
     }
 
     async fn waiting_sibling_progress(key: &[u8]) {

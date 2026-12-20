@@ -67,69 +67,50 @@ impl DirectoryChanges {
                 .filter_map(|(&root, &changed)| (changed > after).then_some(root))
                 .collect()
         };
-        let held = if roots.is_empty() {
-            Vec::new()
-        } else {
-            inner.held_directory_occurrences()
-        };
-        let aliases = held
-            .into_iter()
-            .filter(|id| id.0 >= catalog::FIRST_DIRECTORY_ALIAS as u64)
-            .filter_map(|id| {
-                inner
-                    .catalog
-                    .live_directory_anchor(mount, id)
-                    .map(|root| (id.0, root.0))
-            });
-        notification(self.revision, roots, aliases)
-    }
-}
-
-// The bridge invalidates exact occurrences plus the suffix starting at
-// first_alias. NativeItems supplies unique aliases in ascending order.
-fn notification(
-    revision: u64,
-    mut roots: Vec<u64>,
-    aliases: impl Iterator<Item = (u64, u64)>,
-) -> wire::LiveDirectoryChanges {
-    let mut first_alias = u64::MAX;
-    let anchors = roots.len();
-    for (alias, root) in aliases {
-        if roots[..anchors].binary_search(&root).is_ok() {
-            if roots.len() == catalog::MAX_DERIVED_BOUNDARIES {
-                first_alias = alias;
-                break;
-            }
-            roots.push(alias);
-        }
-    }
-    wire::LiveDirectoryChanges {
-        revision,
-        roots,
-        first_alias,
-    }
-}
-
-#[test]
-fn bounded_notifications_cover_every_changed_alias_and_exclude_unrelated_roots() {
-    let first = catalog::FIRST_DIRECTORY_ALIAS as u64;
-    for changed in [0, 30, 31, 32, 80] {
-        let aliases = (0..changed * 2).map(|i| (first + i, 2 + i % 2));
-        let notice = notification(7, vec![2], aliases.clone());
-        assert_eq!(notice.roots.len(), (1 + changed as usize).min(32));
-        assert!(!notice.roots.contains(&3));
-        for (alias, root) in aliases {
-            let matches = notice.roots.contains(&alias) || alias >= notice.first_alias;
-            if root == 2 || changed <= 31 {
-                assert_eq!(matches, root == 2);
-            }
+        wire::LiveDirectoryChanges {
+            revision: self.revision,
+            roots,
+            first_alias: catalog::FIRST_DIRECTORY_ALIAS as u64,
         }
     }
 }
+
+const _: () =
+    assert!(wire::LiveDirectoryChanges::ALIAS_ROOT_MASK == catalog::DIRECTORY_ALIAS_ROOT_MASK);
+const _: () = assert!(catalog::MAX_DERIVED_BOUNDARIES <= 32);
 
 struct Registration<'a> {
     owner: &'a Publications,
     operation: String,
+}
+
+/// A committed switch cannot be rolled back by a native callback or cleanup
+/// error. Expose the new names before waking watchers, even on cancellation.
+struct CommittedRefresh<'a> {
+    inner: &'a Inner,
+    root: Option<catalog::OccurrenceId>,
+    deferred: Option<catalog::DeferredLiveChanges>,
+}
+
+impl CommittedRefresh<'_> {
+    fn notify(&mut self) -> Result<()> {
+        drop(self.deferred.take());
+        let Some(root) = self.root.take() else {
+            return Ok(());
+        };
+        let mount = &self.inner.options.catalog.mount_id;
+        let notified = self.inner.directory_changes.send_if_modified(|changes| {
+            changes.publish(root.0, &self.inner.catalog.live_derived_roots(mount))
+        });
+        notified.then_some(()).ok_or(Error::Capacity)
+    }
+}
+
+impl Drop for CommittedRefresh<'_> {
+    fn drop(&mut self) {
+        // Preserve the original publication failure on an early return.
+        let _ = self.notify();
+    }
 }
 
 impl Drop for Registration<'_> {
@@ -239,6 +220,11 @@ impl Inner {
             self.catalog.publish_live_derived(&switch).await?;
             (deferred, changes)
         };
+        let mut committed = CommittedRefresh {
+            inner: self,
+            root: Some(root),
+            deferred: Some(deferred),
+        };
         publication.catalog_committed();
         for change in changes {
             let registration = self.live_publications.register(change.clone())?;
@@ -256,18 +242,22 @@ impl Inner {
             }
         }
         publication.native_finished();
-        drop(deferred);
+        drop(committed.deferred.take());
         {
             let _order = self.snapshots.write().await;
+            #[cfg(test)]
+            if self
+                .test_fail_retire_unlinks
+                .swap(false, std::sync::atomic::Ordering::SeqCst)
+            {
+                return Err(catalog::CatalogError::Conflict.into());
+            }
             self.catalog
                 .retire_live_unlinks(mount, &switch.next.boundary_id)
                 .await?;
         }
         publication.stage = "notify";
-        let notified = self.directory_changes.send_if_modified(|changes| {
-            changes.publish(root.0, &self.catalog.live_derived_roots(mount))
-        });
-        notified.then_some(()).ok_or(Error::Capacity)
+        committed.notify()
     }
 
     pub(super) async fn live_publication_callback(
