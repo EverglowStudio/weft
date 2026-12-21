@@ -7,6 +7,65 @@ use tokio::sync::oneshot;
 use weft_mount_bridge::{self as wire, MountService};
 use weft_mount_publisher as publisher;
 
+#[tokio::test]
+async fn native_detach_reopens_only_after_clean_drain() {
+    let (_temporary, host, mount) = host().await;
+    let options = mount.inner.options.clone();
+    let info = mount
+        .bootstrap(wire::BootstrapRequest {
+            mount_id: options.catalog.mount_id.clone(),
+            process: extension_process_identity(std::process::id(), id()).unwrap(),
+        })
+        .await
+        .unwrap();
+    let mut stale = info.session.clone();
+    stale.session_id = id();
+    assert!(mount.detach(stale).await.is_err());
+    let mut observed = Box::pin(mount.wait_native_detach());
+    assert!(futures::poll!(&mut observed).is_pending());
+
+    let (release, released) = oneshot::channel();
+    mount.inner.background.spawn(async move {
+        released.await.unwrap();
+    });
+    let mut detach = Box::pin(mount.detach(info.session));
+    assert!(futures::poll!(&mut detach).is_pending());
+    observed.await;
+    mount.wait_native_detach().await;
+    assert!(matches!(
+        host.open_mount(options.clone()).await,
+        Err(Error::Conflict)
+    ));
+    release.send(()).unwrap();
+    detach.await.unwrap();
+    assert!(futures::poll!(Box::pin(host.wait_failure())).is_pending());
+    let reopened = host.open_mount(options).await.unwrap();
+    assert!(futures::poll!(Box::pin(reopened.wait_native_detach())).is_pending());
+    host.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn native_detach_preserves_abnormal_disconnect() {
+    let (_temporary, host, mount) = host().await;
+    let options = mount.inner.options.clone();
+    let info = mount
+        .bootstrap(wire::BootstrapRequest {
+            mount_id: options.catalog.mount_id.clone(),
+            process: extension_process_identity(std::process::id(), id()).unwrap(),
+        })
+        .await
+        .unwrap();
+    assert!(mount.disconnect(info.session.clone()).await.is_err());
+    assert!(futures::poll!(Box::pin(mount.wait_native_detach())).is_pending());
+    assert!(matches!(host.wait_failure().await, Error::Disconnected));
+    assert!(mount.detach(info.session).await.is_err());
+    assert!(matches!(
+        host.open_mount(options).await,
+        Err(Error::Conflict)
+    ));
+    host.close().await.unwrap_err();
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn prepare_unmount_owned_join_keeps_native_controls_available() {
     let (_temporary, host, mount) = host().await;

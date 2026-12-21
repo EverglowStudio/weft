@@ -249,7 +249,10 @@ impl FileHost {
             let _close = self.done.lock().expect("host close");
             self.ensure_open()?;
             let mut slot = self.services.mount.lock().expect("mount initialization");
-            if slot.is_some() {
+            if let Some(previous) = slot.as_ref()
+                && (initialize
+                    || !matches!(previous.completed(), Some(Ok(mount)) if mount.detached_cleanly()))
+            {
                 return Err(Error::Conflict);
             }
             let services = self.services.clone();
@@ -464,6 +467,41 @@ impl MountHost {
 
     pub async fn wait_failure(&self) -> Error {
         failure(self.inner.failure.subscribe()).await
+    }
+
+    /// Observe only an authenticated native Detach. This is the start of
+    /// quiescence, not proof that the owned close completed successfully.
+    pub async fn wait_native_detach(&self) {
+        loop {
+            let changed = self.inner.native_changed.notified();
+            if self.detaching() {
+                return;
+            }
+            changed.await;
+        }
+    }
+
+    fn detaching(&self) -> bool {
+        self.inner
+            .admission
+            .lock()
+            .expect("mount admission")
+            .session
+            .as_ref()
+            .is_some_and(|native| native.detaching)
+    }
+
+    fn detached_cleanly(&self) -> bool {
+        self.detaching()
+            && matches!(
+                self.inner
+                    .closing
+                    .lock()
+                    .expect("mount close")
+                    .as_ref()
+                    .and_then(Completion::completed),
+                Some(Ok(()))
+            )
     }
 
     /// Keeps the exact mounted read cache and its live reader pins visible to
