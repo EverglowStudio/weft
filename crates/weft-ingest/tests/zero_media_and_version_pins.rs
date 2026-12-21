@@ -713,6 +713,7 @@ async fn release_after_resolution_exposes_excluded_member() {
                 excluded: |_, _, _| {
                     Box::pin(async { Ok(Some(weft_plugin_sdk::SkipReason::Suppressed)) })
                 },
+                reuse: None,
                 before_publish: None,
             },
         )
@@ -781,6 +782,7 @@ fn incremental_exclusion_events_match_committed_targets_and_placements() {
                     }
                 })
             },
+            reuse: None,
             before_publish: None,
         };
         let events = stages::capture_stage_events(|| {

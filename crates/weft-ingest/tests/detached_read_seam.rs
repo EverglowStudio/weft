@@ -823,6 +823,7 @@ async fn deletion_suppression_enforced_on_start_resumable_and_start_adopted_resu
                 async move { Ok(id.starts_with("deleted-").then_some(SkipReason::Suppressed)) },
             )
         },
+        reuse: None,
         before_publish: None,
     };
     let prepare: weft_ingest::ContextPreparation =
@@ -1032,6 +1033,7 @@ async fn handoff_stop_detaches_without_cancelling_worker_and_adopted_host_publis
     let policy = TargetExclusion {
         identity: |_, _| Ok(None),
         excluded: |_, _, _| Box::pin(async { Ok(None) }),
+        reuse: None,
         before_publish: None,
     };
     let prepare: weft_ingest::ContextPreparation =
@@ -1279,6 +1281,7 @@ async fn transient_publish_failure_skips_ack_and_retry_publishes_once_then_acks(
     let policy = TargetExclusion {
         identity: |_, source| Ok(Some(source.id.clone())),
         excluded: |_, _, _| Box::pin(async { Ok(None) }),
+        reuse: None,
         before_publish: Some(|_, _, _, _| {
             Box::pin(async {
                 if PUBLISH_HOOK_ATTEMPTS.fetch_add(1, Ordering::SeqCst) == 0 {

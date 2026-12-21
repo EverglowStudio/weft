@@ -301,10 +301,16 @@ pub(crate) struct Inner {
     seal_hook: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
 }
 
+#[derive(PartialEq, Eq, Hash)]
+enum TransferSlot {
+    Publication(String, String, String),
+    Reuse(String, String, String, String, String, String),
+}
+
 #[derive(Default)]
 struct Admission {
     plugin_slots: HashMap<(String, Option<String>), Weak<Semaphore>>,
-    publication_slots: HashMap<(String, String, String), Weak<Semaphore>>,
+    publication_slots: HashMap<TransferSlot, Weak<Semaphore>>,
     active: HashMap<JobKey, Active>,
     submissions: Vec<Completion>,
     seals: Vec<SealCompletion>,
@@ -2026,11 +2032,30 @@ impl Inner {
     /// version can only be resolved by Describe. This grants no reuse rights:
     /// every waiter rechecks its own owner, version and Ready proof.
     pub(crate) fn publication_slot(&self, request: &SubmitJob, target: &str) -> Arc<Semaphore> {
-        let key = (
+        self.transfer_slot(TransferSlot::Publication(
             request.key.namespace.clone(),
             request.publication_scope.clone(),
             target.to_owned(),
-        );
+        ))
+    }
+
+    pub(crate) fn reuse_slot(
+        &self,
+        request: &SubmitJob,
+        version: &str,
+        identity: String,
+    ) -> Arc<Semaphore> {
+        self.transfer_slot(TransferSlot::Reuse(
+            request.key.namespace.clone(),
+            request.space.app_id.clone(),
+            request.space.workspace_id.clone(),
+            request.plugin_id.clone(),
+            version.to_owned(),
+            identity,
+        ))
+    }
+
+    fn transfer_slot(&self, key: TransferSlot) -> Arc<Semaphore> {
         let mut admission = self.admission.lock().expect("ingest admission");
         let slots = &mut admission.publication_slots;
         slots.retain(|_, slot| slot.strong_count() != 0);

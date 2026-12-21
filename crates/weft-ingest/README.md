@@ -185,6 +185,17 @@ discovery allows ingest to skip the file's Describe and Read calls. A match
 reuses the bytes and runs normal publication, including any new
 parent edge and the original Item identity. Transfer counters track actual reads.
 
+For authorized cross-publication transfers, supply `TargetExclusion.reuse`
+to resumable jobs. The host must bind the key and candidate set to the same
+permission, member, rendition and immutable version. The runtime serializes
+local contenders through commit, always acquiring the publication slot first.
+After a local miss it checks up to 128 host-proposed references
+within the namespace, app, workspace, provider and target node. Ambiguous
+hashes or sizes disable sharing. A hit requires a Ready fact and open CAS
+manifest, with the host decision and source checked again at intent creation.
+Only bytes are shared. Publication, placement, owner and version pin stay
+local to each destination. The intent binds the external reference in its digest.
+
 A provider retaining resources across calls opts in by returning the Describe
 lease ID in `Target.release_lease_id`. For an opt-in file root, ingest passes the
 first description directly to Read. If ingest skips Read after Describe (for

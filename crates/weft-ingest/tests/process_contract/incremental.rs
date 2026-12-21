@@ -242,6 +242,7 @@ async fn unresolved_file_checks_the_published_owner_before_ready_or_read() {
                 Ok(None)
             })
         },
+        reuse: None,
         before_publish: None,
     };
 
@@ -307,6 +308,7 @@ async fn unresolved_file_keeps_id_suppression_before_read_and_known_files_skip_d
                 async move { Ok((id == "a").then_some(weft_plugin_sdk::SkipReason::Suppressed)) },
             )
         },
+        reuse: None,
         before_publish: None,
     };
     for case in ["missing", "pinned", "public"] {
@@ -633,4 +635,225 @@ async fn verify_recovery(url: Option<String>) {
     drop(runtime);
     drop(jobs);
     Arc::try_unwrap(store).ok().unwrap().close().await.unwrap();
+}
+
+fn cross_source_policy() -> TargetExclusion {
+    use weft_ingest::jobs::{PublicationRef, TargetReuse};
+    TargetExclusion {
+        identity: |_, source| Ok(Some(source.key())),
+        excluded: |_, _, _| Box::pin(async { Ok(None) }),
+        before_publish: None,
+        reuse: Some(TargetReuse {
+            key: |_, source| Ok(Some(format!("shared:{}", source.version))),
+            candidates: |_, request, _| {
+                Box::pin(async move {
+                    // The test's first job uses its workspace ID as its scope.
+                    Ok(["a", "b"]
+                        .into_iter()
+                        .map(|id| PublicationRef {
+                            namespace: request.key.namespace.clone(),
+                            publication_scope: request.space.workspace_id.clone(),
+                            target_key: blake3::hash(id.as_bytes()).to_hex().to_string(),
+                        })
+                        .collect())
+                })
+            },
+        }),
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cross_source_waiter_resumes_and_publishes_with_its_own_pin() {
+    use tokio::{io::AsyncWriteExt, net::UnixListener};
+    static MANUAL_PUBLISHED: AtomicUsize = AtomicUsize::new(0);
+    static WAITERS: AtomicUsize = AtomicUsize::new(0);
+    let h = Harness::open("publication-claim", WAIT, SIZE * 8).await;
+    let first = h.request("b").await;
+    let mut next = next(&first, IncrementalDiscovery::Initial);
+    next.publication_scope = next.key.command_id.clone();
+    next.source = "root".into();
+    next.name = "root".into();
+    let mut policy = cross_source_policy();
+    policy.before_publish = Some(|_, request, _, _| {
+        Box::pin(async move {
+            if request.incremental.is_none() {
+                MANUAL_PUBLISHED.fetch_add(1, Ordering::SeqCst);
+            }
+            Ok(None)
+        })
+    });
+    policy.reuse.as_mut().unwrap().key = |request, source| {
+        if request.incremental.is_some() {
+            WAITERS.fetch_add(1, Ordering::SeqCst);
+        }
+        Ok(Some(format!("shared:{}", source.version)))
+    };
+    let listener = UnixListener::bind(h.marker.with_extension("leader")).unwrap();
+    h.runtime.submit(first.clone()).await.unwrap();
+    h.runtime.submit(next.clone()).await.unwrap();
+    let leader = h
+        .runtime
+        .start_resumable(
+            &first.key,
+            h.plugin.clone(),
+            Arc::new(|_, _| Box::pin(async { Ok(b"hold".to_vec()) })),
+            policy,
+        )
+        .await
+        .unwrap();
+    let (mut gate, _) = tokio::time::timeout(WAIT, listener.accept())
+        .await
+        .unwrap()
+        .unwrap();
+    let follower = || async {
+        let before = WAITERS.load(Ordering::SeqCst);
+        let run = h
+            .runtime
+            .start_resumable(
+                &next.key,
+                h.plugin.clone(),
+                Arc::new(|_, _| Box::pin(async { Ok(vec![]) })),
+                policy,
+            )
+            .await
+            .unwrap();
+        tokio::time::timeout(WAIT, async {
+            while WAITERS.load(Ordering::SeqCst) == before {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        run
+    };
+    let paused = follower().await;
+    assert!(matches!(
+        tokio::time::timeout(WAIT, paused.pause_and_wait())
+            .await
+            .unwrap(),
+        Err(weft_ingest::Error::Cancelled)
+    ));
+    let resumed = follower().await;
+    gate.write_u8(1).await.unwrap();
+    for task in [leader, resumed] {
+        let done = tokio::time::timeout(WAIT, task.wait())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(done.published_bytes, SIZE);
+    }
+    assert_eq!(MANUAL_PUBLISHED.load(Ordering::SeqCst), 1);
+    let jobs = h.runtime.jobs();
+    let mut objects = Vec::new();
+    for (request, id, bytes) in [(&first, "b", SIZE), (&next, "a", 0)] {
+        let key = blake3::hash(id.as_bytes()).to_hex().to_string();
+        let (_, transfer) = jobs.query_with_transfer(&request.key).await.unwrap();
+        assert_eq!(transfer.bytes_done_total, bytes);
+        let target = jobs.target(&request.key, &key).await.unwrap();
+        let receipt = target.publication.unwrap();
+        assert_eq!(receipt.effect, PublicationEffect::Created);
+        assert_eq!(
+            receipt.object.reference.publication_scope,
+            request.publication_scope
+        );
+        assert_eq!(receipt.object.reference.target_key, key);
+        assert_eq!(receipt.object.source_version, "v1");
+        assert_eq!(
+            target.intent.unwrap().reused_from,
+            objects
+                .first()
+                .map(|o: &weft_ingest::jobs::PublicationObject| o.reference.clone())
+        );
+        objects.push(receipt.object);
+    }
+    assert_ne!(objects[0].item_id, objects[1].item_id);
+    assert_eq!(objects[0].file, objects[1].file);
+    h.close(false).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cross_source_rejects_foreign_workspace_and_mismatched_versions() {
+    let h = Harness::open("resolve-owner", WAIT, SIZE * 4).await;
+    let seed = h.request("a").await;
+    let mut policy = cross_source_policy();
+    run_with_exclusion(&h, &seed, "same", policy).await.unwrap();
+    for (case, expected) in [("updated", SIZE), ("same", 0), ("foreign", SIZE)] {
+        let mut peer = seed.clone();
+        peer.key.command_id = uuid::Uuid::now_v7().to_string();
+        peer.publication_scope = peer.key.command_id.clone();
+        if case == "foreign" {
+            peer.space.workspace_id = uuid::Uuid::now_v7().to_string();
+            peer.name = seed.publication_scope.clone();
+            policy.reuse.as_mut().unwrap().candidates = |_, request, source| {
+                Box::pin(async move {
+                    Ok(vec![weft_ingest::jobs::PublicationRef {
+                        namespace: request.key.namespace.clone(),
+                        publication_scope: request.name.clone(),
+                        target_key: source.key(),
+                    }])
+                })
+            };
+        }
+        run_with_exclusion(&h, &peer, case, policy).await.unwrap();
+        let (_, transfer) = h
+            .runtime
+            .jobs()
+            .query_with_transfer(&peer.key)
+            .await
+            .unwrap();
+        assert_eq!(transfer.bytes_done_total, expected, "{case}");
+    }
+    h.close(false).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cross_source_conflicting_hashes_require_a_fresh_read() {
+    let h = Harness::open("conflicting-files", WAIT, SIZE * 4).await;
+    let mut seed = h.request("a").await;
+    run(&h.runtime, &h.plugin, &seed).await;
+    seed.key.command_id = uuid::Uuid::now_v7().to_string();
+    seed.source = "b".into();
+    seed.name = "b".into();
+    run(&h.runtime, &h.plugin, &seed).await;
+    let mut peer = h.request("c").await;
+    peer.space = seed.space;
+    run_with_exclusion(&h, &peer, "", cross_source_policy())
+        .await
+        .unwrap();
+    let (_, transfer) = h
+        .runtime
+        .jobs()
+        .query_with_transfer(&peer.key)
+        .await
+        .unwrap();
+    assert_eq!(transfer.bytes_done_total, SIZE);
+    fixture_store::check(h.store.connection()).await.unwrap();
+    h.close(false).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cross_source_changed_authorization_is_rechecked_before_pinning() {
+    static READS: AtomicUsize = AtomicUsize::new(0);
+    let h = Harness::open("normal", WAIT, SIZE * 4).await;
+    let seed = h.request("a").await;
+    run(&h.runtime, &h.plugin, &seed).await;
+    let mut peer = h.request("b").await;
+    peer.space = seed.space;
+    let mut policy = cross_source_policy();
+    policy.reuse.as_mut().unwrap().candidates = |tx, request, source| {
+        if READS.fetch_add(1, Ordering::SeqCst) == 0 {
+            (cross_source_policy().reuse.unwrap().candidates)(tx, request, source)
+        } else {
+            Box::pin(async { Ok(vec![]) })
+        }
+    };
+    let result = run_with_exclusion(&h, &peer, "", policy).await;
+    assert!(matches!(
+        result,
+        Err(weft_ingest::Error::Job(JobError::Conflict))
+    ));
+    let key = blake3::hash(b"b").to_hex().to_string();
+    let target = h.runtime.jobs().target(&peer.key, &key).await.unwrap();
+    assert!(target.intent.is_none() && target.publication.is_none());
+    h.close(true).await;
 }

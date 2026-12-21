@@ -632,8 +632,12 @@ impl Plugin for Fixture {
                 if mode == "mixed-sizes" {
                     mark(&marker, &format!("file-data {} {length}", call.invocation.attempt));
                 }
+                let mut data = bytes(offset, length);
+                if mode == "conflicting-files" && request.target.id == "b" {
+                    data[0] ^= 1;
+                }
                 yield ReadFrame { invocation: Some(call.invocation.clone()).into(), sequence, offset,
-                    data: bytes(offset, length), ..Default::default() };
+                    data, ..Default::default() };
                 offset += length as u64;
                 sequence += 1;
                 if mode == "publication-claim" && sequence == 2 && !request.context.is_empty() {

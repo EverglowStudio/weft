@@ -107,6 +107,7 @@ async fn resumable_denial_is_persisted_with_the_shortest_lease() {
             weft_ingest::jobs::TargetExclusion {
                 identity: |_, _| Ok(None),
                 excluded: |_, _, _| Box::pin(async { Ok(None) }),
+                reuse: None,
                 before_publish: None,
             },
         )

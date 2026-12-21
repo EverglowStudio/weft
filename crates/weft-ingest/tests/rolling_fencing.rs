@@ -1316,6 +1316,7 @@ async fn reclaim_interrupted_handoff_lease_handles_secondary_takeover_and_reject
                 Ok((id == "deleted-file").then_some(weft_plugin_sdk::SkipReason::Suppressed))
             })
         },
+        reuse: None,
         before_publish: None,
     };
     let rebound = jobs_c

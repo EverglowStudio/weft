@@ -326,8 +326,28 @@ pub type TargetExclusionCheck =
         &'a str,
     ) -> futures::future::BoxFuture<'a, JobResult<Option<SkipReason>>>;
 
-/// The host checks its durable exclusion record on the publisher's transaction.
-/// Only incremental discovery jobs use this decision; their root is a directory.
+#[cfg(not(target_arch = "wasm32"))]
+pub type TargetReuseCandidates =
+    for<'a> fn(
+        &'a sea_orm::DatabaseTransaction,
+        &'a SubmitJob,
+        &'a SourceTarget,
+    ) -> futures::future::BoxFuture<'a, JobResult<Vec<PublicationRef>>>;
+
+/// Optional transfer coordination across distinct publications. Both callbacks
+/// must enforce the same host authorization, attachment and rendition identity.
+/// Candidates are queried read-only after acquiring the key and again when
+/// pinning Ready bytes. Neither callback may wait on other transfers.
+#[cfg(not(target_arch = "wasm32"))]
+#[derive(Clone, Copy)]
+pub struct TargetReuse {
+    /// Stable host-approved identity including version. None disables sharing.
+    pub key: fn(&SubmitJob, &SourceTarget) -> JobResult<Option<String>>,
+    /// Return up to 128 references. A larger result disables reuse.
+    pub candidates: TargetReuseCandidates,
+}
+
+/// Host policy for publication ownership and incremental exclusions.
 #[cfg(not(target_arch = "wasm32"))]
 #[derive(Clone, Copy)]
 pub struct TargetExclusion {
@@ -338,10 +358,10 @@ pub struct TargetExclusion {
     pub excluded: TargetExclusionCheck,
     /// Optional write-phase check and ownership reservation executed inside
     /// `publish_in_transaction` under the ledger write fence right before
-    /// `weft_publication_object` / `SetFile` commits. Returning a reason marks
-    /// the target excluded without writing ledger state; returning `Err(_)` rolls
-    /// back the entire publication transaction.
+    /// `weft_publication_object` / `SetFile` commits. A skip applies only to
+    /// incremental requests. Errors abort the transaction for all requests.
     pub before_publish: Option<TargetPublishHook>,
+    pub reuse: Option<TargetReuse>,
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -449,7 +469,8 @@ pub struct JobLeaseProof {
 impl JobClaim {
     pub fn with_target_exclusion(mut self, exclusion: TargetExclusion) -> Self {
         self.exclusion = (self.snapshot.request.incremental.is_some()
-            || exclusion.before_publish.is_some())
+            || exclusion.before_publish.is_some()
+            || exclusion.reuse.is_some())
         .then_some(exclusion);
         self
     }
@@ -570,6 +591,9 @@ impl SourceTarget {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct PublishIntent {
+    /// External Ready proof, never the destination publication's base.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reused_from: Option<PublicationRef>,
     pub file: Option<ItemFile>,
     pub digest: String,
 }

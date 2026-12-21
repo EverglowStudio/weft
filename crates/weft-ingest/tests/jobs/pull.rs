@@ -86,6 +86,7 @@ async fn sqlite_pull_defers_unresolved_file_exclusion_until_version_is_pinned() 
                 Ok((id == "removed").then_some(weft_plugin_sdk::SkipReason::Suppressed))
             })
         },
+        reuse: None,
         before_publish: None,
     };
     let dispatch = jobs

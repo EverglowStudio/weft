@@ -440,10 +440,29 @@ fn target_checked(row: target::Model) -> JobResult<(TargetSnapshot, Option<Publi
     }
     if let Some(i) = &intent {
         let base = base.as_ref().ok_or(JobError::Schema)?;
-        if i.digest != intent_digest(&source, &row.parent_item_id, &row.name, base, &i.file)?
+        if i.digest
+            != intent_digest(
+                &source,
+                &row.parent_item_id,
+                &row.name,
+                base,
+                &i.file,
+                i.reused_from.as_ref(),
+            )?
             || source.directory == i.file.is_some()
         {
             return Err(JobError::Schema);
+        }
+        if let Some(origin) = &i.reused_from {
+            origin.validate().map_err(|_| JobError::Schema)?;
+            if origin.namespace != row.namespace
+                || i.file.is_none()
+                || row.delivery_command.is_some()
+                || row.stage_name.is_some()
+                || base.file_at_version(&source).is_some()
+            {
+                return Err(JobError::Schema);
+            }
         }
         if let Some(f) = &i.file {
             weft_storage::items::publication::validate_publication_file(f)?;
@@ -454,7 +473,8 @@ fn target_checked(row: target::Model) -> JobResult<(TargetSnapshot, Option<Publi
                 } else if row.stage_name.is_some() {
                     row.staged_bytes as u64 != f.size
                 } else {
-                    row.staged_bytes != 0 || base.file_at_version(&source) != Some(f)
+                    row.staged_bytes != 0
+                        || (i.reused_from.is_none() && base.file_at_version(&source) != Some(f))
                 }
             {
                 return Err(JobError::Schema);
@@ -622,17 +642,21 @@ pub(super) fn intent_digest(
     name: &str,
     base: &PublicationBase,
     file: &Option<ItemFile>,
+    reused_from: Option<&PublicationRef>,
 ) -> JobResult<String> {
     let source_digest = blake3::hash(&source.encode_control()?);
-    Ok(blake3::hash(&encode(&(
+    let mut digest = blake3::Hasher::new();
+    digest.update(&encode(&(
         source_digest.as_bytes(),
         parent,
         name,
         base,
         file,
-    ))?)
-    .to_hex()
-    .to_string())
+    ))?);
+    if let Some(origin) = reused_from {
+        digest.update(&encode(origin)?);
+    }
+    Ok(digest.finalize().to_hex().to_string())
 }
 pub(super) fn edge_baseline(bytes: &[u8]) -> JobResult<ItemEdge> {
     let edge: ItemEdge = decode(bytes)?;

@@ -17,7 +17,7 @@ use weft_storage::items::ItemFile;
 pub(super) enum FileProof<'a> {
     Staged,
     VerifiedEof,
-    ReadyPublication,
+    ReadyPublication(Option<&'a PublicationRef>),
     Delivery(&'a str),
 }
 
@@ -1054,6 +1054,10 @@ impl JobStore {
         if let Some(file) = &file {
             weft_storage::items::publication::validate_publication_file(file)?;
         }
+        let reused_from = match proof {
+            FileProof::ReadyPublication(origin) => origin.cloned(),
+            _ => None,
+        };
         let intent = PublishIntent {
             digest: super::records::intent_digest(
                 &previous.source,
@@ -1061,7 +1065,9 @@ impl JobStore {
                 &previous.name,
                 &base,
                 &file,
+                reused_from.as_ref(),
             )?,
+            reused_from,
             file,
         };
         if let Some(old) = &previous.intent {
@@ -1074,10 +1080,10 @@ impl JobStore {
         let valid = match &intent.file {
             Some(file) if !previous.source.directory && previous.source.size == Some(file.size) => {
                 match proof {
-                    FileProof::ReadyPublication => {
+                    FileProof::ReadyPublication(origin) => {
                         previous.stage_name = None;
                         previous.staged_bytes = 0;
-                        base.file_at_version(&previous.source) == Some(file)
+                        origin.is_some() || base.file_at_version(&previous.source) == Some(file)
                     }
                     FileProof::Delivery(_) => previous.staged_bytes <= file.size,
                     FileProof::Staged | FileProof::VerifiedEof => {
@@ -1144,16 +1150,28 @@ impl JobStore {
         &self,
         claim: &JobClaim,
         key: &str,
-        file: ItemFile,
+        ready: super::ledger::ReadyPublication,
     ) -> JobResult<TargetSnapshot> {
         let tx = self.begin_reference_write().await?;
         let result = async {
             self.guard_in_transaction(&tx, claim).await?;
+            let file = &ready.file;
             if !weft_storage::file_lifecycle::has_ready_file_in(&tx, &file.hash, file.size).await? {
                 return Err(JobError::Conflict);
             }
-            Self::pin_in_transaction(&tx, claim, key, Some(&file)).await?;
-            Self::prepare_locked(&tx, claim, key, Some(file), FileProof::ReadyPublication).await
+            if let Some(origin) = &ready.reused_from {
+                super::ledger::pin_reused(&tx, claim, key, &ready, origin).await?;
+            } else {
+                Self::pin_in_transaction(&tx, claim, key, Some(file)).await?;
+            }
+            Self::prepare_locked(
+                &tx,
+                claim,
+                key,
+                Some(ready.file),
+                FileProof::ReadyPublication(ready.reused_from.as_ref()),
+            )
+            .await
         }
         .await;
         finish(tx, result).await

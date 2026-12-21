@@ -9,7 +9,7 @@ use std::sync::{
     Arc,
     atomic::{AtomicBool, AtomicU64, Ordering},
 };
-use tokio::sync::{OwnedSemaphorePermit, mpsc};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc};
 use weft_core::diagnostics::file_io::{self, Counter, Phase, WaitReason};
 use weft_core::files::{CHUNK_SIZE, OwnedFile};
 use weft_plugin_host::{Attempt, PluginHandle};
@@ -32,7 +32,13 @@ struct PreparedTarget {
 // receipt commit together. Dropping an unsuccessful batch wakes its waiters.
 struct SealedFile {
     prepared: PreparedTarget,
-    _claim: Option<OwnedSemaphorePermit>,
+    _claim: TransferClaim,
+}
+
+#[derive(Default)]
+struct TransferClaim {
+    publication: Option<OwnedSemaphorePermit>,
+    reuse: Option<OwnedSemaphorePermit>,
 }
 
 enum FileAttempt {
@@ -313,7 +319,12 @@ impl Pipeline<'_> {
             let progress = self.progress.for_target(&directory.key);
             if directory.item_id.is_none()
                 && let Some(target) = self
-                    .prepare_target(directory.clone(), None, &mut FileAttempt::First(None))
+                    .prepare_target(
+                        directory.clone(),
+                        None,
+                        &mut FileAttempt::First(None),
+                        &mut TransferClaim::default(),
+                    )
                     .await?
             {
                 self.commit_targets(std::slice::from_ref(&target)).await?;
@@ -539,20 +550,7 @@ impl Pipeline<'_> {
         let key = target.key.clone();
         let _active_target = self.progress.begin_active_target(&key);
         let request = &self.claim.snapshot().request;
-        // Incremental roots must be directories. No listing lease or SQL
-        // transaction is held by this file while another command publishes it.
-        let claim = if request.incremental.is_some() {
-            let slot = self.inner.publication_slot(request, &key);
-            tokio::select! {
-                biased;
-                _ = self.writer_stop.cancelled() => return Err(Error::Cancelled),
-                _ = self.handoff_stop.cancelled() => return Err(Error::Cancelled),
-                _ = self.stop_admission.cancelled() => return Ok(None),
-                result = slot.acquire_owned() => Some(result.expect("publication slots never close")),
-            }
-        } else {
-            None
-        };
+        let mut claim = TransferClaim::default();
         let backfill = matches!(
             request.incremental,
             Some(crate::IncrementalDiscovery::Backfill { .. })
@@ -560,7 +558,7 @@ impl Pipeline<'_> {
         let mut file_attempt = FileAttempt::First(None);
         let (error, kind) = loop {
             let error = match self
-                .prepare_target(target, description.take(), &mut file_attempt)
+                .prepare_target(target, description.take(), &mut file_attempt, &mut claim)
                 .await
             {
                 Ok(Some(prepared)) => {
@@ -647,11 +645,53 @@ impl Pipeline<'_> {
         Ok(Some(error))
     }
 
+    // Acquire at most one publication slot, then at most one reuse slot.
+    // No transaction or provider lease may be held while waiting for a peer.
+    async fn acquire_slot(
+        &self,
+        slot: Arc<Semaphore>,
+        attempt: &Attempt,
+        description: &mut Option<Target>,
+        progress: &ProgressState,
+    ) -> Result<Option<OwnedSemaphorePermit>> {
+        if self.writer_stop.is_cancelled() || self.handoff_stop.is_cancelled() {
+            return Err(Error::Cancelled);
+        }
+        if self.stop_admission.is_cancelled() {
+            return Ok(None);
+        }
+        if let Ok(permit) = slot.clone().try_acquire_owned() {
+            return Ok(Some(permit));
+        }
+        if description
+            .as_ref()
+            .is_some_and(|t| t.release_lease_id != 0)
+        {
+            release_unused(
+                self.inner,
+                self.plugin,
+                self.context,
+                attempt,
+                description.take(),
+                progress,
+            )
+            .await?;
+        }
+        tokio::select! {
+            biased;
+            _ = self.writer_stop.cancelled() => Err(Error::Cancelled),
+            _ = self.handoff_stop.cancelled() => Err(Error::Cancelled),
+            _ = self.stop_admission.cancelled() => Ok(None),
+            result = slot.acquire_owned() => Ok(Some(result.expect("transfer slots never close"))),
+        }
+    }
+
     async fn prepare_target(
         &self,
         mut target: TargetSnapshot,
         mut description: Option<Target>,
         file_attempt: &mut FileAttempt,
+        slots: &mut TransferClaim,
     ) -> Result<Option<PreparedTarget>> {
         let Self {
             inner,
@@ -674,8 +714,70 @@ impl Pipeline<'_> {
                 return Err(Error::Cancelled);
             }
             attempt.ensure_current()?;
+            let request = &claim.snapshot().request;
+            let reuse = claim.exclusion.and_then(|policy| policy.reuse);
+            if !target.source.directory
+                && (request.incremental.is_some() || reuse.is_some())
+                && slots.publication.is_none()
+            {
+                slots.publication = self
+                    .acquire_slot(
+                        inner.publication_slot(request, &target.key),
+                        attempt,
+                        &mut description,
+                        progress,
+                    )
+                    .await?;
+                if slots.publication.is_none() {
+                    return Ok(None);
+                }
+            }
             if target.item_id.is_some() || self.excluded(&target).await? {
                 return Ok(None);
+            }
+            if !target.source.directory && target.source.version.is_empty() {
+                let deferred = target.source.public_metadata.is_empty();
+                let wire = match &description {
+                    Some(wire) => wire,
+                    None => description.insert(
+                        resolve(
+                            inner,
+                            self.plugin,
+                            self.context,
+                            attempt,
+                            &target.source.id,
+                            progress,
+                        )
+                        .await?,
+                    ),
+                };
+                let mut pinned = source(wire);
+                pinned.size = pinned.size.or(target.source.size);
+                let unknown_size = target.source.size.is_none();
+                target = sql(inner.jobs.resolved(claim, &target.key, pinned)).await?;
+                if unknown_size && let Some(size) = target.source.size {
+                    progress.resolved_size(size);
+                }
+                if deferred && self.excluded(&target).await? {
+                    return Ok(None);
+                }
+            }
+            if !target.source.directory
+                && slots.reuse.is_none()
+                && let Some(policy) = reuse
+                && let Some(key) = (policy.key)(request, &target.source)?
+            {
+                slots.reuse = self
+                    .acquire_slot(
+                        inner.reuse_slot(request, &target.source.version, key),
+                        attempt,
+                        &mut description,
+                        progress,
+                    )
+                    .await?;
+                if slots.reuse.is_none() {
+                    return Ok(None);
+                }
             }
             let detached_transfer_id = if target.source.directory {
                 if target.intent.is_none() {
@@ -1004,25 +1106,6 @@ async fn prepare_file(
                     progress,
                 )
             };
-            let resolved = if previous.source.version.is_empty() {
-                let wire = match description {
-                    Some(wire) => wire,
-                    None => description.insert(describe().await?),
-                };
-                let mut pinned = source(wire);
-                pinned.size = pinned.size.or(previous.source.size);
-                Some(sql(inner.jobs.resolved(claim, &previous.key, pinned)).await?)
-            } else {
-                None
-            };
-            let target = resolved.as_ref().unwrap_or(previous);
-            // A deferred check is mandatory even if Describe returned no metadata.
-            if resolved.is_some()
-                && previous.source.public_metadata.is_empty()
-                && pipeline.excluded(target).await?
-            {
-                return Ok(None);
-            }
             let remove_previous = async {
                 if let Some(name) = &previous.stage_name {
                     let staging = inner.staging()?;
@@ -1036,13 +1119,13 @@ async fn prepare_file(
                 }
                 Ok::<(), Error>(())
             };
-            if let Some(file) = progress
+            if let Some(ready) = progress
                 .stage(ProgressPhase::Verify, "ready_lookup")
-                .observe(sql(inner.jobs.ready_publication_file(claim, target)))
+                .observe(sql(inner.jobs.ready_publication_file(claim, previous)))
                 .await?
                 && let Some(_reader) = progress
                     .stage(ProgressPhase::Verify, "ready_open")
-                    .observe(open_ready_reader(inner, &file))
+                    .observe(open_ready_reader(inner, &ready.file))
                     .await?
             {
                 release_unused(
@@ -1054,11 +1137,11 @@ async fn prepare_file(
                     progress,
                 )
                 .await?;
-                let size = file.size;
+                let size = ready.file.size;
                 let reuse = progress.stage(ProgressPhase::Seal, "ready_reuse");
                 let reused = sql(inner
                     .jobs
-                    .prepare_ready_publication(claim, &target.key, file))
+                    .prepare_ready_publication(claim, &previous.key, ready))
                 .await
                 .map_err(Error::from);
                 let reused = match reused {
@@ -1408,24 +1491,6 @@ async fn prepare_file_detached(
                 progress,
             )
         };
-        let resolved = if previous.source.version.is_empty() {
-            let wire = match description {
-                Some(wire) => wire,
-                None => description.insert(describe().await?),
-            };
-            let mut pinned = source(wire);
-            pinned.size = pinned.size.or(previous.source.size);
-            Some(sql(inner.jobs.resolved(claim, &previous.key, pinned)).await?)
-        } else {
-            None
-        };
-        let target = resolved.as_ref().unwrap_or(previous);
-        if resolved.is_some()
-            && previous.source.public_metadata.is_empty()
-            && pipeline.excluded(target).await?
-        {
-            return Ok(None);
-        }
         let remove_previous = async {
             if let Some(name) = &previous.stage_name {
                 progress
@@ -1438,13 +1503,13 @@ async fn prepare_file_detached(
             }
             Ok::<(), Error>(())
         };
-        if let Some(file) = progress
+        if let Some(ready) = progress
             .stage(ProgressPhase::Verify, "ready_lookup")
-            .observe(sql(inner.jobs.ready_publication_file(claim, target)))
+            .observe(sql(inner.jobs.ready_publication_file(claim, previous)))
             .await?
             && let Some(_reader) = progress
                 .stage(ProgressPhase::Verify, "ready_open")
-                .observe(open_ready_reader(inner, &file))
+                .observe(open_ready_reader(inner, &ready.file))
                 .await?
         {
             release_unused(
@@ -1456,11 +1521,11 @@ async fn prepare_file_detached(
                 progress,
             )
             .await?;
-            let size = file.size;
+            let size = ready.file.size;
             let reuse = progress.stage(ProgressPhase::Seal, "ready_reuse");
             let reused = sql(inner
                 .jobs
-                .prepare_ready_publication(claim, &target.key, file))
+                .prepare_ready_publication(claim, &previous.key, ready))
             .await
             .map_err(Error::from);
             let reused = match reused {
@@ -1980,7 +2045,11 @@ async fn open_ready_reader(
     file: &ItemFile,
 ) -> Result<Option<weft_core::files::FileReader>> {
     match inner.files.open_reader(&file.hash).await {
-        Ok(reader) if reader.manifest().size == file.size => Ok(Some(reader)),
+        Ok(reader)
+            if reader.manifest().hash == file.hash && reader.manifest().size == file.size =>
+        {
+            Ok(Some(reader))
+        }
         Ok(_) => Err(Error::SourceChanged),
         Err(weft_core::managed_files::ManagedFileError::File(weft_core::files::FileError::Io(
             error,

@@ -8,7 +8,7 @@ use super::{
 };
 use sea_orm::{
     ActiveModelTrait, ColumnTrait, ConnectionTrait, DatabaseTransaction, DbBackend, EntityTrait,
-    QueryFilter, QuerySelect, Set,
+    QueryFilter, QuerySelect, Set, TransactionTrait,
     sea_query::{Expr, OnConflict},
 };
 use std::collections::{BTreeMap, BTreeSet};
@@ -16,7 +16,7 @@ use weft_core::files::{FileError, FileStore};
 use weft_storage::{
     Store,
     items::{
-        DIRECTORY_TYPE, ItemContentKind, ItemSpaceKey, LocalFileStatus,
+        DIRECTORY_TYPE, ItemContentKind, ItemFile, ItemSpaceKey, LocalFileStatus,
         publication::{
             lock_existing_publication_space, publication_item, validate_publication_file,
         },
@@ -142,6 +142,123 @@ pub(super) async fn placement_row(
     .one(tx)
     .await?)
 }
+#[derive(PartialEq, Eq)]
+pub(crate) struct ReadyPublication {
+    pub(crate) file: ItemFile,
+    pub(crate) reused_from: Option<PublicationRef>,
+}
+
+// Read only. A candidate is evidence for bytes, never a replacement for
+// the request's own scope, target, publication base or ownership check.
+async fn reusable_candidate(
+    tx: &DatabaseTransaction,
+    request: &SubmitJob,
+    target: &TargetSnapshot,
+    reuse: TargetReuse,
+) -> JobResult<Option<ReadyPublication>> {
+    let source = &target.source;
+    if source.version.is_empty() || (reuse.key)(request, source)?.is_none() {
+        return Ok(None);
+    }
+    let mut refs = (reuse.candidates)(tx, request, source).await?;
+    if refs.len() > 128 {
+        return Ok(None);
+    }
+    refs.sort_unstable_by(|a, b| {
+        (&a.publication_scope, &a.target_key).cmp(&(&b.publication_scope, &b.target_key))
+    });
+    refs.dedup();
+    let local = reference(request, &target.key);
+    let mut found: Option<ReadyPublication> = None;
+    for candidate in refs {
+        if candidate.namespace != request.key.namespace || candidate == local {
+            continue;
+        }
+        candidate.validate()?;
+        let Some(binding) = scope::Entity::find_by_id((
+            candidate.namespace.clone(),
+            candidate.publication_scope.clone(),
+        ))
+        .one(tx)
+        .await?
+        else {
+            continue;
+        };
+        if validate_scope_fields(
+            &binding,
+            &request.plugin_id,
+            &request.target_node,
+            &request.space,
+        )
+        .is_err()
+        {
+            continue;
+        }
+        let Some(row) = object_row(tx, &candidate).await? else {
+            continue;
+        };
+        let (object, _) = records::object(&row)?;
+        if object.source_version != source.version || object.kind != ItemContentKind::File {
+            continue;
+        }
+        let file = object.file.ok_or(JobError::Schema)?;
+        if source.size.is_some_and(|size| size != file.size)
+            || found
+                .as_ref()
+                .is_some_and(|prior| prior.file.hash != file.hash || prior.file.size != file.size)
+        {
+            // Conflicting same-version evidence must not depend on query order.
+            return Ok(None);
+        }
+        found.get_or_insert(ReadyPublication {
+            file,
+            reused_from: Some(candidate),
+        });
+    }
+    Ok(found)
+}
+
+/// Recheck the host's decision and the source ledger after opening the CAS
+/// manifest. Lock both bindings in lexical order, before any Item space lock.
+pub(super) async fn pin_reused(
+    tx: &DatabaseTransaction,
+    claim: &JobClaim,
+    key: &str,
+    ready: &ReadyPublication,
+    origin: &PublicationRef,
+) -> JobResult<()> {
+    let request = &claim.snapshot.request;
+    let reuse = claim
+        .exclusion
+        .and_then(|policy| policy.reuse)
+        .ok_or(JobError::Conflict)?;
+    if origin.namespace != request.key.namespace {
+        return Err(JobError::Conflict);
+    }
+    if request.publication_scope < origin.publication_scope {
+        lock_scope(tx, request).await?;
+    }
+    lock_scope_fields(
+        tx,
+        &origin.namespace,
+        &origin.publication_scope,
+        &request.plugin_id,
+        &request.target_node,
+        &request.space,
+    )
+    .await?;
+    let (target, base) = JobStore::pin_in_transaction(tx, claim, key, None).await?;
+    if base.file_at_version(&target.source).is_some()
+        || reusable_candidate(tx, request, &target, reuse)
+            .await?
+            .as_ref()
+            != Some(ready)
+    {
+        return Err(JobError::Conflict);
+    }
+    Ok(())
+}
+
 impl JobStore {
     pub async fn publication_object(
         &self,
@@ -242,34 +359,45 @@ impl JobStore {
         &self,
         claim: &JobClaim,
         target: &TargetSnapshot,
-    ) -> JobResult<Option<weft_storage::items::ItemFile>> {
+    ) -> JobResult<Option<ReadyPublication>> {
         let request = &claim.snapshot.request;
-        let Some(object) = self
-            .publication_object(&reference(request, &target.key))
-            .await?
-        else {
-            return Ok(None);
+        let local = reference(request, &target.key);
+        let ready = if let Some(object) = self.publication_object(&local).await?
+            && object.source_version == target.source.version
+        {
+            let file = object.file.ok_or(JobError::SourceChanged)?;
+            if target.source.size.is_some_and(|size| size != file.size) {
+                return Err(JobError::SourceChanged);
+            }
+            ReadyPublication {
+                file,
+                reused_from: None,
+            }
+        } else {
+            let Some(reuse) = claim.exclusion.and_then(|policy| policy.reuse) else {
+                return Ok(None);
+            };
+            let tx = self.connection.begin().await?;
+            let result = reusable_candidate(&tx, request, target, reuse).await;
+            let Some(candidate) = store::finish_quiet(tx, result).await? else {
+                return Ok(None);
+            };
+            candidate
         };
-        if object.source_version != target.source.version {
-            return Ok(None);
-        }
-        let file = object.file.ok_or(JobError::SourceChanged)?;
-        if target.source.size.is_some_and(|size| size != file.size) {
-            return Err(JobError::SourceChanged);
-        }
+        let file = &ready.file;
         if file.size > request.max_file_bytes {
             return Err(JobError::FileSizeLimit {
                 observed: file.size,
                 limit: request.max_file_bytes,
             });
         }
-        let ready = weft_storage::file_lifecycle::has_ready_file_in(
+        let available = weft_storage::file_lifecycle::has_ready_file_in(
             &self.connection,
             &file.hash,
             file.size,
         )
         .await?;
-        Ok(ready.then_some(file))
+        Ok(available.then_some(ready))
     }
 
     /// Register offline version pins into the publication ledger under this store's

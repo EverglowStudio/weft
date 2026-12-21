@@ -256,6 +256,7 @@ fn empty_policy() -> TargetExclusion {
     TargetExclusion {
         identity: |_, _| Ok(None),
         excluded: |_, _, _| Box::pin(async { Ok(None) }),
+        reuse: None,
         before_publish: None,
     }
 }
@@ -1922,6 +1923,7 @@ async fn detached_progress_never_double_counts_and_drains_final_checkpoint_on_in
         excluded: |_, _, id| {
             Box::pin(async move { Ok((id == "drop-me").then_some(SkipReason::Suppressed)) })
         },
+        reuse: None,
         before_publish: None,
     };
     assert!(
