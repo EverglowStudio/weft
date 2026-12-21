@@ -19,6 +19,16 @@
 static pthread_mutex_t gWFTEGLDisplayLock = PTHREAD_MUTEX_INITIALIZER;
 static NSUInteger gWFTEGLDisplayUsers = 0;
 
+// ANGLE sets the host CAMetalLayer's autoresizing mask during surface creation.
+// Run surface creation and destruction outside the display lock. MainActor
+// awaits start and close asynchronously and must never block on the render queue.
+static void WFTPerformWindowSurfaceOperation(dispatch_block_t operation) {
+    if ([NSThread isMainThread])
+        operation();
+    else
+        dispatch_sync(dispatch_get_main_queue(), operation);
+}
+
 @implementation WFTMPVCancelFlag {
     atomic_bool _cancelled;
 }
@@ -170,8 +180,8 @@ static char WFTLayerObservation;
     int _failure;
     WFTMPVCloseReport *_closeReport;
     WFTMPVNative *_registrationOwner;
-    // Only the render queue accesses EGL and the render API. It never waits for
-    // control/MainActor. Contexts are unbound before a dispatch block returns.
+    // The render queue owns EGL handles and unbinds the context before yielding.
+    // Only window surface creation and destruction run on main, with no context bound.
     EGLDisplay _display;
     EGLContext _gl;
     EGLSurface _surface;
@@ -391,7 +401,12 @@ static char WFTLayerObservation;
         return MPV_ERROR_VO_INIT_FAILED;
     const EGLint contextAttributes[] = {EGL_CONTEXT_CLIENT_VERSION, 3, EGL_NONE};
     _gl = eglCreateContext(_display, config, EGL_NO_CONTEXT, contextAttributes);
-    _surface = eglCreateWindowSurface(_display, config, (__bridge EGLNativeWindowType)_layer, NULL);
+    CAMetalLayer *layer = _layer;
+    __block EGLSurface surface = EGL_NO_SURFACE;
+    WFTPerformWindowSurfaceOperation(^{
+      surface = eglCreateWindowSurface(display, config, (__bridge EGLNativeWindowType)layer, NULL);
+    });
+    _surface = surface;
     if (_gl == EGL_NO_CONTEXT || _surface == EGL_NO_SURFACE)
         return MPV_ERROR_VO_INIT_FAILED;
     if (!eglMakeCurrent(_display, _surface, _surface, _gl))
@@ -689,7 +704,13 @@ static char WFTLayerObservation;
             drained = NO;
         }
         if (_surface != EGL_NO_SURFACE) {
-            if (!eglDestroySurface(_display, _surface)) {
+            EGLDisplay display = _display;
+            EGLSurface surface = _surface;
+            __block EGLBoolean destroyed = EGL_FALSE;
+            WFTPerformWindowSurfaceOperation(^{
+              destroyed = eglDestroySurface(display, surface);
+            });
+            if (!destroyed) {
                 [errors addObject:@(MPV_ERROR_VO_INIT_FAILED)];
                 drained = NO;
             } else
