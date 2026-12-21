@@ -1,5 +1,7 @@
 //! Refresh publication runs independently of the host's explicit publish call.
 //! Keep only anonymous correlation keys and aggregate live change counts.
+mod pages;
+
 use super::{
     GenerationPublication, GenerationPublicationPhase, GenerationSwitch, Inner, RefreshLane,
 };

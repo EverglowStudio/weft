@@ -500,8 +500,12 @@ impl MountHost {
                             dirty_subtrees: &sets.dirty_subtrees,
                             root_append: None,
                         });
-                        inner
-                            .catalog
+                        let observed = pull_pause
+                            .as_ref()
+                            .and_then(|pause| pause.page_catalog(&preparing.binding));
+                        observed
+                            .as_ref()
+                            .unwrap_or(&inner.catalog)
                             .complete_derived_rule_switch(
                                 mount,
                                 &preparing.binding,
@@ -854,8 +858,13 @@ impl Inner {
                     }
                     Some(_) => return Err(CatalogError::StaleDirectory),
                 };
-                let root = self
-                    .catalog
+                let observed = pull_pause
+                    .as_ref()
+                    .filter(|_| reuse.is_none())
+                    .and_then(|pause| pause.page_catalog(&next.binding));
+                let root = observed
+                    .as_ref()
+                    .unwrap_or(&self.catalog)
                     .complete_derived_with_checkpoints(
                         mount,
                         &next.binding,

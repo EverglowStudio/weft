@@ -83,6 +83,7 @@ async fn full_refresh_reports_overlapping_pull_pauses_without_exposing_identifie
     while inner.retire_derived().await.unwrap() {}
     let temp = tempfile::tempdir().unwrap();
     let logging = Logging::open(temp.path(), "weft::mount_derived=info").unwrap();
+    let mut heads = Vec::new();
     for overlap in [true, false] {
         let external = if overlap {
             Some(inner.owner.pause_remote_item_pull(&config.space).await)
@@ -102,6 +103,7 @@ async fn full_refresh_reports_overlapping_pull_pauses_without_exposing_identifie
             )
             .await
             .unwrap();
+        heads.push(edit.state.change_head);
         let step = inner
             .refresh_derived(&mut RefreshLane::Background.round())
             .with_subscriber(logging.dispatch())
@@ -144,21 +146,46 @@ async fn full_refresh_reports_overlapping_pull_pauses_without_exposing_identifie
             let event: Value = serde_json::from_str(line).unwrap();
             assert_eq!(event["redacted_fields"], 0);
             let fields = &event["fields"];
-            assert_eq!(fields["operation"], "derived_pull_pause");
             assert_eq!(fields["view_key"], expected_key(&next.boundary_id));
             assert_eq!(fields["reason"], "full");
             fields.clone()
         })
         .collect();
-    assert_eq!(events.len(), 4);
-    for (pair, overlap) in events.as_chunks::<2>().0.iter().zip([true, false]) {
-        assert_eq!(pair[0]["stage"], "requested");
-        assert_eq!(pair[0]["already_paused"], overlap);
-        assert_eq!(pair[1]["stage"], "released");
-        assert_eq!(pair[1]["still_paused"], overlap);
-        assert_eq!(pair[1]["drained"], true);
-        assert!(pair[1]["held_ms"].is_u64() && pair[1]["drain_ms"].is_u64());
+    let mut events = events.iter().peekable();
+    for (head, overlap) in heads.into_iter().zip([true, false]) {
+        let request = events.next().unwrap();
+        assert_eq!(request["operation"], "derived_pull_pause");
+        let first = events.next().unwrap();
+        assert_eq!(first["operation"], "derived_page");
+        assert_eq!(first["page"], 1);
+        assert_eq!(first["input_head"], head);
+        assert_eq!(first["root"], true);
+        assert_eq!(first["continuation"], false);
+        assert_eq!(first["entries"], 2);
+        assert_eq!(first["outcome"], "ok");
+        assert!(first["generation_key"].is_u64());
+        assert!(first["start_after_drain_us"].is_u64());
+        while let Some(child) = events.next_if(|e| e["operation"] == "derived_page") {
+            assert_eq!(child["generation_key"], first["generation_key"]);
+            assert_eq!(child["slow"], true);
+            assert_eq!(child["root"], false);
+        }
+        let summary = events.next().unwrap();
+        assert_eq!(summary["operation"], "derived_page_summary");
+        assert_eq!(summary["generation_key"], first["generation_key"]);
+        assert!(summary["generation_ordinal"].is_i64());
+        assert_eq!(summary["outcome"], "Ready");
+        assert_eq!(summary["pages"], 3);
+        let release = events.next().unwrap();
+        assert_eq!(release["operation"], "derived_pull_pause");
+        assert_eq!(request["stage"], "requested");
+        assert_eq!(request["already_paused"], overlap);
+        assert_eq!(release["stage"], "released");
+        assert_eq!(release["still_paused"], overlap);
+        assert_eq!(release["drained"], true);
+        assert!(release["held_ms"].is_u64() && release["drain_ms"].is_u64());
     }
+    assert!(events.next().is_none());
     host.close().await.unwrap();
 }
 
