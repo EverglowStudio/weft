@@ -2,7 +2,10 @@
 #![cfg(not(target_arch = "wasm32"))]
 
 pub use crate::file_reads::ReadTicket;
-use crate::files::{FileError, FileReader, FileResult, FileStore, validate_hash};
+use crate::files::{
+    CHUNK_SIZE, FileError, FileReader, FileRemote, FileResult, FileStore, Manifest,
+    ScopedFileSource, validate_hash,
+};
 use bytes::Bytes;
 use connectrpc::ConnectRpcBody;
 use http::{HeaderMap, Method, Request, Response, StatusCode, header};
@@ -22,10 +25,7 @@ use std::{
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 use subtle::ConstantTimeEq;
-use tokio::{
-    sync::{OwnedSemaphorePermit, Semaphore},
-    task::JoinHandle,
-};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
 const CAP_DOMAIN: &[u8] = b"weft.file_http.cap.v1";
 const SCOPED_CAP_DOMAIN: &[u8] = b"weft.file_http.cap.scoped.v1";
@@ -64,6 +64,7 @@ pub struct FileHttp {
     readers: Arc<Semaphore>,
     closing: Arc<AtomicBool>,
     validator: Option<TicketAuthorizer>,
+    source: Option<ScopedFileSource>,
     signing_key: Option<[u8; 32]>,
     scope_resolver: Option<TicketScopeResolver>,
 }
@@ -76,6 +77,7 @@ impl FileHttp {
             tickets: Arc::new(Mutex::new(HashMap::new())),
             readers: Arc::new(Semaphore::new(MAX_HTTP_READERS)),
             closing: Arc::new(AtomicBool::new(false)),
+            source: None,
             validator: None,
             signing_key: None,
             scope_resolver: None,
@@ -90,6 +92,7 @@ impl FileHttp {
             tickets: Arc::new(Mutex::new(HashMap::new())),
             readers: Arc::new(Semaphore::new(MAX_HTTP_READERS)),
             closing: Arc::new(AtomicBool::new(false)),
+            source: None,
             validator: None,
             signing_key: Some(key),
             scope_resolver: None,
@@ -110,6 +113,7 @@ impl FileHttp {
             tickets: Arc::new(Mutex::new(HashMap::new())),
             readers: Arc::new(Semaphore::new(MAX_HTTP_READERS)),
             closing: Arc::new(AtomicBool::new(false)),
+            source: None,
             validator: None,
             signing_key: Some(key),
             scope_resolver: Some(scope_resolver),
@@ -123,10 +127,60 @@ impl FileHttp {
             tickets: Arc::new(Mutex::new(HashMap::new())),
             readers: Arc::new(Semaphore::new(MAX_HTTP_READERS)),
             closing: Arc::new(AtomicBool::new(false)),
+            source: None,
             validator: Some(validator),
             signing_key: None,
             scope_resolver: None,
         }
+    }
+
+    /// Only server-generated, live-revalidated scopes may select a peer.
+    pub fn with_scoped_source(
+        store: FileStore,
+        validator: TicketAuthorizer,
+        source: ScopedFileSource,
+    ) -> Self {
+        Self {
+            source: Some(source),
+            ..Self::with_ticket_authorizer(store, validator)
+        }
+    }
+
+    pub(crate) async fn source(
+        &self,
+        hash: &str,
+        scope: Option<&str>,
+    ) -> FileResult<Option<Arc<dyn FileRemote>>> {
+        match &self.source {
+            Some(resolve) => {
+                resolve(hash, scope.ok_or(FileError::Invalid("missing file scope"))?).await
+            }
+            None => Ok(None),
+        }
+    }
+
+    async fn open(
+        &self,
+        hash: &str,
+        scope: Option<&str>,
+        permit: OwnedSemaphorePermit,
+    ) -> FileResult<PinnedReader> {
+        if let Some(remote) = self.source(hash, scope).await? {
+            let manifest = remote.manifest(hash).await?;
+            return Ok(PinnedReader {
+                reader: Reader::Peer(remote, manifest),
+                _permit: permit,
+            });
+        }
+        let store = self.store.clone();
+        let hash = hash.to_owned();
+        tokio::task::spawn_blocking(move || {
+            Ok(PinnedReader {
+                reader: Reader::Local(store.open_reader(&hash)?),
+                _permit: permit,
+            })
+        })
+        .await?
     }
 
     pub(crate) fn store(&self) -> FileStore {
@@ -220,13 +274,11 @@ impl FileHttp {
             .clone()
             .try_acquire_owned()
             .map_err(|_| FileError::Busy)?;
-        let store = self.store.clone();
-        let hash = hash.to_owned();
-        let manifest = tokio::task::spawn_blocking(move || {
-            let _permit = permit;
-            Ok::<_, FileError>(store.open_reader(&hash)?.manifest)
-        })
-        .await??;
+        let manifest = self
+            .open(hash, scope.as_deref(), permit)
+            .await?
+            .manifest()
+            .clone();
         if self.closing.load(Ordering::Acquire) {
             return Err(FileError::Busy);
         }
@@ -339,27 +391,26 @@ impl FileHttp {
         if self.closing.load(Ordering::Acquire) {
             return empty(StatusCode::SERVICE_UNAVAILABLE);
         }
-        let store = self.store.clone();
-        let hash = hash.to_owned();
-        let reader = match tokio::task::spawn_blocking(move || {
-            Ok::<_, FileError>(PinnedReader {
-                reader: store.open_reader(&hash)?,
-                _permit: permit,
-            })
-        })
-        .await
-        {
-            Ok(Ok(reader)) => reader,
-            Ok(Err(FileError::Io(error))) if error.kind() == io::ErrorKind::NotFound => {
+        let reader = match self.open(hash, scope.as_deref(), permit).await {
+            Ok(reader) => reader,
+            Err(FileError::Io(error)) if error.kind() == io::ErrorKind::NotFound => {
                 return empty(StatusCode::NOT_FOUND);
+            }
+            Err(FileError::Remote(error)) => {
+                return empty(match error.code {
+                    connectrpc::ErrorCode::PermissionDenied
+                    | connectrpc::ErrorCode::Unauthenticated => StatusCode::FORBIDDEN,
+                    connectrpc::ErrorCode::NotFound => StatusCode::NOT_FOUND,
+                    _ => StatusCode::BAD_GATEWAY,
+                });
             }
             _ => return empty(StatusCode::INTERNAL_SERVER_ERROR),
         };
         if expires <= Instant::now() {
             return empty(StatusCode::FORBIDDEN);
         }
-        let size = reader.reader.manifest.size;
-        let tag = etag(&reader.reader.manifest.hash);
+        let size = reader.manifest().size;
+        let tag = etag(&reader.manifest().hash);
         let mut response = empty(StatusCode::OK);
         let headers = response.headers_mut();
         headers.insert(header::ETAG, tag.parse().unwrap());
@@ -689,12 +740,47 @@ fn decimal(value: &str) -> Result<u64, StatusCode> {
     }))
 }
 
+enum Reader {
+    Local(FileReader),
+    Peer(Arc<dyn FileRemote>, Manifest),
+}
+
 struct PinnedReader {
-    reader: FileReader,
+    reader: Reader,
     _permit: OwnedSemaphorePermit,
 }
 
-type ReadTask = JoinHandle<FileResult<(PinnedReader, Bytes)>>;
+impl PinnedReader {
+    fn manifest(&self) -> &Manifest {
+        match &self.reader {
+            Reader::Local(reader) => reader.manifest(),
+            Reader::Peer(_, manifest) => manifest,
+        }
+    }
+
+    async fn read(mut self, start: u64, end: u64) -> FileResult<(Self, Bytes)> {
+        if let Reader::Peer(remote, manifest) = &self.reader {
+            let index = start / CHUNK_SIZE as u64;
+            let base = index * CHUNK_SIZE as u64;
+            let data = remote.chunk(&manifest.hash, index).await?;
+            if data.len() != manifest.chunk_len(index)? {
+                return Err(FileError::Integrity("peer chunk length"));
+            }
+            let range = (start - base) as usize..(end - base).min(data.len() as u64) as usize;
+            return Ok((self, Bytes::from(data).slice(range)));
+        }
+        tokio::task::spawn_blocking(move || {
+            let Reader::Local(reader) = &mut self.reader else {
+                unreachable!()
+            };
+            let data = reader.read_at(start, end)?;
+            Ok((self, data))
+        })
+        .await?
+    }
+}
+
+type ReadTask = futures::future::BoxFuture<'static, FileResult<(PinnedReader, Bytes)>>;
 struct FileBody {
     reader: Option<PinnedReader>,
     pending: Option<ReadTask>,
@@ -721,17 +807,10 @@ impl Body for FileBody {
                 this.position = this.end;
                 return Poll::Ready(Some(Err(FileError::Busy)));
             }
-            let mut reader = this.reader.take().expect("active body owns reader");
-            let (start, end) = (this.position, this.end);
-            this.pending = Some(tokio::task::spawn_blocking(move || {
-                let bytes = reader.reader.read_at(start, end)?;
-                Ok((reader, bytes))
-            }));
+            let reader = this.reader.take().expect("active body owns reader");
+            this.pending = Some(Box::pin(reader.read(this.position, this.end)));
         }
-        let result = match Pin::new(this.pending.as_mut().unwrap()).poll(cx) {
-            Poll::Pending => return Poll::Pending,
-            Poll::Ready(result) => result.map_err(FileError::from).and_then(|result| result),
-        };
+        let result = std::task::ready!(this.pending.as_mut().unwrap().as_mut().poll(cx));
         this.pending = None;
         match result {
             Ok((reader, bytes)) => {

@@ -588,6 +588,28 @@ impl Store {
         key: &ItemSpaceKey,
         hash: &str,
     ) -> ItemResult<Option<FileHashAuthorization>> {
+        Ok(self
+            .file_binding(key, hash, false)
+            .await?
+            .map(|(_, auth)| auth))
+    }
+
+    /// A live metadata binding for a missing file. This never authorizes local CAS
+    /// access. The scoped peer must independently authorize the exact hash and size.
+    pub async fn missing_file_binding(
+        &self,
+        key: &ItemSpaceKey,
+        hash: &str,
+    ) -> ItemResult<Option<(u64, FileHashAuthorization)>> {
+        self.file_binding(key, hash, true).await
+    }
+
+    async fn file_binding(
+        &self,
+        key: &ItemSpaceKey,
+        hash: &str,
+        missing: bool,
+    ) -> ItemResult<Option<(u64, FileHashAuthorization)>> {
         crdt::validate_key(key)?;
         if !valid_file_hash(hash) {
             return Err(ItemError::InvalidMutation);
@@ -599,8 +621,8 @@ impl Store {
                 return Ok(None);
             };
             let has_pub = has_publication_objects(&tx).await?;
-            let Some(lineage_hashes) =
-                find_authorized_lineage(&tx, &input, space_id, key, has_pub, hash).await?
+            let Some((size, lineage_hashes)) =
+                find_authorized_lineage(&tx, &input, space_id, key, has_pub, hash, missing).await?
             else {
                 return Ok(None);
             };
@@ -612,10 +634,13 @@ impl Store {
                     (h, epoch)
                 })
                 .collect();
-            Ok(Some(FileHashAuthorization {
-                space_epoch: input.space_epoch().to_owned(),
-                lineage,
-            }))
+            Ok(Some((
+                size,
+                FileHashAuthorization {
+                    space_epoch: input.space_epoch().to_owned(),
+                    lineage,
+                },
+            )))
         }
         .await;
         finish_read(tx, result).await
@@ -662,7 +687,7 @@ impl Store {
             }
             let has_pub = has_publication_objects(&tx).await?;
             Ok(
-                find_authorized_lineage(&tx, &input, space_id, key, has_pub, hash)
+                find_authorized_lineage(&tx, &input, space_id, key, has_pub, hash, false)
                     .await?
                     .is_some(),
             )
@@ -1357,10 +1382,12 @@ async fn find_authorized_lineage(
     key: &ItemSpaceKey,
     has_publication_table: bool,
     root_hash: &str,
-) -> ItemResult<Option<Vec<String>>> {
+    missing: bool,
+) -> ItemResult<Option<(u64, Vec<String>)>> {
     struct LineageStep {
         hash: String,
         expected_size: Option<i64>,
+        root_size: Option<u64>,
         lineage: Vec<String>,
         visited_items: std::collections::HashSet<String>,
         visited_hashes: std::collections::HashSet<String>,
@@ -1369,6 +1396,7 @@ async fn find_authorized_lineage(
     let mut stack = vec![LineageStep {
         hash: root_hash.to_owned(),
         expected_size: None,
+        root_size: None,
         lineage: vec![root_hash.to_owned()],
         visited_items: std::collections::HashSet::new(),
         visited_hashes: std::collections::HashSet::from([root_hash.to_owned()]),
@@ -1425,27 +1453,44 @@ async fn find_authorized_lineage(
                 let local_query = Query::select()
                     .column(Alias::new("item_id"))
                     .column(Alias::new("verified_bytes"))
+                    .column(Alias::new("status"))
+                    .column(Alias::new("hash"))
                     .from(Alias::new("weft_item_local_file"))
                     .and_where(Expr::col(Alias::new("app_id")).eq(&key.app_id))
                     .and_where(Expr::col(Alias::new("workspace_id")).eq(&key.workspace_id))
-                    .and_where(Expr::col(Alias::new("hash")).eq(&step.hash))
-                    .and_where(Expr::col(Alias::new("status")).eq("ready"))
-                    .and_where(Expr::col(Alias::new("item_id")).is_in(item_ids))
-                    .order_by(Alias::new("item_id"), Order::Asc)
+                    .and_where(Expr::col(Alias::new("item_id")).is_in(item_ids.clone()))
                     .to_owned();
                 let local_rows = db!(tx.query_all(&local_query))?;
-                let mut ready_item_ids = Vec::with_capacity(local_rows.len());
+                // Missing facts are normally implicit. Never use a failed or
+                // partially verified local transfer as a missing-file binding.
+                let mut eligible = if missing {
+                    item_ids
+                        .into_iter()
+                        .collect::<std::collections::BTreeSet<_>>()
+                } else {
+                    Default::default()
+                };
                 for row in local_rows {
                     let item_id: String = row.try_get("", "item_id")?;
                     let verified_bytes: i64 = row.try_get("", "verified_bytes")?;
-                    if candidates.get(&item_id) == Some(&verified_bytes) {
-                        ready_item_ids.push(item_id);
+                    let status: String = row.try_get("", "status")?;
+                    let hash: String = row.try_get("", "hash")?;
+                    let ready =
+                        status == "ready" && candidates.get(&item_id) == Some(&verified_bytes);
+                    if missing {
+                        if hash != step.hash
+                            || !(status == "missing" || (step.root_size.is_some() && ready))
+                        {
+                            eligible.remove(&item_id);
+                        }
+                    } else if hash == step.hash && ready {
+                        eligible.insert(item_id);
                     }
                 }
-                ready_item_ids.sort();
-                if !ready_item_ids.is_empty() {
+                let root_size = |id: &String| step.root_size.unwrap_or(candidates[id] as u64);
+                if let Some(first) = eligible.first() {
                     if !has_publication_table {
-                        return Ok(Some(step.lineage));
+                        return Ok(Some((root_size(first), step.lineage)));
                     }
                     let mut pub_query = Query::select();
                     pub_query
@@ -1464,7 +1509,7 @@ async fn find_authorized_lineage(
                                     col("s", "publication_scope").eq(col("o", "publication_scope")),
                                 ),
                         )
-                        .and_where(col("o", "item_id").is_in(ready_item_ids.clone()))
+                        .and_where(col("o", "item_id").is_in(eligible.clone()))
                         .cond_where(
                             Cond::any()
                                 .add(col("o", "namespace").is_in(DERIVED_NAMESPACES))
@@ -1501,14 +1546,14 @@ async fn find_authorized_lineage(
                     for sources in derived_sources.values_mut() {
                         sources.sort();
                     }
-                    // Prefer any independent non-derived Ready File Item in this workspace.
-                    for item_id in &ready_item_ids {
+                    // Prefer any independent non-derived eligible File Item in this workspace.
+                    for item_id in &eligible {
                         if !derived_sources.contains_key(item_id) {
-                            return Ok(Some(step.lineage));
+                            return Ok(Some((root_size(item_id), step.lineage)));
                         }
                     }
                     if step.lineage.len() <= MAX_DERIVED_LINEAGE_DEPTH {
-                        for item_id in ready_item_ids {
+                        for item_id in eligible {
                             let Some(sources) = derived_sources.get(&item_id) else {
                                 continue;
                             };
@@ -1530,6 +1575,7 @@ async fn find_authorized_lineage(
                                 deferred.push(LineageStep {
                                     hash: source_hash.clone(),
                                     expected_size: Some(*source_size),
+                                    root_size: Some(root_size(&item_id)),
                                     lineage: next_lineage,
                                     visited_items: next_visited_items,
                                     visited_hashes: next_visited_hashes,

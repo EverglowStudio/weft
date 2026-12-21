@@ -147,6 +147,24 @@ impl Owner {
             .await
     }
 
+    /// Only a version binding for a scoped peer read, never authority to read local CAS.
+    pub async fn missing_file_binding(
+        &self,
+        space: ItemSpaceKey,
+        hash: String,
+    ) -> Result<Option<(u64, crate::items::FileHashAuthorization)>, ConnectError> {
+        self.item_access()
+            .submit(false, move |store| {
+                Box::pin(async move {
+                    store
+                        .missing_file_binding(&space, &hash)
+                        .await
+                        .map_err(items::error)
+                })
+            })
+            .await
+    }
+
     /// Revalidate a previously issued `FileHashAuthorization` against live storage state,
     /// failing closed if the space epoch changed, any lineage hash experienced a revocation
     /// epoch bump, or the hash is no longer live-authorized in `space`.

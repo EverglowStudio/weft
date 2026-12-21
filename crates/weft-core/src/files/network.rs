@@ -261,6 +261,12 @@ pub type FileScopeAuthorizer = Arc<
         + Sync,
 >;
 
+/// Resolve a server-issued scope to a fixed peer. None explicitly selects local CAS.
+/// The provider must authenticate each request and verify chunks before returning them.
+pub type ScopedFileSource = Arc<
+    dyn Fn(&str, &str) -> BoxFuture<'static, FileResult<Option<Arc<dyn FileRemote>>>> + Send + Sync,
+>;
+
 #[derive(Clone)]
 pub struct FileHandler {
     store: FileStore,
@@ -292,6 +298,17 @@ impl FileHandler {
         Ok(None)
     }
 
+    async fn source(
+        &self,
+        hash: &str,
+        scope: Option<&str>,
+    ) -> Result<Option<Arc<dyn FileRemote>>, ConnectError> {
+        match &self.http {
+            Some(http) => http.source(hash, scope).await.map_err(rpc_error),
+            None => Ok(None),
+        }
+    }
+
     pub fn begin_close(&self) {
         self.closing.store(true, Ordering::Release);
     }
@@ -309,18 +326,22 @@ impl wire::FileService for FileHandler {
         ctx: RequestContext,
         request: ServiceRequest<'_, wire::ManifestRequest>,
     ) -> ServiceResult<wire::FileManifest> {
-        self.check_authorized(&ctx, request.hash).await?;
+        let scope = self.check_authorized(&ctx, request.hash).await?;
         let permit = self.admit()?;
         let store = self.store.clone();
         let hash = request.hash.to_string();
-        let manifest = tokio::task::spawn_blocking(move || {
-            // Retain admission even if the RPC is dropped while synchronous I/O is running.
-            let _permit = permit;
-            store.manifest(&hash)
-        })
-        .await
-        .map_err(|error| rpc_error(error.into()))?
-        .map_err(rpc_error)?;
+        let manifest = if let Some(remote) = self.source(&hash, scope.as_deref()).await? {
+            remote.manifest(&hash).await.map_err(rpc_error)?
+        } else {
+            tokio::task::spawn_blocking(move || {
+                // Retain admission even if the RPC is dropped while synchronous I/O is running.
+                let _permit = permit;
+                store.manifest(&hash)
+            })
+            .await
+            .map_err(|error| rpc_error(error.into()))?
+            .map_err(rpc_error)?
+        };
         Ok(Response::new(wire::FileManifest {
             hash: manifest.hash,
             size: manifest.size,
@@ -333,18 +354,25 @@ impl wire::FileService for FileHandler {
         ctx: RequestContext,
         request: ServiceRequest<'_, wire::ManifestPageRequest>,
     ) -> ServiceResult<wire::FileManifestPage> {
-        self.check_authorized(&ctx, request.hash).await?;
+        let scope = self.check_authorized(&ctx, request.hash).await?;
         let permit = self.admit()?;
         let store = self.store.clone();
         let hash = request.hash.to_string();
         let start = request.start;
-        let page = tokio::task::spawn_blocking(move || {
-            let _permit = permit;
-            store.manifest_page(&hash, start)
-        })
-        .await
-        .map_err(|error| rpc_error(error.into()))?
-        .map_err(rpc_error)?;
+        let page = if let Some(remote) = self.source(&hash, scope.as_deref()).await? {
+            remote
+                .manifest_page(&hash, start)
+                .await
+                .map_err(rpc_error)?
+        } else {
+            tokio::task::spawn_blocking(move || {
+                let _permit = permit;
+                store.manifest_page(&hash, start)
+            })
+            .await
+            .map_err(|error| rpc_error(error.into()))?
+            .map_err(rpc_error)?
+        };
         Ok(Response::new(wire::FileManifestPage {
             hash: page.hash,
             start: page.start,
@@ -362,18 +390,22 @@ impl wire::FileService for FileHandler {
         ctx: RequestContext,
         request: ServiceRequest<'_, wire::DownloadChunkRequest>,
     ) -> ServiceResult<wire::DownloadChunkResponse> {
-        self.check_authorized(&ctx, request.hash).await?;
+        let scope = self.check_authorized(&ctx, request.hash).await?;
         let permit = self.admit()?;
         let store = self.store.clone();
         let hash = request.hash.to_string();
         let index = request.index;
-        let data = tokio::task::spawn_blocking(move || {
-            let _permit = permit;
-            store.chunk(&hash, index)
-        })
-        .await
-        .map_err(|error| rpc_error(error.into()))?
-        .map_err(rpc_error)?;
+        let data = if let Some(remote) = self.source(&hash, scope.as_deref()).await? {
+            remote.chunk(&hash, index).await.map_err(rpc_error)?
+        } else {
+            tokio::task::spawn_blocking(move || {
+                let _permit = permit;
+                store.chunk(&hash, index)
+            })
+            .await
+            .map_err(|error| rpc_error(error.into()))?
+            .map_err(rpc_error)?
+        };
         Ok(Response::new(wire::DownloadChunkResponse {
             data,
             ..Default::default()
@@ -413,6 +445,8 @@ impl wire::FileService for FileHandler {
 
 fn rpc_error(error: FileError) -> ConnectError {
     match error {
+        FileError::Remote(error) => ConnectError::new(error.code, "peer file request failed"),
+        FileError::Cancelled => ConnectError::canceled("file read cancelled"),
         FileError::Invalid(message) => ConnectError::invalid_argument(message),
         FileError::Integrity(message) => ConnectError::data_loss(message),
         FileError::Busy => ConnectError::resource_exhausted("file capacity exhausted"),

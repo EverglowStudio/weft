@@ -5,7 +5,7 @@ use tokio::sync::OnceCell;
 use weft_core::{
     ConnectError, ErrorCode,
     client::Client,
-    files::FileError,
+    files::{CHUNK_SIZE, FileError, FileRemote, FileResult, Manifest, ManifestPage},
     peer::{ATTEMPT_TIMEOUT, PeerScope, RouteError},
     transport::Transport,
 };
@@ -85,6 +85,31 @@ impl ReadPeer {
         })))
     }
 
+    /// Reuse the mount's authenticated connection without exposing credentials.
+    /// Unscoped peers and workspace translations cannot serve daemon reads.
+    pub async fn scoped_file(
+        &self,
+        scope: &PeerScope,
+        manifest: Manifest,
+        cache: Arc<crate::FileCache>,
+    ) -> FileResult<Arc<dyn FileRemote>> {
+        if self
+            .0
+            .identity
+            .as_ref()
+            .is_none_or(|expected| &expected.scope != scope)
+        {
+            return Err(ConnectError::permission_denied("read peer scope mismatch").into());
+        }
+        self.verify().await.map_err(peer_error)?;
+        Ok(Arc::new(CachedFile {
+            remote: weft_core::files::fixed_file_remote(self.client().clone(), manifest.clone())?,
+            peer: self.clone(),
+            cache,
+            manifest,
+        }))
+    }
+
     pub(crate) fn client(&self) -> &Client {
         &self.0.client
     }
@@ -141,6 +166,85 @@ impl ReadPeer {
             })
             .await
             .clone()
+    }
+}
+
+fn peer_error(error: CacheError) -> FileError {
+    match error {
+        CacheError::Busy => FileError::Busy,
+        CacheError::Closed | CacheError::Cancelled => FileError::Cancelled,
+        CacheError::Integrity(message) => FileError::Integrity(message),
+        CacheError::Invalid(message) => FileError::Invalid(message),
+        CacheError::Http(401 | 403) => ConnectError::permission_denied("peer read denied").into(),
+        CacheError::Source(ref source) if let FileError::Remote(error) = source.as_ref() => {
+            error.clone().into()
+        }
+        _ => ConnectError::unavailable("peer read failed").into(),
+    }
+}
+
+struct CachedFile {
+    remote: Arc<dyn FileRemote>,
+    peer: ReadPeer,
+    cache: Arc<crate::FileCache>,
+    manifest: Manifest,
+}
+
+impl FileRemote for CachedFile {
+    fn manifest<'a>(
+        &'a self,
+        hash: &'a str,
+    ) -> futures::future::BoxFuture<'a, FileResult<Manifest>> {
+        self.remote.manifest(hash)
+    }
+
+    fn manifest_page<'a>(
+        &'a self,
+        hash: &'a str,
+        start: u64,
+    ) -> futures::future::BoxFuture<'a, FileResult<ManifestPage>> {
+        Box::pin(async move {
+            self.remote.manifest(hash).await?;
+            let page = self.remote.manifest_page(hash, start).await?;
+            page.validate(&self.manifest, start)?;
+            Ok(page)
+        })
+    }
+
+    fn chunk<'a>(
+        &'a self,
+        hash: &'a str,
+        index: u64,
+    ) -> futures::future::BoxFuture<'a, FileResult<Vec<u8>>> {
+        Box::pin(async move {
+            let len = self.manifest.chunk_len(index)?;
+            // A warm mount cache is never authority to serve this peer's bytes.
+            let page = self.manifest_page(hash, index).await?;
+            let start = index * CHUNK_SIZE as u64;
+            let cache = self.cache.clone();
+            let manifest = self.manifest.clone();
+            let peer = self.peer.clone();
+            let reader = tokio::task::spawn_blocking(move || cache.open_remote(manifest, peer, 60))
+                .await?
+                .map_err(peer_error)?;
+            let bytes = reader
+                .read_at(
+                    start,
+                    start + len as u64,
+                    crate::Priority::Foreground,
+                    weft_core::CancellationToken::new(),
+                )
+                .map_err(peer_error)?
+                .wait()
+                .await
+                .map_err(peer_error)?;
+            if bytes.as_slice().len() != len
+                || page.chunk_hashes.first() != Some(blake3::hash(bytes.as_slice()).as_bytes())
+            {
+                return Err(FileError::Integrity("cached peer chunk mismatch"));
+            }
+            Ok(bytes.as_slice().to_vec())
+        })
     }
 }
 

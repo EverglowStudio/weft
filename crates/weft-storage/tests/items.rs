@@ -1175,6 +1175,35 @@ async fn item_has_ready_file_hash_enforces_workspace_live_ready_binding_and_pagi
             0
         },
     };
+    // A missing binding is metadata only. A failed local read cannot select a peer.
+    assert_eq!(
+        s.missing_file_binding(&ws_b, &shared_hash)
+            .await
+            .unwrap()
+            .unwrap()
+            .0,
+        42
+    );
+    for (status, eligible) in [
+        (LocalFileStatus::Failed, false),
+        (LocalFileStatus::Missing, true),
+    ] {
+        s.item_record_file_fact(&ws_b, &item_b, &ready_fact(&shared_hash, 42, status), true)
+            .await
+            .unwrap();
+        assert_eq!(
+            s.missing_file_binding(&ws_b, &shared_hash)
+                .await
+                .unwrap()
+                .is_some(),
+            eligible
+        );
+        assert!(
+            !s.item_has_ready_file_hash(&ws_b, &shared_hash)
+                .await
+                .unwrap()
+        );
+    }
     s.item_record_file_fact(
         &ws_a,
         &last_a,
@@ -1191,6 +1220,13 @@ async fn item_has_ready_file_hash_enforces_workspace_live_ready_binding_and_pagi
     )
     .await
     .unwrap();
+
+    assert!(
+        s.missing_file_binding(&ws_b, &shared_hash)
+            .await
+            .unwrap()
+            .is_none()
+    );
 
     // Pagination must reach the 130th item in ws_a; ws_b is also Ready.
     assert!(

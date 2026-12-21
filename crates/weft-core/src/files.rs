@@ -31,8 +31,8 @@ pub use layout::open_regular_nofollow;
 pub use manifest::{Manifest, ManifestPage};
 pub type FileManifest = Manifest;
 pub use network::{
-    FileAuthorizer, FileClient, FileHandler, FileRemote, FileScopeAuthorizer, fixed_file_remote,
-    handler_with_http_authorized, handler_with_http_scoped_authorized, service,
+    FileAuthorizer, FileClient, FileHandler, FileRemote, FileScopeAuthorizer, ScopedFileSource,
+    fixed_file_remote, handler_with_http_authorized, handler_with_http_scoped_authorized, service,
     service_from_handler, service_with_http,
 };
 pub use offline::check_ready_read_only;
