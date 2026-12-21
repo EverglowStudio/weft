@@ -735,8 +735,31 @@ impl Pipeline<'_> {
             if target.item_id.is_some() || self.excluded(&target).await? {
                 return Ok(None);
             }
-            if !target.source.directory && target.source.version.is_empty() {
-                let deferred = target.source.public_metadata.is_empty();
+            // A listing can pin the version without supplying the host's
+            // attachment identity. Resolve it before either reader looks up
+            // Ready bytes. Never re-describe a sealed or live detached file.
+            let reuse = reuse.filter(|_| !target.source.directory && slots.reuse.is_none());
+            let mut reuse_key = match reuse {
+                Some(policy) if !target.source.version.is_empty() => {
+                    (policy.key)(request, &target.source)?
+                }
+                _ => None,
+            };
+            let deferred = target.source.public_metadata.is_empty();
+            let needs_identity = deferred
+                && reuse.is_some()
+                && reuse_key.is_none()
+                && target.intent.is_none()
+                && !target.source.version.is_empty()
+                && !(target.stage_name.is_some()
+                    && match inner.detached_file_reader() {
+                        Some(reader) => reader
+                            .active_transfer_id(&request.key, &target.key)
+                            .await
+                            .is_some(),
+                        None => false,
+                    });
+            if !target.source.directory && (target.source.version.is_empty() || needs_identity) {
                 let wire = match &description {
                     Some(wire) => wire,
                     None => description.insert(
@@ -748,7 +771,15 @@ impl Pipeline<'_> {
                             &target.source.id,
                             progress,
                         )
-                        .await?,
+                        .await
+                        .inspect_err(|_| {
+                            if let FileAttempt::Retry {
+                                describe_failed, ..
+                            } = file_attempt
+                            {
+                                *describe_failed = true;
+                            }
+                        })?,
                     ),
                 };
                 let mut pinned = source(wire);
@@ -761,12 +792,11 @@ impl Pipeline<'_> {
                 if deferred && self.excluded(&target).await? {
                     return Ok(None);
                 }
+                if let Some(policy) = reuse {
+                    reuse_key = (policy.key)(request, &target.source)?;
+                }
             }
-            if !target.source.directory
-                && slots.reuse.is_none()
-                && let Some(policy) = reuse
-                && let Some(key) = (policy.key)(request, &target.source)?
-            {
+            if let Some(key) = reuse_key {
                 slots.reuse = self
                     .acquire_slot(
                         inner.reuse_slot(request, &target.source.version, key),

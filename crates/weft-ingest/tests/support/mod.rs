@@ -289,12 +289,15 @@ impl Plugin for Fixture {
             if self.mode == "resolve-owner" && !entry.directory {
                 entry.release_lease_id = call.invocation.lease_id;
                 entry.public_metadata = match request.context.as_slice() {
-                    b"other" => b"other".to_vec(),
+                    b"other" | b"pinned-other" => b"other".to_vec(),
                     b"missing" => Vec::new(),
                     b"invalid" => vec![0xff],
                     _ => b"owner".to_vec(),
                 };
-                if matches!(request.context.as_slice(), b"missing" | b"updated") {
+                if matches!(
+                    request.context.as_slice(),
+                    b"missing" | b"updated" | b"pinned-updated"
+                ) {
                     entry.version = "v2".into();
                 }
             }
@@ -332,7 +335,7 @@ impl Plugin for Fixture {
                     (Vec::new(), Vec::new())
                 } else if mode == "resolve-owner" {
                     let mut file = target("a");
-                    if request.context != b"pinned" {
+                    if !matches!(request.context.as_slice(), b"pinned" | b"pinned-other" | b"pinned-updated") {
                         file.version.clear();
                     }
                     if request.context == b"public" {
@@ -640,7 +643,8 @@ impl Plugin for Fixture {
                     data, ..Default::default() };
                 offset += length as u64;
                 sequence += 1;
-                if mode == "publication-claim" && sequence == 2 && !request.context.is_empty() {
+                if sequence == 2 && ((mode == "publication-claim" && !request.context.is_empty())
+                    || (mode == "resolve-owner" && request.context == b"hold")) {
                     wait_for_checkpoint(&marker.with_extension("leader")).await;
                     if request.context == b"reject" {
                         Err(ConnectError::permission_denied("leader failure"))?;

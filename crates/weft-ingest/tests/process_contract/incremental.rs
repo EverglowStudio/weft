@@ -667,7 +667,7 @@ async fn cross_source_waiter_resumes_and_publishes_with_its_own_pin() {
     use tokio::{io::AsyncWriteExt, net::UnixListener};
     static MANUAL_PUBLISHED: AtomicUsize = AtomicUsize::new(0);
     static WAITERS: AtomicUsize = AtomicUsize::new(0);
-    let h = Harness::open("publication-claim", WAIT, SIZE * 8).await;
+    let h = Harness::open("resolve-owner", WAIT, SIZE * 8).await;
     let first = h.request("b").await;
     let mut next = next(&first, IncrementalDiscovery::Initial);
     next.publication_scope = next.key.command_id.clone();
@@ -683,6 +683,9 @@ async fn cross_source_waiter_resumes_and_publishes_with_its_own_pin() {
         })
     });
     policy.reuse.as_mut().unwrap().key = |request, source| {
+        if source.public_metadata != b"owner" {
+            return Ok(None);
+        }
         if request.incremental.is_some() {
             WAITERS.fetch_add(1, Ordering::SeqCst);
         }
@@ -712,7 +715,7 @@ async fn cross_source_waiter_resumes_and_publishes_with_its_own_pin() {
             .start_resumable(
                 &next.key,
                 h.plugin.clone(),
-                Arc::new(|_, _| Box::pin(async { Ok(vec![]) })),
+                Arc::new(|_, _| Box::pin(async { Ok(b"pinned".to_vec()) })),
                 policy,
             )
             .await
@@ -727,6 +730,19 @@ async fn cross_source_waiter_resumes_and_publishes_with_its_own_pin() {
         run
     };
     let paused = follower().await;
+    // Wait until the follower has surrendered its Describe lease. Cancelling
+    // the provider attempt earlier could itself clean up that lease.
+    tokio::time::timeout(WAIT, async {
+        while !std::fs::read_to_string(&h.marker)
+            .unwrap()
+            .lines()
+            .any(|event| event == "release")
+        {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .unwrap();
     assert!(matches!(
         tokio::time::timeout(WAIT, paused.pause_and_wait())
             .await
@@ -742,6 +758,11 @@ async fn cross_source_waiter_resumes_and_publishes_with_its_own_pin() {
             .unwrap();
         assert_eq!(done.published_bytes, SIZE);
     }
+    let events = std::fs::read_to_string(&h.marker).unwrap();
+    assert_eq!(
+        events.lines().filter(|event| *event == "release").count(),
+        1
+    );
     assert_eq!(MANUAL_PUBLISHED.load(Ordering::SeqCst), 1);
     let jobs = h.runtime.jobs();
     let mut objects = Vec::new();
@@ -855,5 +876,108 @@ async fn cross_source_changed_authorization_is_rechecked_before_pinning() {
     let key = blake3::hash(b"b").to_hex().to_string();
     let target = h.runtime.jobs().target(&peer.key, &key).await.unwrap();
     assert!(target.intent.is_none() && target.publication.is_none());
+    h.close(true).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn pinned_listing_resolves_identity_before_detached_reuse_and_checks_authority() {
+    use futures::future::BoxFuture;
+    use weft_ingest::{
+        DetachedFileReader, DetachedProgressSink, DetachedReadRequest, DetachedReadResult, Result,
+    };
+    use weft_plugin_sdk::CancellationToken;
+
+    struct NoTransfer;
+    impl DetachedFileReader for NoTransfer {
+        fn read_file(
+            &self,
+            _: DetachedReadRequest,
+            _: DetachedProgressSink,
+            _: CancellationToken,
+            _: CancellationToken,
+        ) -> BoxFuture<'_, Result<DetachedReadResult>> {
+            panic!("Ready, denied or changed files cannot start detached transfers")
+        }
+        fn ack_published(&self, _: &str) -> BoxFuture<'_, Result<()>> {
+            panic!("no transfer to acknowledge")
+        }
+        fn abort_transfer(&self, _: &str) -> BoxFuture<'_, Result<()>> {
+            panic!("no transfer to abort")
+        }
+        fn has_live_transfer(&self, _: &JobKey) -> BoxFuture<'_, bool> {
+            Box::pin(async { false })
+        }
+        fn active_transfer_id(&self, _: &JobKey, _: &str) -> BoxFuture<'_, Option<String>> {
+            Box::pin(async { None })
+        }
+    }
+
+    let h = Harness::open("resolve-owner", WAIT, SIZE * 4).await;
+    let seed = h.request("a").await;
+    run(&h.runtime, &h.plugin, &seed).await;
+    h.runtime
+        .set_detached_file_reader(Some(Arc::new(NoTransfer)));
+    let mut policy = cross_source_policy();
+    policy.reuse.as_mut().unwrap().key = |_, source| {
+        Ok((source.public_metadata == b"owner").then(|| format!("owner:{}", source.version)))
+    };
+    policy.identity = |_, source| Ok(String::from_utf8(source.public_metadata.clone()).ok());
+    policy.excluded = |_, _, key| {
+        Box::pin(std::future::ready(Ok(
+            (key == "other").then_some(weft_plugin_sdk::SkipReason::Suppressed)
+        )))
+    };
+    let key = blake3::hash(b"a").to_hex().to_string();
+    for case in ["pinned", "pinned-other", "pinned-updated"] {
+        let mut peer = next(&seed, IncrementalDiscovery::Initial);
+        peer.publication_scope = peer.key.command_id.clone();
+        peer.source = "root".into();
+        peer.name = "root".into();
+        let result = run_with_exclusion(&h, &peer, case, policy).await;
+        let jobs = h.runtime.jobs();
+        let target = jobs.target(&peer.key, &key).await.unwrap();
+        assert_eq!(target.source.version, "v1");
+        assert_eq!(
+            jobs.query_with_transfer(&peer.key)
+                .await
+                .unwrap()
+                .1
+                .bytes_done_total,
+            0
+        );
+        assert_eq!(
+            std::fs::read_to_string(&h.marker).unwrap(),
+            "resolve\nresolve\nrelease\n"
+        );
+        match case {
+            "pinned" => {
+                assert_eq!(result.unwrap().published_bytes, SIZE);
+                assert_eq!(target.source.public_metadata, b"owner");
+                assert_eq!(
+                    target
+                        .intent
+                        .unwrap()
+                        .reused_from
+                        .unwrap()
+                        .publication_scope,
+                    seed.publication_scope
+                );
+            }
+            "pinned-other" => {
+                assert_eq!(result.unwrap().confirmed_skips, 1);
+                assert!(target.excluded && target.publication.is_none());
+            }
+            _ => {
+                assert!(
+                    matches!(
+                        result,
+                        Err(weft_ingest::Error::Job(JobError::SourceChanged))
+                    ),
+                    "{result:?}"
+                );
+                assert!(target.intent.is_none() && target.publication.is_none());
+            }
+        }
+    }
     h.close(true).await;
 }
