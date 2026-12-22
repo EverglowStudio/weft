@@ -105,7 +105,13 @@ async fn endpoint_digest(store: &Store, space_id: i64) -> String {
     digest.finalize().to_hex().to_string()
 }
 
-async fn check_parent_pages(store: &Store, key: &ItemSpaceKey, child: &str, edges: &[String]) {
+async fn check_parent_pages(
+    store: &Store,
+    key: &ItemSpaceKey,
+    child: &str,
+    edges: &[String],
+    measure: bool,
+) {
     let mut cursor = String::new();
     for (page_index, expected_edge) in edges.iter().take(2).enumerate() {
         let tx = store.item_query_snapshot().await.unwrap();
@@ -153,10 +159,12 @@ async fn check_parent_pages(store: &Store, key: &ItemSpaceKey, child: &str, edge
         }
         let mut times = Vec::new();
         let mut next_cursor = String::new();
-        for _ in 0..40 {
-            let started = Instant::now();
+        for _ in 0..if measure { 40 } else { 1 } {
+            let started = measure.then(Instant::now);
             let page = { store.item_parents(key, child, &cursor, 1).await }.unwrap();
-            times.push(started.elapsed());
+            if let Some(started) = started {
+                times.push(started.elapsed());
+            }
             assert_eq!(page.entries.len(), 1);
             assert!(page.has_more);
             let edge = page.entries[0].edge.as_ref().unwrap();
@@ -167,6 +175,9 @@ async fn check_parent_pages(store: &Store, key: &ItemSpaceKey, child: &str, edge
             next_cursor = page.through;
         }
         cursor = next_cursor;
+        if !measure {
+            continue;
+        }
         times.sort();
         let p95 = times[times.len() * 95 / 100 - 1];
         eprintln!(
@@ -178,7 +189,7 @@ async fn check_parent_pages(store: &Store, key: &ItemSpaceKey, child: &str, edge
     }
 }
 
-async fn contract(store: &Store, url: &str) {
+async fn contract(store: &Store, url: &str, measure: bool) {
     let key = ItemSpaceKey {
         app_id: "adjacency".into(),
         workspace_id: uuid::Uuid::now_v7().to_string(),
@@ -385,7 +396,7 @@ async fn contract(store: &Store, url: &str) {
     }
     tx.commit().await.unwrap();
     {
-        check_parent_pages(store, &key, directory_child, &directory_edges).await;
+        check_parent_pages(store, &key, directory_child, &directory_edges, measure).await;
     }
     let tx = store.item_query_snapshot().await.unwrap();
     let input = QuerySource::resolve(&tx, &key).await.unwrap();
@@ -477,7 +488,8 @@ async fn contract(store: &Store, url: &str) {
     tx.rollback().await.unwrap();
     for new_connection in [false, true] {
         let mut times = Vec::new();
-        for _ in 0..if new_connection { 20 } else { 40 } {
+        let samples = if new_connection { 20 } else { 40 };
+        for _ in 0..if measure { samples } else { 1 } {
             // Reopen outside the timed query. OS pages and PG shared buffers stay warm.
             let fresh = if new_connection {
                 Some(Store::open_existing(url).await.unwrap())
@@ -485,16 +497,21 @@ async fn contract(store: &Store, url: &str) {
                 None
             };
             let reader = fresh.as_ref().unwrap_or(store);
-            let started = Instant::now();
+            let started = measure.then(Instant::now);
             let parents = reader
                 .item_parent_ids(&key, child, None, None, 128)
                 .await
                 .unwrap();
-            times.push(started.elapsed());
+            if let Some(started) = started {
+                times.push(started.elapsed());
+            }
             assert_eq!(parents, expected);
             if let Some(fresh) = fresh {
                 fresh.close().await.unwrap()
             }
+        }
+        if !measure {
+            continue;
         }
         times.sort();
         let p95 = times[times.len() * 95 / 100 - 1];
@@ -522,16 +539,26 @@ async fn contract(store: &Store, url: &str) {
     );
 }
 
-#[tokio::test]
-async fn sqlite_skewed_adjacency_contract() {
+async fn sqlite_skewed_adjacency(measure: bool) {
     let directory = tempfile::tempdir().unwrap();
     let url = format!(
         "sqlite://{}?mode=rwc",
         directory.path().join("adjacency.sqlite").display()
     );
     let store = Store::open(&url).await.unwrap();
-    contract(&store, &url).await;
+    contract(&store, &url, measure).await;
     store.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn sqlite_skewed_adjacency_contract() {
+    sqlite_skewed_adjacency(false).await;
+}
+
+#[tokio::test]
+#[ignore = "run as a serialized performance workset"]
+async fn sqlite_skewed_adjacency_latency() {
+    sqlite_skewed_adjacency(true).await;
 }
 
 #[cfg(feature = "postgres")]
@@ -542,6 +569,6 @@ async fn postgres_skewed_adjacency_contract() {
     assert!(url.starts_with("postgres://") || url.starts_with("postgresql://"));
     Store::migrate(&url).await.unwrap();
     let store = Store::open(&url).await.unwrap();
-    contract(&store, &url).await;
+    contract(&store, &url, true).await;
     store.close().await.unwrap();
 }
