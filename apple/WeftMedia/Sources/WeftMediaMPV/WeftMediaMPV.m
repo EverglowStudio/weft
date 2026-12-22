@@ -194,6 +194,9 @@ static char WFTLayerObservation;
     double _desiredVolume;
 }
 
+static inline __attribute__((always_inline)) void WFTRenderFrame(WFTMPVNative *self,
+                                                                __unsafe_unretained id<WFTMPVFrameProbe> probe);
+
 - (instancetype)initWithLayer:(CAMetalLayer *)layer
                      provider:(id<WFTMPVStreamProvider>)provider
                   observation:(void (^)(WFTMPVSnapshot *))observation {
@@ -230,9 +233,16 @@ static char WFTLayerObservation;
         dispatch_source_set_event_handler(_events, ^{
           [weakSelf pollEvents];
         });
-        dispatch_source_set_event_handler(_frames, ^{
-          [weakSelf renderFrame];
-        });
+        // Select once. The inlined normal path has no probe or readback.
+        if ([layer conformsToProtocol:@protocol(WFTMPVFrameProbe)]) {
+            dispatch_source_set_event_handler(_frames, ^{
+              WFTRenderFrame(weakSelf, (id<WFTMPVFrameProbe>)layer);
+            });
+        } else {
+            dispatch_source_set_event_handler(_frames, ^{
+              WFTRenderFrame(weakSelf, nil);
+            });
+        }
         dispatch_resume(_events);
         dispatch_resume(_frames);
         for (NSString *key in @[ @"bounds", @"contentsScale", @"hidden", @"superlayer" ]) {
@@ -427,27 +437,30 @@ static char WFTLayerObservation;
     return status;
 }
 
-- (void)renderFrame {
+static inline __attribute__((always_inline)) void WFTRenderFrame(WFTMPVNative *self,
+                                                                __unsafe_unretained id<WFTMPVFrameProbe> probe) {
+    if (!self)
+        return;
     @autoreleasepool {
-        if (!_renderer || atomic_load_explicit(&_renderFailure, memory_order_acquire) < 0)
+        if (!self->_renderer || atomic_load_explicit(&self->_renderFailure, memory_order_acquire) < 0)
             return;
-        if (!eglMakeCurrent(_display, _surface, _surface, _gl)) {
-            atomic_store(&_renderFailure, MPV_ERROR_VO_INIT_FAILED);
-            dispatch_source_merge_data(_events, 1);
+        if (!eglMakeCurrent(self->_display, self->_surface, self->_surface, self->_gl)) {
+            atomic_store(&self->_renderFailure, MPV_ERROR_VO_INIT_FAILED);
+            dispatch_source_merge_data(self->_events, 1);
             return;
         }
-        _contextDetached = NO;
-        uint64_t flags = mpv_render_context_update(_renderer);
-        BOOL redraw = atomic_exchange(&_redraw, false);
+        self->_contextDetached = NO;
+        uint64_t flags = mpv_render_context_update(self->_renderer);
+        BOOL redraw = atomic_exchange(&self->_redraw, false);
         if ((flags & MPV_RENDER_UPDATE_FRAME) || redraw) {
-            CGSize bounds = _layer.bounds.size;
-            CGFloat scale = _layer.contentsScale;
+            CGSize bounds = self->_layer.bounds.size;
+            CGFloat scale = self->_layer.contentsScale;
             double expectedWidth = bounds.width * scale;
             double expectedHeight = bounds.height * scale;
-            BOOL visible = _layer.superlayer != nil && !_layer.hidden && isfinite(expectedWidth) &&
+            BOOL visible = self->_layer.superlayer != nil && !self->_layer.hidden && isfinite(expectedWidth) &&
                            isfinite(expectedHeight) && expectedWidth >= 1 && expectedHeight >= 1 &&
                            expectedWidth <= INT_MAX && expectedHeight <= INT_MAX;
-            uint64_t generation = atomic_load(&_renderGeneration);
+            uint64_t generation = atomic_load(&self->_renderGeneration);
             int status;
             if (visible) {
                 // ANGLE Metal acquires/resizes the drawable on a real draw.
@@ -463,15 +476,30 @@ static char WFTLayerObservation;
                     {MPV_RENDER_PARAM_FLIP_Y, &flip},
                     {MPV_RENDER_PARAM_INVALID, NULL},
                 };
-                status = mpv_render_context_render(_renderer, params);
-                if (status >= 0 && !eglSwapBuffers(_display, _surface))
+                if (probe)
+                    [probe beginFrame];
+                status = mpv_render_context_render(self->_renderer, params);
+                if (probe && status >= 0 && (flags & MPV_RENDER_UPDATE_FRAME) && generation &&
+                    generation == atomic_load(&self->_renderGeneration) && probe.acquiredDrawable) {
+                    // Read the actual draw target before ANGLE hands it to Metal.
+                    // Reset pack offsets so a single RGBA pixel fits the stack buffer.
+                    GLubyte pixel[4] = {0};
+                    glBindFramebuffer(GL_READ_FRAMEBUFFER, 0);
+                    glBindBuffer(GL_PIXEL_PACK_BUFFER, 0);
+                    glPixelStorei(GL_PACK_SKIP_ROWS, 0);
+                    glPixelStorei(GL_PACK_SKIP_PIXELS, 0);
+                    glReadPixels(width / 2, height / 2, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, pixel);
+                    if (glGetError() == GL_NO_ERROR)
+                        [probe sampleGeneration:generation red:pixel[0] green:pixel[1] blue:pixel[2]];
+                }
+                if (status >= 0 && !eglSwapBuffers(self->_display, self->_surface))
                     status = MPV_ERROR_VO_INIT_FAILED;
                 if (status >= 0) {
-                    mpv_render_context_report_swap(_renderer);
+                    mpv_render_context_report_swap(self->_renderer);
                     if ((flags & MPV_RENDER_UPDATE_FRAME) && generation &&
-                        generation == atomic_load(&_renderGeneration)) {
-                        atomic_store(&_renderedGeneration, generation);
-                        atomic_fetch_add(&_renderedFrames, 1);
+                        generation == atomic_load(&self->_renderGeneration)) {
+                        atomic_store(&self->_renderedGeneration, generation);
+                        atomic_fetch_add(&self->_renderedFrames, 1);
                     }
                 }
             } else {
@@ -480,17 +508,17 @@ static char WFTLayerObservation;
                 int skip = 1;
                 mpv_render_param params[] = {{MPV_RENDER_PARAM_SKIP_RENDERING, &skip},
                                              {MPV_RENDER_PARAM_INVALID, NULL}};
-                status = mpv_render_context_render(_renderer, params);
+                status = mpv_render_context_render(self->_renderer, params);
             }
             if (status < 0)
-                atomic_store(&_renderFailure, status);
-            dispatch_source_merge_data(_events, 1);
+                atomic_store(&self->_renderFailure, status);
+            dispatch_source_merge_data(self->_events, 1);
         }
-        if (!eglMakeCurrent(_display, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT)) {
-            atomic_store(&_renderFailure, MPV_ERROR_VO_INIT_FAILED);
-            dispatch_source_merge_data(_events, 1);
+        if (!eglMakeCurrent(self->_display, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT)) {
+            atomic_store(&self->_renderFailure, MPV_ERROR_VO_INIT_FAILED);
+            dispatch_source_merge_data(self->_events, 1);
         } else {
-            _contextDetached = YES;
+            self->_contextDetached = YES;
         }
     }
 }

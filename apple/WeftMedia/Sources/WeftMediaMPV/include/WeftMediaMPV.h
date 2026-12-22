@@ -61,6 +61,15 @@ NS_ASSUME_NONNULL_BEGIN
 @property(nonatomic, readonly, copy) NSArray<NSNumber *> *errors;
 @end
 
+/// A dedicated test layer may correlate one acquisition with a pre-swap
+/// sample of the current default framebuffer. All calls run on the render queue.
+@protocol WFTMPVFrameProbe <NSObject>
+- (void)beginFrame;
+@property(nonatomic, readonly) BOOL acquiredDrawable;
+- (void)sampleGeneration:(uint64_t)generation red:(uint8_t)red green:(uint8_t)green blue:(uint8_t)blue
+    NS_SWIFT_NAME(sample(generation:red:green:blue:));
+@end
+
 /// One mpv core. Control/events and rendering use independent serial queues.
 /// Completion/observation blocks run off MainActor and must only enqueue work.
 @interface WFTMPVNative : NSObject

@@ -133,9 +133,12 @@ public final class MPVVideoBackend {
     private var closeWaiters: [CheckedContinuation<VideoBackendCloseResult, Never>] = []
     private var lifetimeOwner: MPVVideoBackend?
 
-    public init(bridge: any VideoBridge) {
+    public convenience init(bridge: any VideoBridge) {
+        self.init(bridge: bridge, layer: CAMetalLayer())
+    }
+
+    init(bridge: any VideoBridge, layer: CAMetalLayer) {
         self.bridge = bridge
-        let layer = CAMetalLayer()
         layer.isOpaque = true
         layer.maximumDrawableCount = 3
         self.layer = layer
