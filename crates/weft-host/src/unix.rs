@@ -829,7 +829,9 @@ mod tests {
 
         // Non-private directory is rejected by open_standby.
         let insecure = parent.0.join("insecure");
-        fs::DirBuilder::new().mode(0o755).create(&insecure).unwrap();
+        fs::create_dir(&insecure).unwrap();
+        // A private umask would otherwise turn this rejection fixture into a valid root.
+        fs::set_permissions(&insecure, fs::Permissions::from_mode(0o755)).unwrap();
         assert_eq!(
             RootLease::open_standby(&insecure).err().unwrap().kind(),
             io::ErrorKind::InvalidInput
@@ -918,10 +920,24 @@ mod tests {
         let handed_unix: StdUnixListener = fds.pop().unwrap().into();
         let handed_tcp: StdTcpListener = fds.pop().unwrap().into();
 
-        // Queue one local connection before each accept so the handoff test
-        // does not depend on scheduling a separate client thread.
+        // Queue a disconnected peer ahead of the test client.
+        drop(StdTcpStream::connect(tcp_addr).unwrap());
         let mut tcp_client = StdTcpStream::connect(tcp_addr).unwrap();
-        let (mut accepted_tcp, _) = handed_tcp.accept().unwrap();
+        let expected = tcp_client.local_addr().unwrap();
+        assert_eq!(handed_tcp.local_addr().unwrap(), tcp_addr);
+        let mut accepted_tcp = (0..8)
+            .find_map(|_| {
+                use rustix::event::{PollFd, PollFlags, Timespec, poll};
+                let mut fds = [PollFd::new(&handed_tcp, PollFlags::IN)];
+                let timeout = Timespec {
+                    tv_sec: 2,
+                    tv_nsec: 0,
+                };
+                assert_eq!(poll(&mut fds, Some(&timeout)).unwrap(), 1);
+                let (stream, peer) = handed_tcp.accept().unwrap();
+                (peer == expected).then_some(stream)
+            })
+            .expect("test TCP client was not accepted");
         tcp_client.write_all(b"tcp-ping").unwrap();
         let mut req = [0u8; 8];
         accepted_tcp.read_exact(&mut req).unwrap();
@@ -943,6 +959,25 @@ mod tests {
         assert_eq!(&reply, b"unix-ok");
     }
 
+    async fn connect_handed_tcp(
+        listener: &tokio::net::TcpListener,
+        addr: std::net::SocketAddr,
+    ) -> (tokio::net::TcpStream, tokio::net::TcpStream) {
+        assert_eq!(listener.local_addr().unwrap(), addr);
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            let client = tokio::net::TcpStream::connect(addr).await.unwrap();
+            let expected = client.local_addr().unwrap();
+            loop {
+                let (server, peer) = listener.accept().await.unwrap();
+                if peer == expected {
+                    return (client, server);
+                }
+            }
+        })
+        .await
+        .expect("test TCP client was not accepted")
+    }
+
     #[tokio::test]
     async fn fd_passing_transfers_real_tcp_and_unix_listeners_async() {
         use std::{
@@ -951,7 +986,7 @@ mod tests {
         };
         use tokio::{
             io::{AsyncReadExt, AsyncWriteExt},
-            net::{TcpListener, TcpStream, UnixStream},
+            net::{TcpListener, UnixStream},
         };
 
         let root = TempRoot::new();
@@ -989,10 +1024,7 @@ mod tests {
         std_tcp.set_nonblocking(true).unwrap();
         let handed_tcp = TcpListener::from_std(std_tcp).unwrap();
 
-        let (client_tcp, server_tcp) =
-            tokio::join!(TcpStream::connect(tcp_addr), handed_tcp.accept());
-        let mut client_tcp = client_tcp.unwrap();
-        let (mut server_tcp, _) = server_tcp.unwrap();
+        let (mut client_tcp, mut server_tcp) = connect_handed_tcp(&handed_tcp, tcp_addr).await;
         client_tcp.write_all(b"hello-tcp").await.unwrap();
         let mut buf = [0u8; 9];
         server_tcp.read_exact(&mut buf).await.unwrap();
@@ -1148,7 +1180,7 @@ mod tests {
         };
         use tokio::{
             io::{AsyncReadExt, AsyncWriteExt},
-            net::{TcpListener, TcpStream, UnixStream},
+            net::{TcpListener, UnixStream},
         };
 
         let (tx, mut rx) = UnixStream::pair().unwrap();
@@ -1191,9 +1223,7 @@ mod tests {
         std_tcp.set_nonblocking(true).unwrap();
         let handed_tcp = TcpListener::from_std(std_tcp).unwrap();
 
-        let (client, server) = tokio::join!(TcpStream::connect(tcp_addr), handed_tcp.accept());
-        let mut client = client.unwrap();
-        let (mut server, _) = server.unwrap();
+        let (mut client, mut server) = connect_handed_tcp(&handed_tcp, tcp_addr).await;
         client.write_all(b"ok").await.unwrap();
         let mut buf = [0u8; 2];
         server.read_exact(&mut buf).await.unwrap();
