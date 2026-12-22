@@ -125,7 +125,7 @@ impl MediaDerive {
                 .work
                 .run(call, move |stop| scratch.inspect_video(&work_request, stop))
                 .await
-                .map_err(Error::wire)?;
+                .map_err(|error| self.inner.work.wire_error(call, error))?;
             return request.target(&info).map_err(Error::wire);
         }
         if input.context.as_slice() == crate::image::IMAGE_INFO_CONTEXT {
@@ -138,11 +138,14 @@ impl MediaDerive {
                 .work
                 .run(call, move |stop| scratch.inspect(&work_request, stop))
                 .await
-                .map_err(Error::wire)?;
+                .map_err(|error| self.inner.work.wire_error(call, error))?;
             return request.target(&info).map_err(Error::wire);
         }
         let request = request(&input.target, &input.context).map_err(Error::wire)?;
-        let report = self.prepare(request, call).await.map_err(Error::wire)?;
+        let report = self
+            .prepare(request, call)
+            .await
+            .map_err(|error| self.inner.work.wire_error(call, error))?;
         target(&report).map_err(Error::wire)
     }
 
@@ -252,7 +255,7 @@ impl Plugin for MediaDerive {
                 })
             })
             .await
-            .map_err(Error::wire)?;
+            .map_err(|error| self.inner.work.wire_error(&call, error))?;
         let provider = self.clone();
         Ok(Box::pin(async_stream::try_stream! {
             let mut sequence = 1;
@@ -271,7 +274,7 @@ impl Plugin for MediaDerive {
                         if state.file.read(&mut extra)? != 0 || state.hash.finalize().to_hex().as_str() != state.report.output_hash { return Err(Error::Changed); }
                     }
                     Ok((state, bytes, remaining == 0))
-                }).await.map_err(Error::wire)?;
+                }).await.map_err(|error| provider.inner.work.wire_error(&call, error))?;
                 state = next;
                 yield ReadFrame { invocation: Some(call.invocation.clone()).into(), sequence, offset, data: bytes, complete, ..Default::default() };
                 if complete { break; }
