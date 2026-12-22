@@ -28,6 +28,8 @@ async fn same_client_two_sessions_observe_independent_saves_and_close_independen
     ready(&first).await;
     ready(&second).await;
     let untouched = ready(&independent).await.body.unwrap();
+    let mut slow_display = second.changes();
+    let attached = slow_display.next().await.unwrap();
     let mut dropped_reader = first.states();
     dropped_reader.next().await.unwrap();
     drop(dropped_reader);
@@ -51,6 +53,10 @@ async fn same_client_two_sessions_observe_independent_saves_and_close_independen
                 .is_some_and(|v| v.item.summary.title == "标题")
     })
     .await;
+    let latest = slow_display.next().await.unwrap();
+    assert!(latest.sequence > attached.sequence);
+    assert_eq!(latest.metadata, observed.metadata);
+    assert_eq!(latest.body, observed.body);
     for save in [&observed.title_save, &observed.body_save] {
         assert_eq!(save.pending, 0);
         assert_eq!(save.outcome, ItemDocumentUiOutcome::Idle);
@@ -1200,6 +1206,8 @@ async fn unchanged_head_heartbeats_keep_both_watches_ready_past_idle_deadline() 
     two_watches(&bridge, &owner).await;
     let mut states = session.states();
     let initial = states.next().await.unwrap();
+    let mut display = session.changes();
+    assert_eq!(display.next().await.unwrap().body, initial.body);
     let mut sequence = initial.sequence;
     let started = std::time::Instant::now();
     // Two observers can publish together. Measure real elapsed time rather than counting a
@@ -1217,6 +1225,10 @@ async fn unchanged_head_heartbeats_keep_both_watches_ready_past_idle_deadline() 
         assert_eq!(state.metadata, initial.metadata);
         assert_eq!(state.body_save.outcome, ItemDocumentUiOutcome::Idle);
         assert_eq!(state.title_save.outcome, ItemDocumentUiOutcome::Idle);
+        assert!(
+            display.next().now_or_never().is_none(),
+            "unchanged heartbeat copied to display"
+        );
     }
     tokio::time::timeout(Duration::from_secs(2), session.close())
         .await
@@ -1224,6 +1236,8 @@ async fn unchanged_head_heartbeats_keep_both_watches_ready_past_idle_deadline() 
         .unwrap();
     assert_eq!(states.next().await.unwrap().phase, UiPhase::Closed);
     assert!(states.next().await.is_none());
+    assert_eq!(display.next().await.unwrap().phase, UiPhase::Closed);
+    assert!(display.next().await.is_none());
     assert_eq!(bridge.caller.active_calls(), 0);
     assert_eq!(bridge.server.active_calls(), 0);
     assert_eq!(client.stats.watches.load(Ordering::Relaxed), 0);

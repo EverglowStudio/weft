@@ -56,6 +56,7 @@ service ItemService {
   rpc BodyPage(BodyPageRequest) returns (BodyRawPage);
   rpc BodySelected(BodyListRequest) returns (BodyList);
   rpc BodyRebuild(BodyKey) returns (BodySnapshot);
+  // Initial and changed snapshots carry state. An empty frame is a heartbeat.
   rpc BodyWatch(BodyKey) returns (stream BodySnapshot);
   rpc FileState(ItemKey) returns (LocalFileState);
   rpc SelectFile(SelectFileRequest) returns (LocalFileState);

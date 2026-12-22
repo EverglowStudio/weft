@@ -5,6 +5,13 @@ The API owns source identity, desired/observed state, generation invalidation,
 bounded work and resource lifetime. It does not implement a decoder or claim
 playback from synthetic backend events.
 
+One `rust_state::Hub<Control>` owns the session's generation, backend
+requests, task admission, resident budgets and close report. Cancellation
+retires work immediately, while the resource owner acknowledges completion
+and disposal separately. The driver owns cancellation tokens and the source.
+Only the final release, after worker drain and backend acknowledgment, permits
+the single source close. Waiting callers can disconnect and reattach.
+
 - `MediaSession::open(Arc<dyn MediaSource>) -> MediaResult<Arc<MediaSession>>`
 - `snapshot() -> MediaState`; `states() -> BoxStream<'static, MediaState>`
 - `attach_backend() -> MediaResult<BoxStream<'static, BackendRequest>>`

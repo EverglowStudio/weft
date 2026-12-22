@@ -188,6 +188,17 @@ async fn structured_http_json_watch_protobuf_replication_and_restart() {
         .try_into()
         .unwrap();
     assert_eq!(observed, fetched);
+    let heartbeat = tokio::time::timeout(WAIT, escaped_watch.message())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap()
+        .to_owned_message();
+    assert_eq!(
+        heartbeat.encode_to_vec().len(),
+        0,
+        "unchanged JSON body must not be retransmitted"
+    );
     drop(escaped_watch);
 
     let replica = Owner::open("sqlite::memory:").await.unwrap();

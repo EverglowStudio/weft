@@ -3,10 +3,12 @@
 `weft-archive` owns comic indexing, natural reading order, bounded encoded-page
 reads, cancellation and reading windows. It does not decode images, render
 pixels, write extracted files, import to CAS, or modify production storage.
-This implementation is prepared for the integration owner's build queue.
-Rustfmt/static inspection is not compilation, runtime acceptance, or display
-evidence. The worker did not build, run tests, generate media, install tools,
-update `Cargo.lock`, commit, or push.
+
+Each session embeds a `rust_state::Hub<Reader>` for navigation, page admission,
+worker retirement and cache replacement. The driver retains index data, actual
+page buffers and cancellation tokens. A withdrawn job occupies its slot until
+it drains. Cache hits require a current media lease. Media remains the sole
+authority for resident bytes, including buffers held after cache eviction.
 
 ## Public integration surface
 

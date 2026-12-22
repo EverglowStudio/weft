@@ -438,19 +438,20 @@ impl ItemAccess {
         })
         .await
     }
-    pub(crate) fn item_body_watch(
+    fn item_body_updates(
         &self,
         key: ItemBodyKey,
-    ) -> BoxStream<'static, Result<ItemBodySnapshot, ConnectError>> {
+    ) -> BoxStream<'static, Result<Option<ItemBodySnapshot>, ConnectError>> {
         let access = self.clone();
         let mut changed = self.changed.clone();
         let guard = self.stats.watch();
         Box::pin(async_stream::try_stream! {
             let _guard = guard;
             let _activity = access.activities.acquire(vec![key.clone()])?;
-            let mut last = access.item_body_get(key.clone()).await?;
+            let initial = access.item_body_get(key.clone()).await?;
+            let mut last = initial.state.clone();
             let mut emitted = web_time::Instant::now();
-            yield last.clone();
+            yield Some(initial);
             loop {
                 let remaining = Duration::from_secs(2).saturating_sub(emitted.elapsed());
                 let refresh = tokio::select! { biased;
@@ -458,15 +459,19 @@ impl ItemAccess {
                     _ = crate::sleep(remaining) => false,
                     value = changed.changed() => { if value.is_err() { break; } true },
                 };
-                if refresh {
+                let update = if refresh {
                     let state = access.item_body_state(key.clone()).await?;
-                    if state == last.state { continue; }
-                    last = access.item_body_get(key.clone()).await?;
-                }
-                // Cached heartbeats never read the text or checkpoint again. Unrelated
-                // writes do not reset the deadline or emit another large snapshot.
+                    if state == last { continue; }
+                    let snapshot = access.item_body_get(key.clone()).await?;
+                    if snapshot.state == last { continue; }
+                    last = snapshot.state.clone();
+                    Some(snapshot)
+                } else {
+                    None
+                };
+                // Unrelated writes never reset the heartbeat deadline.
                 emitted = web_time::Instant::now();
-                yield last.clone();
+                yield update;
             }
         })
     }
@@ -596,7 +601,7 @@ impl Owner {
         &self,
         key: ItemBodyKey,
     ) -> BoxStream<'static, Result<ItemBodySnapshot, ConnectError>> {
-        self.item_access().item_body_watch(key)
+        full_snapshots(self.item_access().item_body_updates(key))
     }
 
     /// Page through alive items with replicated bodies (`body_ref IS NOT NULL`),
@@ -625,15 +630,37 @@ impl Owner {
             .await
     }
 }
+fn full_snapshots(
+    mut updates: BoxStream<'static, Result<Option<ItemBodySnapshot>, ConnectError>>,
+) -> BoxStream<'static, Result<ItemBodySnapshot, ConnectError>> {
+    Box::pin(async_stream::try_stream! {
+        // Only consumers requesting full snapshots retain a local body for heartbeats.
+        let mut current = None;
+        while let Some(update) = updates.next().await {
+            if let Some(snapshot) = update? { current = Some(snapshot); }
+            yield current.clone().ok_or_else(|| ConnectError::invalid_argument("missing initial body snapshot"))?;
+        }
+    })
+}
+
 impl Client {
     pub fn item_body_watch(
         &self,
         key: ItemBodyKey,
     ) -> BoxStream<'static, Result<ItemBodySnapshot, ConnectError>> {
+        full_snapshots(self.item_body_updates(key))
+    }
+
+    /// Only the initial update and changed revisions carry a body. The empty
+    /// wire frame represents a heartbeat after the first complete snapshot.
+    pub fn item_body_updates(
+        &self,
+        key: ItemBodyKey,
+    ) -> BoxStream<'static, Result<Option<ItemBodySnapshot>, ConnectError>> {
         let client = self.clone();
         self.shared_watch(async move {
             match &client.backend {
-                Backend::Direct(owner) => Ok(owner.item_body_watch(key)),
+                Backend::Direct(owner) => Ok(owner.item_access().item_body_updates(key)),
                 Backend::Rpc(rpc) => {
                     let service = pb::ItemServiceClient::new(
                         rpc.transport.clone(),
@@ -646,13 +673,20 @@ impl Client {
                     );
                     let mut response = service.body_watch(wire::body_key(key)?).await?;
                     Ok(Box::pin(async_stream::try_stream! {
+                        let mut initialized = false;
                         while let Some(value) = response.message().await? {
-                            yield ItemBodySnapshot::try_from(value.to_owned_message())?;
+                            let frame = value.to_owned_message();
+                            if initialized && frame == pb::BodySnapshot::default() {
+                                yield None;
+                            } else {
+                                yield Some(ItemBodySnapshot::try_from(frame)?);
+                                initialized = true;
+                            }
                         }
                     })
                         as BoxStream<
                             'static,
-                            Result<ItemBodySnapshot, ConnectError>,
+                            Result<Option<ItemBodySnapshot>, ConnectError>,
                         >)
                 }
             }

@@ -291,6 +291,11 @@ async fn speculative_admission_is_bounded_and_explicit_cancel_never_delivers_a_p
         bounded(prefetch.wait()).await,
         Err(ArchiveError::Media(MediaError::Cancelled))
     ));
+    // Delivering cancellation has not freed the blocked source or its slot.
+    assert!(matches!(
+        session.read_page(session.page_info(3).unwrap().id, WorkPriority::Visible),
+        Err(ArchiveError::Media(MediaError::Busy))
+    ));
     source.resume();
     let page = bounded(visible.wait()).await.unwrap();
     assert_eq!(page.bytes().unwrap(), vec![3; 80_000]);
@@ -502,6 +507,10 @@ async fn rapid_navigation_cancels_late_io_without_reusing_budget_before_drain() 
         )
         .unwrap();
     bounded(source.entered.notified()).await;
+    let second = session
+        .read_page(session.page_info(2).unwrap().id, WorkPriority::Visible)
+        .unwrap();
+    bounded(source.entered.notified()).await;
     session.go_to(1).unwrap();
     let result = bounded(task.wait()).await;
     assert!(matches!(
@@ -509,6 +518,16 @@ async fn rapid_navigation_cancels_late_io_without_reusing_budget_before_drain() 
         Err(ArchiveError::Media(
             MediaError::Cancelled | MediaError::Stale
         ))
+    ));
+    assert!(matches!(
+        bounded(second.wait()).await,
+        Err(ArchiveError::Media(
+            MediaError::Cancelled | MediaError::Stale
+        ))
+    ));
+    assert!(matches!(
+        session.read_page(session.page_info(1).unwrap().id, WorkPriority::Visible),
+        Err(ArchiveError::Media(MediaError::Busy))
     ));
     assert!(
         media.snapshot().budget.in_flight > 0,
@@ -620,4 +639,35 @@ async fn external_pages_are_charged_even_after_cache_eviction_and_budget_returns
     drop((second, third));
     bounded(session.close()).await.unwrap();
     assert_eq!(media.snapshot().budget, BudgetUsage::default());
+}
+
+#[tokio::test]
+async fn close_observers_can_leave_and_reopen_without_reusing_a_retained_page() {
+    use futures::FutureExt;
+
+    let source = Arc::new(TestSource::new(pages(3, 512)));
+    for cycle in 0..16 {
+        let (media, archive) = source.open().await;
+        let first = read(&archive, 0).await;
+        assert!(!first.cost().cache_hit);
+        let retained = read(&archive, 0).await;
+        assert!(retained.cost().cache_hit);
+        assert_eq!(retained.bytes().unwrap(), &[1; 512]);
+        archive.clear_cache();
+        drop(first);
+        assert!(archive.close().now_or_never().is_none());
+        assert_eq!(
+            retained.bytes(),
+            Err(ArchiveError::Media(MediaError::Closed))
+        );
+        assert_eq!(media.snapshot().phase, MediaPhase::Closing);
+        assert_eq!(media.snapshot().budget.resources, 1);
+        assert_eq!(source.closes.load(Ordering::SeqCst), cycle);
+        drop(retained);
+        let (a, b) = bounded(async { futures::join!(archive.close(), archive.close()) }).await;
+        assert_eq!((a, b), (Ok(()), Ok(())));
+        assert_eq!(media.snapshot().phase, MediaPhase::Closed);
+        assert_eq!(media.snapshot().budget, BudgetUsage::default());
+        assert_eq!(source.closes.load(Ordering::SeqCst), cycle + 1);
+    }
 }

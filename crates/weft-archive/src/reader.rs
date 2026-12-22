@@ -1,4 +1,7 @@
-use crate::{session::Core, *};
+use crate::{
+    rules::{Decisions, Intent, Reader},
+    *,
+};
 use weft_media::MediaError;
 
 impl ArchiveSession {
@@ -7,105 +10,121 @@ impl ArchiveSession {
         mode: ReadingMode,
         direction: ReadingDirection,
     ) -> ArchiveResult<ReaderState> {
-        let mut core = self.shared.lock();
-        core.ensure_open()?;
-        if core.reader.mode != mode || core.reader.direction != direction {
-            core.invalidate()?;
-            core.reader.mode = mode;
-            core.reader.direction = direction;
-            core.update_window();
-            self.shared.publish(&core);
-        }
-        Ok(core.reader.clone())
+        self.shared.send(Intent::Layout(mode, direction))
     }
 
     pub fn go_to(&self, first: u32) -> ArchiveResult<ReaderState> {
-        let mut core = self.shared.lock();
-        core.ensure_open()?;
-        if first >= core.reader.page_count {
+        self.shared.send(Intent::GoTo(first))
+    }
+
+    pub fn turn(&self, direction: Turn) -> ArchiveResult<ReaderState> {
+        self.shared.send(Intent::Turn(direction))
+    }
+
+    /// The host supplies only the measured visible strip range, not prefetch policy.
+    pub fn set_strip_window(&self, first: u32, count: usize) -> ArchiveResult<ReaderState> {
+        self.shared.send(Intent::Strip(first, count))
+    }
+}
+
+impl Reader {
+    pub(crate) fn set_layout(
+        &mut self,
+        mode: ReadingMode,
+        direction: ReadingDirection,
+        cx: &mut Decisions<'_>,
+    ) -> ArchiveResult<()> {
+        self.ensure_open()?;
+        if self.reader.mode != mode || self.reader.direction != direction {
+            self.invalidate(cx)?;
+            self.reader.mode = mode;
+            self.reader.direction = direction;
+            self.update_window();
+        }
+        Ok(())
+    }
+
+    pub(crate) fn go_to(&mut self, first: u32, cx: &mut Decisions<'_>) -> ArchiveResult<()> {
+        self.ensure_open()?;
+        if first >= self.reader.page_count {
             return Err(ArchiveError::InvalidInput);
         }
-        if first != core.reader.first {
-            core.invalidate()?;
-            core.turn = if first < core.reader.first {
+        if first != self.reader.first {
+            self.invalidate(cx)?;
+            self.turn = if first < self.reader.first {
                 Turn::Backward
             } else {
                 Turn::Forward
             };
-            core.reader.first = first;
-            core.update_window();
-            self.shared.publish(&core);
+            self.reader.first = first;
+            self.update_window();
         }
-        Ok(core.reader.clone())
+        Ok(())
     }
 
-    pub fn turn(&self, direction: Turn) -> ArchiveResult<ReaderState> {
-        let mut core = self.shared.lock();
-        core.ensure_open()?;
-        let step = if core.reader.mode == ReadingMode::DoublePage {
+    pub(crate) fn turn(&mut self, direction: Turn, cx: &mut Decisions<'_>) -> ArchiveResult<()> {
+        self.ensure_open()?;
+        let step = if self.reader.mode == ReadingMode::DoublePage {
             2
         } else {
             1
         };
         let first = match direction {
-            Turn::Forward => core
+            Turn::Forward => self
                 .reader
                 .first
                 .saturating_add(step)
-                .min(core.reader.page_count.saturating_sub(1)),
-            Turn::Backward => core.reader.first.saturating_sub(step),
+                .min(self.reader.page_count.saturating_sub(1)),
+            Turn::Backward => self.reader.first.saturating_sub(step),
         };
-        if first != core.reader.first || direction != core.turn {
-            core.invalidate()?;
-            core.reader.first = first;
-            core.turn = direction;
-            core.update_window();
-            self.shared.publish(&core);
+        if first != self.reader.first || direction != self.turn {
+            self.invalidate(cx)?;
+            self.reader.first = first;
+            self.turn = direction;
+            self.update_window();
         }
-        Ok(core.reader.clone())
+        Ok(())
     }
 
     /// The host supplies only the measured visible strip range, not prefetch policy.
-    pub fn set_strip_window(&self, first: u32, count: usize) -> ArchiveResult<ReaderState> {
-        let mut core = self.shared.lock();
-        core.ensure_open()?;
-        if core.reader.mode != ReadingMode::VerticalStrip
+    pub(crate) fn set_strip_window(
+        &mut self,
+        first: u32,
+        count: usize,
+        cx: &mut Decisions<'_>,
+    ) -> ArchiveResult<()> {
+        self.ensure_open()?;
+        if self.reader.mode != ReadingMode::VerticalStrip
             || count == 0
             || count > MAX_STRIP_VISIBLE
-            || first >= core.reader.page_count
+            || first >= self.reader.page_count
         {
             return Err(ArchiveError::InvalidInput);
         }
-        if first != core.reader.first || count != core.strip_count {
-            core.invalidate()?;
-            core.turn = if first < core.reader.first {
+        if first != self.reader.first || count != self.strip_count {
+            self.invalidate(cx)?;
+            self.turn = if first < self.reader.first {
                 Turn::Backward
             } else {
                 Turn::Forward
             };
-            core.reader.first = first;
-            core.strip_count = count;
-            core.update_window();
-            self.shared.publish(&core);
+            self.reader.first = first;
+            self.strip_count = count;
+            self.update_window();
         }
-        Ok(core.reader.clone())
+        Ok(())
     }
-}
-
-impl Core {
-    fn invalidate(&mut self) -> ArchiveResult<()> {
+    fn invalidate(&mut self, cx: &mut Decisions<'_>) -> ArchiveResult<()> {
         self.reader.generation = self
             .reader
             .generation
             .checked_add(1)
             .ok_or(MediaError::Worker)?;
-        for cancel in self.jobs.values() {
-            cancel.cancel();
-        }
+        self.withdraw(cx);
         Ok(())
     }
 
-    pub fn update_window(&mut self) {
+    pub(crate) fn update_window(&mut self) {
         let count = match self.reader.mode {
             ReadingMode::Paged => 1,
             ReadingMode::DoublePage => 2,

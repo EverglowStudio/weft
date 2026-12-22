@@ -12,6 +12,7 @@ default = []
 native-libarchive = []
 
 [dependencies]
+rust-state.workspace = true
 weft-media = { path = "../weft-media" }
 weft-core = { path = "../weft-core" }
 bytes.workspace = true

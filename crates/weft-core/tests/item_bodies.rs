@@ -1268,6 +1268,14 @@ async fn unrelated_body_edits_do_not_publish_metadata_or_another_body_until_hear
     let org = matching(&mut organization, |_| true).await;
     let mut body = client.item_body_watch(a.clone());
     let snapshot = matching(&mut body, |_| true).await;
+    let local = Client::direct(node.owner.clone());
+    let mut updates = [
+        local.item_body_updates(a.clone()),
+        client.item_body_updates(a.clone()),
+    ];
+    for stream in &mut updates {
+        assert_eq!(matching(stream, |_| true).await.as_ref(), Some(&snapshot));
+    }
     for i in 0..8 {
         client
             .item_body_edit(support::edit(&b, &format!("b-{i}"), None, &i.to_string()))
@@ -1286,6 +1294,9 @@ async fn unrelated_body_edits_do_not_publish_metadata_or_another_body_until_hear
     );
     assert_eq!(matching(&mut organization, |_| true).await, org);
     assert_eq!(matching(&mut body, |_| true).await, snapshot);
+    for stream in &mut updates {
+        assert_eq!(matching(stream, |_| true).await, None);
+    }
     node.owner
         .item_body_select(SelectItemBody {
             key: a,
@@ -1296,7 +1307,17 @@ async fn unrelated_body_edits_do_not_publish_metadata_or_another_body_until_hear
     let selected = matching(&mut body, |s| !s.state.selected).await;
     assert_eq!(selected.state.head, snapshot.state.head);
     assert_eq!(selected.text, snapshot.text);
+    for stream in &mut updates {
+        assert_eq!(
+            matching(stream, Option::is_some).await.as_ref(),
+            Some(&selected)
+        );
+    }
+    local.close().await;
     client.close().await;
+    for stream in &mut updates {
+        ended(stream).await;
+    }
     ended(&mut body).await;
     ended(&mut organization).await;
     node.close().await;

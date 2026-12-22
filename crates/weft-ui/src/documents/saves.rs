@@ -102,7 +102,6 @@ struct Flight {
     id: TaskId,
     write: Write,
     started: u64,
-    cancelling: bool,
 }
 
 #[cfg_attr(test, derive(serde::Serialize, serde::Deserialize))]
@@ -301,7 +300,7 @@ impl Saves {
 }
 
 impl Feature for Saves {
-    const SCHEMA: &'static str = "weft.document.saves.v1";
+    const SCHEMA: &'static str = "weft.document.saves.v2";
     type Intent = Intent;
     type Reply = Reply;
     type Work = Write;
@@ -313,7 +312,18 @@ impl Feature for Saves {
         self.lanes.each_ref().map(Lane::view)
     }
 
-    fn accepts(&self, id: TaskId, reply: &Reply) -> bool {
+    type ExpectedReply = (Child, DocumentField);
+
+    fn expected(work: &Write) -> Self::ExpectedReply {
+        (work.child, work.field)
+    }
+
+    fn accepts(&self, id: TaskId, expected: &Self::ExpectedReply, reply: &Reply) -> bool {
+        if (reply.write.child, reply.write.field) != *expected {
+            return false;
+        }
+        // The lane already pins the exact version, command and value. Do not
+        // duplicate private edit data in the framework's task credential.
         self.lanes[reply.write.field as usize]
             .running
             .as_ref()
@@ -354,7 +364,6 @@ impl Feature for Saves {
                             id: cx.run(write.clone()),
                             write,
                             started: cx.now_ms(),
-                            cancelling: false,
                         });
                     }
                 }
@@ -364,20 +373,15 @@ impl Feature for Saves {
             }
             Input::Send(Intent::Cancel { field, id }) => {
                 let lane = &mut self.lanes[*field as usize];
-                if let Some(running) = lane.running.as_mut().filter(|r| r.id == *id) {
+                if lane.running.as_ref().is_some_and(|r| r.id == *id) {
                     // Retire the task before notifying the driver. Its slot stays busy until all
                     // CallContext cleanup has finished, even if the caller already disconnected.
-                    running.cancelling = true;
-                    cx.cancel(*id);
+                    cx.drain(*id);
                 }
             }
             Input::Send(Intent::Drained { field, id }) => {
                 let lane = &mut self.lanes[*field as usize];
-                if lane
-                    .running
-                    .as_ref()
-                    .is_some_and(|r| r.id == *id && r.cancelling)
-                {
+                if lane.running.as_ref().is_some_and(|r| r.id == *id) && cx.drained(*id) {
                     lane.settle(&Err(interrupted()), cx);
                 }
             }

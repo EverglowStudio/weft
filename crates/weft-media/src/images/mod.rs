@@ -62,7 +62,8 @@ impl ImageSession {
     /// attach a second media backend or issue video commands on this session.
     pub fn open(media: Arc<MediaSession>) -> MediaResult<Arc<Self>> {
         let source = {
-            let core = media.shared.lock();
+            let owner = media.shared.lock();
+            let core = owner.hub.state();
             if core.backend_attached {
                 return Err(MediaError::InvalidInput);
             }

@@ -4,6 +4,7 @@
 mod index;
 mod page;
 mod reader;
+mod rules;
 mod session;
 mod task;
 mod types;

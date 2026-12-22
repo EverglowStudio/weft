@@ -1,6 +1,6 @@
 //! Shared admission for editors attached to one client, including after reconnection.
 use super::{DocumentSaveMetric, ItemBodyKey, ItemSnapshot, UiError, saves::*};
-use rust_state::{Effect, Input, SharedMetrics, Step, Store};
+use rust_state::{Effect, Hub, Input, SharedMetrics, Step};
 use std::{
     collections::BTreeMap,
     sync::{Arc, Mutex},
@@ -35,7 +35,7 @@ struct Registry {
 }
 
 struct Document {
-    store: Store<Saves>,
+    hub: Hub<Saves>,
     started: Instant,
     views: watch::Sender<Views>,
     children: usize,
@@ -44,7 +44,7 @@ struct Document {
 impl Default for Document {
     fn default() -> Self {
         Self {
-            store: Store::new(Saves::default()),
+            hub: Hub::new(Saves::default()),
             started: Instant::now(),
             views: watch::channel(Views::default()).0,
             children: 0,
@@ -98,7 +98,7 @@ impl Editor {
             && !registry
                 .documents
                 .get(&route)
-                .is_some_and(|d| d.store.state().has_unknown())
+                .is_some_and(|d| d.hub.state().has_unknown())
         {
             return Err(UiError::new("NotFound", "Item 已删除"));
         }
@@ -130,15 +130,15 @@ impl Editor {
         let mut registry = self.workspace.0.lock().unwrap();
         let document = registry.documents.get_mut(&self.route).unwrap();
         let ms = document.started.elapsed().as_millis() as u64;
-        let tx = document.store.dispatch_at(ms, input);
-        self.metrics.record_all(tx.metrics);
-        document.views.send_if_modified(|views| {
-            if *views == tx.view {
-                return false;
-            }
-            *views = tx.view;
-            true
-        });
+        let permit = self.metrics.permit();
+        document.hub.enable_metrics(permit.is_some());
+        let tx = document.hub.apply(input, ms);
+        if let Some(permit) = permit {
+            self.metrics.commit(permit, tx.metrics);
+        }
+        if tx.changed {
+            document.views.send_replace(tx.view);
+        }
         tx.step
     }
 
@@ -161,7 +161,7 @@ impl Drop for Editor {
         let mut registry = self.workspace.0.lock().unwrap();
         let document = registry.documents.get_mut(&self.route).unwrap();
         document.children -= 1;
-        if document.children == 0 && !document.store.state().needs_recovery() {
+        if document.children == 0 && !document.hub.state().needs_recovery() {
             registry.documents.remove(&self.route);
         }
     }
