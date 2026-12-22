@@ -157,3 +157,28 @@ async fn repeated_chunks_replace_one_join_and_close_retains_the_original_failure
     assert!(matches!(work.close().await, Err(Error::Media("original"))));
     assert!(matches!(work.close().await, Err(Error::Media("original"))));
 }
+
+#[tokio::test]
+async fn capacity_is_terminal_only_for_the_call_that_owns_the_failure() {
+    let work = Work::new();
+    let owner = call("derive");
+    let mut other = owner.clone();
+    other.invocation.lease_id += 1;
+    let marked = |call: &Call| {
+        work.wire_error(call, Error::Capacity)
+            .details
+            .iter()
+            .any(|d| d.type_url == weft_plugin_sdk::PROVIDER_FAILURE_DETAIL)
+    };
+    assert!(!marked(&owner));
+    let failure = work
+        .run(&owner, |_| Err::<(), _>(Error::Capacity))
+        .await
+        .unwrap_err();
+    assert!(matches!(failure, Error::Capacity));
+    assert!(marked(&owner));
+    assert!(!marked(&other));
+    work.finish(&owner).await.unwrap();
+    assert!(matches!(work.close().await, Err(Error::Capacity)));
+    assert!(matches!(work.close().await, Err(Error::Capacity)));
+}

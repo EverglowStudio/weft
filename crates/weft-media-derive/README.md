@@ -137,6 +137,10 @@ and successful process reap. A forced/nonzero provider exit is an error, even if
 Durable ingest already committed Ready; the durable job remains queryable in that case.
 Dropping a run observer detaches the owned task, as with durable ingest; it does not cancel.
 Dropping a close observer retains the owned cleanup task and its sticky result.
+If a disk or tool operation records a sticky failure, its own invocation reports
+`ProviderFailure` to the host. This preserves the RPC cause on removal even if
+the worker later exits unsuccessfully. Admission refusals on other leases stay
+local to their requests.
 If publication has already completed when cancellation wins the observer race,
 the returned durable result remains successful: retained details produce Ready,
 and compacted details produce the corresponding original bounded receipt.

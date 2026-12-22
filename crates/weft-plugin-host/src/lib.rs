@@ -115,7 +115,20 @@ impl Error {
 
     /// Whether this call's failure requires the host to retire its plugin instance.
     pub fn requires_quarantine(&self) -> bool {
-        self.has_cleanup() || self.is_protocol()
+        match self {
+            Self::Cleanup(_) | Self::CallCleanup { .. } => true,
+            Self::CallObservation { cause, observation } => {
+                cause.requires_quarantine() || observation.requires_quarantine()
+            }
+            Self::Rpc(error) | Self::RemoteTimeout(error) => {
+                self.is_protocol()
+                    || error
+                        .details
+                        .iter()
+                        .any(|d| d.type_url == weft_plugin_sdk::PROVIDER_FAILURE_DETAIL)
+            }
+            _ => self.is_protocol(),
+        }
     }
 
     pub fn has_cleanup(&self) -> bool {
@@ -288,5 +301,30 @@ mod tests {
             assert!(!marked.is_protocol());
             assert!(!marked.requires_quarantine());
         }
+    }
+
+    #[test]
+    fn retained_worker_error_is_terminal_without_becoming_a_wire_error() {
+        use weft_plugin_sdk::{
+            ErrorDetail, PROVIDER_FAILURE_DETAIL, ProviderFailure, REQUEST_CAPACITY_DETAIL,
+            RequestCapacity,
+        };
+        let refusal = ConnectError::resource_exhausted("synthetic quota").with_detail(
+            ErrorDetail::from_message(REQUEST_CAPACITY_DETAIL, &RequestCapacity::default()),
+        );
+        assert!(!Error::from(refusal.clone()).requires_quarantine());
+        let retained = Error::from(refusal.with_detail(ErrorDetail::from_message(
+            PROVIDER_FAILURE_DETAIL,
+            &ProviderFailure::default(),
+        )));
+        assert!(retained.requires_quarantine());
+        assert!(!retained.is_protocol());
+        assert!(!retained.has_cleanup());
+        let observed = Error::CallObservation {
+            cause: Arc::new(retained),
+            observation: Arc::new(Error::Timeout),
+        };
+        assert!(observed.requires_quarantine());
+        assert!(!observed.is_protocol());
     }
 }

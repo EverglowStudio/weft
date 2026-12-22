@@ -127,11 +127,16 @@ fn key(call: &Call) -> Result<Key> {
     ))
 }
 
+struct RetainedFailure {
+    owner: Key,
+    cause: Error,
+}
+
 /// One actual disk/tool operation and two admitted callers. Cancelled SDK calls
 /// keep their worker's permit until its children, readers and cleanup have joined.
 pub(crate) struct Work {
     jobs: Mutex<BTreeMap<Key, Job>>,
-    failure: Arc<Mutex<Option<Error>>>,
+    failure: Arc<Mutex<Option<RetainedFailure>>>,
     slots: Arc<Semaphore>,
     callers: Semaphore,
     stop: CancellationToken,
@@ -196,6 +201,7 @@ impl Work {
             }
             let failure = self.failure.clone();
             let abandoned = stop.abandoned.clone();
+            let owner = key.clone();
             let task = tokio::task::spawn_blocking(move || {
                 let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                     stop.check()?;
@@ -213,20 +219,26 @@ impl Work {
                     failure
                         .lock()
                         .expect("media failure lock")
-                        .get_or_insert_with(|| error.clone());
+                        .get_or_insert_with(|| RetainedFailure {
+                            owner,
+                            cause: error.clone(),
+                        });
                 }
                 drop(permit);
                 let _ = send.send(result);
                 completion
             });
             let failure = self.failure.clone();
+            let owner = key.clone();
             let done = Owned::observe(
                 async move {
                     task.await.map_err(|_| {
-                        failure
-                            .lock()
-                            .expect("media failure lock")
-                            .get_or_insert(Error::Worker);
+                        failure.lock().expect("media failure lock").get_or_insert(
+                            RetainedFailure {
+                                owner,
+                                cause: Error::Worker,
+                            },
+                        );
                         Error::Worker
                     })
                 },
@@ -248,6 +260,28 @@ impl Work {
         // receiving the value or while awaiting the actual worker join.
         delivered.store(true, Ordering::Release);
         result
+    }
+
+    /// A quota rejection at admission has the same RPC code as a retained
+    /// worker failure. Only the owning invocation can attest to the latter.
+    pub fn wire_error(&self, call: &Call, error: Error) -> weft_plugin_sdk::ConnectError {
+        use weft_plugin_sdk::{ErrorDetail, PROVIDER_FAILURE_DETAIL, ProviderFailure};
+        let owner = key(call).ok();
+        let retained = self
+            .failure
+            .lock()
+            .expect("media failure lock")
+            .as_ref()
+            .is_some_and(|failure| owner.as_ref() == Some(&failure.owner));
+        let rpc = error.wire();
+        if retained {
+            rpc.with_detail(ErrorDetail::from_message(
+                PROVIDER_FAILURE_DETAIL,
+                &ProviderFailure::default(),
+            ))
+        } else {
+            rpc
+        }
     }
 
     /// SDK finalization joins this lease's worker and returns undelivered failures.
@@ -285,8 +319,8 @@ impl Work {
         self.failure
             .lock()
             .expect("media failure lock")
-            .clone()
-            .map_or(Ok(()), Err)
+            .as_ref()
+            .map_or(Ok(()), |failure| Err(failure.cause.clone()))
     }
 }
 

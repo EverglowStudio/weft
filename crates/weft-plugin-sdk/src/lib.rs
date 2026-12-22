@@ -26,6 +26,8 @@ pub const MAX_QUEUED: usize = 128;
 /// Connect error detail identifying a request-scoped capacity refusal.
 pub const REQUEST_CAPACITY_DETAIL: &str = <RequestCapacity as buffa::MessageName>::FULL_NAME;
 pub const REQUEST_DATA_LOSS_DETAIL: &str = <RequestDataLoss as buffa::MessageName>::FULL_NAME;
+/// The provider recorded a terminal error for the serving instance.
+pub const PROVIDER_FAILURE_DETAIL: &str = <ProviderFailure as buffa::MessageName>::FULL_NAME;
 const TARGET_PERMISSION_DENIED_DETAIL: &str =
     <TargetPermissionDenied as buffa::MessageName>::FULL_NAME;
 
