@@ -641,7 +641,7 @@ async fn old_body_schema_and_missing_digest_columns_are_rejected() {
 #[cfg(feature = "postgres")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "requires an isolated WEFT_TEST_DATABASE_URL PostgreSQL fixture"]
-async fn postgres_existing_bodies_do_not_lock_space_metadata_or_other_body() {
+async fn postgres_existing_bodies_share_writer_fence_and_isolate_space_and_body_locks() {
     use sea_orm::TransactionTrait;
     use std::time::Duration;
     let url = std::env::var("WEFT_TEST_DATABASE_URL").unwrap();
@@ -651,14 +651,19 @@ async fn postgres_existing_bodies_do_not_lock_space_metadata_or_other_body() {
     let workspace = uuid::Uuid::now_v7().to_string();
     let key = document(&a, &workspace).await;
     let other = document(&a, &workspace).await;
+    assert_ne!(key.item_id, other.item_id);
     let held = a.connection.begin().await.unwrap();
-    lock_item(&held, &key).await.unwrap();
-    lock_body(&held, &key, false).await.unwrap();
-    crate::entities::metadata::Entity::find_by_id(1)
-        .lock_exclusive()
-        .one(&held)
+    // An independent write shares the writer fence. An exclusive metadata
+    // lock would simulate an epoch promotion, which must block all writers.
+    a.verify_writer_fence(&held).await.unwrap();
+    lock_item(&held, &key)
         .await
-        .unwrap();
+        .unwrap()
+        .expect("existing item");
+    lock_body(&held, &key, false)
+        .await
+        .unwrap()
+        .expect("existing body");
     super::super::entities::space::Entity::find_by_id((
         key.space.app_id.clone(),
         key.space.workspace_id.clone(),
@@ -666,13 +671,14 @@ async fn postgres_existing_bodies_do_not_lock_space_metadata_or_other_body() {
     .lock_exclusive()
     .one(&held)
     .await
-    .unwrap();
+    .unwrap()
+    .expect("existing space");
     let written = tokio::time::timeout(
         Duration::from_secs(5),
         b.item_body_edit(&other, "independent", None, "not blocked"),
     )
     .await
-    .expect("unrelated body must not wait for space, metadata or another Item/body")
+    .expect("unrelated body must share the fence without waiting on space or another Item/body")
     .unwrap();
     assert!(written.receipt.durable);
     tokio::time::timeout(Duration::from_secs(5), async {
@@ -723,6 +729,19 @@ async fn postgres_existing_bodies_do_not_lock_space_metadata_or_other_body() {
     .await
     .expect("body selection, paging, import and rebuild must not wait for unrelated locks");
     held.rollback().await.unwrap();
+
+    // Concurrency across bodies must never bypass a writer change.
+    let before = b.item_body_get(&other).await.unwrap();
+    assert_eq!(
+        a.promote_writer_epoch(Some(1), "new-writer").await.unwrap(),
+        2
+    );
+    assert_eq!(
+        b.item_body_edit(&other, "stale", None, "must not persist")
+            .await,
+        Err(ItemError::Fenced)
+    );
+    assert_eq!(a.item_body_get(&other).await.unwrap(), before);
     a.close().await.unwrap();
     b.close().await.unwrap();
 }
