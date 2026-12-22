@@ -342,6 +342,8 @@ struct Worker {
     route_generation: u64,
     attempt: Option<Attempt>,
     active: Option<Active>,
+    lan_replay: Arc<tokio::sync::Mutex<crate::item_sync::Replay>>,
+    cloud_replay: Arc<tokio::sync::Mutex<crate::item_sync::Replay>>,
     sync: Option<(ItemAccess, crate::item_sync::SyncPeerOrigin)>,
     current: Arc<Mutex<Option<RouteLease>>>,
     configuration: Arc<Mutex<RouteConfig>>,
@@ -404,6 +406,8 @@ impl Worker {
             route_generation: 0,
             attempt: None,
             active: None,
+            lan_replay: Default::default(),
+            cloud_replay: Default::default(),
             sync,
             current,
             publish,
@@ -794,6 +798,18 @@ impl Worker {
                     previous.lease.client.close().await;
                 }
                 let sync = self.sync.as_ref().map(|(access, origin)| {
+                    let (pairing, replay) = match lease.kind {
+                        RouteKind::Lan => (&self.config.lan_pairing_id, &self.lan_replay),
+                        RouteKind::Cloud => (
+                            &self
+                                .config
+                                .cloud
+                                .as_ref()
+                                .expect("verified cloud route has configuration")
+                                .pairing_id,
+                            &self.cloud_replay,
+                        ),
+                    };
                     crate::item_sync::sync_client(
                         access.clone(),
                         lease.client(),
@@ -802,18 +818,8 @@ impl Worker {
                             workspace_id: self.config.scope.workspace_id.clone(),
                         },
                         self.stop.clone(),
-                        if lease.kind == RouteKind::Cloud {
-                            self.config
-                                .cloud
-                                .as_ref()
-                                .expect("verified cloud route has configuration")
-                                .pairing_id
-                                .clone()
-                        } else {
-                            self.config.lan_pairing_id.clone()
-                        },
-                        lease.identity.node_id.clone(),
-                        *origin,
+                        (pairing.clone(), lease.identity.clone(), *origin),
+                        replay.clone(),
                     )
                     .boxed()
                 });

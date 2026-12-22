@@ -10,7 +10,7 @@ use crate::{
 use futures::stream::BoxStream;
 mod organization;
 use organization::cycle;
-pub(crate) use organization::cycle_client;
+pub(crate) use organization::{Replay, cycle_client};
 use rust_runtime::CancellationToken;
 use std::{
     collections::HashMap,
@@ -282,17 +282,24 @@ pub(crate) async fn sync_client(
     remote: Client,
     space: ItemSpaceKey,
     stop: CancellationToken,
-    pairing_id: String,
-    actual_node: String,
-    origin: SyncPeerOrigin,
+    peer: (
+        String,
+        crate::proto::weft::peers::v1::PeerIdentity,
+        SyncPeerOrigin,
+    ),
+    replay: Arc<tokio::sync::Mutex<Replay>>,
 ) -> Result<(), ConnectError> {
+    // The route drops the previous sync future before installing a new lease.
+    let mut replay = replay
+        .try_lock()
+        .map_err(|_| ConnectError::failed_precondition("overlapping route sync"))?;
     let (organization, _) = watch::channel(PeerStatus::default());
     let (bodies, _) = watch::channel(PeerStatus::default());
     tokio::select! { biased;
         _ = stop.cancelled() => Ok(()),
         _ = access.stop.cancelled() => Ok(()),
         _ = remote.stop.cancelled() => Ok(()),
-        result = cycle_client(access.clone(), &remote, &space, &organization, &stop, (&pairing_id, Some(&actual_node), origin)) => result,
+        result = cycle_client(access.clone(), &remote, &space, &organization, &stop, (&peer.0, Some(&peer.1), peer.2), &mut replay) => result,
         result = crate::item_body_sync::cycle_client(access.clone(), &remote, &space, &bodies, &stop) => result,
     }
 }

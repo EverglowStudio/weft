@@ -489,6 +489,7 @@ async fn pause_remote_item_pull_freezes_incoming_sync_and_resumes_immediately_on
                 None,
                 super::super::SyncPeerOrigin::StoredPairing,
             ),
+            &mut Replay::default(),
         )
         .await
     });

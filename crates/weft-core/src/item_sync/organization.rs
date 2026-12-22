@@ -6,6 +6,9 @@ use std::{collections::BTreeSet, time::Duration};
 use tokio::sync::watch;
 use weft_storage::pairings::PairingRecord;
 
+mod replay;
+pub(crate) use replay::Replay;
+
 const ROUND_MANIFESTS: u32 = 16;
 const TAIL_PROBE_PAGES: u64 = 32;
 const ROUND_PENDING: u32 = 16;
@@ -50,6 +53,7 @@ struct Cursor {
     binding: Option<(String, u64, String, u64)>,
     through: u64,
     pending_after: String,
+    acknowledged: Option<replay::Acknowledged>,
 }
 impl Cursor {
     fn bind(
@@ -67,16 +71,17 @@ impl Cursor {
             && ((old.0 == binding.0 && old.1 != binding.1)
                 || (old.2 == binding.2 && old.3 != binding.3))
         {
+            *self = Self::default();
             return Err(invalid(
                 "organization replica changed inside a database epoch",
             ));
         }
         if self.binding.as_ref() != Some(&binding) {
-            self.through = 0;
-            self.pending_after.clear();
+            *self = Self::default();
             self.binding = Some(binding);
         }
         if self.through > source.head {
+            *self = Self::default();
             return Err(invalid("organization journal moved backwards"));
         }
         Ok(())
@@ -369,10 +374,15 @@ async fn copy_manifests(
     publish: &watch::Sender<PeerStatus>,
     chunks: &mut usize,
 ) -> Result<bool, ConnectError> {
+    let reconnecting = cursor.through == 0 && cursor.acknowledged.is_some();
+    cursor.bind(state, target)?;
+    if reconnecting {
+        cursor.resume(source, destination, state, target).await?;
+    }
     if cursor.through == state.head {
         return Ok(false);
     }
-    let tail = if cursor.through == 0 && state.head > u64::from(ROUND_MANIFESTS) {
+    let tail = if !reconnecting && cursor.through == 0 && state.head > u64::from(ROUND_MANIFESTS) {
         applied_prefix_tail(source, destination, state, target).await?
     } else {
         None
@@ -393,6 +403,9 @@ async fn copy_manifests(
         validate_page(state, after, &page)?;
         page
     };
+    // A suffix proof can skip rows without individual ACKs. Never promote
+    // such a cursor into a connection-independent prefix.
+    let continuous = !certified && (after == 0 || cursor.acknowledged.is_some());
     cursor.through = after;
     let mut early = true;
     let mut copied = false;
@@ -421,6 +434,14 @@ async fn copy_manifests(
         // Only a verified successful SQL acceptance moves this optimization cursor.
         // An absent ACK replays the manifest; block progress lives in the inbox.
         cursor.through = entry.sequence;
+        if continuous {
+            cursor.acknowledged = Some(replay::Acknowledged {
+                sequence: entry.sequence,
+                batch_id: entry.batch_id.clone(),
+                source: page.state.clone(),
+                target: ack.state.clone(),
+            });
+        }
         let receipt = &ack.receipts[0];
         early &= ack.state.pending <= u32::from(!receipt.applied);
         if early
@@ -686,7 +707,6 @@ async fn direction(
     cursor: &mut Cursor,
     publish: &watch::Sender<PeerStatus>,
 ) -> Result<(bool, ItemSpaceState), ConnectError> {
-    cursor.bind(state, target)?;
     let mut chunks = ROUND_CHUNKS;
     let mut progress = copy_manifests(
         source,
@@ -795,6 +815,7 @@ pub(super) async fn cycle(
         publish,
         stop,
         (&record.id, None, super::SyncPeerOrigin::StoredPairing),
+        &mut Replay::default(),
     )
     .await;
     remote.close().await;
@@ -808,7 +829,12 @@ pub(crate) async fn cycle_client(
     key: &ItemSpaceKey,
     publish: &watch::Sender<PeerStatus>,
     stop: &CancellationToken,
-    peer: (&str, Option<&str>, super::SyncPeerOrigin),
+    peer: (
+        &str,
+        Option<&crate::proto::weft::peers::v1::PeerIdentity>,
+        super::SyncPeerOrigin,
+    ),
+    replay: &mut Replay,
 ) -> Result<(), ConnectError> {
     let mut incoming = remote.item_watch(key.clone());
     let mut outgoing = access.item_watch(key.clone());
@@ -818,6 +844,7 @@ pub(crate) async fn cycle_client(
     let mut participants: Vec<Box<dyn super::SyncRoundParticipant>> = Vec::new();
     let mut changed = access.changed.clone();
     let mut pull_paused = access.item_pull_pause.watch_paused(key);
+    let (pull, push) = replay.connect(peer);
     let work = async {
         validate_state(
             key,
@@ -827,8 +854,6 @@ pub(crate) async fn cycle_client(
             key,
             &crate::timeout(Duration::from_secs(6), next(&mut outgoing)).await??,
         )?;
-        let mut pull = Cursor::default();
-        let mut push = Cursor::default();
         loop {
             let right = source.item_state(key.clone()).await?;
             validate_state(key, &right)?;
@@ -839,7 +864,7 @@ pub(crate) async fn cycle_client(
                     let left = local.item_state(key.clone()).await?;
                     validate_state(key, &left)?;
                     let (pulled, left) =
-                        direction(&source, &local, &right, &left, &mut pull, publish).await?;
+                        direction(&source, &local, &right, &left, pull, publish).await?;
                     (pulled, left, false)
                 } else {
                     let left = access.item_state_without_recovery(key.clone()).await?;
@@ -847,12 +872,17 @@ pub(crate) async fn cycle_client(
                     (false, left, true)
                 };
             validate_state(key, &left)?;
-            let (pushed, _) = direction(&local, &source, &left, &right, &mut push, publish).await?;
+            let (pushed, _) = direction(&local, &source, &left, &right, push, publish).await?;
             progress |= pushed;
             {
                 let registered = extensions.borrow_and_update();
                 for extension in &registered[participants.len()..] {
-                    participants.push(extension.start(key, peer.0, peer.1, peer.2));
+                    participants.push(extension.start(
+                        key,
+                        peer.0,
+                        peer.1.map(|id| id.node_id.as_str()),
+                        peer.2,
+                    ));
                 }
             }
             for participant in &mut participants {
@@ -864,7 +894,7 @@ pub(crate) async fn cycle_client(
                 &source,
                 key,
                 &left,
-                (&pull, &push),
+                (&*pull, &*push),
                 (progress, pull_was_paused),
                 publish,
             )
