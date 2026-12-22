@@ -1108,6 +1108,8 @@ impl crate::item_sync::SyncRoundParticipant for RoundsLeft {
             self.0 -= 1;
             if self.0 == 0 {
                 remote.lifetime().cancel();
+                // Let the outer select observe cancellation before any further RPC.
+                std::future::pending::<()>().await;
             }
             Ok(false)
         })
