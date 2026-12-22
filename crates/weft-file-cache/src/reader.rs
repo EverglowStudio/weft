@@ -394,6 +394,12 @@ impl ReadTask {
         };
         match result {
             Ok(_) if self.cancel.is_cancelled() => (Err(CacheError::Cancelled), observation),
+            Ok(buffer) => {
+                // A shared job can have observers from different peers. Check
+                // the individual reader after dequeue, including queued hits.
+                let access = buffer.check_access();
+                (access.map(|()| buffer), observation)
+            }
             result => (result, observation),
         }
     }
@@ -418,6 +424,16 @@ pub struct ReadBuffer {
     pub(crate) _operation: Operation,
 }
 impl ReadBuffer {
+    fn check_access(&self) -> CacheResult<()> {
+        let core = lock(&self._operation.reader.core);
+        if let Some(Source::Remote(remote)) = core.source.as_deref()
+            && !remote.cache_allowed()?
+        {
+            return Err(crate::peer::revoked().into());
+        }
+        Ok(())
+    }
+
     pub fn as_slice(&self) -> &[u8] {
         &self.chunk.bytes[self.from..self.from + self.len]
     }

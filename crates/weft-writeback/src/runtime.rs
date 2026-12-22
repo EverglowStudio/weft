@@ -525,6 +525,7 @@ async fn run(worker: Worker, mut receiver: mpsc::Receiver<Job>) -> Result<()> {
 fn fatal(error: &Error) -> bool {
     if let Error::Cache(cache) = error
         && (cache.remote_file_missing()
+            || cache.remote_file_denied()
             || cache.remote_unavailable()
             || cache.peer_identity_failure().is_some())
     {

@@ -262,3 +262,87 @@ async fn closing_a_peer_clone_cancels_pending_identify_and_closes_the_original_c
     close(&cache, &reader).await;
     server.close().await;
 }
+
+#[tokio::test]
+async fn live_denial_fences_warm_and_pending_reads_but_outage_does_not() {
+    use crate::support::RpcFault;
+    use http::StatusCode;
+    use std::sync::Arc;
+    use weft_core::files::FileError;
+
+    let fixture = Fixture::new(CHUNK_SIZE + 17);
+    let server = PeerServer::start(fixture.store.clone()).await;
+    let cache = Arc::new(cache(&fixture));
+    let peer = scoped(&server);
+    let hash = &fixture.manifest.hash;
+    let epoch = peer.file_epoch(hash);
+    let other_path = fixture.directory.path().join("another");
+    std::fs::write(&other_path, pattern(0, 32)).unwrap();
+    let other = fixture.store.import_file(other_path).unwrap();
+    let other_epoch = peer.file_epoch(&other.hash);
+    let other_reader = cache.open_remote(other.clone(), peer.clone(), 60).unwrap();
+    expect_block(submit(&other_reader, 0), 0).await;
+    let reader = open(&cache, &fixture, peer.clone());
+    let file = peer
+        .scoped_file(&scope(), fixture.manifest.clone(), cache.clone())
+        .await
+        .unwrap();
+    assert_eq!(file.chunk(hash, 0).await.unwrap(), pattern(0, CHUNK_SIZE));
+    server.probe().rpc_fault(
+        "/Manifest",
+        RpcFault::ConnectError(StatusCode::SERVICE_UNAVAILABLE, "unavailable"),
+    );
+    assert!(
+        matches!(file.manifest(hash).await, Err(FileError::Remote(e)) if e.code == ErrorCode::Unavailable)
+    );
+    assert_eq!(peer.file_epoch(hash), epoch);
+    expect_block(submit(&reader, 0), 0).await;
+    let pending = submit(&reader, 0);
+    server.probe().rpc_fault(
+        "/Manifest",
+        RpcFault::ConnectError(StatusCode::FORBIDDEN, "permission_denied"),
+    );
+    assert!(
+        matches!(file.manifest(hash).await, Err(FileError::Remote(e)) if e.code == ErrorCode::PermissionDenied)
+    );
+    assert_ne!(peer.file_epoch(hash), epoch);
+    assert_eq!(peer.file_epoch(&other.hash), other_epoch);
+    expect_block(submit(&other_reader, 0), 0).await;
+    other_reader.close().await.unwrap();
+    for task in [pending, submit(&reader, 0)] {
+        assert!(finish(task).await.err().unwrap().remote_file_denied());
+    }
+    let reopened = open(&cache, &fixture, peer.clone());
+    let revoked = peer.file_epoch(hash);
+    assert!(
+        finish(submit(&reopened, 0))
+            .await
+            .err()
+            .unwrap()
+            .remote_file_denied()
+    );
+    assert_ne!(peer.file_epoch(hash), revoked);
+    reopened.close().await.unwrap();
+    server.probe().clear_rpc_fault("/Manifest");
+    let rebound = peer.file_epoch(hash);
+    let fresh = peer
+        .scoped_file(&scope(), fixture.manifest.clone(), cache.clone())
+        .await
+        .unwrap();
+    assert_eq!(fresh.manifest(hash).await.unwrap(), fixture.manifest);
+    assert_eq!(peer.file_epoch(hash), rebound);
+    assert!(file.manifest(hash).await.is_err());
+    assert!(
+        finish(submit(&reader, 0))
+            .await
+            .err()
+            .unwrap()
+            .remote_file_denied()
+    );
+    let new_reader = open(&cache, &fixture, peer.clone());
+    expect_block(submit(&new_reader, 0), 0).await;
+    new_reader.close().await.unwrap();
+    close(&cache, &reader).await;
+    peer.close().await;
+    server.close().await;
+}

@@ -57,6 +57,12 @@ impl From<FileError> for CacheError {
     }
 }
 
+pub(crate) fn file_denied(error: &FileError) -> bool {
+    matches!(error, FileError::Remote(error) if matches!(
+        error.code, weft_core::ErrorCode::PermissionDenied | weft_core::ErrorCode::Unauthenticated
+    ))
+}
+
 impl CacheError {
     /// A scoped Identify failed before a file RPC. The read is denied; a new
     /// cold read can retry without retiring local readers or the mount.
@@ -83,6 +89,16 @@ impl CacheError {
                 FileError::Remote(error) if error.code == weft_core::ErrorCode::NotFound
             ),
             Self::Http(status) => *status == http::StatusCode::NOT_FOUND.as_u16(),
+            _ => false,
+        }
+    }
+
+    /// A file RPC or final range response explicitly rejected access.
+    /// Identity checks and transport outages have separate recovery rules.
+    pub fn remote_file_denied(&self) -> bool {
+        match self {
+            Self::Source(source) => self.peer_identity_failure().is_none() && file_denied(source),
+            Self::Http(401 | 403) => true,
             _ => false,
         }
     }
@@ -130,6 +146,7 @@ impl CacheError {
         !matches!(self, Self::Cancelled | Self::Busy | Self::Closed)
             && self.peer_identity_failure().is_none()
             && !self.remote_file_missing()
+            && !self.remote_file_denied()
             && !self.remote_unavailable()
     }
 }
@@ -270,14 +287,26 @@ mod tests {
     }
 
     #[test]
-    fn integrity_io_auth_and_protocol_errors_remain_retained() {
+    fn file_denials_are_not_outages_or_retained_failures() {
+        for error in [
+            remote(ErrorCode::Unauthenticated),
+            remote(ErrorCode::PermissionDenied),
+            CacheError::Http(401),
+            CacheError::Http(403),
+        ] {
+            assert!(error.remote_file_denied());
+            assert!(!error.remote_unavailable());
+            assert!(!error.retained());
+        }
+    }
+
+    #[test]
+    fn integrity_io_and_protocol_errors_remain_retained() {
         let retained_cases = [
             CacheError::Integrity("corrupt"),
             CacheError::Io(Arc::new(io::Error::other("disk"))),
             CacheError::Worker,
             CacheError::Invalid("bad input"),
-            remote(ErrorCode::Unauthenticated),
-            remote(ErrorCode::PermissionDenied),
             remote(ErrorCode::InvalidArgument),
             remote(ErrorCode::FailedPrecondition),
             remote(ErrorCode::Internal),
@@ -285,8 +314,6 @@ mod tests {
             remote(ErrorCode::Unimplemented),
             remote(ErrorCode::OutOfRange),
             remote(ErrorCode::Unknown),
-            CacheError::Http(401),
-            CacheError::Http(403),
             CacheError::Http(400),
             CacheError::Http(405),
             CacheError::Http(412),

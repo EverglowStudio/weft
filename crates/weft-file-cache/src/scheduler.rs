@@ -418,6 +418,7 @@ async fn work(
         }
         Source::Remote(remote) => {
             block.phase = Some("cache_lookup");
+            let allowed = remote.cache_allowed()?;
             let state = shared.clone();
             let expected = manifest.clone();
             let cancelled = stop.clone();
@@ -425,6 +426,9 @@ async fn work(
             let hit = tokio::task::spawn_blocking(move || {
                 let _allocation = allocation;
                 check(&cancelled)?;
+                if !allowed {
+                    return Ok(None);
+                }
                 let result = state.disk.read(&expected, index, |bytes, blocks| {
                     state.update_disk_stats(bytes, blocks);
                 })?;

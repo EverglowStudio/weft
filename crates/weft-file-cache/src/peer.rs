@@ -1,6 +1,12 @@
 use crate::{CacheError, CacheResult, lifetime::lock};
 use http::header::AUTHORIZATION;
-use std::sync::{Arc, Mutex, Weak};
+use std::{
+    collections::HashMap,
+    sync::{
+        Arc, Mutex, Weak,
+        atomic::{AtomicU64, Ordering},
+    },
+};
 use tokio::sync::OnceCell;
 use weft_core::{
     ConnectError, ErrorCode,
@@ -18,6 +24,20 @@ pub struct ReadPeer(Arc<Connection>);
 struct Connection {
     client: Client,
     identity: Option<Expected>,
+    initial_epoch: u64,
+    // Only hashes that have actually been denied need an entry. Keep their
+    // epochs across reauthorization for outstanding daemon capabilities.
+    denials: Mutex<HashMap<String, FileAccess>>,
+}
+
+struct FileAccess {
+    epoch: u64,
+    denied: bool,
+}
+
+fn next_epoch() -> u64 {
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    NEXT.fetch_add(1, Ordering::Relaxed)
 }
 
 struct Expected {
@@ -38,6 +58,8 @@ impl From<Client> for ReadPeer {
     fn from(client: Client) -> Self {
         Self(Arc::new(Connection {
             client,
+            initial_epoch: next_epoch(),
+            denials: Mutex::default(),
             identity: None,
         }))
     }
@@ -77,12 +99,54 @@ impl ReadPeer {
         }
         Ok(Self(Arc::new(Connection {
             client,
+            initial_epoch: next_epoch(),
+            denials: Mutex::default(),
             identity: Some(Expected {
                 scope,
                 node: expected_node_id,
                 state: Mutex::new(Verification::Needed(Weak::new())),
             }),
         })))
+    }
+
+    /// Bind a process-local read ticket to this peer and hash. Recheck the
+    /// epoch before serving it, even if the same hash has been rebound.
+    pub fn file_epoch(&self, hash: &str) -> u64 {
+        lock(&self.0.denials)
+            .get(hash)
+            .map_or(self.0.initial_epoch, |access| access.epoch)
+    }
+
+    pub(crate) fn deny(&self, hash: &str) {
+        lock(&self.0.denials).insert(
+            hash.to_owned(),
+            FileAccess {
+                epoch: next_epoch(),
+                denied: true,
+            },
+        );
+    }
+
+    // Only a live response for the current epoch may restore offline reads.
+    pub(crate) fn authorize(&self, hash: &str, epoch: u64) -> FileResult<()> {
+        if let Some(access) = lock(&self.0.denials).get_mut(hash) {
+            if access.epoch != epoch {
+                return Err(revoked());
+            }
+            access.denied = false;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn cache_allowed(&self, hash: &str, epoch: u64) -> FileResult<bool> {
+        let denials = lock(&self.0.denials);
+        let Some(access) = denials.get(hash) else {
+            return Ok(true);
+        };
+        if access.epoch != epoch {
+            return Err(revoked());
+        }
+        Ok(!access.denied)
     }
 
     /// Reuse the mount's authenticated connection without exposing credentials.
@@ -104,6 +168,7 @@ impl ReadPeer {
         self.verify().await.map_err(peer_error)?;
         Ok(Arc::new(CachedFile {
             remote: weft_core::files::fixed_file_remote(self.client().clone(), manifest.clone())?,
+            epoch: self.file_epoch(&manifest.hash),
             peer: self.clone(),
             cache,
             manifest,
@@ -169,6 +234,10 @@ impl ReadPeer {
     }
 }
 
+pub(crate) fn revoked() -> FileError {
+    ConnectError::permission_denied("peer file authorization revoked").into()
+}
+
 fn peer_error(error: CacheError) -> FileError {
     match error {
         CacheError::Busy => FileError::Busy,
@@ -186,8 +255,21 @@ fn peer_error(error: CacheError) -> FileError {
 struct CachedFile {
     remote: Arc<dyn FileRemote>,
     peer: ReadPeer,
+    epoch: u64,
     cache: Arc<crate::FileCache>,
     manifest: Manifest,
+}
+
+impl CachedFile {
+    fn checked<T>(&self, result: FileResult<T>) -> FileResult<T> {
+        let value = result.inspect_err(|error| {
+            if crate::types::file_denied(error) {
+                self.peer.deny(&self.manifest.hash);
+            }
+        })?;
+        self.peer.authorize(&self.manifest.hash, self.epoch)?;
+        Ok(value)
+    }
 }
 
 impl FileRemote for CachedFile {
@@ -195,7 +277,10 @@ impl FileRemote for CachedFile {
         &'a self,
         hash: &'a str,
     ) -> futures::future::BoxFuture<'a, FileResult<Manifest>> {
-        self.remote.manifest(hash)
+        Box::pin(async move {
+            self.peer.cache_allowed(&self.manifest.hash, self.epoch)?;
+            self.checked(self.remote.manifest(hash).await)
+        })
     }
 
     fn manifest_page<'a>(
@@ -204,8 +289,8 @@ impl FileRemote for CachedFile {
         start: u64,
     ) -> futures::future::BoxFuture<'a, FileResult<ManifestPage>> {
         Box::pin(async move {
-            self.remote.manifest(hash).await?;
-            let page = self.remote.manifest_page(hash, start).await?;
+            self.manifest(hash).await?;
+            let page = self.checked(self.remote.manifest_page(hash, start).await)?;
             page.validate(&self.manifest, start)?;
             Ok(page)
         })
@@ -243,7 +328,9 @@ impl FileRemote for CachedFile {
             {
                 return Err(FileError::Integrity("cached peer chunk mismatch"));
             }
-            Ok(bytes.as_slice().to_vec())
+            let data = bytes.as_slice().to_vec();
+            self.peer.cache_allowed(&self.manifest.hash, self.epoch)?;
+            Ok(data)
         })
     }
 }

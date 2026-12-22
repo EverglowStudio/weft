@@ -1279,6 +1279,36 @@ async fn max_handles_and_lanes_allow_1024_handle_budget_and_clean_drain() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn denied_file_read_does_not_retire_mount_or_host() {
+    let f = Fixture::new().await;
+    let denial = weft_file_cache::CacheError::from(weft_core::files::FileError::Remote(
+        weft_core::ConnectError::permission_denied("private peer detail"),
+    ));
+    for error in [
+        crate::Error::Cache(denial.clone()),
+        crate::Error::Writeback(weft_writeback::Error::from(denial)),
+    ] {
+        f.mount.inner.retain_if_fatal(&error);
+        assert!(f.mount.inner.failure.borrow().is_none());
+        assert!(f.mount.inner.host_failure.borrow().is_none());
+        assert!(!f.mount.inner.admission.lock().unwrap().closing);
+    }
+    let handle = f.open(wire::OpenMode::Read).await;
+    let result = f
+        .mount
+        .read(wire::ReadRequest {
+            handle: handle.clone(),
+            offset: 0,
+            length: DATA.len() as u32,
+        })
+        .await
+        .unwrap();
+    assert_eq!(result.data, DATA);
+    f.close_handle(&handle).await;
+    f.finish().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn reader_fd_exhaustion_maps_to_capacity_and_never_poisons_mount() {
     use weft_core::{files::FileError, managed_files::ManagedFileError};
     use weft_file_cache::CacheError;

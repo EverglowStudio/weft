@@ -726,6 +726,15 @@ async fn rejected_body(fault: Fault) {
     assert_eq!(cache.coverage(&fixture.manifest).unwrap().cached_bytes, 0);
     assert_eq!(fixture.record_count(), 0);
     assert_eq!(cache.snapshot().resident_bytes, 0);
+    if matches!(
+        fault,
+        Fault::Status(http::StatusCode::UNAUTHORIZED | http::StatusCode::FORBIDDEN)
+    ) {
+        assert!(error.remote_file_denied());
+        close(&cache, &reader).await;
+        server.close().await;
+        return;
+    }
     let message = error.to_string();
     assert_eq!(reader.close().await.unwrap_err().to_string(), message);
     assert_eq!(reader.close().await.unwrap_err().to_string(), message);
@@ -819,7 +828,7 @@ async fn transient_http_status_stays_local_and_allows_retry() {
     }
 }
 #[tokio::test]
-async fn persistent_unauthorized_http_status_remains_retained() {
+async fn persistent_unauthorized_http_status_stays_local_to_the_read() {
     for status in [http::StatusCode::UNAUTHORIZED, http::StatusCode::FORBIDDEN] {
         rejected_body(Fault::Status(status)).await;
     }

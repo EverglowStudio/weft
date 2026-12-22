@@ -449,6 +449,9 @@ pub(super) fn error(error: Error) -> wire::MountError {
     use weft_storage::items::ItemError as I;
     use wire::FailureCode as F;
     if let Some(cache) = super::cache_failure(&error) {
+        if cache.remote_file_denied() {
+            return wire::MountError::new(F::PermissionDenied, "remote file access denied");
+        }
         if cache.remote_file_missing() {
             return wire::MountError::new(F::Unavailable, "remote file content unavailable");
         }
@@ -578,13 +581,20 @@ mod tests {
             ))),
             Error::Cache(CacheError::Http(401)),
             Error::Cache(CacheError::Http(403)),
-            Error::Cache(CacheError::Integrity("corrupt")),
         ] {
             assert_eq!(
                 error(wrapped),
-                wire::MountError::new(wire::FailureCode::Io, "mount operation failed")
+                wire::MountError::new(
+                    wire::FailureCode::PermissionDenied,
+                    "remote file access denied"
+                )
             );
         }
+
+        assert_eq!(
+            error(Error::Cache(CacheError::Integrity("corrupt"))),
+            wire::MountError::new(wire::FailureCode::Io, "mount operation failed")
+        );
 
         assert_eq!(
             error(Error::Cache(remote(ErrorCode::NotFound))),

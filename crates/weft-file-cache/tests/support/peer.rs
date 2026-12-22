@@ -158,6 +158,10 @@ impl PeerServer {
         }
     }
 
+    pub fn probe(&self) -> &super::Probe {
+        &self.server.probe
+    }
+
     pub fn calls(&self) -> Vec<Call> {
         self.calls.lock().unwrap().clone()
     }

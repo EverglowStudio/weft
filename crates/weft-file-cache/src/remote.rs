@@ -88,6 +88,7 @@ impl PageCache {
 pub(crate) struct Remote {
     manifest: Manifest,
     peer: ReadPeer,
+    epoch: u64,
     transport: Transport,
     config: ClientConfig,
     ttl: u32,
@@ -322,6 +323,7 @@ impl Remote {
             }
         }
         Ok(Arc::new(Self {
+            epoch: peer.file_epoch(&manifest.hash),
             manifest,
             peer,
             transport,
@@ -342,6 +344,10 @@ impl Remote {
         (FileClient::new(transport, self.config.clone()), observation)
     }
 
+    pub fn cache_allowed(&self) -> CacheResult<bool> {
+        Ok(self.peer.cache_allowed(&self.manifest.hash, self.epoch)?)
+    }
+
     pub async fn read(
         &self,
         index: u64,
@@ -351,7 +357,7 @@ impl Remote {
         let lifetime = self.peer.client().lifetime();
         // Every request includes manifest-page and body work in one fixed deadline. Expiry alone
         // permits one same-hash renewal; no redirect, alternate origin, or new Item lookup occurs.
-        tokio::select! {
+        let result = tokio::select! {
             biased;
             _ = lifetime.cancelled() => Err(CacheError::Closed),
             result = tokio::time::timeout(Duration::from_secs(30), self.fetch(index, block)) => {
@@ -359,7 +365,14 @@ impl Remote {
                     ConnectError::deadline_exceeded("cache read deadline")))))?
             },
             _ = stop.cancelled() => Err(CacheError::Cancelled),
-        }
+        };
+        let bytes = result.inspect_err(|error| {
+            if error.remote_file_denied() {
+                self.peer.deny(&self.manifest.hash);
+            }
+        })?;
+        self.peer.authorize(&self.manifest.hash, self.epoch)?;
+        Ok(bytes)
     }
 
     async fn ticket(&self, expired: Option<&str>, sent: &mut u8) -> CacheResult<ReadTicket> {

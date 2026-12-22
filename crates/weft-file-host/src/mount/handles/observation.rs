@@ -25,6 +25,7 @@ fn outcome(error: Option<&Error>) -> &'static str {
         Some(Error::Cache(CacheError::Integrity(_))) => "integrity",
         Some(Error::Cache(cache)) if cache.remote_timed_out() => "timeout",
         Some(Error::Cache(cache)) if cache.peer_identity_failure().is_some() => "identity",
+        Some(Error::Cache(cache)) if cache.remote_file_denied() => "denied",
         Some(Error::Cache(cache)) if cache.remote_file_missing() => "missing",
         Some(Error::Cache(cache)) if cache.remote_unavailable() => "unavailable",
         Some(Error::Closed | Error::Cache(CacheError::Closed)) => "closed",
