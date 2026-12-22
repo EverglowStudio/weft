@@ -13,7 +13,7 @@ use futures::{StreamExt, stream::FuturesUnordered};
 use observe::{Channel, Update};
 use projection::Watches;
 use rust_runtime::{BoxFuture, BoxStream, CancellationToken};
-use rust_state::{Batch, Feature, Store, TaskId};
+use rust_state::{Batch, ExclusiveSubscriptions, Hub, TaskId};
 use saves::{Command, Edit, Fact, Intent, Write, busy, interrupted};
 use std::sync::Arc;
 use tokio::sync::{mpsc, oneshot, watch};
@@ -73,7 +73,7 @@ impl Default for ItemDocumentSaveState {
     }
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct ItemDocumentUiState {
     pub sequence: u64,
     pub key: ItemBodyKey,
@@ -87,10 +87,17 @@ pub struct ItemDocumentUiState {
     pub error: Option<UiError>,
 }
 
+// Content and liveness share one atomic publication point. A slow display
+// only needs the newest content revision, even after several heartbeats.
+struct Frame {
+    content_revision: u64,
+    state: ItemDocumentUiState,
+}
+
 pub struct ItemDocumentSession {
     title_inbox: mpsc::Sender<Input<ItemMutationResult>>,
     body_inbox: mpsc::Sender<Input<ItemBodyMutationResult>>,
-    state: watch::Receiver<ItemDocumentUiState>,
+    state: watch::Receiver<Frame>,
     stop: CancellationToken,
     done: weft_core::task::Owned<Result<(), UiError>>,
     metrics: Sink,
@@ -129,7 +136,7 @@ impl ItemDocumentSession {
                 })
                 .await?;
         }
-        let watches = Store::new(Watches::opened(metadata.state.head));
+        let watches = Hub::new(Watches::opened(metadata.state.head));
         let (editor, views) = Editor::join(&client, key.clone(), &metadata)?;
         let metrics = editor.metrics.clone();
         let [title_save, body_save] = views
@@ -142,7 +149,7 @@ impl ItemDocumentSession {
             phase: if recovery_only {
                 UiPhase::Ready
             } else {
-                watches.state().view()
+                *watches.view()
             },
             metadata: Some(metadata),
             body: None,
@@ -150,7 +157,10 @@ impl ItemDocumentSession {
             body_save,
             error: None,
         };
-        let (publish, state_rx) = watch::channel(state);
+        let (publish, state_rx) = watch::channel(Frame {
+            content_revision: 1,
+            state,
+        });
         let (title_inbox, titles) = mpsc::channel(COMMAND_CAPACITY);
         let (body_inbox, bodies) = mpsc::channel(COMMAND_CAPACITY);
         let stop = CancellationToken::new();
@@ -185,13 +195,35 @@ impl ItemDocumentSession {
 
     /// Independent, coalescing readers own only a receiver and never keep the session alive.
     pub fn states(&self) -> BoxStream<'static, ItemDocumentUiState> {
-        let mut state = self.state.clone();
+        self.subscribe(true)
+    }
+
+    /// A display gets the latest frame on attachment, then content, readiness,
+    /// error, save and close changes. Unchanged heartbeats never clone the body.
+    pub fn changes(&self) -> BoxStream<'static, ItemDocumentUiState> {
+        self.subscribe(false)
+    }
+
+    fn subscribe(&self, heartbeats: bool) -> BoxStream<'static, ItemDocumentUiState> {
+        let mut stream = self.state.clone();
         Box::pin(async_stream::stream! {
+            let mut seen = None;
             loop {
-                let value = state.borrow_and_update().clone();
-                let closed = value.phase == UiPhase::Closed;
-                yield value;
-                if closed || state.changed().await.is_err() { break; }
+                let next = {
+                    let frame = stream.borrow_and_update();
+                    if heartbeats || seen != Some(frame.content_revision) {
+                        seen = Some(frame.content_revision);
+                        Some(frame.state.clone())
+                    } else {
+                        None
+                    }
+                };
+                if let Some(value) = next {
+                    let closed = value.phase == UiPhase::Closed;
+                    yield value;
+                    if closed { break; }
+                }
+                if stream.changed().await.is_err() { break; }
             }
         })
     }
@@ -345,13 +377,13 @@ enum Completion {
 }
 struct Actor {
     client: Client,
-    publish: watch::Sender<ItemDocumentUiState>,
+    publish: watch::Sender<Frame>,
     titles: mpsc::Receiver<Input<ItemMutationResult>>,
     bodies: mpsc::Receiver<Input<ItemBodyMutationResult>>,
     stop: CancellationToken,
     jobs: FuturesUnordered<BoxFuture<'static, Completion>>,
     cleanup: Result<(), UiError>,
-    watches: Store<Watches>,
+    watches: Hub<Watches>,
     editor: Arc<Editor>,
     views: watch::Receiver<saves::Views>,
 }
@@ -359,17 +391,25 @@ impl Actor {
     async fn run(mut self, recovery_only: bool) -> Result<(), UiError> {
         let client_lifetime = self.client.lifetime();
         let (tx, mut updates) = mpsc::channel(8);
-        let observers = [Channel::Metadata, Channel::Body].map(|channel| {
-            (!recovery_only).then(|| {
-                weft_core::spawn(observe::run(
-                    self.client.clone(),
-                    self.publish.borrow().key.clone(),
-                    channel,
-                    tx.clone(),
-                    self.stop.clone(),
-                ))
-            })
-        });
+        let mut subscriptions = ExclusiveSubscriptions::default();
+        let key = self.publish.borrow().state.key.clone();
+        let requested = [Channel::Metadata, Channel::Body]
+            .into_iter()
+            .filter(|_| !recovery_only)
+            .map(|channel| (channel, key.clone()))
+            .collect();
+        let mut observers = std::collections::BTreeMap::new();
+        for sub in subscriptions.reconcile(requested).start {
+            let (channel, key) = sub.key;
+            let handle = weft_core::spawn(observe::run(
+                self.client.clone(),
+                key,
+                channel,
+                tx.clone(),
+                self.stop.clone(),
+            ));
+            observers.insert(channel, handle);
+        }
         drop(tx);
         loop {
             tokio::select! { biased;
@@ -391,8 +431,19 @@ impl Actor {
         while let Some(input) = self.bodies.recv().await {
             let _ = input.reply.send(Err(UiError::closed()));
         }
-        for observer in observers.into_iter().flatten() {
+        for sub in subscriptions.reconcile(Default::default()).stop {
+            let Some(observer) = observers.remove(&sub.key.0) else {
+                self.cleanup = self
+                    .cleanup
+                    .and(Err(UiError::new("Internal", "文档观察任务缺失")));
+                continue;
+            };
             let outcome = observer.wait_outcome().await;
+            if outcome.cleanup.is_ok() && !matches!(subscriptions.drained(&sub), Ok(None)) {
+                self.cleanup = self
+                    .cleanup
+                    .and(Err(UiError::new("Internal", "文档观察任务代次错误")));
+            }
             self.cleanup = self
                 .cleanup
                 .and(outcome.business.map_err(task_error).and_then(|r| r))
@@ -402,20 +453,29 @@ impl Actor {
             self.complete(done);
         }
         self.editor.metrics.set_enabled(false);
-        self.change(|state, _| state.phase = UiPhase::Closed);
+        self.change(|state, _| {
+            state.phase = UiPhase::Closed;
+            true
+        });
         self.cleanup
     }
 
     fn emit(&mut self) {
-        self.change(|_, _| {});
+        self.change(|_, _| false);
     }
 
     // Only subscribers needing a snapshot pay to copy the document body.
-    fn change(&mut self, apply: impl FnOnce(&mut ItemDocumentUiState, &mut Store<Watches>)) {
+    fn change(&mut self, apply: impl FnOnce(&mut ItemDocumentUiState, &mut Hub<Watches>) -> bool) {
         let views = self.views.borrow_and_update();
-        self.publish.send_modify(|state| {
-            apply(state, &mut self.watches);
-            state.project(self.editor.id, &views, self.watches.state());
+        self.publish.send_modify(|frame| {
+            let changed = apply(&mut frame.state, &mut self.watches);
+            if frame
+                .state
+                .project(self.editor.id, &views, self.watches.state())
+                || changed
+            {
+                frame.content_revision = frame.state.sequence;
+            }
         });
     }
 
@@ -434,7 +494,7 @@ impl Actor {
         field: DocumentField,
         input: Input<R>,
     ) -> Option<(Input<R>, TaskId, Write)> {
-        let intent = self.publish.borrow().submission(
+        let intent = self.publish.borrow().state.submission(
             self.editor.id,
             field,
             input.command.clone(),
@@ -456,7 +516,7 @@ impl Actor {
             return;
         };
         let client = self.client.clone();
-        let key = self.publish.borrow().key.clone();
+        let key = self.publish.borrow().state.key.clone();
         let edit = work.edit.clone();
         let write = Box::pin(async move {
             client
@@ -489,7 +549,7 @@ impl Actor {
             return;
         };
         let client = self.client.clone();
-        let key = self.publish.borrow().key.clone();
+        let key = self.publish.borrow().state.key.clone();
         let edit = work.edit.clone();
         let write = Box::pin(async move {
             client
@@ -537,7 +597,9 @@ impl Actor {
                     if event.outcome == ItemDocumentUiOutcome::Acknowledged
                         && let Some(snapshot) = done.result.as_ref().ok().and_then(body)
                     {
-                        state.acknowledge(watches, snapshot);
+                        state.acknowledge(watches, snapshot)
+                    } else {
+                        false
                     }
                 });
                 done.result

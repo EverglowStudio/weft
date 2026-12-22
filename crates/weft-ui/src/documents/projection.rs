@@ -6,7 +6,7 @@ use super::{
     saves::{Child, Views},
     validate_document,
 };
-use rust_state::{Context, Feature, Input, Store};
+use rust_state::{Context, Feature, Hub, Input};
 use std::convert::Infallible;
 
 #[derive(Clone, Default, PartialEq, Eq)]
@@ -37,6 +37,7 @@ impl From<&ItemBodySnapshot> for Revision {
 
 #[derive(Clone, PartialEq, Eq)]
 pub(super) enum Signal {
+    Heartbeat(Channel),
     Metadata(u64),
     Body(Revision),
     Acknowledged(Revision),
@@ -84,10 +85,17 @@ impl Watches {
 }
 
 impl Feature for Watches {
-    const SCHEMA: &'static str = "weft.document.watches.v2";
+    const SCHEMA: &'static str = "weft.document.watches.v3";
     type Intent = Signal;
     type Reply = Infallible;
     type Work = Infallible;
+    type ExpectedReply = Infallible;
+    fn expected(work: &Infallible) -> Infallible {
+        match *work {}
+    }
+    fn accepts(&self, _: rust_state::TaskId, expected: &Infallible, _: &Infallible) -> bool {
+        match *expected {}
+    }
     type Fact = Replace;
     type View = UiPhase;
     type Metric = Infallible;
@@ -119,6 +127,8 @@ impl Feature for Watches {
             Input::Receive { reply, .. } => match *reply {},
         };
         match signal {
+            Signal::Heartbeat(Channel::Body) => self.body = Observation::Ready,
+            Signal::Heartbeat(Channel::Metadata) => self.metadata = Observation::Ready,
             Signal::Metadata(head) => {
                 self.metadata = Observation::Ready;
                 if *head >= self.head {
@@ -163,8 +173,23 @@ impl Feature for Watches {
 }
 
 impl ItemDocumentUiState {
-    pub(super) fn observe(&mut self, watches: &mut Store<Watches>, update: Update) {
+    pub(super) fn observe(&mut self, watches: &mut Hub<Watches>, update: Update) -> bool {
+        // Selection, pending and availability can change at the same head.
+        // Compare revision metadata with the currently installed body, never
+        // compare, copy or retain the text in the reducer.
         let signal = match &update {
+            Update::Heartbeat(channel) => Signal::Heartbeat(*channel),
+            Update::Metadata(value)
+                if self
+                    .metadata
+                    .as_ref()
+                    .is_some_and(|v| v.state == value.state) =>
+            {
+                Signal::Heartbeat(Channel::Metadata)
+            }
+            Update::Body(value) if self.body.as_ref().is_some_and(|v| v.state == value.state) => {
+                Signal::Heartbeat(Channel::Body)
+            }
             Update::Metadata(value) => Signal::Metadata(value.state.head),
             Update::Body(value) => Signal::Body(value.into()),
             Update::Failed {
@@ -177,41 +202,57 @@ impl ItemDocumentUiState {
                 exhausted: *exhausted,
             },
         };
-        let transition = watches.send(signal);
+        let transition = watches.apply(Input::Send(signal), self.sequence);
         self.phase = transition.view;
-        if !transition.step.facts.is_empty() {
+        let replace = !transition.step.facts.is_empty();
+        if replace {
             match update {
                 Update::Metadata(value) => self.metadata = Some(value),
                 Update::Body(value) => self.body = Some(value),
-                Update::Failed { .. } => unreachable!(),
+                Update::Heartbeat(_) | Update::Failed { .. } => unreachable!(),
             }
         }
+        replace || transition.changed
     }
 
-    pub(super) fn acknowledge(&mut self, watches: &mut Store<Watches>, value: &ItemBodySnapshot) {
+    pub(super) fn acknowledge(
+        &mut self,
+        watches: &mut Hub<Watches>,
+        value: &ItemBodySnapshot,
+    ) -> bool {
         if !watches
-            .send(Signal::Acknowledged(value.into()))
+            .apply(
+                Input::Send(Signal::Acknowledged(value.into())),
+                self.sequence,
+            )
             .step
             .facts
             .is_empty()
         {
             self.body = Some(value.clone());
+            return true;
         }
+        false
     }
 
-    pub(super) fn project(&mut self, child: Child, views: &Views, watches: &Watches) {
+    pub(super) fn project(&mut self, child: Child, views: &Views, watches: &Watches) -> bool {
         let ready = self.phase == UiPhase::Ready;
         let can_title = self.restriction(false).is_none();
         let can_body = self.restriction(true).is_none();
-        self.title_save = views[DocumentField::Title as usize].for_child(child, ready, can_title);
-        self.body_save = views[DocumentField::Body as usize].for_child(child, ready, can_body);
+        let title_save = views[DocumentField::Title as usize].for_child(child, ready, can_title);
+        let body_save = views[DocumentField::Body as usize].for_child(child, ready, can_body);
         self.sequence += 1;
-        self.error = watches
-            .error(
-                self.title_save.error.as_ref(),
-                self.body_save.error.as_ref(),
-            )
-            .cloned();
+        let error = watches.error(title_save.error.as_ref(), body_save.error.as_ref());
+        if self.title_save == title_save
+            && self.body_save == body_save
+            && self.error.as_ref() == error
+        {
+            return false;
+        }
+        self.error = error.cloned();
+        self.title_save = title_save;
+        self.body_save = body_save;
+        true
     }
 
     fn restriction(&self, body: bool) -> Option<UiError> {
@@ -274,6 +315,7 @@ mod tests {
             e.state.revision = Some(body);
             e.fact(Replace);
         });
+        watches.send(Signal::Heartbeat(Channel::Body), |_| {});
         // A stale heartbeat restores connectivity without replacing a newer snapshot.
         watches.send(Signal::Metadata(3), |e| {
             e.state.metadata = Observation::Ready;
@@ -313,6 +355,10 @@ mod tests {
             e.state.metadata = Observation::Ready;
             e.state.head = 6;
             e.fact(Replace);
+        });
+        watches.send(Signal::Heartbeat(Channel::Body), |e| {
+            e.state.body = Observation::Ready;
+            *e.view = UiPhase::Ready;
         });
         watches.finish();
     }

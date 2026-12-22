@@ -4,6 +4,16 @@ use rust_state::{Mismatch, Recording, TestStore};
 use serde_json::{Value, json};
 use std::num::NonZeroUsize;
 
+fn expected_busy() -> UiError {
+    UiError::new("ResourceExhausted", "文档保存通道容量已满")
+}
+fn expected_unknown() -> UiError {
+    UiError::new(
+        "OutcomeUnknown",
+        "提交结果不确定；仅可显式重试原 ID、版本与内容",
+    )
+}
+
 fn write(field: DocumentField) -> Write {
     Write {
         child: 7,
@@ -51,7 +61,6 @@ fn scenario() -> Recording<Saves> {
                         id,
                         write: w.clone(),
                         started: e.now_ms(),
-                        cancelling: false,
                     });
                     e.view[w.field as usize].shared = Some(ItemDocumentSaveState {
                         pending: 1,
@@ -63,7 +72,7 @@ fn scenario() -> Recording<Saves> {
                 })
             });
             t.invalid_reply(a, receipt(&title));
-            t.send(submit(&body), |e| e.fact(Fact::Rejected(busy())));
+            t.send(submit(&body), |e| e.fact(Fact::Rejected(expected_busy())));
             t.advance_ms(200);
             let ack = receipt(&title);
             t.receive(b, ack.clone(), |e| {
@@ -90,23 +99,19 @@ fn scenario() -> Recording<Saves> {
             });
             t.advance_ms(801);
             t.send(Intent::Cancel { field: Body, id: a }, |e| {
-                e.cancel(a);
-                e.state.lanes[Body as usize]
-                    .running
-                    .as_mut()
-                    .unwrap()
-                    .cancelling = true;
+                e.drain(a);
             });
             t.late(a, receipt(&body));
-            t.send(submit(&body), |e| e.fact(Fact::Rejected(busy())));
+            t.send(submit(&body), |e| e.fact(Fact::Rejected(expected_busy())));
             t.send(Intent::Drained { field: Body, id: a }, |e| {
+                e.drained(a);
                 let lane = &mut e.state.lanes[Body as usize];
                 lane.running = None;
                 lane.unknown = Some(body.edit.clone());
                 let state = e.view[Body as usize].shared.as_mut().unwrap();
                 state.pending = 0;
                 state.outcome = Outcome::OutcomeUnknown;
-                state.error = Some(interrupted());
+                state.error = Some(expected_unknown());
                 let metric = DocumentSaveMetric {
                     field: Body,
                     outcome: Outcome::OutcomeUnknown,
@@ -118,7 +123,9 @@ fn scenario() -> Recording<Saves> {
             t.late(a, receipt(&body));
             let mut changed = body;
             changed.edit.value = "replacement".into();
-            t.send(submit(&changed), |e| e.fact(Fact::Rejected(interrupted())));
+            t.send(submit(&changed), |e| {
+                e.fact(Fact::Rejected(expected_unknown()))
+            });
         },
     )
 }
@@ -187,7 +194,7 @@ fn first_divergence_is_reported_without_revealing_documents() {
         Mismatch::Unfinished(5)
     );
     assert!(
-        prefix.replay_prefix().unwrap().lanes[Body as usize]
+        prefix.replay_prefix(&[1], &[]).unwrap().lanes[Body as usize]
             .running
             .is_some()
     );
@@ -200,12 +207,17 @@ fn only_a_matching_durable_applied_receipt_releases_an_interrupted_command() {
     let mut incomplete = receipt(&request).result.unwrap();
     let success = incomplete.clone();
     incomplete.applied = false;
-    let mut transient = incomplete.clone();
+    let mut transient = success.clone();
     transient.durable = false;
     for (i, result) in [
-        Err(interrupted()),
+        Err(expected_unknown()),
         Err(UiError::new("Conflict", "conflict")),
         Err(UiError::new("PermissionDenied", "denied")),
+        Ok(ItemBatchReceipt {
+            durable: false,
+            applied: false,
+            ..success.clone()
+        }),
         Ok(transient),
         Ok(incomplete),
         Ok(success),
@@ -225,7 +237,6 @@ fn only_a_matching_durable_applied_receipt_releases_an_interrupted_command() {
                 id,
                 write: request.clone(),
                 started: e.now_ms(),
-                cancelling: false,
             });
             let state = e.view[Body as usize]
                 .shared
@@ -261,7 +272,7 @@ fn only_a_matching_durable_applied_receipt_releases_an_interrupted_command() {
                 let view = &mut e.view[Body as usize];
                 let mut state = view.shared.take().unwrap();
                 state.pending = 0;
-                let outcome = if i == 5 {
+                let outcome = if i == 6 {
                     lane.unknown = None;
                     state.outcome = Outcome::Acknowledged;
                     state.last_ack = result.ok();
@@ -273,7 +284,7 @@ fn only_a_matching_durable_applied_receipt_releases_an_interrupted_command() {
                 } else {
                     lane.unknown = Some(request.edit.clone());
                     state.outcome = Outcome::OutcomeUnknown;
-                    state.error = Some(interrupted());
+                    state.error = Some(expected_unknown());
                     view.shared = Some(state);
                     Outcome::OutcomeUnknown
                 };
@@ -292,4 +303,146 @@ fn only_a_matching_durable_applied_receipt_releases_an_interrupted_command() {
         }
     }
     t.finish();
+}
+
+#[test]
+fn only_the_cancelled_lane_can_release_its_drain_once() {
+    use rust_state::{Admission, Effect, Hub, Input};
+    let mut hub = Hub::new(Saves::default());
+    let request = write(Body);
+    let started = hub.apply(Input::Send(submit(&request)), 1);
+    let [Effect::Run { id, .. }] = started.step.effects.as_slice() else {
+        panic!("missing write")
+    };
+    let id = *id;
+    let drained = |field| Input::Send(Intent::Drained { field, id });
+    let _ = hub.apply(drained(Body), 2);
+    assert!(hub.pending().contains(&id));
+    let _ = hub.apply(Input::Send(Intent::Cancel { field: Body, id }), 3);
+    assert!(hub.pending().is_empty());
+    assert!(hub.draining().contains(&id));
+    let _ = hub.apply(drained(Title), 4);
+    let late = hub.apply(
+        Input::Receive {
+            id,
+            reply: receipt(&request),
+        },
+        5,
+    );
+    assert_eq!(late.step.admission, Admission::Stale);
+    assert!(hub.draining().contains(&id));
+    let done = hub.apply(drained(Body), 6);
+    assert!(hub.draining().is_empty());
+    assert_eq!(
+        done.view[Body as usize].for_child(7, true, true).outcome,
+        Outcome::OutcomeUnknown
+    );
+    assert!(hub.apply(drained(Body), 7).step.facts.is_empty());
+    let retry = hub.apply(
+        Input::Send(Intent::Submit {
+            child: 7,
+            field: Body,
+            command: Command::Retry,
+            version: None,
+            restriction: None,
+            cancelled: false,
+        }),
+        8,
+    );
+    let [Effect::Run { id: next, .. }] = retry.step.effects.as_slice() else {
+        panic!("missing retry")
+    };
+    assert_ne!(id, *next);
+    let _ = hub.apply(drained(Body), 9);
+    assert!(hub.pending().contains(next));
+    let done = hub.apply(
+        Input::Receive {
+            id: *next,
+            reply: receipt(&request),
+        },
+        10,
+    );
+    assert_eq!(
+        done.view[Body as usize].for_child(7, true, true).outcome,
+        Outcome::Acknowledged
+    );
+    assert!(hub.pending().is_empty() && hub.draining().is_empty());
+}
+
+#[test]
+fn draft_reuses_only_the_same_child_field_version_and_value_with_the_new_control_tag() {
+    use rust_state::{Effect, Store};
+    for (child, field, value, version, expected_id) in [
+        (7, Body, "same", vec![], "first"),
+        (
+            7,
+            Body,
+            "same",
+            vec![super::super::ItemPeerVersion {
+                peer_id: 9,
+                counter: 2,
+            }],
+            "second",
+        ),
+        (7, Body, "different", vec![], "second"),
+        (7, Title, "same", vec![], "second"),
+        (8, Body, "same", vec![], "second"),
+    ] {
+        let mut store = Store::new(Saves::default());
+        let original = Write {
+            child: 7,
+            field: Body,
+            edit: Edit {
+                command_id: "first".into(),
+                draft_id: Some("old".into()),
+                expected_version: Some(vec![]),
+                value: "same".into(),
+            },
+        };
+        let _ = store.send(submit(&original));
+        let _ = store.receive(1, receipt(&original));
+        let next = store.send(Intent::Submit {
+            child,
+            field,
+            command: Command::Draft(Edit {
+                command_id: "second".into(),
+                draft_id: Some("current".into()),
+                expected_version: Some(version.clone()),
+                value: value.into(),
+            }),
+            version: None,
+            restriction: None,
+            cancelled: false,
+        });
+        let [Effect::Run { id, work }] = &next.step.effects[..] else {
+            panic!("expected exactly one draft write")
+        };
+        assert_eq!(*id, 2);
+        assert_eq!((work.child, work.field), (child, field));
+        assert_eq!(work.edit.command_id, expected_id);
+        assert_eq!(work.edit.draft_id.as_deref(), Some("current"));
+        assert_eq!(work.edit.expected_version, Some(version));
+        assert_eq!(&*work.edit.value, value);
+        let mut crossed = receipt(work);
+        crossed.write.edit.draft_id = Some("old".into());
+        assert_eq!(
+            store.receive(*id, crossed).step.admission,
+            rust_state::Admission::InvalidReply
+        );
+        let done = store.receive(*id, receipt(work));
+        let lane = &done.view[field as usize];
+        let own = lane.for_child(child, true, true);
+        assert_eq!(own.last_command_id, expected_id);
+        assert_eq!(own.last_draft_id.as_deref(), Some("current"));
+        assert_eq!(own.outcome, Outcome::Acknowledged);
+        assert_eq!(own.last_ack.as_ref().unwrap().sequence, 1);
+        assert_eq!(
+            lane.for_child(99, true, true),
+            ItemDocumentSaveState {
+                can_edit: true,
+                ..Default::default()
+            }
+        );
+        assert!(store.pending().is_empty());
+    }
 }

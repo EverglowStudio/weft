@@ -6,6 +6,7 @@ mod backend;
 mod budget;
 pub mod images;
 mod io;
+mod rules;
 mod session;
 mod source;
 mod types;

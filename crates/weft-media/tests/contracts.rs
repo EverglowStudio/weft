@@ -1070,3 +1070,34 @@ async fn normal_read_cancellation_does_not_replace_a_source_cleanup_error() {
         assert_eq!(source.closes.load(Ordering::SeqCst), 1);
     }
 }
+
+#[tokio::test]
+async fn retained_lease_and_cancelled_work_drain_independently_across_reopens() {
+    let source = Arc::new(TestSource::new(0));
+    for cycle in 0..16 {
+        let session = source.session();
+        let mut resident = session
+            .reserve_resource(1, ResourceKind::Decoded, 4000, WorkPriority::Visible)
+            .unwrap();
+        resident.finish().unwrap();
+        let read = session.read_at(1, 0, 100, WorkPriority::Visible).unwrap();
+        source.entered.notified().await;
+        drop(read);
+        assert!(session.close().now_or_never().is_none());
+        let budget = session.snapshot().budget;
+        assert_eq!(
+            (budget.resources, budget.in_flight, budget.decoded_bytes),
+            (2, 1, 4000)
+        );
+        drop(resident);
+        assert!(session.close().now_or_never().is_none());
+        assert_eq!(session.snapshot().budget.resources, 1);
+        assert_eq!(source.closes.load(Ordering::SeqCst), cycle);
+        source.gate.add_permits(1);
+        let (a, b) = futures::join!(session.close(), session.close());
+        assert_eq!(a, Ok(MediaCloseResult::default()));
+        assert_eq!(a, b);
+        assert_eq!(session.snapshot().budget, BudgetUsage::default());
+        assert_eq!(source.closes.load(Ordering::SeqCst), cycle + 1);
+    }
+}

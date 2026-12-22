@@ -12,7 +12,7 @@ publish = false
 
 [workspace.dependencies]
 rust-runtime = { git = "https://github.com/EverglowStudio/rust-runtime.git", rev = "6de651651396ddaefcdfbb7b460ca4f1bb23cb96" }
-rust-state = { git = "https://github.com/EverglowStudio/rust-state.git", rev = "de0543fa1d4fbd33e4dc2f43555c4de528f29667", features = ["runtime"] }
+rust-state = { git = "https://github.com/EverglowStudio/rust-state.git", rev = "b533a4ba7ffdec4e932696d53ee0d6349f34e2cc", features = ["runtime"] }
 uniffi = { path = "uniffi-rs/uniffi", default-features = false, features = ["macro-scaffolding", "default-async-runtime-tokio"] }
 connectrpc = { path = "connect-rust/connectrpc", default-features = false, features = ["json"] }
 connectrpc-build = { path = "connect-rust/connectrpc-build" }

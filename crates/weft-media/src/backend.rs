@@ -1,17 +1,11 @@
-use crate::session::validate_track;
+use crate::rules::{Control, Decisions, Intent, validate_track};
 use crate::*;
 
 impl MediaSession {
     /// Only one backend may attach. It must report actual cleanup even when open
     /// fails. Merely dropping the request stream does not acknowledge disposal.
     pub fn attach_backend(&self) -> MediaResult<BoxStream<'static, BackendRequest>> {
-        let mut core = self.shared.lock();
-        core.ensure_open()?;
-        if core.backend_attached {
-            return Err(MediaError::Busy);
-        }
-        core.backend_attached = true;
-        core.backend_released = false;
+        self.shared.send(Intent::Attach)?;
         let mut receiver = self.shared.requests.subscribe();
         Ok(Box::pin(async_stream::stream! {
             loop {
@@ -26,43 +20,47 @@ impl MediaSession {
     /// These are host observations, not claims that `weft-media` decoded or displayed
     /// anything. Synthetic contract tests must not be reported as playback tests.
     pub fn report_backend(&self, report: BackendReport) -> MediaResult<()> {
-        let mut core = self.shared.lock();
-        if !core.backend_attached {
+        self.shared.send(Intent::Backend(Box::new(report)))
+    }
+}
+
+impl Control {
+    pub fn backend(&mut self, report: BackendReport, cx: &mut Decisions<'_>) -> MediaResult<bool> {
+        if !self.backend_attached {
             return Err(MediaError::InvalidInput);
         }
-        if core.state.phase == MediaPhase::Closed {
+        if self.state.phase == MediaPhase::Closed {
             return Err(MediaError::Closed);
         }
-        if report.generation != core.request.generation || report.sequence != core.request.sequence
+        if report.generation != self.request.generation || report.sequence != self.request.sequence
         {
             return Err(MediaError::Stale);
         }
-        if core.close_started {
+        if self.closing() {
             match report.event {
                 BackendEvent::Closed { result } => {
                     result.validate()?;
-                    if core.backend_released {
-                        return Ok(());
+                    if self.backend_released {
+                        return Ok(false);
                     }
-                    core.record_close_result(result);
-                    core.backend_released = true;
-                    core.state.budget.decoder_scratch_bytes =
-                        core.state.budget.decoder_scratch_bytes.map(|_| 0);
-                    core.state.budget.gpu_bytes = core.state.budget.gpu_bytes.map(|_| 0);
+                    self.record_close_result(result);
+                    self.backend_released = true;
+                    self.state.budget.decoder_scratch_bytes =
+                        self.state.budget.decoder_scratch_bytes.map(|_| 0);
+                    self.state.budget.gpu_bytes = self.state.budget.gpu_bytes.map(|_| 0);
                 }
-                BackendEvent::Failed { error } => core.record_error(error),
+                BackendEvent::Failed { error } => self.record_error(error),
                 _ => return Err(MediaError::Closed),
             }
-            self.shared.publish(&mut core);
-            return Ok(());
+            return Ok(true);
         }
-        core.ensure_open()?;
+        self.ensure_open()?;
         match report.event {
             BackendEvent::Opened { capabilities } => {
                 validate_capabilities(&capabilities)?;
-                core.state.capabilities = Some(capabilities);
-                if core.state.phase == MediaPhase::Opening {
-                    core.state.phase = MediaPhase::Ready;
+                self.state.capabilities = Some(capabilities);
+                if self.state.phase == MediaPhase::Opening {
+                    self.state.phase = MediaPhase::Ready;
                 }
             }
             BackendEvent::Playback {
@@ -70,8 +68,8 @@ impl MediaSession {
                 position_us,
                 rate,
             } => {
-                require_opened(&core.state)?;
-                validate_position(&core.state, position_us)?;
+                require_opened(&self.state)?;
+                validate_position(&self.state, position_us)?;
                 if !rate.is_finite() || !(0.0..=4.0).contains(&rate) {
                     return Err(MediaError::InvalidInput);
                 }
@@ -85,58 +83,48 @@ impl MediaSession {
                     return Err(MediaError::InvalidInput);
                 }
                 // A playback/time observation does not confirm a pending seek.
-                if core.state.phase != MediaPhase::Seeking {
-                    core.state.phase = phase;
+                if self.state.phase != MediaPhase::Seeking {
+                    self.state.phase = phase;
                 }
-                core.state.observed_position_us = Some(position_us);
-                core.state.observed_rate = Some(rate);
+                self.state.observed_position_us = Some(position_us);
+                self.state.observed_rate = Some(rate);
             }
             BackendEvent::Seeked { position_us } => {
-                require_opened(&core.state)?;
-                validate_position(&core.state, position_us)?;
-                if core.state.phase != MediaPhase::Seeking || core.request.target.seek_us.is_none()
+                require_opened(&self.state)?;
+                validate_position(&self.state, position_us)?;
+                if self.state.phase != MediaPhase::Seeking || self.request.target.seek_us.is_none()
                 {
                     return Err(MediaError::InvalidInput);
                 }
-                core.state.observed_position_us = Some(position_us);
+                self.state.observed_position_us = Some(position_us);
                 // Play/pause remains backend-observed; seek completion alone is Ready.
-                core.state.phase = MediaPhase::Ready;
+                self.state.phase = MediaPhase::Ready;
             }
             BackendEvent::Presented { position_us } => {
-                require_opened(&core.state)?;
-                validate_position(&core.state, position_us)?;
-                core.state.observed_position_us = Some(position_us);
-                core.state.presented_reports = core.state.presented_reports.saturating_add(1);
+                require_opened(&self.state)?;
+                validate_position(&self.state, position_us)?;
+                self.state.observed_position_us = Some(position_us);
+                self.state.presented_reports = self.state.presented_reports.saturating_add(1);
             }
             BackendEvent::TracksSelected { audio, subtitle } => {
-                require_opened(&core.state)?;
-                validate_track(&core, TrackKind::Audio, &audio)?;
-                validate_track(&core, TrackKind::Subtitle, &subtitle)?;
-                core.state.observed_audio_track = audio;
-                core.state.observed_subtitle_track = subtitle;
+                require_opened(&self.state)?;
+                validate_track(self, TrackKind::Audio, &audio)?;
+                validate_track(self, TrackKind::Subtitle, &subtitle)?;
+                self.state.observed_audio_track = audio;
+                self.state.observed_subtitle_track = subtitle;
             }
             BackendEvent::Resources {
                 decoder_scratch_bytes,
                 gpu_bytes,
             } => {
-                core.state.budget.decoder_scratch_bytes = decoder_scratch_bytes;
-                core.state.budget.gpu_bytes = gpu_bytes;
+                self.state.budget.decoder_scratch_bytes = decoder_scratch_bytes;
+                self.state.budget.gpu_bytes = gpu_bytes;
             }
-            BackendEvent::Unsupported => core.state.phase = MediaPhase::Unsupported,
-            BackendEvent::Failed { error } => {
-                core.record_error(error);
-                core.invalidate()?;
-                core.request.sequence = core.request.sequence.saturating_add(1);
-                core.request.target.intent = PlaybackIntent::Paused;
-                core.request.target.seek_us = None;
-                core.state.phase = MediaPhase::Failed;
-                self.shared.publish_request(&mut core);
-                return Ok(());
-            }
+            BackendEvent::Unsupported => self.state.phase = MediaPhase::Unsupported,
+            BackendEvent::Failed { error } => self.fail(error, cx),
             BackendEvent::Closed { .. } => return Err(MediaError::InvalidInput),
         }
-        self.shared.publish(&mut core);
-        Ok(())
+        Ok(true)
     }
 }
 

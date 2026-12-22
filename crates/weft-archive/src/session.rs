@@ -1,11 +1,13 @@
 use crate::{
     index::{Index, archive_key},
     page::PageData,
+    rules::{Fact, Intent, Read, Reader, Reply},
     *,
 };
 use futures::FutureExt;
+use rust_state::{Admission, Clock, Effect, Hub, Input, MonotonicClock, TaskId};
 use std::{
-    collections::{BTreeMap, VecDeque},
+    collections::BTreeMap,
     panic::AssertUnwindSafe,
     sync::{Arc, Mutex, MutexGuard},
 };
@@ -15,22 +17,43 @@ use weft_media::{
     SourceDescriptor, WorkPriority,
 };
 
-pub(crate) struct Core {
-    pub index: Option<Arc<Index>>,
-    pub reader: ReaderState,
-    pub turn: Turn,
-    pub strip_count: usize,
-    pub jobs: BTreeMap<u64, CancellationToken>,
-    pub next_job: u64,
-    pub cache: VecDeque<Arc<PageData>>,
-    pub cleanup_error: Option<ArchiveError>,
+struct Core {
+    index: Option<Arc<Index>>,
+    hub: Hub<Reader>,
+    clock: MonotonicClock,
+    workers: BTreeMap<TaskId, CancellationToken>,
+    cache: BTreeMap<u32, Arc<PageData>>,
+}
+
+// Declare before the owner lock. A wakeup or the final lease's destructor
+// may enter another driver, and must run after the archive commit.
+#[derive(Default)]
+struct Retired {
+    pages: Vec<Arc<PageData>>,
+    index: Option<Arc<Index>>,
+    workers: Vec<CancellationToken>,
+}
+
+impl Drop for Retired {
+    fn drop(&mut self) {
+        for worker in &self.workers {
+            worker.cancel();
+        }
+    }
+}
+
+#[derive(Default)]
+struct Decision {
+    job: Option<(TaskId, Read)>,
+    hit: Option<Arc<PageData>>,
 }
 
 pub(crate) struct Shared {
     pub media: Arc<MediaSession>,
     pub source: SourceDescriptor,
     pub source_generation: u64,
-    pub core: Mutex<Core>,
+    core: Mutex<Core>,
+    drained: watch::Sender<bool>,
     pub states: watch::Sender<ReaderState>,
 }
 
@@ -55,25 +78,20 @@ impl ArchiveSession {
             crate::types::INDEX_RESERVATION,
             WorkPriority::Visible,
         )?;
-        let reader = ReaderState {
-            generation: 1,
-            ..Default::default()
-        };
-        let (states, _) = watch::channel(reader.clone());
+        let hub = Hub::new(Reader::new(snapshot.generation));
+        let (states, _) = watch::channel(hub.view().clone());
         let shared = Arc::new(Shared {
             media,
             source: snapshot.source,
             source_generation: snapshot.generation,
             states,
+            drained: watch::channel(false).0,
             core: Mutex::new(Core {
                 index: None,
-                reader,
-                turn: Turn::Forward,
-                strip_count: 1,
-                jobs: BTreeMap::new(),
-                next_job: 1,
-                cache: VecDeque::new(),
-                cleanup_error: None,
+                hub,
+                clock: MonotonicClock::default(),
+                workers: BTreeMap::new(),
+                cache: BTreeMap::new(),
             }),
         });
         let session = Arc::new(Self { shared });
@@ -101,11 +119,15 @@ impl ArchiveSession {
                     _ => return Err(ArchiveError::Unsupported),
                 };
                 session.shared.check(1, &worker_cancel)?;
+                let mut retired = Retired::default();
                 let mut core = session.shared.lock();
-                core.reader.page_count = index.info.page_count;
+                let count = index.info.page_count;
                 core.index = Some(Arc::new(index));
-                core.update_window();
-                session.shared.publish(&core);
+                session.shared.commit(
+                    &mut core,
+                    Input::Send(Intent::Indexed(count)),
+                    &mut retired,
+                )?;
                 Ok(())
             })
             .catch_unwind()
@@ -132,7 +154,7 @@ impl ArchiveSession {
 
     pub fn info(&self) -> ArchiveResult<ArchiveInfo> {
         let core = self.shared.lock();
-        core.ensure_open()?;
+        core.hub.state().ensure_open()?;
         self.shared.ensure_source()?;
         Ok(core
             .index
@@ -144,7 +166,7 @@ impl ArchiveSession {
 
     pub fn index_page(&self, cursor: Option<PageCursor>, limit: usize) -> ArchiveResult<IndexPage> {
         let core = self.shared.lock();
-        core.ensure_open()?;
+        core.hub.state().ensure_open()?;
         self.shared.ensure_source()?;
         core.index
             .as_ref()
@@ -154,7 +176,7 @@ impl ArchiveSession {
 
     pub fn page_info(&self, rank: u32) -> ArchiveResult<PageInfo> {
         let core = self.shared.lock();
-        core.ensure_open()?;
+        core.hub.state().ensure_open()?;
         self.shared.ensure_source()?;
         core.index
             .as_ref()
@@ -167,7 +189,7 @@ impl ArchiveSession {
         self.shared.media.snapshot().budget
     }
     pub fn reader_state(&self) -> ReaderState {
-        self.shared.lock().reader.clone()
+        self.shared.states.borrow().clone()
     }
 
     pub fn states(&self) -> BoxStream<'static, ReaderState> {
@@ -188,10 +210,11 @@ impl ArchiveSession {
         id: PageId,
         priority: WorkPriority,
     ) -> ArchiveResult<ArchiveTask<PageBuffer>> {
+        let mut retired = Retired::default();
         let mut core = self.shared.lock();
-        core.ensure_open()?;
+        core.hub.state().ensure_open()?;
         self.shared.ensure_source()?;
-        let generation = core.reader.generation;
+        let generation = core.hub.view().generation;
         let index = core.index.clone().ok_or(ArchiveError::InvalidInput)?;
         if id.archive_key != index.info.archive_key {
             return Err(ArchiveError::InvalidInput);
@@ -201,151 +224,149 @@ impl ArchiveSession {
             .iter()
             .position(|page| page.info.id == id)
             .ok_or(ArchiveError::InvalidInput)?;
-        let page = &index.pages[rank];
-        match page.info.availability {
-            PageAvailability::Readable => {}
-            PageAvailability::Encrypted => return Err(ArchiveError::Encrypted),
-            PageAvailability::UnsupportedCompression => return Err(ArchiveError::Unsupported),
-            PageAvailability::TooLarge => return Err(ArchiveError::Limit(Limit::PageBytes)),
-        }
-        let cancel = CancellationToken::new();
-        let (reply, receive) = oneshot::channel();
-        if let Some(position) = core.cache.iter().position(|data| data.info.id == id) {
-            let data = core.cache.remove(position).ok_or(ArchiveError::Worker)?;
-            match data.lease.ensure_current() {
-                Ok(()) => {
-                    core.cache.push_back(data.clone());
-                    let buffer = PageBuffer {
-                        data,
-                        owner: Arc::downgrade(&self.shared),
-                        generation,
-                        cost: ReadCost {
-                            access: index.info.access,
-                            cache_hit: true,
-                            source_bytes: 0,
-                            discarded_bytes: 0,
-                            entries_visited: 0,
-                        },
-                    };
-                    let _ = reply.send(Ok(buffer));
-                    return Ok(ArchiveTask {
-                        receive: Some(receive),
-                        cancel,
-                        cancel_on_drop: true,
-                    });
-                }
-                // A completed-but-abandoned task may have cancelled this page
-                // lease after publication. Evict it and admit a fresh read.
-                Err(MediaError::Cancelled) => {}
-                Err(error) => return Err(error.into()),
-            }
-        }
-        if core.jobs.len() >= MAX_PAGE_JOBS {
-            return Err(MediaError::Busy.into());
-        }
-        // A prefetch page owns one `weft-media` slot and needs another for its source
-        // read. Admit only one speculative decoder at a time.
-        if priority == WorkPriority::AdjacentPrefetch && !core.jobs.is_empty() {
-            return Err(MediaError::Busy.into());
-        }
-        // Cache-only references are evictable; externally retained bytes stay
-        // charged in `weft-media` and can legitimately make the subsequent reservation Busy.
-        while core.cache.len() >= MAX_CACHE_PAGES
-            || core.cache.iter().map(|p| p.bytes.len() as u64).sum::<u64>() + page.info.encoded_size
-                > MAX_CACHE_BYTES
+        let info = &index.pages[rank].info;
+        let valid_cache = match core
+            .cache
+            .get(&id.entry)
+            .map(|data| data.lease.ensure_current())
         {
-            core.cache.pop_front();
+            Some(Ok(())) => true,
+            None | Some(Err(MediaError::Cancelled)) => false,
+            Some(Err(error)) => return Err(error.into()),
+        };
+        let decision = self.shared.commit(
+            &mut core,
+            Input::Send(Intent::Read {
+                availability: info.availability,
+                bytes: info.encoded_size,
+                priority,
+                entry: id.entry,
+                valid_cache,
+            }),
+            &mut retired,
+        )?;
+        drop(core);
+        drop(retired);
+
+        let (reply, receive) = oneshot::channel();
+        if let Some(data) = decision.hit {
+            let buffer = PageBuffer {
+                data,
+                owner: Arc::downgrade(&self.shared),
+                generation,
+                cost: ReadCost {
+                    access: index.info.access,
+                    cache_hit: true,
+                    source_bytes: 0,
+                    discarded_bytes: 0,
+                    entries_visited: 0,
+                },
+            };
+            let _ = reply.send(Ok(buffer));
+            return Ok(ArchiveTask {
+                receive: Some(receive),
+                cancel: CancellationToken::new(),
+                cancel_on_drop: true,
+            });
         }
-        let lease = match self.shared.media.reserve_resource(
-            self.shared.source_generation,
-            ResourceKind::Compressed,
-            page.info.encoded_size.max(1) + crate::types::PAGE_SCRATCH,
-            priority,
-        ) {
+        let (job, read) = decision.job.ok_or(ArchiveError::Worker)?;
+        let mut active = Active {
+            shared: self.shared.clone(),
+            job: Some(job),
+            read,
+        };
+        let reserve = || {
+            self.shared.media.reserve_resource(
+                read.source_generation,
+                ResourceKind::Compressed,
+                read.bytes.max(1) + crate::types::PAGE_SCRATCH,
+                read.priority,
+            )
+        };
+        let lease = match reserve() {
             Ok(lease) => lease,
             Err(MediaError::Busy) => {
-                core.cache.clear();
-                self.shared.media.reserve_resource(
-                    self.shared.source_generation,
-                    ResourceKind::Compressed,
-                    page.info.encoded_size.max(1) + crate::types::PAGE_SCRATCH,
-                    priority,
-                )?
+                // The media budget still charges pages retained by consumers.
+                self.clear_cache();
+                reserve()?
             }
             Err(error) => return Err(error.into()),
         };
-        let job = core.next_job;
-        // `weft-media` visible admission can cancel this prefetch lease. Use the same
-        // token for the worker, explicit cancel and navigation invalidation.
         let cancel = lease.cancellation();
-        core.next_job = job.checked_add(1).ok_or(ArchiveError::Worker)?;
-        core.jobs.insert(job, cancel.clone());
-        drop(core);
+        {
+            let mut core = self.shared.lock();
+            // Navigation or close may have retired the task before reservation.
+            core.hub.state().ensure_generation(generation)?;
+            if !core.hub.pending().contains(&job) {
+                return Err(MediaError::Cancelled.into());
+            }
+            core.workers.insert(job, cancel.clone());
+        }
         let shared = self.shared.clone();
         let worker_cancel = cancel.clone();
         drop(weft_core::spawn(async move {
-            let active = Active {
-                shared: shared.clone(),
-                job,
-            };
-            let result = AssertUnwindSafe(async {
-                let (bytes, cost) = match &index.pages[rank].locator {
-                    crate::index::Locator::Zip(entry) => {
-                        crate::zip::read_page(
-                            shared.clone(),
-                            generation,
-                            worker_cancel.clone(),
-                            priority,
-                            entry.clone(),
-                        )
-                        .await?
+            let mut reply = Some(reply);
+            let result = {
+                let work = AssertUnwindSafe(async {
+                    let (bytes, cost) = match &index.pages[rank].locator {
+                        crate::index::Locator::Zip(entry) => {
+                            crate::zip::read_page(
+                                shared.clone(),
+                                generation,
+                                worker_cancel.clone(),
+                                priority,
+                                entry.clone(),
+                            )
+                            .await?
+                        }
+                        #[cfg(all(feature = "native-libarchive", unix))]
+                        crate::index::Locator::Native => {
+                            crate::native::read_page(
+                                shared.clone(),
+                                generation,
+                                worker_cancel.clone(),
+                                priority,
+                                index.info.format,
+                                index.pages[rank].info.clone(),
+                            )
+                            .await?
+                        }
+                    };
+                    shared.check(generation, &worker_cancel)?;
+                    if bytes.len() as u64 != index.pages[rank].info.encoded_size {
+                        return Err(ArchiveError::Integrity);
                     }
-                    #[cfg(all(feature = "native-libarchive", unix))]
-                    crate::index::Locator::Native => {
-                        crate::native::read_page(
-                            shared.clone(),
-                            generation,
-                            worker_cancel.clone(),
-                            priority,
-                            index.info.format,
-                            index.pages[rank].info.clone(),
-                        )
-                        .await?
+                    let mut lease = lease;
+                    lease.finish()?;
+                    let data = Arc::new(PageData {
+                        bytes: bytes.into(),
+                        info: index.pages[rank].info.clone(),
+                        lease,
+                    });
+                    if worker_cancel.is_cancelled() {
+                        return Err(MediaError::Cancelled.into());
                     }
-                };
-                shared.check(generation, &worker_cancel)?;
-                if bytes.len() as u64 != index.pages[rank].info.encoded_size {
-                    return Err(ArchiveError::Integrity);
-                }
-                let mut lease = lease;
-                lease.finish()?;
-                let data = Arc::new(PageData {
-                    bytes: bytes.into(),
-                    info: index.pages[rank].info.clone(),
-                    lease,
-                });
-                let mut core = shared.lock();
-                core.ensure_generation(generation)?;
-                if worker_cancel.is_cancelled() {
-                    return Err(MediaError::Cancelled.into());
-                }
-                while core.cache.len() >= MAX_CACHE_PAGES
-                    || core.cache.iter().map(|p| p.bytes.len() as u64).sum::<u64>()
-                        + data.bytes.len() as u64
-                        > MAX_CACHE_BYTES
-                {
-                    core.cache.pop_front();
-                }
-                core.cache.push_back(data.clone());
-                Ok(PageBuffer {
-                    data,
-                    owner: Arc::downgrade(&shared),
-                    generation,
-                    cost,
+                    Ok(PageBuffer {
+                        data,
+                        owner: Arc::downgrade(&shared),
+                        generation,
+                        cost,
+                    })
                 })
-            })
-            .catch_unwind()
-            .await
+                .catch_unwind();
+                tokio::pin!(work);
+                tokio::select! {
+                    biased;
+                    result = &mut work => result,
+                    _ = worker_cancel.cancelled() => {
+                        // The caller can stop waiting before an uncooperative source
+                        // exits. The worker still owns Active and the very same read.
+                        let error = shared.media.snapshot().error.unwrap_or(MediaError::Cancelled);
+                        let _ = reply.take().unwrap().send(Err(error.into()));
+                        work.await
+                    }
+                }
+            }
             .unwrap_or(Err(ArchiveError::Worker));
             if matches!(&result, Err(ArchiveError::Worker)) {
                 shared.record_cleanup();
@@ -353,8 +374,10 @@ impl ArchiveSession {
             // The single page lease includes scratch, conservatively retained
             // until the page itself drops. One prefetch slot remains for I/O.
             drop(index);
-            drop(active);
-            let _ = reply.send(result);
+            let committed = active.finish(result.as_ref().ok().map(|page| &page.data));
+            if let Some(reply) = reply {
+                let _ = reply.send(result.and_then(|page| committed.map(|()| page)));
+            }
         }));
         Ok(ArchiveTask {
             receive: Some(receive),
@@ -364,7 +387,7 @@ impl ArchiveSession {
     }
 
     pub fn clear_cache(&self) {
-        self.shared.lock().cache.clear();
+        let _ = self.shared.send(Intent::Clear);
     }
 
     /// Waits for actual source I/O, index/page workers and all externally held
@@ -373,10 +396,19 @@ impl ArchiveSession {
         self.shared.begin_close();
         // Archive close remains a scalar projection; media retains the full report.
         let report = self.shared.media.close().await?;
+        // A reservation can race closure before the worker receives its lease.
+        // Wait for the archive slot as well as physical media resources.
+        let _ = self
+            .shared
+            .drained
+            .subscribe()
+            .wait_for(|done| *done)
+            .await
+            .map_err(|_| ArchiveError::Worker)?;
         if let Some(error) = report.first_error {
             return Err(error.into());
         }
-        match self.shared.lock().cleanup_error.clone() {
+        match self.shared.lock().hub.state().cleanup_error.clone() {
             Some(error) => Err(error),
             None => Ok(()),
         }
@@ -393,31 +425,65 @@ impl Drop for ArchiveSession {
     }
 }
 
-impl Core {
-    pub fn ensure_open(&self) -> ArchiveResult<()> {
-        if self.reader.closed {
-            Err(MediaError::Closed.into())
-        } else if let Some(error) = &self.cleanup_error {
-            Err(error.clone())
-        } else {
-            Ok(())
-        }
-    }
-    pub fn ensure_generation(&self, generation: u64) -> ArchiveResult<()> {
-        self.ensure_open()?;
-        if self.reader.generation != generation {
-            return Err(MediaError::Stale.into());
-        }
-        Ok(())
-    }
-}
-
 impl Shared {
-    pub fn lock(&self) -> MutexGuard<'_, Core> {
+    fn lock(&self) -> MutexGuard<'_, Core> {
         self.core.lock().unwrap_or_else(|e| e.into_inner())
     }
+
+    fn commit(
+        &self,
+        core: &mut Core,
+        input: Input<Intent, Reply>,
+        retired: &mut Retired,
+    ) -> ArchiveResult<Decision> {
+        let now = core.clock.now_ms();
+        let batch = core.hub.apply(input, now);
+        if batch.step.admission != Admission::Applied {
+            return Err(ArchiveError::Worker);
+        }
+        let mut decision = Decision::default();
+        for effect in batch.step.effects {
+            match effect {
+                Effect::Run { id, work } => decision.job = Some((id, work)),
+                Effect::Cancel { id } => {
+                    if let Some(token) = core.workers.remove(&id) {
+                        retired.workers.push(token);
+                    }
+                }
+                Effect::Notify { .. } => unreachable!("page operations require completion"),
+            }
+        }
+        for fact in batch.step.facts {
+            match fact {
+                Fact::Hit(entry) => {
+                    decision.hit = Some(core.cache.get(&entry).ok_or(ArchiveError::Worker)?.clone())
+                }
+                Fact::Evict(entry) => {
+                    if let Some(page) = core.cache.remove(&entry) {
+                        retired.pages.push(page);
+                    }
+                }
+                Fact::Rejected(error) => return Err(error),
+            }
+        }
+        if batch.changed {
+            self.states.send_replace(batch.view);
+        }
+        if core.hub.state().drained() {
+            self.drained.send_replace(true);
+        }
+        Ok(decision)
+    }
+
+    pub(crate) fn send(&self, intent: Intent) -> ArchiveResult<ReaderState> {
+        let mut retired = Retired::default();
+        let mut core = self.lock();
+        self.commit(&mut core, Input::Send(intent), &mut retired)?;
+        Ok(core.hub.view().clone())
+    }
+
     pub fn ensure(&self, generation: u64) -> ArchiveResult<()> {
-        self.lock().ensure_generation(generation)?;
+        self.lock().hub.state().ensure_generation(generation)?;
         self.ensure_source()
     }
     pub fn ensure_source(&self) -> ArchiveResult<()> {
@@ -446,28 +512,18 @@ impl Shared {
         }
         Ok(())
     }
-    pub fn publish(&self, core: &Core) {
-        self.states.send_replace(core.reader.clone());
-    }
     pub fn record_cleanup(&self) {
-        let mut core = self.lock();
-        core.cleanup_error.get_or_insert(ArchiveError::Worker);
-        for cancel in core.jobs.values() {
-            cancel.cancel();
-        }
+        let _ = self.send(Intent::CleanupFailed);
     }
+
     fn begin_close(&self) {
+        let mut retired = Retired::default();
         let mut core = self.lock();
-        if core.reader.closed {
+        if core.hub.view().closed {
             return;
         }
-        core.reader.closed = true;
-        for cancel in core.jobs.values() {
-            cancel.cancel();
-        }
-        core.cache.clear();
-        core.index.take();
-        self.publish(&core);
+        let _ = self.commit(&mut core, Input::Send(Intent::Close), &mut retired);
+        retired.index = core.index.take();
     }
 
     pub async fn read(
@@ -482,15 +538,7 @@ impl Shared {
         let task = self
             .media
             .read_at(self.source_generation, offset, count, priority)?;
-        let result = tokio::select! {
-            result = task.wait() => result?,
-            _ = cancel.cancelled() => {
-                // A source failure cancels this page lease before delivering its read result.
-                // Preserve the recorded first error; ordinary cancellation stays Cancelled.
-                let error = self.media.snapshot().error.unwrap_or(MediaError::Cancelled);
-                return Err(error.into());
-            },
-        };
+        let result = task.wait_drained(cancel).await?;
         self.check(generation, cancel)?;
         Ok(result)
     }
@@ -516,12 +564,53 @@ impl Shared {
     }
 }
 
+// Own the slot before allocating a media resource. Early return, failed
+// reservation and a task dropped before its first poll all finish it once.
 struct Active {
     shared: Arc<Shared>,
-    job: u64,
+    job: Option<TaskId>,
+    read: Read,
 }
+
+impl Active {
+    fn finish(&mut self, page: Option<&Arc<PageData>>) -> ArchiveResult<()> {
+        let Some(id) = self.job.take() else {
+            return Ok(());
+        };
+        let mut retired = Retired::default();
+        let mut core = self.shared.lock();
+        core.workers.remove(&id);
+        let current = core
+            .hub
+            .state()
+            .ensure_generation(self.read.generation)
+            .and_then(|()| {
+                page.map_or(Ok(()), |data| {
+                    data.lease.ensure_current().map_err(ArchiveError::from)
+                })
+            });
+        let input = if core.hub.draining().contains(&id) {
+            Input::Send(Intent::Drained(id))
+        } else {
+            Input::Receive {
+                id,
+                reply: Reply {
+                    read: self.read,
+                    cache: page.is_some() && current.is_ok(),
+                },
+            }
+        };
+        self.shared.commit(&mut core, input, &mut retired)?;
+        current?;
+        if let Some(data) = page {
+            core.cache.insert(self.read.entry, data.clone());
+        }
+        Ok(())
+    }
+}
+
 impl Drop for Active {
     fn drop(&mut self) {
-        self.shared.lock().jobs.remove(&self.job);
+        let _ = self.finish(None);
     }
 }

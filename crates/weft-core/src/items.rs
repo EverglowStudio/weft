@@ -1218,12 +1218,12 @@ impl pb::ItemService for Handler {
         wire.authorize_wire(self, &ctx)?;
         let key: ItemBodyKey = wire.try_into()?;
         let space = key.space.clone();
-        let mut states = self.client(&ctx).await?.item_body_watch(key);
+        let mut states = self.client(&ctx).await?.item_body_updates(key);
         let handler = self.clone();
         Ok(Response::new(Box::pin(async_stream::try_stream! {
             while let Some(value) = states.next().await {
                 handler.authorize_stream_item(&ctx, &space)?;
-                yield pb::BodySnapshot::try_from(value?)?;
+                yield value?.map(pb::BodySnapshot::try_from).transpose()?.unwrap_or_default();
             }
         }) as ServiceStream<pb::BodySnapshot>))
     }

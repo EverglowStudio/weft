@@ -26,7 +26,7 @@ impl MediaSession {
             self.shared
                 .reserve(generation, ResourceKind::Compressed, reservation, priority)?;
         let cancel = lease.cancel.clone();
-        let source = self.source.clone();
+        let source = self.shared.source.clone();
         let shared = self.shared.clone();
         let (reply, receive) = oneshot::channel();
         drop(weft_core::spawn(async move {
@@ -71,7 +71,7 @@ impl MediaSession {
         )?;
         let guard = lease.cancellation().drop_guard();
         let shared = self.shared.clone();
-        let source = self.source.clone();
+        let source = self.shared.source.clone();
         let (reply, receive) = oneshot::channel();
         drop(weft_core::spawn(async move {
             let result = AssertUnwindSafe(async {
@@ -81,14 +81,7 @@ impl MediaSession {
                     return Err(MediaError::SourceChanged);
                 }
                 lease.finish()?;
-                let mut core = shared.lock();
-                core.ensure_open()?;
-                if core.state.generation != state.generation {
-                    return Err(MediaError::Stale);
-                }
-                core.state.source_renewals = core.state.source_renewals.saturating_add(1);
-                shared.publish(&mut core);
-                Ok(())
+                shared.send(rules::Intent::Renewed(state.generation))
             })
             .catch_unwind()
             .await

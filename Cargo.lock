@@ -3034,7 +3034,7 @@ dependencies = [
 [[package]]
 name = "rust-state"
 version = "0.1.0"
-source = "git+https://github.com/EverglowStudio/rust-state.git?rev=de0543fa1d4fbd33e4dc2f43555c4de528f29667#de0543fa1d4fbd33e4dc2f43555c4de528f29667"
+source = "git+https://github.com/EverglowStudio/rust-state.git?rev=b533a4ba7ffdec4e932696d53ee0d6349f34e2cc#b533a4ba7ffdec4e932696d53ee0d6349f34e2cc"
 dependencies = [
  "futures-util",
  "rust-runtime",
@@ -4623,6 +4623,7 @@ dependencies = [
  "futures",
  "libc",
  "rc-zip",
+ "rust-state",
  "serde_json",
  "sha2 0.10.9",
  "thiserror 2.0.20",
@@ -4822,6 +4823,7 @@ dependencies = [
  "hyper-util",
  "imagesize",
  "rust-runtime",
+ "rust-state",
  "tempfile",
  "thiserror 2.0.20",
  "tiff",
