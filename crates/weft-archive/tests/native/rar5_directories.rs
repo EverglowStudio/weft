@@ -2,23 +2,18 @@
 //! Original BIN names are retained. Image selection, PNG/cache and archive
 //! session integration remain covered by the unchanged public fixture tests.
 
-use crate::{
-    index::archive_key,
-    session::{Core, Shared},
-    types::PAGE_SCRATCH,
-    *,
-};
+use crate::{index::archive_key, session::Shared, types::PAGE_SCRATCH, *};
 use sha2::{Digest, Sha256};
 use std::{
     io::Read,
     path::PathBuf,
     sync::{
-        Arc, Mutex,
+        Arc,
         atomic::{AtomicBool, AtomicUsize, Ordering},
     },
     time::Duration,
 };
-use tokio::sync::{Notify, Semaphore, watch};
+use tokio::sync::{Notify, Semaphore};
 use weft_media::*;
 
 const ARCHIVE_BYTES: u64 = 2968;
@@ -92,6 +87,7 @@ struct TrackedFile {
     pause_next: AtomicBool,
     paused_bytes: AtomicUsize,
     entered: Notify,
+    cancelled: Notify,
     resume: Semaphore,
     closes: AtomicUsize,
 }
@@ -108,12 +104,14 @@ impl MediaSource for TrackedFile {
         cancel: CancellationToken,
     ) -> BoxFuture<'_, MediaResult<SourceRead>> {
         Box::pin(async move {
-            let chunk = self.file.read_at(offset, length, cancel).await?;
+            let chunk = self.file.read_at(offset, length, cancel.clone()).await?;
             if self.pause_next.swap(false, Ordering::SeqCst) {
                 // Hold actual file bytes after cancellation until this gate
                 // opens. `weft-media` must retain its input reservation while we drain.
                 self.paused_bytes.store(chunk.bytes.len(), Ordering::SeqCst);
                 self.entered.notify_one();
+                cancel.cancelled().await;
+                self.cancelled.notify_one();
                 self.resume.acquire().await.unwrap().forget();
                 self.paused_bytes.store(0, Ordering::SeqCst);
             }
@@ -162,34 +160,15 @@ async fn fixture() -> (Arc<TrackedFile>, Arc<Shared>) {
         pause_next: AtomicBool::new(false),
         paused_bytes: AtomicUsize::new(0),
         entered: Notify::new(),
+        cancelled: Notify::new(),
         resume: Semaphore::new(0),
         closes: AtomicUsize::new(0),
     });
     let media = MediaSession::open(source.clone()).unwrap();
     let snapshot = media.snapshot();
-    let reader = ReaderState {
-        generation: 1,
-        ..Default::default()
-    };
-    let (states, _) = watch::channel(reader.clone());
-    // A private decoder context avoids manufacturing image entries or changing
-    // the public NoPages behavior for this all-BIN archive.
-    let shared = Arc::new(Shared {
-        media,
-        source: snapshot.source,
-        source_generation: snapshot.generation,
-        states,
-        core: Mutex::new(Core {
-            index: None,
-            reader,
-            turn: Turn::Forward,
-            strip_count: 1,
-            jobs: Default::default(),
-            next_job: 1,
-            cache: Default::default(),
-            cleanup_error: None,
-        }),
-    });
+    // Use the production owner before indexing. The all-BIN fixture must
+    // still return NoPages through the public archive entry point.
+    let shared = Shared::unindexed(media, snapshot);
     (source, shared)
 }
 
@@ -327,12 +306,17 @@ async fn native_directory_payloads_preserve_ordinals_cost_and_close() {
     assert_eq!(source.closes.load(Ordering::SeqCst), 1);
     assert_eq!(shared.media.snapshot().phase, MediaPhase::Closed);
     assert_eq!(shared.media.snapshot().budget, BudgetUsage::default());
-    assert!(shared.lock().cleanup_error.is_none());
+    assert_eq!(shared.cleanup_result(), Ok(()));
 }
 
 #[tokio::test]
 #[ignore = "requires the fixed upstream win32 RAR and system libarchive; central queue only"]
 async fn native_directory_cancellation_retains_real_input_until_drain() {
+    cancel_read(false).await;
+    cancel_read(true).await;
+}
+
+async fn cancel_read(close_while_paused: bool) {
     let (source, shared) = fixture().await;
     let member = MEMBERS[6];
     let lease = reserve(&shared, member);
@@ -345,40 +329,54 @@ async fn native_directory_cancellation_retains_real_input_until_drain() {
         ARCHIVE_BYTES
     );
     cancel.cancel();
-    let result = bounded(worker).await.unwrap().map(|_| ());
-    assert_eq!(result, Err(ArchiveError::Media(MediaError::Cancelled)));
-
-    // The native decoder has returned, but actual `weft-media` source I/O is still
-    // holding the gated file chunk. Cancellation cannot refund that input.
+    bounded(source.cancelled.notified()).await;
+    // A public page waiter may return early. This is the native worker
+    // itself, which owns both the page reservation and the gated input.
+    assert!(!worker.is_finished());
     let budget = shared.media.snapshot().budget;
-    assert_eq!(budget.in_flight, 1);
-    assert_eq!(budget.resources, 1);
+    assert_eq!(budget.in_flight, 2);
+    assert_eq!(budget.resources, 2);
     assert_eq!(
         budget.compressed_bytes,
-        ARCHIVE_BYTES + READ_BLOCK_BYTES as u64
+        member.size + PAGE_SCRATCH + ARCHIVE_BYTES + READ_BLOCK_BYTES as u64
     );
     assert_eq!(budget.decoded_bytes, 0);
     assert_eq!(source.closes.load(Ordering::SeqCst), 0);
-    let media = shared.media.clone();
-    let closing = tokio::spawn(async move { media.close().await });
-    bounded(async {
-        while shared.media.snapshot().phase != MediaPhase::Closing {
-            tokio::task::yield_now().await;
-        }
-    })
-    .await;
-    assert!(!closing.is_finished());
-    assert_eq!(shared.media.snapshot().budget, budget);
-    assert_eq!(
-        source.paused_bytes.load(Ordering::SeqCst) as u64,
-        ARCHIVE_BYTES
-    );
-    assert_eq!(source.closes.load(Ordering::SeqCst), 0);
-    source.resume.add_permits(1);
-    assert_eq!(
-        bounded(closing).await.unwrap(),
-        Ok(MediaCloseResult::default())
-    );
+    if close_while_paused {
+        let media = shared.media.clone();
+        let closing = tokio::spawn(async move { media.close().await });
+        bounded(async {
+            while shared.media.snapshot().phase != MediaPhase::Closing {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await;
+        assert!(!closing.is_finished());
+        assert!(!worker.is_finished());
+        assert_eq!(shared.media.snapshot().budget, budget);
+        assert_eq!(
+            source.paused_bytes.load(Ordering::SeqCst) as u64,
+            ARCHIVE_BYTES
+        );
+        assert_eq!(source.closes.load(Ordering::SeqCst), 0);
+        source.resume.add_permits(1);
+        let result = bounded(worker).await.unwrap().map(|_| ());
+        assert_eq!(result, Err(ArchiveError::Media(MediaError::Closed)));
+        assert_eq!(
+            bounded(closing).await.unwrap(),
+            Ok(MediaCloseResult::default())
+        );
+    } else {
+        source.resume.add_permits(1);
+        let result = bounded(worker).await.unwrap().map(|_| ());
+        assert_eq!(result, Err(ArchiveError::Media(MediaError::Cancelled)));
+        assert_eq!(shared.media.snapshot().budget, BudgetUsage::default());
+        assert_eq!(source.closes.load(Ordering::SeqCst), 0);
+        assert_eq!(
+            bounded(shared.media.close()).await,
+            Ok(MediaCloseResult::default())
+        );
+    }
     assert_eq!(
         bounded(shared.media.close()).await,
         Ok(MediaCloseResult::default())
@@ -387,5 +385,5 @@ async fn native_directory_cancellation_retains_real_input_until_drain() {
     assert_eq!(source.paused_bytes.load(Ordering::SeqCst), 0);
     assert_eq!(shared.media.snapshot().phase, MediaPhase::Closed);
     assert_eq!(shared.media.snapshot().budget, BudgetUsage::default());
-    assert!(shared.lock().cleanup_error.is_none());
+    assert_eq!(shared.cleanup_result(), Ok(()));
 }
