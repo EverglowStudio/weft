@@ -918,36 +918,29 @@ mod tests {
         let handed_unix: StdUnixListener = fds.pop().unwrap().into();
         let handed_tcp: StdTcpListener = fds.pop().unwrap().into();
 
-        // Accept a real TCP client on the transferred descriptor.
-        let tcp_client = std::thread::spawn(move || {
-            let mut stream = StdTcpStream::connect(tcp_addr).unwrap();
-            stream.write_all(b"tcp-ping").unwrap();
-            let mut reply = [0u8; 8];
-            stream.read_exact(&mut reply).unwrap();
-            assert_eq!(&reply, b"tcp-pong");
-        });
+        // Queue one local connection before each accept so the handoff test
+        // does not depend on scheduling a separate client thread.
+        let mut tcp_client = StdTcpStream::connect(tcp_addr).unwrap();
         let (mut accepted_tcp, _) = handed_tcp.accept().unwrap();
+        tcp_client.write_all(b"tcp-ping").unwrap();
         let mut req = [0u8; 8];
         accepted_tcp.read_exact(&mut req).unwrap();
         assert_eq!(&req, b"tcp-ping");
         accepted_tcp.write_all(b"tcp-pong").unwrap();
-        tcp_client.join().unwrap();
+        let mut reply = [0u8; 8];
+        tcp_client.read_exact(&mut reply).unwrap();
+        assert_eq!(&reply, b"tcp-pong");
 
-        // Accept a real Unix client on the transferred descriptor.
-        let unix_path_clone = unix_path.clone();
-        let unix_client = std::thread::spawn(move || {
-            let mut stream = StdUnixStream::connect(&unix_path_clone).unwrap();
-            stream.write_all(b"unix-hi").unwrap();
-            let mut reply = [0u8; 7];
-            stream.read_exact(&mut reply).unwrap();
-            assert_eq!(&reply, b"unix-ok");
-        });
+        let mut unix_client = StdUnixStream::connect(&unix_path).unwrap();
         let (mut accepted_unix, _) = handed_unix.accept().unwrap();
+        unix_client.write_all(b"unix-hi").unwrap();
         let mut ureq = [0u8; 7];
         accepted_unix.read_exact(&mut ureq).unwrap();
         assert_eq!(&ureq, b"unix-hi");
         accepted_unix.write_all(b"unix-ok").unwrap();
-        unix_client.join().unwrap();
+        let mut reply = [0u8; 7];
+        unix_client.read_exact(&mut reply).unwrap();
+        assert_eq!(&reply, b"unix-ok");
     }
 
     #[tokio::test]
