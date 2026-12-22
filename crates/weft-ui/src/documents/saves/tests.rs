@@ -446,3 +446,106 @@ fn draft_reuses_only_the_same_child_field_version_and_value_with_the_new_control
         assert!(store.pending().is_empty());
     }
 }
+
+#[test]
+fn command_ids_use_utf8_bytes_and_never_allow_nul() {
+    use rust_state::{Effect, Store};
+    for (id, allowed) in [
+        (String::new(), false),
+        ("x".into(), true),
+        ("é".repeat(64), true),
+        (format!("{}x", "é".repeat(64)), false),
+        ("x".repeat(130), false),
+        ("x\0y".into(), false),
+    ] {
+        let mut store = Store::new(Saves::default());
+        let mut request = write(Title);
+        request.edit.command_id = id;
+        let result = store.send(submit(&request));
+        if allowed {
+            let [Effect::Run { id, work }] = result.step.effects.as_slice() else {
+                panic!("valid command must yield one write")
+            };
+            assert!(work == &request);
+            let done = store.receive(*id, receipt(&request));
+            assert_eq!(
+                done.view[Title as usize].for_child(7, true, true).outcome,
+                Outcome::Acknowledged
+            );
+        } else {
+            assert!(result.step.effects.is_empty());
+            assert!(
+                matches!(result.step.facts.as_slice(), [Fact::Rejected(error)] if error.code == "InvalidArgument")
+            );
+        }
+    }
+}
+
+#[test]
+fn a_draft_matching_an_unknown_write_is_not_an_explicit_retry() {
+    use rust_state::{Effect, Store};
+    let mut store = Store::new(Saves::default());
+    let request = write(Body);
+    let start = store.send(submit(&request));
+    let [Effect::Run { id, .. }] = start.step.effects.as_slice() else {
+        panic!("write missing")
+    };
+    let lost = store.receive(
+        *id,
+        Reply {
+            write: request.clone(),
+            result: Err(expected_unknown()),
+        },
+    );
+    assert_eq!(
+        lost.view[Body as usize].for_child(7, true, true).outcome,
+        Outcome::OutcomeUnknown
+    );
+    let submit_again = |command| Intent::Submit {
+        child: request.child,
+        field: Body,
+        command,
+        version: None,
+        restriction: None,
+        cancelled: false,
+    };
+    let mut edit = request.edit.clone();
+    edit.command_id = "fresh".into();
+    let declined = store.send(submit_again(Command::Draft(edit)));
+    assert!(declined.step.effects.is_empty());
+    assert!(declined.step.facts == [Fact::Rejected(expected_unknown())]);
+    let retry = store.send(submit_again(Command::Retry));
+    let [Effect::Run { id, work }] = retry.step.effects.as_slice() else {
+        panic!("original write missing")
+    };
+    assert!(work == &request);
+    let done = store.receive(*id, receipt(&request));
+    assert_eq!(
+        done.view[Body as usize].for_child(7, true, true).outcome,
+        Outcome::Acknowledged
+    );
+}
+
+#[test]
+fn slow_save_uses_elapsed_time_and_a_strict_one_second_threshold() {
+    use rust_state::{Effect, Hub, Input};
+    for (end, slow) in [(1499, false), (1500, false), (1501, true)] {
+        let mut hub = Hub::new(Saves::default());
+        hub.enable_metrics(true);
+        let request = write(Body);
+        let start = hub.apply(Input::Send(submit(&request)), 500);
+        let [Effect::Run { id, .. }] = start.step.effects.as_slice() else {
+            panic!("write missing")
+        };
+        let done = hub.complete(*id, receipt(&request), end);
+        assert_eq!(
+            done.metrics,
+            [DocumentSaveMetric {
+                field: Body,
+                outcome: Outcome::Acknowledged,
+                over_one_second: slow,
+            }]
+        );
+        assert!(hub.pending().is_empty() && hub.draining().is_empty());
+    }
+}

@@ -138,7 +138,9 @@ os.execv(real,[real]+args)
                     .as_array()
                     .unwrap()
                     .iter()
-                    .any(|arg| arg.as_str() == Some("-show_packets"))
+                    .filter_map(serde_json::Value::as_str)
+                    .any(|arg| arg == "-show_packets"
+                        || arg.split(':').any(|s| s.starts_with("packet=")))
             );
         }
     }

@@ -54,15 +54,7 @@ fn probe(
     probe_with_pid(tools, lock, directory, file, packets, "tool.pid", stop)
 }
 
-fn probe_with_pid(
-    tools: &ToolPaths,
-    lock: &File,
-    directory: &Path,
-    file: &str,
-    packets: bool,
-    pid_file: &'static str,
-    stop: &Stop,
-) -> Result<Probe> {
+fn probe_args(file: &str, packets: bool) -> Vec<String> {
     let mut args: Vec<String> = [
         "-v",
         "error",
@@ -83,15 +75,33 @@ fn probe_with_pid(
     .into_iter()
     .map(Into::into)
     .collect();
+    let mut entries = String::from(
+        "stream=index,codec_name,codec_type,time_base,width,height,pix_fmt,sample_rate,channels,channel_layout,color_transfer,color_primaries:stream_side_data=rotation",
+    );
     if packets {
         args.extend(
             ["-show_packets", "-show_data_hash", "sha256"]
                 .into_iter()
                 .map(Into::into),
         );
+        // Selecting the packet section itself enables packet output in ffprobe.
+        // Only the verification path should read and bound the packet history.
+        entries.push_str(":packet=stream_index,pts,dts,duration,data_hash");
     }
-    args.extend(["-show_entries".into(),
-        "stream=index,codec_name,codec_type,time_base,width,height,pix_fmt,sample_rate,channels,channel_layout,color_transfer,color_primaries:stream_side_data=rotation:packet=stream_index,pts,dts,duration,data_hash".into(), file.into()]);
+    args.extend(["-show_entries".into(), entries, file.into()]);
+    args
+}
+
+fn probe_with_pid(
+    tools: &ToolPaths,
+    lock: &File,
+    directory: &Path,
+    file: &str,
+    packets: bool,
+    pid_file: &'static str,
+    stop: &Stop,
+) -> Result<Probe> {
+    let args = probe_args(file, packets);
     let bytes = process::run(
         tools,
         "ffprobe",
@@ -1125,6 +1135,34 @@ mod remux_tests;
 #[cfg(test)]
 mod probe_tests {
     use super::*;
+
+    #[test]
+    fn only_packet_verification_requests_the_packet_section() {
+        for packets in [false, true] {
+            let args = probe_args("input.mkv", packets);
+            let entries = args
+                .windows(2)
+                .find(|args| args[0] == "-show_entries")
+                .unwrap()[1]
+                .as_str();
+            assert!(entries.starts_with("stream="));
+            assert!(
+                entries
+                    .split(':')
+                    .any(|part| part == "stream_side_data=rotation")
+            );
+            assert_eq!(
+                entries.split(':').any(|part| part.starts_with("packet=")),
+                packets
+            );
+            assert_eq!(args.iter().any(|arg| arg == "-show_packets"), packets);
+            assert_eq!(
+                args.windows(2).any(|a| a == ["-show_data_hash", "sha256"]),
+                packets
+            );
+            assert_eq!(args.last().unwrap(), "input.mkv");
+        }
+    }
 
     #[test]
     fn facts_keep_actual_sparse_indices_kinds_and_optional_properties() {
