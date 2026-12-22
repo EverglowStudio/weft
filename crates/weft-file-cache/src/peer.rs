@@ -117,8 +117,17 @@ impl ReadPeer {
             .map_or(self.0.initial_epoch, |access| access.epoch)
     }
 
-    pub(crate) fn deny(&self, hash: &str) {
-        lock(&self.0.denials).insert(
+    // Only the first denial for a request epoch revokes access. A later
+    // response from that epoch must not invalidate a renewed ticket.
+    pub(crate) fn deny(&self, hash: &str, epoch: u64) {
+        let mut denials = lock(&self.0.denials);
+        let current = denials
+            .get(hash)
+            .map_or(self.0.initial_epoch, |access| access.epoch);
+        if current != epoch {
+            return;
+        }
+        denials.insert(
             hash.to_owned(),
             FileAccess {
                 epoch: next_epoch(),
@@ -264,7 +273,7 @@ impl CachedFile {
     fn checked<T>(&self, result: FileResult<T>) -> FileResult<T> {
         let value = result.inspect_err(|error| {
             if crate::types::file_denied(error) {
-                self.peer.deny(&self.manifest.hash);
+                self.peer.deny(&self.manifest.hash, self.epoch);
             }
         })?;
         self.peer.authorize(&self.manifest.hash, self.epoch)?;

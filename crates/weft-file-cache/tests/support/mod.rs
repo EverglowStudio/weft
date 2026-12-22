@@ -142,6 +142,7 @@ pub struct Probe {
     pub statuses: Mutex<Vec<u16>>,
     faults: Mutex<HashMap<u64, Fault>>,
     rpc_faults: Mutex<HashMap<String, RpcFault>>,
+    next_rpc_fault_gate: Mutex<Option<Arc<BodyGate>>>,
     gates: Mutex<HashMap<u64, Arc<BodyGate>>>,
 }
 
@@ -162,6 +163,16 @@ impl Probe {
     }
     pub fn clear_fault(&self, index: u64) {
         self.faults.lock().unwrap().remove(&index);
+    }
+    pub fn gate_next_rpc_fault(&self) -> Arc<BodyGate> {
+        let gate = Arc::new(BodyGate::default());
+        let old = self
+            .next_rpc_fault_gate
+            .lock()
+            .unwrap()
+            .replace(gate.clone());
+        assert!(old.is_none(), "an RPC fault gate was already installed");
+        gate
     }
     pub fn rpc_fault(&self, method_suffix: &str, fault: RpcFault) {
         self.rpc_faults
@@ -255,6 +266,11 @@ impl Server {
                                             .find(|(suffix, _)| path.ends_with(suffix.as_str()))
                                             .map(|(_, fault)| *fault);
                                         if let Some(fault) = rpc_fault {
+                                            let gate = probe.next_rpc_fault_gate.lock().unwrap().take();
+                                            if let Some(gate) = gate {
+                                                gate.entered.cancel();
+                                                gate.release.cancelled().await;
+                                            }
                                             rpc_fault_response(fault)
                                         } else {
                                             rpc.oneshot(request).await.unwrap().map(connect_body)

@@ -368,7 +368,7 @@ impl Remote {
         };
         let bytes = result.inspect_err(|error| {
             if error.remote_file_denied() {
-                self.peer.deny(&self.manifest.hash);
+                self.peer.deny(&self.manifest.hash, self.epoch);
             }
         })?;
         self.peer.authorize(&self.manifest.hash, self.epoch)?;

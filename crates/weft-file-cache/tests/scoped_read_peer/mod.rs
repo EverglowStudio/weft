@@ -346,3 +346,104 @@ async fn live_denial_fences_warm_and_pending_reads_but_outage_does_not() {
     peer.close().await;
     server.close().await;
 }
+
+#[tokio::test]
+async fn late_file_and_cache_denials_preserve_reauthorized_reads() {
+    use crate::support::{Fault, RpcFault};
+    use http::StatusCode;
+    use std::sync::Arc;
+    use weft_core::files::FileError;
+
+    let fixture = Fixture::new(CHUNK_SIZE + 17);
+    let server = PeerServer::start(fixture.store.clone()).await;
+    let probe = server.probe();
+    let cache = Arc::new(cache(&fixture));
+    let peer = scoped(&server);
+    let hash = &fixture.manifest.hash;
+    let epoch = peer.file_epoch(hash);
+    let file = peer
+        .scoped_file(&scope(), fixture.manifest.clone(), cache.clone())
+        .await
+        .unwrap();
+    assert_eq!(file.chunk(hash, 0).await.unwrap(), pattern(0, CHUNK_SIZE));
+
+    // Hold both kinds of denial after the server has selected the response.
+    let denied = RpcFault::ConnectError(StatusCode::FORBIDDEN, "permission_denied");
+    let page_gate = probe.gate_next_rpc_fault();
+    probe.rpc_fault("/ManifestPage", denied);
+    let mut page = file.manifest_page(hash, 0);
+    tokio::select! {
+        _ = page_gate.entered() => {},
+        _ = &mut page => panic!("page completed before release"),
+    }
+    probe.clear_rpc_fault("/ManifestPage");
+
+    let reader = open(&cache, &fixture, peer.clone());
+    let ticket_gate = probe.gate_next_rpc_fault();
+    probe.rpc_fault(
+        "/OpenRead",
+        RpcFault::ConnectError(StatusCode::UNAUTHORIZED, "unauthenticated"),
+    );
+    // Account for the parallel page RPC before observing subsequent cache hits.
+    *probe.page_ticket_barrier.lock().unwrap() = Some(Arc::new(tokio::sync::Barrier::new(2)));
+    let ticket = submit(&reader, 1);
+    ticket_gate.entered().await;
+    *probe.page_ticket_barrier.lock().unwrap() = None;
+    probe.clear_rpc_fault("/OpenRead");
+
+    probe.rpc_fault("/Manifest", denied);
+    assert!(
+        matches!(file.manifest(hash).await, Err(FileError::Remote(e)) if e.code == ErrorCode::PermissionDenied)
+    );
+    probe.clear_rpc_fault("/Manifest");
+    let rebound = peer.file_epoch(hash);
+    assert_ne!(rebound, epoch);
+    let fresh = peer
+        .scoped_file(&scope(), fixture.manifest.clone(), cache.clone())
+        .await
+        .unwrap();
+    assert_eq!(fresh.manifest(hash).await.unwrap(), fixture.manifest);
+    let new_reader = open(&cache, &fixture, peer.clone());
+    let calls = server.calls();
+    let pending = submit(&new_reader, 0);
+
+    page_gate.release.cancel();
+    assert!(
+        matches!(page.await, Err(FileError::Remote(e)) if e.code == ErrorCode::PermissionDenied)
+    );
+    assert_eq!(peer.file_epoch(hash), rebound);
+    ticket_gate.release.cancel();
+    assert!(finish(ticket).await.err().unwrap().remote_file_denied());
+    assert_eq!(peer.file_epoch(hash), rebound);
+    expect_block(pending, 0).await;
+    expect_block(submit(&new_reader, 0), 0).await;
+    assert_eq!(server.calls(), calls, "warm reads must remain authorized");
+    assert_eq!(fresh.manifest(hash).await.unwrap(), fixture.manifest);
+    assert!(
+        finish(submit(&reader, 0))
+            .await
+            .err()
+            .unwrap()
+            .remote_file_denied()
+    );
+
+    // A final range denial from the current epoch still fences warm reads.
+    probe.fault(1, Fault::Status(StatusCode::FORBIDDEN));
+    assert!(matches!(
+        finish(submit(&new_reader, 1)).await,
+        Err(CacheError::Http(403))
+    ));
+    assert_ne!(peer.file_epoch(hash), rebound);
+    assert!(fresh.manifest(hash).await.is_err());
+    assert!(
+        finish(submit(&new_reader, 0))
+            .await
+            .err()
+            .unwrap()
+            .remote_file_denied()
+    );
+    new_reader.close().await.unwrap();
+    close(&cache, &reader).await;
+    peer.close().await;
+    server.close().await;
+}
