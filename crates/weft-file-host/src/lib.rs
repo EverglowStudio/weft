@@ -71,6 +71,11 @@ struct Services {
     file_store: Option<weft_core::files::FileStore>,
     cas_root: Option<PathBuf>,
     #[cfg(any(target_os = "macos", target_os = "linux"))]
+    read_cache: tokio::sync::OnceCell<(
+        weft_file_cache::CacheLimits,
+        Arc<weft_file_cache::FileCache>,
+    )>,
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
     mount: Mutex<Option<mount::Opening>>,
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     mount_failure: tokio::sync::watch::Sender<Option<Error>>,
@@ -90,6 +95,8 @@ impl Default for Services {
             ingest: None,
             file_store: None,
             cas_root: None,
+            #[cfg(any(target_os = "macos", target_os = "linux"))]
+            read_cache: tokio::sync::OnceCell::new(),
             #[cfg(any(target_os = "macos", target_os = "linux"))]
             mount: Mutex::new(None),
             #[cfg(any(target_os = "macos", target_os = "linux"))]
@@ -492,6 +499,9 @@ impl Services {
                     Ok(mount) => mount.close().await,
                     Err(error) => Err(error),
                 };
+            }
+            if let Some((_, cache)) = self.read_cache.get() {
+                result = Error::combine(result, cache.close().await.map_err(Error::from));
             }
         }
         self.read_tasks.close();

@@ -328,23 +328,31 @@ impl MountHost {
         })
         .await??;
         let limits = options.cache;
-        let cache = Arc::new(
-            tokio::task::spawn_blocking(move || FileCache::open(cache_path, limits)).await??,
-        );
-        let writeback = match Writeback::open(
+        // The library's UDS readers and native handles share one disk owner.
+        // Native Detach drains its handles while the host keeps serving reads.
+        let (active_limits, cache) = services
+            .read_cache
+            .get_or_try_init(|| async move {
+                let cache =
+                    tokio::task::spawn_blocking(move || FileCache::open(cache_path, limits))
+                        .await??;
+                Ok::<_, Error>((limits, Arc::new(cache)))
+            })
+            .await?;
+        if *active_limits != limits {
+            return Err(Error::Invalid(
+                "read cache limits changed during host lifetime",
+            ));
+        }
+        let cache = cache.clone();
+        let writeback = Writeback::open(
             store.clone(),
             files.clone(),
             dirty_path,
             options.writeback.clone(),
             file_use.clone(),
         )
-        .await
-        {
-            Ok(value) => value,
-            Err(error) => {
-                return Error::combine(Err(error.into()), cache.close().await.map_err(Into::into));
-            }
-        };
+        .await?;
         // `weft-writeback`'s synchronous startup recovery has really completed on the second pool.
         let setup = async {
             refresh(&owner).await?;
@@ -364,9 +372,7 @@ impl MountHost {
         let publisher = match setup {
             Ok(value) => value,
             Err(error) => {
-                let result =
-                    Error::combine(Err(error), writeback.close().await.map_err(Into::into));
-                return Error::combine(result, cache.close().await.map_err(Into::into));
+                return Error::combine(Err(error), writeback.close().await.map_err(Into::into));
             }
         };
         let inner = Arc::new(Inner {
@@ -1034,7 +1040,6 @@ impl Inner {
         }
         result = Error::combine(result, self.active.close().await.map_err(Into::into));
         result = Error::combine(result, self.writeback.close().await.map_err(Into::into));
-        result = Error::combine(result, self.cache.close().await.map_err(Into::into));
         if let Some(native) = self
             .admission
             .lock()

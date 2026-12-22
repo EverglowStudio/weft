@@ -154,7 +154,7 @@ impl Priority {
     }
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct CacheLimits {
     /// Sum of owned cache record lengths, including headers; filesystem overhead is separate.
     pub disk_bytes: u64,
