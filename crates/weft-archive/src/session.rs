@@ -13,8 +13,8 @@ use std::{
 };
 use tokio::sync::{oneshot, watch};
 use weft_media::{
-    BoxStream, BudgetUsage, CancellationToken, MediaError, MediaSession, ReadBuffer, ResourceKind,
-    SourceDescriptor, WorkPriority,
+    BoxStream, BudgetUsage, CancellationToken, MediaError, MediaSession, MediaState, ReadBuffer,
+    ResourceKind, SourceDescriptor, WorkPriority,
 };
 
 struct Core {
@@ -78,22 +78,7 @@ impl ArchiveSession {
             crate::types::INDEX_RESERVATION,
             WorkPriority::Visible,
         )?;
-        let hub = Hub::new(Reader::new(snapshot.generation));
-        let (states, _) = watch::channel(hub.view().clone());
-        let shared = Arc::new(Shared {
-            media,
-            source: snapshot.source,
-            source_generation: snapshot.generation,
-            states,
-            drained: watch::channel(false).0,
-            core: Mutex::new(Core {
-                index: None,
-                hub,
-                clock: MonotonicClock::default(),
-                workers: BTreeMap::new(),
-                cache: BTreeMap::new(),
-            }),
-        });
+        let shared = Shared::unindexed(media, snapshot);
         let session = Arc::new(Self { shared });
         let cancel = lease.cancellation();
         let worker_cancel = cancel.clone();
@@ -408,10 +393,7 @@ impl ArchiveSession {
         if let Some(error) = report.first_error {
             return Err(error.into());
         }
-        match self.shared.lock().hub.state().cleanup_error.clone() {
-            Some(error) => Err(error),
-            None => Ok(()),
-        }
+        self.shared.cleanup_result()
     }
 }
 
@@ -426,6 +408,34 @@ impl Drop for ArchiveSession {
 }
 
 impl Shared {
+    pub(crate) fn unindexed(media: Arc<MediaSession>, snapshot: MediaState) -> Arc<Self> {
+        let hub = Hub::new(Reader::new(snapshot.generation));
+        let (states, _) = watch::channel(hub.view().clone());
+        Arc::new(Self {
+            media,
+            source: snapshot.source,
+            source_generation: snapshot.generation,
+            states,
+            drained: watch::channel(false).0,
+            core: Mutex::new(Core {
+                index: None,
+                hub,
+                clock: MonotonicClock::default(),
+                workers: BTreeMap::new(),
+                cache: BTreeMap::new(),
+            }),
+        })
+    }
+
+    pub(crate) fn cleanup_result(&self) -> ArchiveResult<()> {
+        self.lock()
+            .hub
+            .state()
+            .cleanup_error
+            .clone()
+            .map_or(Ok(()), Err)
+    }
+
     fn lock(&self) -> MutexGuard<'_, Core> {
         self.core.lock().unwrap_or_else(|e| e.into_inner())
     }

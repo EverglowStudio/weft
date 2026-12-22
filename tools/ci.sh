@@ -27,6 +27,9 @@ native() {
     python3 -B -m unittest discover -s tools -p 'test_local_import_fixture.py'
     prepare_fixture
     cargo test --workspace --locked --no-fail-fast
+    # The native decoder contracts are feature gated and use the archive owner
+    # directly. Type-check them even on hosts without the external media fixtures.
+    cargo check --locked -p weft-archive --features native-libarchive --tests
     cargo test --manifest-path plugins/local-import/Cargo.toml --locked
     cargo test --manifest-path plugins/protocol-fixture/Cargo.toml --locked
 }

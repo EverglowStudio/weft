@@ -288,9 +288,11 @@ The two prepared contracts cover:
   `entries_visited = ordinal + 1` including the directory, and exact discarded
   bytes from all earlier ordinary BINs. Native calls are cold sequential reads.
 - Retained output keeping its media session reservation and preventing source close.
-  Cancellation while a source future holds actual file bytes must leave that
-  input charged until real I/O drains; close waits, closes the actual file once,
-  and returns the media session budget to zero. Native cleanup errors must remain absent.
+  After the source observes cancellation, the native worker retains both its
+  page reservation and the actual input bytes until the pending read drains.
+  The worker returns `Cancelled` on drain or `Closed` if close has already begun.
+  Close waits for both reservations, closes the file exactly once and leaves
+  zero budget usage and no native cleanup errors.
 
 These are native directory/payload boundary contracts. The unchanged
 `real_inputs.rs` Komga PNG, RAR5 solid, cache and ArchiveSession close contracts,
@@ -326,7 +328,7 @@ Export `WEFT_M02_CORPUS` for the `m02-synthetic-v1` corpus,
 These corpora and reference checkouts are not included in this repository.
 
 ```sh
-cargo test --locked -p weft-archive --test real_inputs m02_real_cbz -- --ignored --test-threads=1
+cargo test --locked -p weft-archive --test real_inputs real_cbz_exact_members_including_invalid_image_payload -- --ignored --test-threads=1
 cargo test --locked -p weft-archive --features native-libarchive --test real_inputs public_ -- --ignored --test-threads=1
 cargo test --locked -p weft-archive --features native-libarchive --lib rar5_directories:: -- --ignored --test-threads=1
 ```
