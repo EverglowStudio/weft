@@ -354,7 +354,7 @@ async fn late_file_and_cache_denials_preserve_reauthorized_reads() {
     use std::sync::Arc;
     use weft_core::files::FileError;
 
-    let fixture = Fixture::new(CHUNK_SIZE + 17);
+    let fixture = Fixture::new(2 * CHUNK_SIZE + 17);
     let server = PeerServer::start(fixture.store.clone()).await;
     let probe = server.probe();
     let cache = Arc::new(cache(&fixture));
@@ -405,7 +405,10 @@ async fn late_file_and_cache_denials_preserve_reauthorized_reads() {
     assert_eq!(fresh.manifest(hash).await.unwrap(), fixture.manifest);
     let new_reader = open(&cache, &fixture, peer.clone());
     let calls = server.calls();
-    let pending = submit(&new_reader, 0);
+    let cold = submit(&new_reader, 1);
+    // The later warm request fences admission of the same-block waiter.
+    expect_block(submit(&new_reader, 0), 0).await;
+    assert_eq!(server.calls(), calls, "warm reads must remain authorized");
 
     page_gate.release.cancel();
     assert!(
@@ -415,7 +418,8 @@ async fn late_file_and_cache_denials_preserve_reauthorized_reads() {
     ticket_gate.release.cancel();
     assert!(finish(ticket).await.err().unwrap().remote_file_denied());
     assert_eq!(peer.file_epoch(hash), rebound);
-    expect_block(pending, 0).await;
+    expect_block(cold, 1).await;
+    let calls = server.calls();
     expect_block(submit(&new_reader, 0), 0).await;
     assert_eq!(server.calls(), calls, "warm reads must remain authorized");
     assert_eq!(fresh.manifest(hash).await.unwrap(), fixture.manifest);
@@ -428,9 +432,9 @@ async fn late_file_and_cache_denials_preserve_reauthorized_reads() {
     );
 
     // A final range denial from the current epoch still fences warm reads.
-    probe.fault(1, Fault::Status(StatusCode::FORBIDDEN));
+    probe.fault(2, Fault::Status(StatusCode::FORBIDDEN));
     assert!(matches!(
-        finish(submit(&new_reader, 1)).await,
+        finish(submit(&new_reader, 2)).await,
         Err(CacheError::Http(403))
     ));
     assert_ne!(peer.file_epoch(hash), rebound);
@@ -446,4 +450,35 @@ async fn late_file_and_cache_denials_preserve_reauthorized_reads() {
     close(&cache, &reader).await;
     peer.close().await;
     server.close().await;
+}
+
+#[tokio::test]
+async fn closing_the_first_peer_does_not_close_a_same_block_waiter() {
+    let fixture = Fixture::new(CHUNK_SIZE + 17);
+    let first = PeerServer::start(fixture.store.clone()).await;
+    let second = PeerServer::start(fixture.store.clone()).await;
+    let cache = cache(&fixture);
+    let old = scoped(&first);
+    let fresh = scoped(&second);
+    let reader = open(&cache, &fixture, old.clone());
+    let reopened = open(&cache, &fixture, fresh.clone());
+    expect_block(submit(&reopened, 0), 0).await;
+
+    let mut gate = first.gate_next_identify();
+    let pending = submit(&reader, 1);
+    gate.entered().await;
+    let cold = submit(&reopened, 1);
+    expect_block(submit(&reopened, 0), 0).await;
+    old.close().await;
+    assert!(matches!(
+        finish(pending).await,
+        Err(CacheError::Closed | CacheError::Cancelled)
+    ));
+    drop(gate);
+    expect_block(cold, 1).await;
+    reader.close().await.unwrap();
+    close(&cache, &reopened).await;
+    fresh.close().await;
+    first.close().await;
+    second.close().await;
 }

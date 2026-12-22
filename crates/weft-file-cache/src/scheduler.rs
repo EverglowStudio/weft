@@ -34,6 +34,13 @@ pub(crate) struct Request {
 }
 
 impl Request {
+    fn remote_epoch(&self) -> Option<u64> {
+        match self.source.as_ref() {
+            Source::Remote(remote) => Some(remote.epoch()),
+            Source::Local(_) => None,
+        }
+    }
+
     fn cancelled(&self) -> bool {
         self.cancel.is_cancelled()
             || self.external.is_cancelled()
@@ -212,7 +219,20 @@ pub(crate) async fn run(shared: Arc<Shared>, mut rx: mpsc::Receiver<Request>) ->
                 let mut job = jobs.remove(&key).ok_or(CacheError::Worker)?;
                 active[job.priority.index()] -= 1;
                 shared.in_flight.fetch_sub(1, Ordering::AcqRel);
-                let successors = std::mem::take(&mut job.successors);
+                // A peer's initial and renewed epochs are process-unique. Only its
+                // own observers inherit access or lifetime failures. Other sources
+                // have not run yet and must still acquire a slot and memory.
+                if let Err(error) = &result
+                    && (error.remote_file_denied()
+                        || error.peer_identity_failure().is_some()
+                        || matches!(error, CacheError::Closed | CacheError::Cancelled))
+                    && let Some(epoch) = job.requests.first().and_then(Request::remote_epoch)
+                {
+                    job.successors.extend(job.requests.extract_if(.., |request| {
+                        request.remote_epoch() != Some(epoch)
+                    }));
+                }
+                let successors = job.successors;
                 complete_requests(job.requests, result, Some((started, block)));
                 if let Some(priority) = successors.iter().map(|request| request.priority).min() {
                     jobs.insert(key, Job { requests: successors, successors: Vec::new(), priority,

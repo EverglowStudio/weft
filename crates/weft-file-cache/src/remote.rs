@@ -344,6 +344,10 @@ impl Remote {
         (FileClient::new(transport, self.config.clone()), observation)
     }
 
+    pub(crate) fn epoch(&self) -> u64 {
+        self.epoch
+    }
+
     pub fn cache_allowed(&self) -> CacheResult<bool> {
         Ok(self.peer.cache_allowed(&self.manifest.hash, self.epoch)?)
     }
