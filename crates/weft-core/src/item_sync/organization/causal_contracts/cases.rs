@@ -1082,3 +1082,87 @@ async fn actual_read_metadata_and_storage_errors_propagate_without_sweep_or_next
         rig.close().await;
     }
 }
+
+struct DisconnectAfterSixRounds;
+
+impl crate::item_sync::SyncRoundExtension for DisconnectAfterSixRounds {
+    fn start(
+        &self,
+        _: &ItemSpaceKey,
+        _: &str,
+        _: Option<&str>,
+        _: crate::item_sync::SyncPeerOrigin,
+    ) -> Box<dyn crate::item_sync::SyncRoundParticipant> {
+        Box::new(RoundsLeft(6))
+    }
+}
+
+struct RoundsLeft(u8);
+
+impl crate::item_sync::SyncRoundParticipant for RoundsLeft {
+    fn step<'a>(
+        &'a mut self,
+        remote: &'a Client,
+    ) -> futures::future::BoxFuture<'a, Result<bool, ConnectError>> {
+        Box::pin(async move {
+            self.0 -= 1;
+            if self.0 == 0 {
+                remote.lifetime().cancel();
+            }
+            Ok(false)
+        })
+    }
+}
+
+#[tokio::test]
+async fn reconnect_after_six_rounds_advances_past_shared_history() {
+    let mut rig = Rig::open("sqlite::memory:").await;
+    for n in 0..96 {
+        publish_file(&rig.source, &rig.key, &format!("shared-{n}")).await;
+    }
+    for _ in 0..6 {
+        rig.step().await.unwrap();
+    }
+    let shared = rig.target.item_state(rig.key.clone()).await.unwrap();
+    assert_eq!(shared.change_head, 96);
+    assert!(fully_applied(&shared));
+    let mut missing = Vec::new();
+    for n in 0..512 {
+        missing.push(publish_file(&rig.source, &rig.key, &format!("missing-{n}")).await);
+    }
+    assert_eq!(missing.last().unwrap().state.head, 608);
+
+    rig.target
+        .register_sync_extension(Arc::new(DisconnectAfterSixRounds))
+        .unwrap();
+    let (publish, _) = watch::channel(PeerStatus::default());
+    for connection in 0..2 {
+        let client = Client::direct(rig.source.clone());
+        let stop = CancellationToken::new();
+        tokio::time::timeout(
+            Duration::from_secs(30),
+            cycle_client(
+                rig.target.item_access(),
+                &client,
+                &rig.key,
+                &publish,
+                &stop,
+                (
+                    "pair",
+                    Some("node"),
+                    crate::item_sync::SyncPeerOrigin::StoredRoute,
+                ),
+            ),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert!(client.lifetime().is_cancelled());
+        client.close().await;
+        let received = rig.target.item_state(rig.key.clone()).await.unwrap();
+        assert_eq!(received.change_head, 96 + connection * 96);
+        assert_eq!(received.pending, 0);
+    }
+    assert_published_file(&rig, &missing[0]).await;
+    rig.close().await;
+}
