@@ -476,47 +476,98 @@ async fn authenticated_remote_ranges_stay_pinned_and_media_buffers_hold_the_sess
 }
 
 #[tokio::test]
-async fn remote_authentication_and_manifest_mismatch_are_real_failures_retained_on_close() {
-    for unauthorized in [false, true] {
-        let fixture = Fixture::new(CHUNK_SIZE * 2).await;
-        let cache = fixture.cache().await;
-        let server = Server::start(fixture.files.clone()).await;
-        let mut manifest = fixture.snapshot().await;
-        let client = if unauthorized {
-            Client::authenticated_loopback(&server.origin, "m12-incorrect-pairing-token-only")
-                .unwrap()
-        } else {
-            manifest.size += 1;
-            server.client.clone()
-        };
-        let source = remote(
-            &cache,
-            manifest,
-            client.clone(),
-            Representation::Original,
-            30,
-        )
-        .await;
-        let expected = if unauthorized {
-            MediaError::Io
-        } else {
-            MediaError::Integrity
-        };
-        assert_eq!(read(&source, 0, 1).await.err(), Some(expected.clone()));
-        assert!(server.probe.ranges.lock().unwrap().is_empty());
-        assert_eq!(
-            server.probe.unauthorized.load(Ordering::Acquire) > 0,
-            unauthorized
-        );
-        assert_eq!(source.close().await, Err(expected.clone()));
-        assert_eq!(source.close().await, Err(expected));
-        assert_eq!(cache.snapshot().resident_bytes, 0);
-        assert_eq!(cache.snapshot().pins, 0);
-        assert!(cache.close().await.is_err());
-        client.close().await;
-        server.close().await;
-        fixture.close().await;
+async fn remote_authentication_denial_is_reported_only_on_read() {
+    let fixture = Fixture::new(CHUNK_SIZE * 2).await;
+    let cache = fixture.cache().await;
+    let server = Server::start(fixture.files.clone()).await;
+    let client =
+        Client::authenticated_loopback(&server.origin, "m12-incorrect-pairing-token-only").unwrap();
+    let source = remote(
+        &cache,
+        fixture.snapshot().await,
+        client.clone(),
+        Representation::Original,
+        30,
+    )
+    .await;
+
+    // Access denial maps to media I/O but must not poison the shared cache.
+    assert_eq!(read(&source, 0, 1).await.err(), Some(MediaError::Io));
+    assert!(server.probe.unauthorized.load(Ordering::Acquire) > 0);
+    assert!(server.probe.ranges.lock().unwrap().is_empty());
+    assert_eq!(cache.snapshot().cached_blocks, 0);
+    assert!(cache.snapshot().error.is_none());
+    close(&source, &cache).await;
+    client.close().await;
+    server.close().await;
+    fixture.close().await;
+}
+
+#[tokio::test]
+async fn remote_manifest_mismatch_is_retained_on_close() {
+    let fixture = Fixture::new(CHUNK_SIZE * 2).await;
+    let cache = fixture.cache().await;
+    let server = Server::start(fixture.files.clone()).await;
+    let mut manifest = fixture.snapshot().await;
+    manifest.size += 1;
+    let source = remote(
+        &cache,
+        manifest,
+        server.client.clone(),
+        Representation::Original,
+        30,
+    )
+    .await;
+
+    assert_eq!(read(&source, 0, 1).await.err(), Some(MediaError::Integrity));
+    assert_eq!(server.probe.unauthorized.load(Ordering::Acquire), 0);
+    assert!(server.probe.ranges.lock().unwrap().is_empty());
+    for _ in 0..2 {
+        assert_eq!(source.close().await, Err(MediaError::Integrity));
     }
+    assert_eq!(cache.snapshot().requests, 0);
+    assert_eq!(cache.snapshot().resident_bytes, 0);
+    assert_eq!(cache.snapshot().pins, 0);
+    assert!(matches!(cache.close().await, Err(CacheError::Integrity(_))));
+    server.close().await;
+    fixture.close().await;
+}
+
+#[tokio::test]
+async fn remote_cache_write_failure_is_retained_on_close() {
+    let fixture = Fixture::new(CHUNK_SIZE).await;
+    let cache = fixture.cache().await;
+    let server = Server::start(fixture.files.clone()).await;
+    let source = remote(
+        &cache,
+        fixture.snapshot().await,
+        server.client.clone(),
+        Representation::Original,
+        30,
+    )
+    .await;
+
+    // Remove the write destination after the miss, before the real response arrives.
+    let gate = server.probe.gate(0);
+    let mut pending = source.read_at(0, 1, CancellationToken::new());
+    assert!(poll!(pending.as_mut()).is_pending());
+    gate.entered().await;
+    let root = fixture.root.path();
+    std::fs::rename(root.join("cache/blocks"), root.join("unavailable-blocks")).unwrap();
+    gate.release.cancel();
+    assert_eq!(
+        tokio::time::timeout(DEADLINE, pending).await.unwrap().err(),
+        Some(MediaError::Io)
+    );
+    for _ in 0..2 {
+        assert_eq!(source.close().await, Err(MediaError::Io));
+    }
+    assert_eq!(cache.snapshot().requests, 0);
+    assert_eq!(cache.snapshot().resident_bytes, 0);
+    assert_eq!(cache.snapshot().pins, 0);
+    assert!(matches!(cache.close().await, Err(CacheError::Io(_))));
+    server.close().await;
+    fixture.close().await;
 }
 
 #[tokio::test]
