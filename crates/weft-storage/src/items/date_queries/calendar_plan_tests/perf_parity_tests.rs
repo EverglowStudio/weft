@@ -1259,10 +1259,13 @@ async fn assertion_reverse_step_driver_falls_back_when_complete_statement_exceed
             let or_pred = ItemPredicate::Or {
                 predicates: (0..branch_count)
                     .map(|i| {
+                        // Same-path string alternatives fold into a single owner probe.
+                        // Use both indexed paths, keeping k = v0 as the matching branch.
+                        let path = if i % 2 == 0 { "k" } else { "parent_dir" };
                         ItemFilter {
                             types: vec![],
                             properties: vec![ItemPropertyFilter {
-                                path: vec!["k".into()],
+                                path: vec![path.into()],
                                 operator: ItemPropertyOperator::Eq,
                                 value: ItemScalar::String(format!("v{i}")),
                             }],
