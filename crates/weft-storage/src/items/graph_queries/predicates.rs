@@ -124,13 +124,25 @@ pub(super) fn item(
                 group(true, local.into_iter().chain(residual))
             }
         }
-        ItemPredicate::Or { predicates } => group(
-            false,
-            predicates
-                .iter()
-                .map(|p| item(input, p, key, owner, selected_edge, depth, candidate))
-                .collect::<ItemResult<Vec<_>>>()?,
-        ),
+        ItemPredicate::Or { predicates } => {
+            if let Some(witness) = filters::string_disjunction(
+                input,
+                key,
+                &OwnerRef::item(owner),
+                predicates,
+                candidate,
+            )? {
+                Cond::all().add(witness)
+            } else {
+                group(
+                    false,
+                    predicates
+                        .iter()
+                        .map(|p| item(input, p, key, owner, selected_edge, depth, candidate))
+                        .collect::<ItemResult<Vec<_>>>()?,
+                )
+            }
+        }
         ItemPredicate::Not { predicate } => item(
             input,
             predicate,

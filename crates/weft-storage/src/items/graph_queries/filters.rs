@@ -42,30 +42,86 @@ fn owner_property_witness(
     owner: &OwnerRef,
     property: &ItemPropertyFilter,
 ) -> ItemResult<Expr> {
+    let value = super::super::eav::Value::from_scalar(&property.value)?;
+    let mut condition = value.condition("fp", property.operator)?;
+    if property.operator != ItemPropertyOperator::Eq {
+        let matched: Expr = Expr::case(condition, Expr::Constant(true.into()))
+            .finally(Expr::Constant(false.into()))
+            .into();
+        condition = Cond::all().add(matched);
+    }
+    owner_value_witness(input, key, owner, &property.path, value.table(), condition)
+}
+
+fn owner_value_witness(
+    input: &QuerySource,
+    key: &ItemSpaceKey,
+    owner: &OwnerRef,
+    path: &[String],
+    table: QueryTable,
+    condition: Cond,
+) -> ItemResult<Expr> {
     let mut exists = Query::select();
     exists
         .expr(Expr::Constant(1.into()))
-        .cond_where(input.scalar_owner_match("fp", owner));
-    let value = super::super::eav::Value::from_scalar(&property.value)?;
-    exists.and_where(col("fp", "path_id").eq(physical_keys::path_expr(
-        input.dictionary_space(key),
-        &property.path,
-    )?));
-    let property_match = value.condition("fp", property.operator)?;
-    if property.operator == ItemPropertyOperator::Eq {
-        exists.cond_where(property_match);
-    } else {
-        exists.and_where(
-            Expr::case(property_match, Expr::Constant(true.into()))
-                .finally(Expr::Constant(false.into()))
-                .into(),
-        );
-    }
+        .cond_where(input.scalar_owner_match("fp", owner))
+        .and_where(
+            col("fp", "path_id").eq(physical_keys::path_expr(input.dictionary_space(key), path)?),
+        )
+        .cond_where(condition);
     // Put the complete witness in both native arms before temporal validity.
-    let exists = input.indexed_select(property_table(property)?, "fp", exists);
+    let exists = input.indexed_select(table, "fp", exists);
     // Preserve scalar multi-value witnesses: SQLite can hoist a bare EXISTS
     // into a join and miss its early exit behind a later unique Type lookup.
     Ok(Expr::exists(exists).eq(Expr::Constant(true.into())))
+}
+
+/// Keep the set inside EXISTS so NOT rejects an owner with any matching
+/// value, while owners without a string at this path still pass NOT.
+pub(super) fn string_disjunction(
+    input: &QuerySource,
+    key: &ItemSpaceKey,
+    owner: &OwnerRef,
+    predicates: &[ItemPredicate],
+    candidate: Option<&ItemFilter>,
+) -> ItemResult<Option<Expr>> {
+    let [ItemPredicate::Filter { filter }, _, ..] = predicates else {
+        return Ok(None);
+    };
+    let [first] = filter.properties.as_slice() else {
+        return Ok(None);
+    };
+    let mut values = Vec::with_capacity(predicates.len());
+    for predicate in predicates {
+        let ItemPredicate::Filter { filter } = predicate else {
+            return Ok(None);
+        };
+        let [
+            ItemPropertyFilter {
+                path,
+                operator: ItemPropertyOperator::Eq,
+                value: ItemScalar::String(value),
+            },
+        ] = filter.properties.as_slice()
+        else {
+            return Ok(None);
+        };
+        if !filter.types.is_empty() || candidate == Some(filter) || path != &first.path {
+            return Ok(None);
+        }
+        values.push(value.as_bytes().to_vec());
+    }
+    let bytes = super::super::eav::text_bytes(input.backend(), "fp");
+    let condition = Cond::all().add(bytes.is_in(values));
+    owner_value_witness(
+        input,
+        key,
+        owner,
+        &first.path,
+        QueryTable::String,
+        condition,
+    )
+    .map(Some)
 }
 
 /// Every leaf returns a two-valued EXISTS condition, so NOT includes missing

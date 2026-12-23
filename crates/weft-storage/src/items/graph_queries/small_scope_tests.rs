@@ -257,6 +257,106 @@ async fn gallery_eligible(
     (ids, sql, plan)
 }
 
+#[tokio::test]
+async fn same_path_string_or_seeks_each_owner_once_under_negation() {
+    let store = Store::open("sqlite::memory:").await.unwrap();
+    let key = ItemSpaceKey {
+        app_id: "path-set".into(),
+        workspace_id: "query".into(),
+    };
+    let prefix = "x".repeat(80);
+    let selected = format!("{prefix}a");
+    let mut records = Vec::new();
+    for (name, kind, fields) in [
+        (
+            "definition",
+            PROPERTY_SCHEMA_TYPE,
+            json!({"definition": ItemPropertyDefinition {
+                name: "label".into(), value_index: true, value_type: ItemSchemaValueType::String,
+                cardinality: ItemSchemaCardinality::Many, ref_types: vec![],
+            }}),
+        ),
+        ("exact", "record", json!({"label": [selected]})),
+        (
+            "neighbor",
+            "record",
+            json!({"label": [format!("{prefix}b")]}),
+        ),
+        ("mixed", "record", json!({"label": ["outside", "inside"]})),
+        ("both", "record", json!({"label": [selected, "inside"]})),
+        ("missing", "record", json!({})),
+    ] {
+        let mut item = create(name, kind, name);
+        if let ItemMutation::Create { properties, .. } = &mut item {
+            *properties = serde_json::from_value(fields).unwrap();
+        }
+        records.push(item);
+    }
+    let ids_by_name = store
+        .item_mutate(&key, "seed", None, &records)
+        .await
+        .unwrap()
+        .created_items;
+    let alternatives = ItemPredicate::Or {
+        predicates: [selected, "inside".into()]
+            .into_iter()
+            .chain((0..26).map(|n| format!("unused-{n}")))
+            .map(|value| {
+                ItemFilter {
+                    types: vec![],
+                    properties: vec![ItemPropertyFilter {
+                        path: vec!["label".into()],
+                        operator: ItemPropertyOperator::Eq,
+                        value: ItemScalar::String(value),
+                    }],
+                }
+                .into()
+            })
+            .collect(),
+    };
+    for (condition, names) in [
+        (alternatives.clone(), vec!["exact", "mixed", "both"]),
+        (
+            ItemPredicate::Not {
+                predicate: Box::new(alternatives),
+            },
+            vec!["neighbor", "missing"],
+        ),
+    ] {
+        let predicate = ItemPredicate::And {
+            predicates: vec![
+                ItemFilter {
+                    types: vec!["record".into()],
+                    properties: vec![],
+                }
+                .into(),
+                condition,
+            ],
+        };
+        let mut expected: Vec<_> = names
+            .iter()
+            .map(|name| ids_by_name[*name].clone())
+            .collect();
+        expected.sort();
+        // Group queries use the complete eligible relation with a Type driver.
+        let matching = ItemQuery::matching(predicate);
+        let (actual, _, plan) = gallery_eligible(&store, &key, &matching).await;
+        assert_eq!(actual, expected);
+        let probes: Vec<_> = plan
+            .iter()
+            .filter(|line| line.split_whitespace().nth(1) == Some("fp"))
+            .collect();
+        assert_eq!(probes.len(), 1, "{plan:#?}");
+        assert!(
+            probes[0].starts_with("SEARCH fp ")
+                && probes[0].contains("weft_item_eav_str_owner")
+                && probes[0].contains("space_id=? AND owner_kind=? AND owner_key=? AND path_id=?"),
+            "{plan:#?}"
+        );
+    }
+    store.close().await.unwrap();
+}
+
 fn assert_public_id_lookup(sql: &str, plan: &[String]) {
     assert!(
         plan.iter()
