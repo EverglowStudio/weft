@@ -516,7 +516,6 @@ async fn item_get_tx(
 
 async fn file_binding_tx(
     tx: DatabaseTransaction,
-    publication_objects_present: &std::sync::atomic::AtomicBool,
     key: &ItemSpaceKey,
     hash: &str,
     missing: bool,
@@ -526,7 +525,7 @@ async fn file_binding_tx(
         let Some(space_id) = input.resolved_space_id() else {
             return Ok(None);
         };
-        let has_pub = has_publication_objects(&tx, publication_objects_present).await?;
+        let has_pub = has_publication_objects(&tx).await?;
         let Some((size, lineage_hashes)) =
             find_authorized_lineage(&tx, &input, space_id, key, has_pub, hash, missing).await?
         else {
@@ -562,7 +561,6 @@ fn valid_expected_file_auth(hash: &str, expected: &FileHashAuthorization) -> boo
 
 async fn verify_file_hash_authorization_tx(
     tx: DatabaseTransaction,
-    publication_objects_present: &std::sync::atomic::AtomicBool,
     key: &ItemSpaceKey,
     hash: &str,
     expected: &FileHashAuthorization,
@@ -583,7 +581,7 @@ async fn verify_file_hash_authorization_tx(
                 return Ok(false);
             }
         }
-        let has_pub = has_publication_objects(&tx, publication_objects_present).await?;
+        let has_pub = has_publication_objects(&tx).await?;
         Ok(
             find_authorized_lineage(&tx, &input, space_id, key, has_pub, hash, false)
                 .await?
@@ -663,6 +661,10 @@ impl crate::ItemReadHandle {
         key: &ItemSpaceKey,
         item_id: &str,
     ) -> ItemResult<ItemSnapshot> {
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some(snapshot) = &self.item_read_snapshot {
+            return item_snapshot_in(&snapshot.tx, key, item_id).await;
+        }
         item_snapshot_in(&self.connection, key, item_id).await
     }
 
@@ -684,11 +686,9 @@ impl crate::ItemReadHandle {
             return Err(ItemError::InvalidMutation);
         }
         let tx = self.item_query_snapshot().await?;
-        Ok(
-            file_binding_tx(tx, &self.publication_objects_present, key, hash, false)
-                .await?
-                .map(|(_, auth)| auth),
-        )
+        Ok(file_binding_tx(tx, key, hash, false)
+            .await?
+            .map(|(_, auth)| auth))
     }
 
     pub async fn missing_file_binding(
@@ -701,7 +701,7 @@ impl crate::ItemReadHandle {
             return Err(ItemError::InvalidMutation);
         }
         let tx = self.item_query_snapshot().await?;
-        file_binding_tx(tx, &self.publication_objects_present, key, hash, true).await
+        file_binding_tx(tx, key, hash, true).await
     }
 
     pub async fn verify_file_hash_authorization(
@@ -718,14 +718,7 @@ impl crate::ItemReadHandle {
             return Ok(false);
         }
         let tx = self.item_query_snapshot().await?;
-        verify_file_hash_authorization_tx(
-            tx,
-            &self.publication_objects_present,
-            key,
-            hash,
-            expected,
-        )
-        .await
+        verify_file_hash_authorization_tx(tx, key, hash, expected).await
     }
 }
 
@@ -833,7 +826,7 @@ impl Store {
             return Err(ItemError::InvalidMutation);
         }
         let tx = self.item_query_snapshot().await?;
-        file_binding_tx(tx, &self.publication_objects_present, key, hash, missing).await
+        file_binding_tx(tx, key, hash, missing).await
     }
 
     /// Revalidate a previously issued `FileHashAuthorization` against live storage state.
@@ -854,14 +847,7 @@ impl Store {
             return Ok(false);
         }
         let tx = self.item_query_snapshot().await?;
-        verify_file_hash_authorization_tx(
-            tx,
-            &self.publication_objects_present,
-            key,
-            hash,
-            expected,
-        )
-        .await
+        verify_file_hash_authorization_tx(tx, key, hash, expected).await
     }
 
     pub async fn item_snapshot(
@@ -869,6 +855,10 @@ impl Store {
         key: &ItemSpaceKey,
         item_id: &str,
     ) -> ItemResult<ItemSnapshot> {
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some(snapshot) = &self.item_read_snapshot {
+            return item_snapshot_in(&snapshot.tx, key, item_id).await;
+        }
         item_snapshot_in(&self.connection, key, item_id).await
     }
 
@@ -1468,13 +1458,7 @@ async fn read_file_revocation_epochs(
     Ok(epochs)
 }
 
-async fn has_publication_objects(
-    tx: &DatabaseTransaction,
-    present: &std::sync::atomic::AtomicBool,
-) -> ItemResult<bool> {
-    if present.load(std::sync::atomic::Ordering::Acquire) {
-        return Ok(true);
-    }
+async fn has_publication_objects(tx: &DatabaseTransaction) -> ItemResult<bool> {
     let mut query = Query::select();
     match tx.get_database_backend() {
         sea_orm::DbBackend::Sqlite => {
@@ -1487,23 +1471,31 @@ async fn has_publication_objects(
         }
         sea_orm::DbBackend::Postgres => {
             query
-                .column(Alias::new("table_name"))
-                .from((Alias::new("information_schema"), Alias::new("tables")))
+                .column((Alias::new("c"), Alias::new("relname")))
+                .from_as(
+                    (Alias::new("pg_catalog"), Alias::new("pg_class")),
+                    Alias::new("c"),
+                )
+                .join_as(
+                    JoinType::InnerJoin,
+                    (Alias::new("pg_catalog"), Alias::new("pg_namespace")),
+                    Alias::new("n"),
+                    col("n", "oid").eq(col("c", "relnamespace")),
+                )
                 .and_where(
-                    Expr::col(Alias::new("table_schema"))
+                    col("n", "nspname")
                         .eq(sea_orm::sea_query::Func::cust(Alias::new("current_schema"))),
                 )
-                .and_where(Expr::col(Alias::new("table_name")).eq("weft_publication_object"))
+                .and_where(col("c", "relname").eq("weft_publication_object"))
+                .and_where(
+                    col("c", "relkind")
+                        .is_in([Expr::Constant("r".into()), Expr::Constant("p".into())]),
+                )
                 .limit(1);
         }
         _ => return Err(ItemError::Schema),
     }
-    let found = db!(tx.query_one(&query))?.is_some();
-    if found {
-        // Publication tables are never dropped at runtime; cache only presence.
-        present.store(true, std::sync::atomic::Ordering::Release);
-    }
-    Ok(found)
+    Ok(db!(tx.query_one(&query))?.is_some())
 }
 
 async fn find_authorized_lineage(

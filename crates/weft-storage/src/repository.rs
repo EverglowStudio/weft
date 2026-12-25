@@ -4,7 +4,7 @@ use sea_orm::{
     DatabaseTransaction, DbBackend, DbErr, EntityTrait, QueryFilter, Schema, Set, TransactionTrait,
     sea_query::{Expr, OnConflict},
 };
-use std::sync::{Arc, RwLock, atomic::AtomicBool};
+use std::sync::{Arc, RwLock};
 #[cfg(not(target_arch = "wasm32"))]
 use std::time::Duration;
 
@@ -77,11 +77,10 @@ pub struct Store {
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) read_connection: Option<DatabaseConnection>,
     pub(crate) writer_fence: Arc<RwLock<WriterFence>>,
-    pub(crate) publication_objects_present: Arc<AtomicBool>,
     pub(crate) body_cache: std::sync::Mutex<crate::items::BodyCache>,
     pub(crate) item_cache: std::sync::Mutex<crate::items::ItemCache>,
     #[cfg(not(target_arch = "wasm32"))]
-    pub(crate) item_read_snapshot: Option<PinnedItemReads>,
+    pub(crate) item_read_snapshot: Option<Arc<PinnedItemReads>>,
     // Field drop order releases the SQLite connection before closing the OPFS handle.
     #[cfg(target_arch = "wasm32")]
     _lease: crate::browser::Lease,
@@ -93,7 +92,8 @@ pub struct ItemReadHandle {
     pub(crate) connection: DatabaseConnection,
     backend: DbBackend,
     concurrent_reads: bool,
-    pub(crate) publication_objects_present: Arc<AtomicBool>,
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) item_read_snapshot: Option<Arc<PinnedItemReads>>,
 }
 
 impl ItemReadHandle {
@@ -103,12 +103,16 @@ impl ItemReadHandle {
 
     /// True when this handle can run read transactions concurrently with the primary
     /// writer connection (PostgreSQL pool or file-backed SQLite WAL read pool;
-    /// false on in-memory SQLite and wasm32).
+    /// false on in-memory SQLite, pinned snapshots, and wasm32).
     pub fn concurrent_reads(&self) -> bool {
         self.concurrent_reads
     }
 
     pub async fn item_query_snapshot(&self) -> crate::items::ItemResult<DatabaseTransaction> {
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some(snapshot) = &self.item_read_snapshot {
+            return Ok(snapshot.tx.begin().await?);
+        }
         crate::items::begin_item_read_snapshot(&self.connection).await
     }
 }
@@ -194,16 +198,6 @@ impl Store {
             .min_connections(1)
             .connect_timeout(Duration::from_secs(5))
             .acquire_timeout(Duration::from_secs(5));
-        #[cfg(all(feature = "postgres", not(target_arch = "wasm32")))]
-        if !sqlite {
-            // Graph/EAV dictionary columns (type_id, relation_id, path_id) are
-            // heavily skewed across types in the same table. Force custom plans
-            // so dense executions on a pooled connection never lock sparse
-            // queries into a full-scan generic plan.
-            options.map_sqlx_postgres_opts(|pg| {
-                pg.options([("plan_cache_mode", "force_custom_plan")])
-            });
-        }
         #[cfg(not(target_arch = "wasm32"))]
         if sqlite {
             options.map_sqlx_sqlite_opts(move |options| {
@@ -231,7 +225,6 @@ impl Store {
             #[cfg(not(target_arch = "wasm32"))]
             read_connection: None,
             writer_fence: Arc::new(RwLock::new(WriterFence::Unfenced)),
-            publication_objects_present: Arc::new(AtomicBool::new(false)),
             body_cache: Default::default(),
             item_cache: Default::default(),
             #[cfg(not(target_arch = "wasm32"))]
@@ -509,18 +502,20 @@ impl Store {
         &self.connection
     }
 
-    /// Create a cloneable read handle sharing this store's read pool and schema observations.
+    /// Create a cloneable read handle sharing this store's read pool (or pinned snapshot).
     pub fn read_handle(&self) -> ItemReadHandle {
         let backend = self.connection.get_database_backend();
         #[cfg(not(target_arch = "wasm32"))]
-        let concurrent_reads = backend == DbBackend::Postgres || self.read_connection.is_some();
+        let concurrent_reads = self.item_read_snapshot.is_none()
+            && (backend == DbBackend::Postgres || self.read_connection.is_some());
         #[cfg(target_arch = "wasm32")]
         let concurrent_reads = false;
         ItemReadHandle {
             connection: self.read_connection().clone(),
             backend,
             concurrent_reads,
-            publication_objects_present: Arc::clone(&self.publication_objects_present),
+            #[cfg(not(target_arch = "wasm32"))]
+            item_read_snapshot: self.item_read_snapshot.clone(),
         }
     }
 
@@ -555,10 +550,9 @@ impl Store {
                 connection,
                 read_connection: None,
                 writer_fence: Arc::new(RwLock::new(WriterFence::ReadOnly)),
-                publication_objects_present: Arc::clone(&self.publication_objects_present),
                 body_cache: Default::default(),
                 item_cache: Default::default(),
-                item_read_snapshot: Some(PinnedItemReads {
+                item_read_snapshot: Some(Arc::new(PinnedItemReads {
                     tx,
                     assertions: Default::default(),
                     #[cfg(test)]
@@ -567,7 +561,7 @@ impl Store {
                     assertion_scan_ns: Default::default(),
                     #[cfg(test)]
                     vm_blocks,
-                }),
+                })),
             }),
             version: (&state).into(),
         })

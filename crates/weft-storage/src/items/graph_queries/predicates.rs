@@ -264,18 +264,32 @@ pub(super) fn item(
                             col(&requested_alias, "target_id"),
                         )))
                         .cond_where(edge(input, &filter.edge_predicate, key, &alias)?);
+                    let inner = if input.fence_sublink() {
+                        Expr::exists(query).eq(Expr::Constant(true.into()))
+                    } else {
+                        Expr::exists(query)
+                    };
                     let missing = Query::select()
                         .expr(Expr::Constant(1.into()))
                         .from_subquery(requested, Alias::new(&requested_alias))
-                        .and_where(Expr::exists(query).not())
+                        .and_where(inner.not())
                         .to_owned();
-                    Cond::all().add(Expr::exists(missing).not())
+                    let outer = if input.fence_sublink() {
+                        Expr::exists(missing).eq(Expr::Constant(true.into()))
+                    } else {
+                        Expr::exists(missing)
+                    };
+                    Cond::all().add(outer.not())
                 } else {
                     query
                         .and_where(target.is_in(targets))
                         .cond_where(edge(input, &filter.edge_predicate, key, &alias)?)
                         .expr(Expr::val(1));
-                    let exists = Expr::exists(query);
+                    let exists = if input.fence_sublink() {
+                        Expr::exists(query).eq(Expr::Constant(true.into()))
+                    } else {
+                        Expr::exists(query)
+                    };
                     Cond::all().add(if filter.mode == ItemRelationMatch::Any {
                         exists
                     } else {
@@ -760,5 +774,57 @@ mod guard_tests {
             }
             assert_eq!(bindings.0.len(), plain_bindings.0.len());
         }
+    }
+
+    #[test]
+    fn postgres_high_fanout_fences_relations_and_candidate_types() {
+        let key = ItemSpaceKey {
+            app_id: "fence".into(),
+            workspace_id: "pg".into(),
+        };
+        let target = "00000000-0000-4000-8000-000000000001".to_owned();
+        let query = ItemQuery {
+            scope: ItemQueryScope::All,
+            predicate: ItemPredicate::And {
+                predicates: vec![
+                    ItemFilter {
+                        types: (0..10).map(|i| format!("t{i}")).collect(),
+                        properties: vec![],
+                    }
+                    .into(),
+                    ItemRelationFilter {
+                        relation: "tagged".into(),
+                        direction: ItemRelationDirection::Outgoing,
+                        targets: vec![target.clone()],
+                        mode: ItemRelationMatch::Any,
+                        edge_predicate: ItemEdgePredicate::default(),
+                    }
+                    .into(),
+                    ItemRelationFilter {
+                        relation: "blocked".into(),
+                        direction: ItemRelationDirection::Outgoing,
+                        targets: vec![target],
+                        mode: ItemRelationMatch::All,
+                        edge_predicate: ItemEdgePredicate::default(),
+                    }
+                    .into(),
+                ],
+            },
+            order: vec![],
+        };
+        let normalized = normalize::query(&query).unwrap();
+        let input = QuerySource::current_for_query(DbBackend::Postgres, &normalized);
+        let plan = candidate_plan(&normalized);
+        let mut select = queries::select_query(&input, &key, &normalized.scope, 16).unwrap();
+        apply_matching(&input, &mut select, &key, &normalized, false, &plan).unwrap();
+        let sql = select.to_string(PostgresQueryBuilder);
+        // 9 residual type witnesses + 1 Any relation + 2 All relation nested EXISTS = 12.
+        let exists_count = sql.matches("EXISTS(").count();
+        assert_eq!(exists_count, 12, "{sql}");
+        assert_eq!(
+            sql.matches(") = TRUE").count(),
+            exists_count,
+            "every high-fanout PG witness (candidate types + relations) must be fenced: {sql}"
+        );
     }
 }

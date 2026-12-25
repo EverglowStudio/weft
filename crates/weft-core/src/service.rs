@@ -28,59 +28,104 @@ pub trait OwnerCloseHook: std::any::Any + Send + Sync {
     fn close(&self) -> StorageFuture<'_, Result<(), ConnectError>>;
 }
 
-/// A bounded semaphore lane for concurrent storage reads outside the serialized actor.
-#[derive(Clone)]
-pub(crate) struct ReadLane {
+struct ReadLaneInner {
     semaphore: Arc<tokio::sync::Semaphore>,
+    closed: std::sync::atomic::AtomicBool,
+    active: std::sync::atomic::AtomicUsize,
+    drained: tokio::sync::Notify,
+    #[cfg(test)]
     max_permits: u32,
 }
 
+/// RAII guard for an admitted concurrent storage read. Releases the permit and
+/// decrements the in-flight counter on drop, waking shutdown drain when zero.
+pub(crate) struct ReadLaneGuard {
+    lane: Arc<ReadLaneInner>,
+    permit: Option<tokio::sync::OwnedSemaphorePermit>,
+}
+
+impl Drop for ReadLaneGuard {
+    fn drop(&mut self) {
+        self.permit.take();
+        if self.lane.active.fetch_sub(1, Ordering::SeqCst) == 1 {
+            self.lane.drained.notify_waiters();
+        }
+    }
+}
+
+/// A bounded lane for concurrent storage reads outside the serialized actor.
+#[derive(Clone)]
+pub(crate) struct ReadLane(Arc<ReadLaneInner>);
+
 impl ReadLane {
     fn new(max_permits: u32) -> Self {
-        Self {
+        Self(Arc::new(ReadLaneInner {
             semaphore: Arc::new(tokio::sync::Semaphore::new(max_permits as usize)),
+            closed: std::sync::atomic::AtomicBool::new(false),
+            active: std::sync::atomic::AtomicUsize::new(0),
+            drained: tokio::sync::Notify::new(),
+            #[cfg(test)]
             max_permits,
-        }
+        }))
     }
 
     pub(crate) async fn acquire(
         &self,
         stop: &CancellationToken,
         closed_flag: &std::sync::atomic::AtomicBool,
-    ) -> Result<tokio::sync::OwnedSemaphorePermit, ConnectError> {
-        if stop.is_cancelled() || closed_flag.load(Ordering::Acquire) {
+    ) -> Result<ReadLaneGuard, ConnectError> {
+        if self.0.closed.load(Ordering::SeqCst)
+            || stop.is_cancelled()
+            || closed_flag.load(Ordering::Acquire)
+        {
             return Err(closed());
         }
         let permit = tokio::select! {
             biased;
             _ = stop.cancelled() => return Err(closed()),
-            permit = self.semaphore.clone().acquire_owned() => {
+            permit = self.0.semaphore.clone().acquire_owned() => {
                 permit.map_err(|_| closed())?
             }
         };
-        if stop.is_cancelled() || closed_flag.load(Ordering::Acquire) {
-            drop(permit);
+        // Register in-flight execution before re-checking `closed` (SeqCst) so
+        // `begin_close`/`drain` (set `closed`, close semaphore, load `active`)
+        // cannot observe `active == 0` while this read proceeds into storage.
+        self.0.active.fetch_add(1, Ordering::SeqCst);
+        let guard = ReadLaneGuard {
+            lane: Arc::clone(&self.0),
+            permit: Some(permit),
+        };
+        if self.0.closed.load(Ordering::SeqCst)
+            || stop.is_cancelled()
+            || closed_flag.load(Ordering::Acquire)
+        {
+            drop(guard);
             return Err(closed());
         }
-        Ok(permit)
+        Ok(guard)
+    }
+
+    pub(crate) fn begin_close(&self) {
+        self.0.closed.store(true, Ordering::SeqCst);
+        self.0.semaphore.close();
     }
 
     pub(crate) async fn drain(&self) {
-        if self.max_permits == 0 {
-            self.semaphore.close();
-            return;
-        }
-        if let Ok(permits) = self.semaphore.acquire_many(self.max_permits).await {
-            self.semaphore.close();
-            drop(permits);
-        } else {
-            self.semaphore.close();
+        self.begin_close();
+        loop {
+            let notified = self.0.drained.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            if self.0.active.load(Ordering::SeqCst) == 0 {
+                return;
+            }
+            notified.await;
         }
     }
 
     #[cfg(test)]
     pub(crate) fn max_permits(&self) -> u32 {
-        self.max_permits
+        self.0.max_permits
     }
 }
 
@@ -220,6 +265,10 @@ impl Owner {
             // Budget: 2 auth + 2 item reads = 4 == SQLITE_READ_POOL_MAX_CONNECTIONS.
             (2, 2)
         };
+        let file_auth_reads = ReadLane::new(file_auth_permits);
+        let item_reads = ReadLane::new(item_read_permits);
+        let actor_file_auth_reads = file_auth_reads.clone();
+        let actor_item_reads = item_reads.clone();
         let (tx, mut rx) = mpsc::channel(16);
         let (changed, change_version) = watch::channel(0u64);
         let (events, notifications) = watch::channel(Ok(()));
@@ -257,6 +306,11 @@ impl Owner {
                     }
                 }
                 drop(changes);
+                // Close both concurrent read lanes and wait for every admitted read
+                // to finish before closing the shared database pools, even if
+                // Owner::close() was dropped mid-flight or Owner was dropped directly.
+                actor_file_auth_reads.drain().await;
+                actor_item_reads.drain().await;
                 store.close().await.map_err(storage_error)
             },
             || Err(closed()),
@@ -275,8 +329,8 @@ impl Owner {
             auto_select_bodies: watch::channel(None).0,
             tx,
             read_handle,
-            file_auth_reads: ReadLane::new(file_auth_permits),
-            item_reads: ReadLane::new(item_read_permits),
+            file_auth_reads,
+            item_reads,
             change_version,
             changes: notifications,
             identity,
@@ -461,9 +515,11 @@ impl Owner {
             None => None,
         };
         self.body_sync_queues.begin_close();
+        self.file_auth_reads.begin_close();
+        self.item_reads.begin_close();
         self.stop.cancel();
         self.close_item_peers().await;
-        // Drain every in-flight concurrent read before the actor invokes store.close().
+        // Drain every admitted concurrent read (the actor also drains before store.close()).
         self.file_auth_reads.drain().await;
         self.item_reads.drain().await;
         let result = self.done.wait().await;
@@ -498,6 +554,8 @@ impl Drop for Owner {
         }
         self.stats.closed.store(true, Ordering::Release);
         self.body_sync_queues.begin_close();
+        self.file_auth_reads.begin_close();
+        self.item_reads.begin_close();
         self.stop.cancel();
     }
 }

@@ -314,10 +314,13 @@ fn count_item_witnesses(predicate: &ItemPredicate) -> usize {
             target_predicate,
             ..
         } => 1 + count_edge_witnesses(edge_predicate) + count_item_witnesses(target_predicate),
+        ItemPredicate::Scope { scope } => usize::from(!matches!(
+            scope,
+            ItemQueryScope::All | ItemQueryScope::Reachable { .. }
+        )),
         ItemPredicate::Ids { .. }
         | ItemPredicate::Title { .. }
-        | ItemPredicate::FileHash { .. }
-        | ItemPredicate::Scope { .. } => 0,
+        | ItemPredicate::FileHash { .. } => 0,
     }
 }
 
@@ -429,6 +432,14 @@ impl QuerySource {
             resolved_names: HashMap::new(),
             resolved_paths: HashMap::new(),
         }
+    }
+
+    #[cfg(test)]
+    pub(super) fn current_for_query(backend: DbBackend, query: &ItemQuery) -> Self {
+        let mut source = Self::current_for_backend(backend);
+        source.pg_fence_sublinks = backend == DbBackend::Postgres
+            && count_item_witnesses(&query.predicate) > PG_MAX_PULLUP_WITNESSES;
+        source
     }
 
     pub(super) async fn resolve(tx: &DatabaseTransaction, key: &ItemSpaceKey) -> ItemResult<Self> {

@@ -203,6 +203,7 @@ pub(super) async fn item_query_page_tx(
     query: &ItemQuery,
 ) -> ItemResult<ItemQueryPage> {
     let result = async {
+        enable_postgres_custom_plan(&tx).await?;
         let input = QuerySource::resolve_for_query(&tx, key, query).await?;
         graph_schema::require_value_indexes(&tx, key, query, &input).await?;
         let (select, binding) = selection(&input, key, request, query, tx.get_database_backend())?;

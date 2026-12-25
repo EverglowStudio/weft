@@ -429,3 +429,147 @@ async fn postgres_failed_initialization_drains_and_service_open_does_not_provisi
         Err(StoreError::Schema)
     ));
 }
+
+#[tokio::test]
+async fn sqlite_pinned_read_handle_uses_pinned_snapshot_and_isolates_late_publication_table() {
+    use crate::items::{
+        ItemContentKind, ItemFile, ItemFilter, ItemMutation, ItemProperties, ItemQuery,
+        ItemQueryPageRequest, ItemQueryScope, ItemSpaceKey, LocalFileState, LocalFileStatus,
+    };
+
+    let dir = tempfile::tempdir().unwrap();
+    let url = format!("sqlite:{}", dir.path().join("pinned-handle.db").display());
+    let store = Store::open(&url).await.unwrap();
+    let key = ItemSpaceKey {
+        app_id: "pinned-test".into(),
+        workspace_id: "ws-pinned".into(),
+    };
+    let hash = "d".repeat(64);
+    let mutated = store
+        .item_mutate(
+            &key,
+            "seed-file",
+            None,
+            &[ItemMutation::Create {
+                temp_id: "f1".into(),
+                kind: ItemContentKind::File,
+                types: vec!["app:file".into()],
+                title: "Pinned File".into(),
+                properties: ItemProperties::new(),
+                file: Some(ItemFile {
+                    hash: hash.clone(),
+                    size: 128,
+                    media_type: "application/octet-stream".into(),
+                }),
+            }],
+        )
+        .await
+        .unwrap();
+    let item_id = mutated.created_items["f1"].clone();
+    store
+        .item_set_local_file(
+            &key,
+            &LocalFileState {
+                item_id: item_id.clone(),
+                hash: hash.clone(),
+                source_pairing_id: None,
+                selected: true,
+                status: LocalFileStatus::Ready,
+                verified_bytes: 128,
+            },
+        )
+        .await
+        .unwrap();
+
+    // Capture a pinned read snapshot BEFORE weft_publication_object exists.
+    let snapshot = store.pin_item_reads(&key).await.unwrap();
+
+    // Create publication tables on the primary writer connection AFTER the snapshot opened.
+    store
+        .connection()
+        .execute_unprepared(
+            "CREATE TABLE weft_publication_object (
+                namespace TEXT NOT NULL,
+                publication_scope TEXT NOT NULL,
+                canonical_id TEXT NOT NULL,
+                item_id TEXT NOT NULL
+            );
+            CREATE TABLE weft_publication_scope (
+                namespace TEXT NOT NULL,
+                publication_scope TEXT NOT NULL,
+                plugin_id TEXT NOT NULL,
+                app_id TEXT NOT NULL,
+                workspace_id TEXT NOT NULL
+            );",
+        )
+        .await
+        .unwrap();
+
+    // Live Store + ReadHandle observe the new publication tables cleanly.
+    let live_auth = store
+        .authorize_ready_file_hash(&key, &hash)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        store
+            .read_handle()
+            .authorize_ready_file_hash(&key, &hash)
+            .await
+            .unwrap(),
+        Some(live_auth.clone())
+    );
+
+    // Inside the older pinned 1-connection snapshot, read_handle() must reuse the
+    // pinned transaction (no pool exhaustion) and check table presence inside that
+    // older schema snapshot (no `no such table: weft_publication_object` error).
+    snapshot
+        .read(async |pinned| {
+            let handle = pinned.read_handle();
+            assert!(!handle.concurrent_reads());
+            let item = handle.item_get(&key, &item_id).await.unwrap().unwrap();
+            assert_eq!(item.summary.title, "Pinned File");
+            let snap = handle.item_snapshot(&key, &item_id).await.unwrap();
+            assert_eq!(snap.item.summary.id, item_id);
+            let page = handle
+                .item_query_page(
+                    &key,
+                    &ItemQueryPageRequest {
+                        query: ItemQuery {
+                            scope: ItemQueryScope::All,
+                            predicate: ItemFilter::default().into(),
+                            order: vec![],
+                        },
+                        after: String::new(),
+                        limit: 16,
+                        paths: vec![],
+                    },
+                )
+                .await
+                .unwrap();
+            assert_eq!(page.total, 1);
+
+            let pinned_store_auth = pinned
+                .authorize_ready_file_hash(&key, &hash)
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(pinned_store_auth, live_auth);
+            let pinned_handle_auth = handle
+                .authorize_ready_file_hash(&key, &hash)
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(pinned_handle_auth, live_auth);
+            assert!(
+                handle
+                    .verify_file_hash_authorization(&key, &hash, &pinned_handle_auth)
+                    .await
+                    .unwrap()
+            );
+        })
+        .await;
+
+    drop(snapshot);
+    store.close().await.unwrap();
+}

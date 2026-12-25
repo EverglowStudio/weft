@@ -114,7 +114,7 @@ pub(super) fn matching(
                 .from(input.table_as(QueryTable::Type, &alias))
                 .cond_where(condition)
                 .to_owned();
-            if input.backend() == DbBackend::Sqlite {
+            if input.fence_value_witness() {
                 select.and_where(Expr::exists(witness).eq(Expr::Constant(true.into())));
             } else {
                 select.and_where(Expr::exists(witness));
@@ -146,7 +146,7 @@ pub(super) fn matching(
                 .to_owned();
             // Bounds on an array may be satisfied by different members. Keep
             // EXISTS scalar on SQLite so it cannot expand multi-value witnesses.
-            if input.backend() == DbBackend::Sqlite {
+            if input.fence_value_witness() {
                 select.and_where(Expr::exists(witness).eq(Expr::Constant(true.into())));
             } else {
                 select.and_where(Expr::exists(witness));
@@ -293,5 +293,64 @@ mod tests {
                 canonical.build(PostgresQueryBuilder)
             );
         }
+    }
+
+    #[test]
+    fn postgres_high_fanout_simple_owner_fences_extra_witnesses_without_fencing_small_queries() {
+        let small = query(ItemScalar::Integer(60));
+        let small_pg = QuerySource::current_for_query(DbBackend::Postgres, &small);
+        let small_sql = combined_matching(&small_pg, &key(), &small)
+            .unwrap()
+            .to_string(PostgresQueryBuilder);
+        assert!(
+            !small_sql.contains(") = TRUE"),
+            "small simple-owner query must keep bare EXISTS on PostgreSQL: {small_sql}"
+        );
+
+        // >8 witnesses (2 types + 1 lower bound + 1 Eq + 8 upper bounds = 12 witnesses)
+        // must fence every extra EXISTS in simple_owners::matching on PostgreSQL.
+        let mut properties = vec![
+            ItemPropertyFilter {
+                path: vec!["rank".into()],
+                operator: ItemPropertyOperator::Gte,
+                value: ItemScalar::Integer(1),
+            },
+            ItemPropertyFilter {
+                path: vec!["kind".into()],
+                operator: ItemPropertyOperator::Eq,
+                value: ItemScalar::String("video".into()),
+            },
+        ];
+        for bound in 10..18 {
+            properties.push(ItemPropertyFilter {
+                path: vec!["rank".into()],
+                operator: ItemPropertyOperator::Lte,
+                value: ItemScalar::Integer(bound),
+            });
+        }
+        let high_fanout = ItemQuery {
+            scope: ItemQueryScope::All,
+            predicate: ItemFilter {
+                types: vec!["work".into(), "featured".into()],
+                properties,
+            }
+            .into(),
+            order: vec![ItemQueryOrder::Shuffle { seed: 9 }],
+        };
+        let fenced_pg = QuerySource::current_for_query(DbBackend::Postgres, &high_fanout);
+        let fenced_sql = combined_matching(&fenced_pg, &key(), &high_fanout)
+            .unwrap()
+            .to_string(PostgresQueryBuilder);
+        // 1 extra type witness + 8 extra property witnesses = 9 fenced EXISTS.
+        assert_eq!(
+            fenced_sql.matches("EXISTS(").count(),
+            9,
+            "unexpected EXISTS count: {fenced_sql}"
+        );
+        assert_eq!(
+            fenced_sql.matches(") = TRUE").count(),
+            9,
+            "every extra simple-owner witness must be fenced on high-fanout PG query: {fenced_sql}"
+        );
     }
 }

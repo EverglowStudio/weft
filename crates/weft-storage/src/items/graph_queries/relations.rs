@@ -450,7 +450,12 @@ pub(super) fn membership(
                 true,
             );
             query.expr(Expr::val(1));
-            Expr::exists(query).not()
+            let exists = if input.fence_sublink() {
+                Expr::exists(query).eq(Expr::Constant(true.into()))
+            } else {
+                Expr::exists(query)
+            };
+            exists.not()
         }
         ItemQueryScope::Children { parent, relation }
         | ItemQueryScope::Parents {
@@ -467,7 +472,11 @@ pub(super) fn membership(
             query
                 .expr(Expr::val(1))
                 .and_where(target.eq(physical_keys::uuid_bytes(parent)?));
-            Expr::exists(query)
+            if input.fence_sublink() {
+                Expr::exists(query).eq(Expr::Constant(true.into()))
+            } else {
+                Expr::exists(query)
+            }
         }
     })
 }

@@ -629,16 +629,20 @@ pub(super) fn apply_candidate(
             col("candidate", "type_id").eq(input.name_expr_in(input.space(key), type_id)),
         );
     }
-    let mut gate = Cond::all();
+    let mut gate_exprs = Vec::new();
     for type_id in types {
         if !gated && Some(type_id) == type_candidate {
             continue;
         }
         let mut exists = owner_query(input, QueryTable::Type, "ft", &OwnerRef::item("i"));
         exists.and_where(col("ft", "type_id").eq(input.name_expr_in(input.space(key), type_id)));
-        let condition = Expr::exists(exists);
+        let condition = if input.fence_sublink() {
+            Expr::exists(exists).eq(Expr::Constant(true.into()))
+        } else {
+            Expr::exists(exists)
+        };
         if gated {
-            gate = gate.add(condition);
+            gate_exprs.push(condition);
         } else {
             query.and_where(condition);
         }
@@ -651,12 +655,12 @@ pub(super) fn apply_candidate(
         }
         let condition = owner_property_witness(input, key, &OwnerRef::item("i"), property)?;
         if gated {
-            gate = gate.add(condition);
+            gate_exprs.push(condition);
         } else {
             query.and_where(condition);
         }
     }
-    Ok(gated.then_some(gate))
+    Ok(gated.then(|| balanced_all(&gate_exprs)))
 }
 
 #[cfg(test)]

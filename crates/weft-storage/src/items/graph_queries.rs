@@ -613,6 +613,20 @@ pub(crate) async fn begin_item_read_snapshot(
     Ok(db!(connection.begin_with_config(isolation, access))?)
 }
 
+pub(super) async fn enable_postgres_custom_plan(tx: &DatabaseTransaction) -> ItemResult<()> {
+    // Graph/EAV dictionary columns (type_id, relation_id, path_id) are heavily
+    // skewed across types in the same table. Enforce custom plans strictly for
+    // the current read-only Item query transaction so dense executions never
+    // trap sparse queries in a generic plan without leaking session-wide.
+    if tx.get_database_backend() == DbBackend::Postgres {
+        db!(tx.execute_raw(sea_orm::Statement::from_string(
+            DbBackend::Postgres,
+            "SET LOCAL plan_cache_mode = force_custom_plan",
+        )))?;
+    }
+    Ok(())
+}
+
 async fn item_query_prepared_tx(
     tx: DatabaseTransaction,
     key: &ItemSpaceKey,
@@ -624,6 +638,7 @@ async fn item_query_prepared_tx(
 ) -> ItemResult<(DatabaseTransaction, Prepared)> {
     let backend = tx.get_database_backend();
     let prepared = async {
+        enable_postgres_custom_plan(&tx).await?;
         let input = QuerySource::resolve_for_query(&tx, key, query).await?;
         if expected.is_some_and(|expected| input.version() != expected) {
             return Err(ItemError::StaleVersion);

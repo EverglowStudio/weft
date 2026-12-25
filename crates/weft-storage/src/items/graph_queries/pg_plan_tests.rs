@@ -72,7 +72,7 @@ fn pg_literal(value: &sea_orm::sea_query::Value) -> String {
 }
 
 async fn explain_execute(
-    conn: &sea_orm::DatabaseConnection,
+    conn: &impl sea_orm::ConnectionTrait,
     stmt_name: &str,
     values: &sea_orm::sea_query::Values,
 ) -> (Vec<String>, f64, u64) {
@@ -114,6 +114,31 @@ async fn explain_execute(
         }
     }
     (lines, exec_ms, shared_buffers)
+}
+
+async fn show_plan_cache_mode(conn: &impl sea_orm::ConnectionTrait) -> String {
+    conn.query_one_raw(Statement::from_string(
+        DbBackend::Postgres,
+        "SHOW plan_cache_mode",
+    ))
+    .await
+    .unwrap()
+    .unwrap()
+    .try_get("", "plan_cache_mode")
+    .unwrap()
+}
+
+async fn explain_execute_in_item_tx(
+    conn: &sea_orm::DatabaseConnection,
+    stmt_name: &str,
+    values: &sea_orm::sea_query::Values,
+) -> (Vec<String>, f64, u64) {
+    let tx = begin_item_read_snapshot(conn).await.unwrap();
+    enable_postgres_custom_plan(&tx).await.unwrap();
+    assert_eq!(show_plan_cache_mode(&tx).await, "force_custom_plan");
+    let result = explain_execute(&tx, stmt_name, values).await;
+    tx.rollback().await.unwrap();
+    result
 }
 
 async fn analyze_all(conn: &sea_orm::DatabaseConnection) {
@@ -220,28 +245,18 @@ async fn postgres_a1_sparse_definition_paging_custom_and_generic_plans() {
         tx.commit().await.unwrap();
     }
 
-    // Verify Store::open applies plan_cache_mode = force_custom_plan on PostgreSQL.
-    let mode: String = store
-        .connection()
-        .query_one_raw(Statement::from_string(
-            DbBackend::Postgres,
-            "SHOW plan_cache_mode",
-        ))
-        .await
-        .unwrap()
-        .unwrap()
-        .try_get("", "plan_cache_mode")
-        .unwrap();
-    assert_eq!(mode, "force_custom_plan");
+    // Verify Store::open keeps PostgreSQL session plan_cache_mode at default `auto`
+    // (custom-plan enforcement is strictly transaction-local via SET LOCAL).
+    assert_eq!(show_plan_cache_mode(store.connection()).await, "auto");
 
-    // Single dedicated connection mirroring Store's PostgreSQL connection options
-    // so PREPARE/EXECUTE exercises PG's exact server plan cache on one session.
+    // Single dedicated connection with default session settings (`plan_cache_mode = auto`)
+    // so PREPARE/EXECUTE exercises PG's exact server plan cache across transactions.
     let mut opts = sea_orm::ConnectOptions::new(url.clone());
     opts.max_connections(1)
         .min_connections(1)
-        .sqlx_logging(false)
-        .map_sqlx_postgres_opts(|pg| pg.options([("plan_cache_mode", "force_custom_plan")]));
+        .sqlx_logging(false);
     let single = Database::connect(opts).await.unwrap();
+    assert_eq!(show_plan_cache_mode(&single).await, "auto");
     analyze_all(&single).await;
 
     let make_req = |type_name: &str| ItemQueryPageRequest {
@@ -307,6 +322,13 @@ async fn postgres_a1_sparse_definition_paging_custom_and_generic_plans() {
     assert_eq!(not_absent.total, (DENSE_COUNT + 18 + 14 + 104) as u64);
     assert_eq!(not_absent.page.entries.len(), 10);
 
+    // Verify running item_query_page and item_query did NOT leak plan_cache_mode session-wide.
+    let _ = store
+        .item_query(&key, &make_req("app:def_a").query, "", 16)
+        .await
+        .unwrap();
+    assert_eq!(show_plan_cache_mode(store.connection()).await, "auto");
+
     // Build exact SQL + bound values via QuerySource::resolve_for_query + page::selection.
     let build_stmt = |type_name: String| {
         let store_ref = &store;
@@ -343,7 +365,7 @@ async fn postgres_a1_sparse_definition_paging_custom_and_generic_plans() {
         .collect::<Vec<_>>()
         .join(", ");
 
-    // (a) Repeated sparse executions (10x on same prepared statement)
+    // (a) Repeated sparse executions (10x on same prepared statement in item-query transactions)
     single
         .execute_raw(Statement::from_string(
             DbBackend::Postgres,
@@ -353,7 +375,7 @@ async fn postgres_a1_sparse_definition_paging_custom_and_generic_plans() {
         .unwrap();
     eprintln!("=== A1(a): 10x repeated sparse (app:def_a, 18 rows) ===");
     for i in 1..=10 {
-        let (plan, ms, bufs) = explain_execute(&single, "a1_sparse", &sparse_vals).await;
+        let (plan, ms, bufs) = explain_execute_in_item_tx(&single, "a1_sparse", &sparse_vals).await;
         if i == 1 || i == 6 || i == 10 {
             eprintln!("--- sparse run #{i}: {ms:.3} ms, shared_bufs={bufs} ---");
             for line in &plan {
@@ -366,6 +388,11 @@ async fn postgres_a1_sparse_definition_paging_custom_and_generic_plans() {
             "sparse run #{i} must not scan weft_item_natural:\n{joined}"
         );
     }
+    assert_eq!(
+        show_plan_cache_mode(&single).await,
+        "auto",
+        "SET LOCAL plan_cache_mode must reset to auto after transaction end"
+    );
 
     // (b) Dense-first (6x) then sparse (5x) on the SAME prepared statement (PG generic-plan trap!)
     single
@@ -377,7 +404,7 @@ async fn postgres_a1_sparse_definition_paging_custom_and_generic_plans() {
         .unwrap();
     eprintln!("=== A1(b): dense 6x (15,000 rows) -> sparse 5x (18 rows) on SAME statement ===");
     for i in 1..=6 {
-        let (plan, ms, bufs) = explain_execute(&single, "a1_mixed", &dense_vals).await;
+        let (plan, ms, bufs) = explain_execute_in_item_tx(&single, "a1_mixed", &dense_vals).await;
         if i == 1 || i == 6 {
             eprintln!("--- dense run #{i}: {ms:.3} ms, shared_bufs={bufs} ---");
             for line in &plan {
@@ -386,7 +413,7 @@ async fn postgres_a1_sparse_definition_paging_custom_and_generic_plans() {
         }
     }
     for i in 1..=5 {
-        let (plan, ms, bufs) = explain_execute(&single, "a1_mixed", &sparse_vals).await;
+        let (plan, ms, bufs) = explain_execute_in_item_tx(&single, "a1_mixed", &sparse_vals).await;
         eprintln!("--- post-dense sparse run #{i}: {ms:.3} ms, shared_bufs={bufs} ---");
         if i == 1 || i == 5 {
             for line in &plan {
@@ -403,6 +430,11 @@ async fn postgres_a1_sparse_definition_paging_custom_and_generic_plans() {
             "post-dense sparse run #{i} touched too many buffers ({bufs}):\n{joined}"
         );
     }
+    assert_eq!(
+        show_plan_cache_mode(&single).await,
+        "auto",
+        "SET LOCAL plan_cache_mode must stay scoped to read transactions"
+    );
 
     // (c) force_generic_plan
     single
@@ -841,4 +873,187 @@ async fn postgres_a3_media_analyzer_query_plans_and_sqlite_parity() {
     sqlite.close().await.unwrap();
     single.close().await.unwrap();
     store.close().await.unwrap();
+}
+
+#[tokio::test]
+#[ignore = "requires a fresh isolated WEFT_TEST_DATABASE_URL PostgreSQL 18 fixture"]
+async fn postgres_p1_6_high_fanout_simple_owner_shuffle_and_pg_catalog_auth() {
+    let url = std::env::var("WEFT_TEST_DATABASE_URL").expect("WEFT_TEST_DATABASE_URL");
+    Store::migrate(&url).await.unwrap();
+    let pg = Store::open(&url).await.unwrap();
+    let sqlite = Store::open("sqlite::memory:").await.unwrap();
+    let key = ItemSpaceKey {
+        app_id: "pg-p1-6".into(),
+        workspace_id: uuid::Uuid::now_v7().to_string(),
+    };
+
+    let mut mutations = vec![prop_index("rank"), prop_index("kind")];
+    let file_hash = "e".repeat(64);
+    for i in 0..30 {
+        let types = if i % 2 == 0 {
+            vec!["work".into(), "featured".into()]
+        } else {
+            vec!["work".into()]
+        };
+        let kind = if i % 3 == 0 { "video" } else { "image" };
+        mutations.push(ItemMutation::Create {
+            temp_id: format!("item-{i}"),
+            kind: if i == 0 {
+                ItemContentKind::File
+            } else {
+                ItemContentKind::Metadata
+            },
+            types,
+            title: format!("item-{i:02}"),
+            properties: serde_json::from_value(json!({
+                "rank": [i as i64, (i + 20) as i64],
+                "kind": kind,
+            }))
+            .unwrap(),
+            file: (i == 0).then(|| ItemFile {
+                hash: file_hash.clone(),
+                size: 64,
+                media_type: "video/mp4".into(),
+            }),
+        });
+    }
+    let pg_mut = pg
+        .item_mutate(&key, "seed", None, &mutations)
+        .await
+        .unwrap();
+    sqlite
+        .item_mutate(&key, "seed", None, &mutations)
+        .await
+        .unwrap();
+
+    // Verify P1-4 pg_catalog.pg_class check works on PG 18 both before and after
+    // weft_publication_object creation.
+    let file_id = pg_mut.created_items["item-0"].clone();
+    pg.item_set_local_file(
+        &key,
+        &LocalFileState {
+            item_id: file_id,
+            hash: file_hash.clone(),
+            source_pairing_id: None,
+            selected: true,
+            status: LocalFileStatus::Ready,
+            verified_bytes: 64,
+        },
+    )
+    .await
+    .unwrap();
+    let auth_before = pg
+        .read_handle()
+        .authorize_ready_file_hash(&key, &file_hash)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(
+        pg.read_handle()
+            .verify_file_hash_authorization(&key, &file_hash, &auth_before)
+            .await
+            .unwrap()
+    );
+    pg.connection()
+        .execute_unprepared(
+            "CREATE TABLE IF NOT EXISTS weft_publication_object (
+                namespace TEXT NOT NULL,
+                publication_scope TEXT NOT NULL,
+                canonical_id TEXT NOT NULL,
+                item_id TEXT NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS weft_publication_scope (
+                namespace TEXT NOT NULL,
+                publication_scope TEXT NOT NULL,
+                plugin_id TEXT NOT NULL,
+                app_id TEXT NOT NULL,
+                workspace_id TEXT NOT NULL
+            );",
+        )
+        .await
+        .unwrap();
+    assert!(
+        pg.read_handle()
+            .verify_file_hash_authorization(&key, &file_hash, &auth_before)
+            .await
+            .unwrap()
+    );
+
+    // P1-6: High-fanout (>8 witnesses) simple-owner shuffle query.
+    let mut properties = vec![
+        ItemPropertyFilter {
+            path: vec!["rank".into()],
+            operator: ItemPropertyOperator::Gte,
+            value: ItemScalar::Integer(1),
+        },
+        ItemPropertyFilter {
+            path: vec!["kind".into()],
+            operator: ItemPropertyOperator::Eq,
+            value: ItemScalar::String("video".into()),
+        },
+    ];
+    for bound in 12..24 {
+        properties.push(ItemPropertyFilter {
+            path: vec!["rank".into()],
+            operator: ItemPropertyOperator::Lte,
+            value: ItemScalar::Integer(bound),
+        });
+    }
+    let req = ItemQueryPageRequest {
+        query: ItemQuery {
+            scope: ItemQueryScope::All,
+            predicate: ItemFilter {
+                types: vec!["work".into(), "featured".into()],
+                properties,
+            }
+            .into(),
+            order: vec![ItemQueryOrder::Shuffle { seed: 42 }],
+        },
+        after: String::new(),
+        limit: 128,
+        paths: vec![],
+    };
+
+    // Confirm resolved PG SQL fences every extra EXISTS witness in simple_owners.
+    let normalized = req.query.normalized().unwrap();
+    let tx = pg.item_query_snapshot().await.unwrap();
+    let input = QuerySource::resolve_for_query(&tx, &key, &normalized)
+        .await
+        .unwrap();
+    let (select, _) =
+        page::selection(&input, &key, &req, &normalized, DbBackend::Postgres).unwrap();
+    tx.rollback().await.unwrap();
+    let (sql, _) = select.build(PostgresQueryBuilder);
+    let exists_count = sql.matches("EXISTS(").count();
+    assert!(exists_count >= 13, "expected high-fanout EXISTS: {sql}");
+    assert_eq!(
+        sql.matches(") = TRUE").count(),
+        exists_count,
+        "all high-fanout simple-owner EXISTS must be fenced on PG: {sql}"
+    );
+
+    // Execute on both PG 18 and SQLite and assert identical totals & matched titles.
+    let pg_page = pg.item_query_page(&key, &req).await.unwrap();
+    let sq_page = sqlite.item_query_page(&key, &req).await.unwrap();
+    assert_eq!(pg_page.total, sq_page.total);
+    assert!(pg_page.total > 0);
+    let mut pg_titles: Vec<_> = pg_page
+        .page
+        .entries
+        .iter()
+        .map(|e| e.item.title.clone())
+        .collect();
+    let mut sq_titles: Vec<_> = sq_page
+        .page
+        .entries
+        .iter()
+        .map(|e| e.item.title.clone())
+        .collect();
+    pg_titles.sort();
+    sq_titles.sort();
+    assert_eq!(pg_titles, sq_titles);
+    assert_eq!(show_plan_cache_mode(pg.connection()).await, "auto");
+
+    sqlite.close().await.unwrap();
+    pg.close().await.unwrap();
 }

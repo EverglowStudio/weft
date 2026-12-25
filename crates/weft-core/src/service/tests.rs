@@ -804,6 +804,134 @@ async fn sqlite_file_read_lanes_isolate_auth_from_actor_and_slow_queries_and_dra
 }
 
 #[tokio::test]
+async fn unpolled_queued_read_does_not_block_close_and_active_read_drains_before_pool_close() {
+    use std::task::{Context, Poll};
+
+    let root = tempfile::tempdir().unwrap();
+    let space = ItemSpaceKey {
+        app_id: "lane-shutdown".into(),
+        workspace_id: "ws-shutdown".into(),
+    };
+    let hash = "c".repeat(64);
+
+    // Phase 1 (P1-2): a queued read polled once and retained without repolling
+    // (even after permits are released into the semaphore queue) must never
+    // block Owner::close(), and must fail closed when polled afterward.
+    {
+        let url = format!("sqlite:{}", root.path().join("stalled-waiter.db").display());
+        let owner = Owner::open(&url).await.unwrap();
+        let (_item_id, _version) = seed_ready_file_item(&owner, &space, &hash).await;
+
+        let g1 = owner
+            .file_auth_reads
+            .acquire(&owner.stop, &owner.stats.closed)
+            .await
+            .unwrap();
+        let g2 = owner
+            .file_auth_reads
+            .acquire(&owner.stop, &owner.stats.closed)
+            .await
+            .unwrap();
+
+        let mut stalled = Box::pin(owner.authorize_ready_file_hash(space.clone(), hash.clone()));
+        let waker = futures::task::noop_waker_ref();
+        let mut cx = Context::from_waker(waker);
+        assert!(
+            matches!(stalled.as_mut().poll(&mut cx), Poll::Pending),
+            "third auth read must wait while both lane permits are held"
+        );
+
+        // Release both permits so Tokio hands one to `stalled` in its FIFO queue
+        // without repolling `stalled`. Shutdown must still complete immediately.
+        drop(g1);
+        drop(g2);
+
+        tokio::time::timeout(WAIT, owner.close())
+            .await
+            .unwrap()
+            .unwrap();
+
+        let err = stalled.await.unwrap_err();
+        assert_eq!(err.code, crate::ErrorCode::FailedPrecondition);
+    }
+
+    // Phase 2 (P1-1): even when Owner::close() cancels `stop` and is dropped
+    // mid-flight so the actor immediately exits its loop, the actor must drain
+    // every admitted concurrent read strictly before calling store.close().
+    {
+        let url = format!("sqlite:{}", root.path().join("actor-drain.db").display());
+        let owner = Owner::open(&url).await.unwrap();
+        let (_item_id, _version) = seed_ready_file_item(&owner, &space, &hash).await;
+        let expected_auth = owner
+            .authorize_ready_file_hash(space.clone(), hash.clone())
+            .await
+            .unwrap()
+            .unwrap();
+
+        let (entered_tx, entered_rx) = oneshot::channel::<()>();
+        let (proceed_tx, proceed_rx) = oneshot::channel::<()>();
+        let owner_read = owner.clone();
+        let space_read = space.clone();
+        let hash_read = hash.clone();
+        let active_read = tokio::spawn(async move {
+            owner_read
+                .run_file_auth_read(move |handle| {
+                    Box::pin(async move {
+                        let _ = entered_tx.send(());
+                        let _ = proceed_rx.await;
+                        // Execute a real read AFTER stop.cancel() has woken the actor
+                        // to exit; this fails if store.close() closed the pool early.
+                        handle
+                            .authorize_ready_file_hash(&space_read, &hash_read)
+                            .await
+                            .map_err(crate::items::error)
+                    })
+                })
+                .await
+        });
+
+        tokio::time::timeout(WAIT, entered_rx)
+            .await
+            .unwrap()
+            .unwrap();
+
+        // Start close(), drive it until stop.cancel() fires, then DROP the close future
+        // mid-flight so ONLY the actor's own drain protects store.close().
+        {
+            let mut close_fut = Box::pin(owner.close());
+            tokio::select! {
+                _ = &mut close_fut => panic!("close() finished while an admitted read was active"),
+                _ = owner.stop.cancelled() => {}
+            }
+            drop(close_fut);
+        }
+
+        // Yield so the actor observes cancellation, exits its loop, and blocks
+        // on its own ReadLane::drain() ahead of store.close().
+        for _ in 0..8 {
+            tokio::task::yield_now().await;
+        }
+        assert!(
+            owner.done.completed().is_none(),
+            "actor must not finish store.close() while an admitted read is active"
+        );
+
+        proceed_tx.send(()).unwrap();
+        let observed = tokio::time::timeout(WAIT, active_read)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert_eq!(observed, Some(expected_auth));
+
+        tokio::time::timeout(WAIT, owner.done.wait())
+            .await
+            .unwrap()
+            .unwrap();
+    }
+}
+
+#[tokio::test]
 async fn sqlite_memory_uses_actor_fallback_without_pool_timeout() {
     let owner = Owner::open("sqlite::memory:").await.unwrap();
     assert!(!owner.read_handle.concurrent_reads());
