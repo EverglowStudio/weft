@@ -1068,25 +1068,19 @@ async fn cursor_and_admission_contract(store: &Store) {
             .entries
             .is_empty()
     );
-    // Long, distinct text values bind both their search prefix and complete
-    // suffix. This exercises the SQL limit independently of scalar AST limits.
-    query_filter(&mut bindings).properties = (0..64)
-        .map(|n| {
-            eq(
-                &["rating"],
-                ItemScalar::String(format!("{}-{n}", "x".repeat(64))),
-            )
-        })
-        .collect();
-    relation_edge_filter(query_relation(&mut bindings, 0)).properties = (64..128)
-        .map(|n| {
-            eq(
-                &["rating"],
-                ItemScalar::String(format!("{}-{n}", "e".repeat(64))),
-            )
-        })
-        .collect();
+    // Prefix path-leaf checks bind lower/upper search keys and exact bounds
+    // alongside resolved dictionary IDs, exercising the SQL binding budget
+    // independently of scalar AST limits.
+    query_filter(&mut bindings).properties.clear();
+    relation_edge_filter(query_relation(&mut bindings, 0))
+        .properties
+        .clear();
     let mut predicates = vec![bindings.predicate];
+    predicates.extend((0..128).map(|n| ItemPredicate::PathLeaf {
+        path: vec!["rating".into()],
+        value: format!("leaf-{n}"),
+        prefix: true,
+    }));
     predicates.extend((0..15).map(|index| ItemPredicate::Scope {
         scope: ItemQueryScope::Reachable {
             root: root.clone(),

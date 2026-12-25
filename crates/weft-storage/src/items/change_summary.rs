@@ -442,6 +442,75 @@ async fn check_version(
     Ok(())
 }
 
+async fn checked_summary_page_tx(
+    tx: DatabaseTransaction,
+    key: &ItemSpaceKey,
+    from: &ItemReadVersion,
+    expected: &ItemReadVersion,
+    end: u64,
+    include_multi: bool,
+    properties_relevant: impl Fn(&ItemChangeSummary) -> bool,
+) -> ItemResult<Option<ItemChangeSummaryPage>> {
+    let result = async {
+        check_version(&tx, key, expected).await?;
+        if from.epoch != expected.epoch || end < from.change_head || end > expected.change_head {
+            return Ok(None);
+        }
+        let count = std::cmp::min(end - from.change_head, MAX_CHANGE_SUMMARY_BATCHES);
+        if count == 0 {
+            return Ok(Some(ItemChangeSummaryPage {
+                through: from.clone(),
+                summary: Box::new(ItemChangeSummary::default()),
+            }));
+        }
+        read_summary_page(&tx, key, from, count, include_multi, properties_relevant).await
+    }
+    .await;
+    queries::finish_read(tx, result).await
+}
+
+impl crate::ItemReadHandle {
+    pub async fn item_change_summary_page(
+        &self,
+        key: &ItemSpaceKey,
+        from: &ItemReadVersion,
+        expected: &ItemReadVersion,
+    ) -> ItemResult<Option<ItemChangeSummaryPage>> {
+        self.item_change_summary_page_through_filtered(
+            key,
+            from,
+            expected,
+            expected.change_head,
+            |_| true,
+        )
+        .await
+    }
+
+    pub async fn item_change_summary_page_through_filtered(
+        &self,
+        key: &ItemSpaceKey,
+        from: &ItemReadVersion,
+        expected: &ItemReadVersion,
+        end: u64,
+        properties_relevant: impl Fn(&ItemChangeSummary) -> bool,
+    ) -> ItemResult<Option<ItemChangeSummaryPage>> {
+        let tx = self.item_query_snapshot().await?;
+        checked_summary_page_tx(tx, key, from, expected, end, false, properties_relevant).await
+    }
+
+    pub async fn item_change_summary_window_through_filtered(
+        &self,
+        key: &ItemSpaceKey,
+        from: &ItemReadVersion,
+        expected: &ItemReadVersion,
+        end: u64,
+        properties_relevant: impl Fn(&ItemChangeSummary) -> bool,
+    ) -> ItemResult<Option<ItemChangeSummaryPage>> {
+        let tx = self.item_query_snapshot().await?;
+        checked_summary_page_tx(tx, key, from, expected, end, true, properties_relevant).await
+    }
+}
+
 impl Store {
     /// Check whether a pinned projection can be published after intervening
     /// additions. A missing witness or an edit to an existing record invalidates
@@ -594,23 +663,16 @@ impl Store {
         properties_relevant: impl Fn(&ItemChangeSummary) -> bool,
     ) -> ItemResult<Option<ItemChangeSummaryPage>> {
         let tx = self.item_query_snapshot().await?;
-        let result = async {
-            check_version(&tx, key, expected).await?;
-            if from.epoch != expected.epoch || end < from.change_head || end > expected.change_head
-            {
-                return Ok(None);
-            }
-            let count = std::cmp::min(end - from.change_head, MAX_CHANGE_SUMMARY_BATCHES);
-            if count == 0 {
-                return Ok(Some(ItemChangeSummaryPage {
-                    through: from.clone(),
-                    summary: Box::new(ItemChangeSummary::default()),
-                }));
-            }
-            read_summary_page(&tx, key, from, count, include_multi, properties_relevant).await
-        }
-        .await;
-        queries::finish_read(tx, result).await
+        checked_summary_page_tx(
+            tx,
+            key,
+            from,
+            expected,
+            end,
+            include_multi,
+            properties_relevant,
+        )
+        .await
     }
 
     /// The version and both indexed directions are returned by a single read

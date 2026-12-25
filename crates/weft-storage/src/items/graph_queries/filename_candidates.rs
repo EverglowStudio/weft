@@ -120,6 +120,7 @@ fn rows(
                     col(alias, "owner_kind").eq(Expr::Constant(OwnerKind::Item.as_i64().into())),
                 )
                 .cond_where(filters::property_condition(
+                    input,
                     alias,
                     property,
                     input.dictionary_space(key),

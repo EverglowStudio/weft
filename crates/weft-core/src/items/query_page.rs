@@ -12,9 +12,9 @@ impl ItemAccess {
         &self,
         request: QueryItemPage,
     ) -> Result<ItemQueryPage, ConnectError> {
-        self.submit(false, move |store| {
+        self.run_item_read(move |reads| {
             Box::pin(async move {
-                store
+                reads
                     .item_query_page(&request.space, &request.request)
                     .await
                     .map_err(error)

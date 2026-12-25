@@ -3,6 +3,23 @@ use super::*;
 use sea_orm::sea_query::UnionType;
 use std::collections::BTreeSet;
 
+fn group_slice(all: bool, values: &[Cond]) -> Cond {
+    // SeaQuery folds a flat Condition linearly into left-associated Binary
+    // Exprs, whose unoptimized prepare_expr recursion overflows a 2 MiB stack
+    // on 128+ conjuncts. Keep small groups flat and balance large ones to
+    // O(log N) depth.
+    if values.len() <= 8 {
+        return values.iter().cloned().fold(
+            if all { Cond::all() } else { Cond::any() },
+            |condition, value| condition.add(value),
+        );
+    }
+    let mid = values.len() / 2;
+    let base = if all { Cond::all() } else { Cond::any() };
+    base.add(group_slice(all, &values[..mid]))
+        .add(group_slice(all, &values[mid..]))
+}
+
 fn group(all: bool, values: impl IntoIterator<Item = Cond>) -> Cond {
     // Spell out empty groups. This remains correct when embedded in NOT and
     // avoids relying on a builder's omission of an empty WHERE condition.
@@ -10,10 +27,7 @@ fn group(all: bool, values: impl IntoIterator<Item = Cond>) -> Cond {
     if values.is_empty() {
         return Cond::all().add(Expr::val(all));
     }
-    values.into_iter().fold(
-        if all { Cond::all() } else { Cond::any() },
-        |condition, value| condition.add(value),
-    )
+    group_slice(all, &values)
 }
 
 fn conjuncts<'a>(
@@ -106,13 +120,17 @@ pub(super) fn item(
             };
             let local = compile(local)?;
             let residual = compile(residual)?;
-            if guard {
-                // An ordinary AND lets the planner visit graph evidence before
-                // selective owner predicates. CASE makes the residual lazy and
-                // prevents SQLite from hoisting those owner EXISTS into later
-                // joins. Compile each conjunct once; every leaf is two-valued.
-                // Keep the residual in a condition, not a boolean-valued AND:
-                // SQLite can still short-circuit its remaining graph clauses.
+            if guard && input.backend() == DbBackend::Sqlite {
+                // On SQLite, an ordinary AND lets the planner visit graph
+                // evidence before selective owner predicates. CASE makes the
+                // residual lazy and prevents SQLite from hoisting those owner
+                // EXISTS into later joins. Compile each conjunct once; every
+                // leaf is two-valued. Keep the residual in a condition, not a
+                // boolean-valued AND: SQLite can still short-circuit its
+                // remaining graph clauses.
+                // On PostgreSQL, CASE WHEN is an optimization barrier that
+                // prevents pulling up EXISTS/NOT EXISTS into Semi/Anti Joins,
+                // so emit standard AND instead.
                 let matched: Expr = Expr::case(group(true, residual), Expr::Constant(true.into()))
                     .finally(Expr::Constant(false.into()))
                     .into();
@@ -155,7 +173,7 @@ pub(super) fn item(
         .not(),
         ItemPredicate::Filter { filter } => {
             if candidate == Some(filter) {
-                Cond::all().add(Expr::val(true))
+                Cond::all().add(Expr::Constant(true.into()))
             } else {
                 filters::condition(input, filter, key, &OwnerRef::item(owner))?
             }
@@ -181,7 +199,11 @@ pub(super) fn item(
                     input.dictionary_space(key),
                 )?)
                 .to_owned();
-            Cond::all().add(Expr::exists(exists).eq(Expr::Constant(true.into())))
+            if input.fence_value_witness() {
+                Cond::all().add(Expr::exists(exists).eq(Expr::Constant(true.into())))
+            } else {
+                Cond::all().add(Expr::exists(exists))
+            }
         }
         ItemPredicate::PropertyState { property, state } => Cond::all().add(filters::presence(
             input,
@@ -209,6 +231,7 @@ pub(super) fn item(
                     depth,
                     &filter.relation,
                     filter.direction,
+                    true,
                 );
                 let targets = filter
                     .targets
@@ -268,7 +291,7 @@ pub(super) fn item(
             target_predicate,
         } => {
             let (mut query, alias, node, _) =
-                relations::evidence(input, key, owner, depth, relation, *direction);
+                relations::evidence(input, key, owner, depth, relation, *direction, false);
             query
                 .expr(Expr::val(1))
                 .cond_where(edge(input, edge_predicate, key, &alias)?)
@@ -281,7 +304,12 @@ pub(super) fn item(
                     depth + 1,
                     None,
                 )?);
-            Cond::all().add(Expr::exists(query))
+            let exists = if input.fence_sublink() {
+                Expr::exists(query).eq(Expr::Constant(true.into()))
+            } else {
+                Expr::exists(query)
+            };
+            Cond::all().add(exists)
         }
     })
 }
@@ -628,12 +656,11 @@ mod guard_tests {
     use super::*;
 
     #[test]
-    fn required_owner_filters_guard_residual_once_without_extra_bindings() {
+    fn required_owner_filters_guard_residual_on_sqlite_and_emit_and_on_postgres() {
         let key = ItemSpaceKey {
             app_id: "app".into(),
             workspace_id: "space".into(),
         };
-        let input = QuerySource::current();
         let local: ItemPredicate = ItemFilter {
             types: vec!["local-type".into()],
             properties: vec![ItemPropertyFilter {
@@ -659,51 +686,66 @@ mod guard_tests {
                 },
             ],
         };
-        let guarded = item(&input, &tree, &key, "i", None, 0, None).unwrap();
-        let ordinary = group(
-            true,
-            [
-                item(&input, &local, &key, "i", None, 0, None).unwrap(),
-                item(&input, &residual, &key, "i", None, 0, None).unwrap(),
-            ],
-        );
-        let select = |condition| {
-            Query::select()
-                .expr(Expr::val(1))
-                .from(input.table_as(QueryTable::Item, "i"))
-                .cond_where(condition)
-                .to_owned()
-        };
-        let guarded = select(guarded);
-        let ordinary = select(ordinary);
-        for (sql, plain, bindings, plain_bindings) in [
-            (
-                guarded.to_string(SqliteQueryBuilder),
-                ordinary.to_string(SqliteQueryBuilder),
-                guarded.build(SqliteQueryBuilder).1,
-                ordinary.build(SqliteQueryBuilder).1,
-            ),
-            (
-                guarded.to_string(PostgresQueryBuilder),
-                ordinary.to_string(PostgresQueryBuilder),
-                guarded.build(PostgresQueryBuilder).1,
-                ordinary.build(PostgresQueryBuilder).1,
-            ),
-        ] {
-            let when = sql.find("CASE WHEN").unwrap();
-            let then = sql.find(" THEN ").unwrap();
-            assert!(
-                when < sql.find("local-type").unwrap() && sql.find("local-value").unwrap() < then,
-                "{sql}"
+        for backend in [DbBackend::Sqlite, DbBackend::Postgres] {
+            let input = QuerySource::current_for_backend(backend);
+            let compiled = item(&input, &tree, &key, "i", None, 0, None).unwrap();
+            let ordinary = group(
+                true,
+                [
+                    item(&input, &local, &key, "i", None, 0, None).unwrap(),
+                    item(&input, &residual, &key, "i", None, 0, None).unwrap(),
+                ],
             );
-            assert!(then < sql.find("residual-relation").unwrap(), "{sql}");
-            let residual_when = then + sql[then..].find("CASE WHEN").unwrap();
-            let residual_then = residual_when + sql[residual_when..].find(" THEN ").unwrap();
-            assert!(
-                residual_when < sql.find("residual-relation").unwrap()
-                    && sql.find("residual-relation").unwrap() < residual_then,
-                "residual must remain a lazy condition: {sql}"
-            );
+            let select = |condition| {
+                Query::select()
+                    .expr(Expr::val(1))
+                    .from(input.table_as(QueryTable::Item, "i"))
+                    .cond_where(condition)
+                    .to_owned()
+            };
+            let compiled = select(compiled);
+            let ordinary = select(ordinary);
+            let (sql, plain, bindings, plain_bindings) = match backend {
+                DbBackend::Sqlite => (
+                    compiled.to_string(SqliteQueryBuilder),
+                    ordinary.to_string(SqliteQueryBuilder),
+                    compiled.build(SqliteQueryBuilder).1,
+                    ordinary.build(SqliteQueryBuilder).1,
+                ),
+                DbBackend::Postgres => (
+                    compiled.to_string(PostgresQueryBuilder),
+                    ordinary.to_string(PostgresQueryBuilder),
+                    compiled.build(PostgresQueryBuilder).1,
+                    ordinary.build(PostgresQueryBuilder).1,
+                ),
+                _ => unreachable!(),
+            };
+            if backend == DbBackend::Sqlite {
+                let when = sql.find("CASE WHEN").unwrap();
+                let then = sql.find(" THEN ").unwrap();
+                assert!(
+                    when < sql.find("local-type").unwrap()
+                        && sql.find("local-value").unwrap() < then,
+                    "{sql}"
+                );
+                assert!(then < sql.find("residual-relation").unwrap(), "{sql}");
+                let residual_when = then + sql[then..].find("CASE WHEN").unwrap();
+                let residual_then = residual_when + sql[residual_when..].find(" THEN ").unwrap();
+                assert!(
+                    residual_when < sql.find("residual-relation").unwrap()
+                        && sql.find("residual-relation").unwrap() < residual_then,
+                    "residual must remain a lazy condition on SQLite: {sql}"
+                );
+            } else {
+                assert_eq!(
+                    sql, plain,
+                    "PostgreSQL must emit standard AND without an outer CASE WHEN barrier: {sql}"
+                );
+                assert!(
+                    !sql.contains(") = TRUE"),
+                    "PostgreSQL must not block SubLink pullup with EXISTS(...) = TRUE: {sql}"
+                );
+            }
             for marker in [
                 "local-type",
                 "local-value",
@@ -713,7 +755,7 @@ mod guard_tests {
                 assert_eq!(
                     sql.matches(marker).count(),
                     plain.matches(marker).count(),
-                    "{marker}: {sql}"
+                    "{backend:?} {marker}: {sql}"
                 );
             }
             assert_eq!(bindings.0.len(), plain_bindings.0.len());

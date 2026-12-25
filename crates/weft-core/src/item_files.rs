@@ -135,16 +135,15 @@ impl Owner {
                 "hash must be 64 lowercase hexadecimal characters",
             ));
         }
-        self.item_access()
-            .submit(false, move |store| {
-                Box::pin(async move {
-                    store
-                        .authorize_ready_file_hash(&space, &hash)
-                        .await
-                        .map_err(items::error)
-                })
+        self.run_file_auth_read(move |reads| {
+            Box::pin(async move {
+                reads
+                    .authorize_ready_file_hash(&space, &hash)
+                    .await
+                    .map_err(items::error)
             })
-            .await
+        })
+        .await
     }
 
     /// Only a version binding for a scoped peer read, never authority to read local CAS.
@@ -153,16 +152,15 @@ impl Owner {
         space: ItemSpaceKey,
         hash: String,
     ) -> Result<Option<(u64, crate::items::FileHashAuthorization)>, ConnectError> {
-        self.item_access()
-            .submit(false, move |store| {
-                Box::pin(async move {
-                    store
-                        .missing_file_binding(&space, &hash)
-                        .await
-                        .map_err(items::error)
-                })
+        self.run_file_auth_read(move |reads| {
+            Box::pin(async move {
+                reads
+                    .missing_file_binding(&space, &hash)
+                    .await
+                    .map_err(items::error)
             })
-            .await
+        })
+        .await
     }
 
     /// Revalidate a previously issued `FileHashAuthorization` against live storage state,
@@ -183,16 +181,15 @@ impl Owner {
                 "hash must be 64 lowercase hexadecimal characters",
             ));
         }
-        self.item_access()
-            .submit(false, move |store| {
-                Box::pin(async move {
-                    store
-                        .verify_file_hash_authorization(&space, &hash, &expected)
-                        .await
-                        .map_err(items::error)
-                })
+        self.run_file_auth_read(move |reads| {
+            Box::pin(async move {
+                reads
+                    .verify_file_hash_authorization(&space, &hash, &expected)
+                    .await
+                    .map_err(items::error)
             })
-            .await
+        })
+        .await
     }
 
     /// The stream holds actor access only; dropping the last Owner still stops its runtime.

@@ -28,6 +28,62 @@ pub trait OwnerCloseHook: std::any::Any + Send + Sync {
     fn close(&self) -> StorageFuture<'_, Result<(), ConnectError>>;
 }
 
+/// A bounded semaphore lane for concurrent storage reads outside the serialized actor.
+#[derive(Clone)]
+pub(crate) struct ReadLane {
+    semaphore: Arc<tokio::sync::Semaphore>,
+    max_permits: u32,
+}
+
+impl ReadLane {
+    fn new(max_permits: u32) -> Self {
+        Self {
+            semaphore: Arc::new(tokio::sync::Semaphore::new(max_permits as usize)),
+            max_permits,
+        }
+    }
+
+    pub(crate) async fn acquire(
+        &self,
+        stop: &CancellationToken,
+        closed_flag: &std::sync::atomic::AtomicBool,
+    ) -> Result<tokio::sync::OwnedSemaphorePermit, ConnectError> {
+        if stop.is_cancelled() || closed_flag.load(Ordering::Acquire) {
+            return Err(closed());
+        }
+        let permit = tokio::select! {
+            biased;
+            _ = stop.cancelled() => return Err(closed()),
+            permit = self.semaphore.clone().acquire_owned() => {
+                permit.map_err(|_| closed())?
+            }
+        };
+        if stop.is_cancelled() || closed_flag.load(Ordering::Acquire) {
+            drop(permit);
+            return Err(closed());
+        }
+        Ok(permit)
+    }
+
+    pub(crate) async fn drain(&self) {
+        if self.max_permits == 0 {
+            self.semaphore.close();
+            return;
+        }
+        if let Ok(permits) = self.semaphore.acquire_many(self.max_permits).await {
+            self.semaphore.close();
+            drop(permits);
+        } else {
+            self.semaphore.close();
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn max_permits(&self) -> u32 {
+        self.max_permits
+    }
+}
+
 pub struct Owner {
     pub(crate) body_activities: Arc<crate::items::BodyActivities>,
     pub(crate) body_sync_queues: Arc<crate::item_body_sync::observation::BodySyncQueues>,
@@ -41,6 +97,9 @@ pub struct Owner {
     pub(crate) item_pull_pause: Arc<crate::item_sync::PullPauseRegistry>,
     pub(crate) auto_select_bodies: watch::Sender<Option<crate::items::BodySelectionPolicy>>,
     pub(crate) tx: mpsc::Sender<Operation>,
+    pub(crate) read_handle: weft_storage::ItemReadHandle,
+    pub(crate) file_auth_reads: ReadLane,
+    pub(crate) item_reads: ReadLane,
     pub(crate) change_version: watch::Receiver<u64>,
     changes: watch::Receiver<Result<(), ConnectError>>,
     identity: String,
@@ -151,6 +210,16 @@ impl Owner {
                 return Err(storage_error(error));
             }
         };
+        let read_handle = store.read_handle();
+        let (file_auth_permits, item_read_permits) = if !read_handle.concurrent_reads() {
+            (0, 0)
+        } else if read_handle.backend() == weft_storage::sea_orm::DbBackend::Postgres {
+            // Budget: 1 LISTEN + 1 actor + 6 auth + 4 item reads = 12 <= 16.
+            (6, 4)
+        } else {
+            // Budget: 2 auth + 2 item reads = 4 == SQLITE_READ_POOL_MAX_CONNECTIONS.
+            (2, 2)
+        };
         let (tx, mut rx) = mpsc::channel(16);
         let (changed, change_version) = watch::channel(0u64);
         let (events, notifications) = watch::channel(Ok(()));
@@ -205,6 +274,9 @@ impl Owner {
             item_pull_pause: Arc::new(crate::item_sync::PullPauseRegistry::default()),
             auto_select_bodies: watch::channel(None).0,
             tx,
+            read_handle,
+            file_auth_reads: ReadLane::new(file_auth_permits),
+            item_reads: ReadLane::new(item_read_permits),
             change_version,
             changes: notifications,
             identity,
@@ -266,8 +338,37 @@ impl Owner {
             .map_err(|_| closed())?;
         receive.await.map_err(|_| closed())?
     }
+    /// Run a file authorization read on its dedicated concurrent lane when backed
+    /// by a concurrent read pool (PostgreSQL or file-backed SQLite WAL), falling
+    /// back to the serialized actor on single-connection in-memory SQLite or wasm32.
+    pub(crate) async fn run_file_auth_read<T, F>(&self, operation: F) -> Result<T, ConnectError>
+    where
+        T: Send + 'static,
+        F: for<'a> FnOnce(
+                &'a weft_storage::ItemReadHandle,
+            ) -> StorageFuture<'a, Result<T, ConnectError>>
+            + Send
+            + 'static,
+    {
+        self.ensure_open()?;
+        if !self.read_handle.concurrent_reads() {
+            return self
+                .storage(move |store| {
+                    let handle = store.read_handle();
+                    Box::pin(async move { operation(&handle).await })
+                })
+                .await;
+        }
+        let permit = self
+            .file_auth_reads
+            .acquire(&self.stop, &self.stats.closed)
+            .await?;
+        let result = operation(&self.read_handle).await;
+        drop(permit);
+        result
+    }
     pub fn ensure_open(&self) -> Result<(), ConnectError> {
-        if self.stop.is_cancelled() || self.stats.closed.load(Ordering::Relaxed) {
+        if self.stop.is_cancelled() || self.stats.closed.load(Ordering::Acquire) {
             Err(closed())
         } else {
             Ok(())
@@ -314,7 +415,7 @@ impl Owner {
     }
 
     pub async fn close(&self) -> Result<(), ConnectError> {
-        self.stats.closed.store(true, Ordering::Relaxed);
+        self.stats.closed.store(true, Ordering::Release);
         #[cfg(not(target_arch = "wasm32"))]
         let hooks = {
             let hooks = self.close_hooks.lock().unwrap().clone();
@@ -362,6 +463,9 @@ impl Owner {
         self.body_sync_queues.begin_close();
         self.stop.cancel();
         self.close_item_peers().await;
+        // Drain every in-flight concurrent read before the actor invokes store.close().
+        self.file_auth_reads.drain().await;
+        self.item_reads.drain().await;
         let result = self.done.wait().await;
         #[cfg(not(target_arch = "wasm32"))]
         if let Some(error) = hook_error {
@@ -392,6 +496,7 @@ impl Drop for Owner {
         if let Some(files) = self.managed_files.get_mut().unwrap().as_ref() {
             files.begin_close();
         }
+        self.stats.closed.store(true, Ordering::Release);
         self.body_sync_queues.begin_close();
         self.stop.cancel();
     }

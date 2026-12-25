@@ -8,6 +8,8 @@ mod filters;
 mod normalize;
 pub(in crate::items) mod ordering;
 mod page;
+#[cfg(all(test, feature = "postgres", not(target_arch = "wasm32")))]
+mod pg_plan_tests;
 pub(super) mod predicates;
 mod relations;
 mod simple_owners;
@@ -438,15 +440,19 @@ fn apply_matching(
         candidate.map(|candidate| candidate.filter),
     )?;
     if let Some(gate) = filter_gate {
-        // The complete selected range filter must pass before graph evidence.
-        // It is compiled once; the canonical residual keeps its satisfied marker.
-        let matched: Expr = Expr::case(predicate, Expr::Constant(true.into()))
-            .finally(Expr::Constant(false.into()))
-            .into();
-        let guarded: Expr = Expr::case(gate, matched)
-            .finally(Expr::Constant(false.into()))
-            .into();
-        select.cond_where(Cond::all().add(guarded));
+        if input.backend() == DbBackend::Sqlite {
+            // The complete selected range filter must pass before graph evidence.
+            // It is compiled once; the canonical residual keeps its satisfied marker.
+            let matched: Expr = Expr::case(predicate, Expr::Constant(true.into()))
+                .finally(Expr::Constant(false.into()))
+                .into();
+            let guarded: Expr = Expr::case(gate, matched)
+                .finally(Expr::Constant(false.into()))
+                .into();
+            select.cond_where(Cond::all().add(guarded));
+        } else {
+            select.cond_where(Cond::all().add(gate).add(predicate));
+        }
     } else {
         select.cond_where(predicate);
     }
@@ -590,6 +596,209 @@ impl ItemQuery {
     }
 }
 
+pub(crate) async fn begin_item_read_snapshot(
+    connection: &sea_orm::DatabaseConnection,
+) -> ItemResult<DatabaseTransaction> {
+    // PostgreSQL needs repeatable-read to bind declaration admission to the
+    // query snapshot. SQLite's deferred read transaction already does this,
+    // including the synchronous OPFS driver; it never acquires a write lock.
+    let (isolation, access) = if connection.get_database_backend() == DbBackend::Postgres {
+        (
+            Some(IsolationLevel::RepeatableRead),
+            Some(AccessMode::ReadOnly),
+        )
+    } else {
+        (None, None)
+    };
+    Ok(db!(connection.begin_with_config(isolation, access))?)
+}
+
+async fn item_query_prepared_tx(
+    tx: DatabaseTransaction,
+    key: &ItemSpaceKey,
+    expected: Option<&ItemReadVersion>,
+    query: &ItemQuery,
+    after: &str,
+    limit: u32,
+    mode: QueryMode,
+) -> ItemResult<(DatabaseTransaction, Prepared)> {
+    let backend = tx.get_database_backend();
+    let prepared = async {
+        let input = QuerySource::resolve_for_query(&tx, key, query).await?;
+        if expected.is_some_and(|expected| input.version() != expected) {
+            return Err(ItemError::StaleVersion);
+        }
+        let mut plan = page_candidate_plan(query);
+        let mut prepared = prepare_query(&input, backend, key, query, after, limit, &plan)?;
+        graph_schema::require_value_indexes(&tx, key, query, &input).await?;
+        let mut replan = false;
+        let probe = if prepared.has_edge
+            || plan.filename.is_some()
+            || predicates::has_ids(&query.predicate)
+            || predicates::has_title(&query.predicate)
+        {
+            None
+        } else if query.order.is_empty() {
+            filters::candidate(&query.predicate, &query.order)
+        } else if matches!(query.order.first(), Some(ItemQueryOrder::Title { .. }))
+            || matches!(query.scope, ItemQueryScope::Reachable { .. })
+        {
+            filters::equality_candidate(&query.predicate)
+        } else {
+            None
+        };
+        if let Some(candidate) = probe
+            && filters::small_candidate(&input, &tx, key, candidate).await?
+        {
+            plan.filter = Some(candidate);
+            plan.relation = None;
+            plan.reverse_reachable = true;
+            replan = true;
+        }
+        // A wide default driver was never installed. Its complete
+        // predicate therefore remains active on the Item UUID stream.
+        if let Some(candidate) = plan.relation {
+            if relations::small_candidate(&input, &tx, key, candidate).await? {
+                plan.reverse_reachable = matches!(query.scope, ItemQueryScope::Reachable { .. });
+                replan = plan.reverse_reachable;
+            } else {
+                let single_shuffle =
+                    matches!(query.order.as_slice(), [ItemQueryOrder::Shuffle { .. }]);
+                let fallback = if single_shuffle {
+                    filters::candidate(&query.predicate, &query.order)
+                        .filter(|candidate| candidate.has_property_driver())
+                } else {
+                    None
+                };
+                // Raw overflow may be parallel evidence for few Items. A
+                // bare Type does not justify replacing a Shuffle relation.
+                // Keep the existing complete property/range fallback and
+                // non-Shuffle policy; overflow never proves reverse scope.
+                if !single_shuffle || fallback.is_some() {
+                    plan.relation = None;
+                    plan.filter = fallback;
+                    replan = true;
+                }
+            }
+        }
+        if plan.filter.is_none()
+            && plan.filename.is_none()
+            && plan.relation.is_none()
+            && !plan.reverse_reachable
+            && matches!(
+                query.order.as_slice(),
+                [ItemQueryOrder::Title { .. } | ItemQueryOrder::Time { .. }]
+            )
+            && relations::small_descendants(&input, &tx, key, &query.scope).await?
+        {
+            plan.small_descendants = true;
+            replan = true;
+        }
+        if replan {
+            prepared = prepare_query(&input, backend, key, query, after, limit, &plan)?;
+        }
+        if plan.filter.is_none()
+            && plan.filename.is_none()
+            && plan.relation.is_none()
+            && !plan.small_descendants
+            && !plan.reverse_reachable
+            && matches!(query.scope, ItemQueryScope::Reachable { .. })
+        {
+            let cursor = ordering::decode(after, &prepared.binding, query)?;
+            if let Some(mut select) =
+                ordering::prefix_select(&input, key, query, cursor.as_ref(), limit)?
+            {
+                apply_matching(
+                    &input,
+                    &mut select,
+                    key,
+                    query,
+                    false,
+                    &CandidatePlan {
+                        reverse_reachable: true,
+                        ..CandidatePlan::default()
+                    },
+                )?;
+                prepared.prefix_proof =
+                    select_if_sufficient(&tx, &mut prepared, select, &mode, limit).await?;
+            }
+            // Keep the cheap bounded prefix first. Only its same-snapshot
+            // insufficiency permits the unbounded present-time stream.
+            if prepared.prefix_proof == Some(false)
+                && let Some(select) =
+                    ordering::forward_time_select(&input, key, query, cursor.as_ref(), limit)?
+            {
+                prepared.forward_time_proof =
+                    select_if_sufficient(&tx, &mut prepared, select, &mode, limit).await?;
+            }
+        }
+        Ok(prepared)
+    }
+    .await;
+    match prepared {
+        Ok(prepared) => Ok((tx, prepared)),
+        Err(error) => {
+            db!(tx.rollback())?;
+            Err(error)
+        }
+    }
+}
+
+pub(super) async fn query_live_tx(
+    tx: DatabaseTransaction,
+    key: &ItemSpaceKey,
+    expected: Option<&ItemReadVersion>,
+    query: &ItemQuery,
+    after: &str,
+    limit: u32,
+) -> ItemResult<ItemList> {
+    let (tx, prepared) =
+        item_query_prepared_tx(tx, key, expected, query, after, limit, QueryMode::Page).await?;
+    let result = async {
+        let mut rows = match prepared.ordered_rows {
+            Some(rows) => rows,
+            None => db!(tx.query_all(&prepared.select))?,
+        };
+        let has_more = rows.len() > limit as usize;
+        rows.truncate(limit as usize);
+        let mut through = after.to_owned();
+        let mut entries = Vec::with_capacity(rows.len());
+        for row in rows {
+            let entry = ItemEntry {
+                item: queries::summary(&row)?,
+                edge: if prepared.has_edge {
+                    Some(queries::edge_value(&row)?)
+                } else {
+                    None
+                },
+            };
+            through = ordering::encode(&prepared.binding, &prepared.query, &row, &entry)?;
+            entries.push(entry);
+        }
+        Ok(ItemList {
+            entries,
+            through,
+            has_more,
+        })
+    }
+    .await;
+    queries::finish_read(tx, result).await
+}
+
+impl crate::ItemReadHandle {
+    pub async fn item_query(
+        &self,
+        key: &ItemSpaceKey,
+        query: &ItemQuery,
+        after: &str,
+        limit: u32,
+    ) -> ItemResult<ItemList> {
+        let query = normalize::query(query)?;
+        let tx = self.item_query_snapshot().await?;
+        query_live_tx(tx, key, None, &query, after, limit).await
+    }
+}
+
 impl Store {
     async fn item_query_prepared(
         &self,
@@ -600,129 +809,9 @@ impl Store {
         limit: u32,
         mode: QueryMode,
     ) -> ItemResult<(DatabaseTransaction, Prepared)> {
-        let backend = self.connection.get_database_backend();
         let query = normalize::query(query)?;
         let tx = self.item_query_snapshot().await?;
-        let prepared = async {
-            let input = QuerySource::resolve(&tx, key).await?;
-            if expected.is_some_and(|expected| input.version() != expected) {
-                return Err(ItemError::StaleVersion);
-            }
-            let mut plan = page_candidate_plan(&query);
-            let mut prepared = prepare_query(&input, backend, key, &query, after, limit, &plan)?;
-            graph_schema::require_value_indexes(&tx, key, &query, &input).await?;
-            let mut replan = false;
-            let probe = if prepared.has_edge
-                || plan.filename.is_some()
-                || predicates::has_ids(&query.predicate)
-                || predicates::has_title(&query.predicate)
-            {
-                None
-            } else if query.order.is_empty() {
-                filters::candidate(&query.predicate, &query.order)
-            } else if matches!(query.order.first(), Some(ItemQueryOrder::Title { .. }))
-                || matches!(query.scope, ItemQueryScope::Reachable { .. })
-            {
-                filters::equality_candidate(&query.predicate)
-            } else {
-                None
-            };
-            if let Some(candidate) = probe
-                && filters::small_candidate(&input, &tx, key, candidate).await?
-            {
-                plan.filter = Some(candidate);
-                plan.relation = None;
-                plan.reverse_reachable = true;
-                replan = true;
-            }
-            // A wide default driver was never installed. Its complete
-            // predicate therefore remains active on the Item UUID stream.
-            if let Some(candidate) = plan.relation {
-                if relations::small_candidate(&input, &tx, key, candidate).await? {
-                    plan.reverse_reachable =
-                        matches!(query.scope, ItemQueryScope::Reachable { .. });
-                    replan = plan.reverse_reachable;
-                } else {
-                    let single_shuffle =
-                        matches!(query.order.as_slice(), [ItemQueryOrder::Shuffle { .. }]);
-                    let fallback = if single_shuffle {
-                        filters::candidate(&query.predicate, &query.order)
-                            .filter(|candidate| candidate.has_property_driver())
-                    } else {
-                        None
-                    };
-                    // Raw overflow may be parallel evidence for few Items. A
-                    // bare Type does not justify replacing a Shuffle relation.
-                    // Keep the existing complete property/range fallback and
-                    // non-Shuffle policy; overflow never proves reverse scope.
-                    if !single_shuffle || fallback.is_some() {
-                        plan.relation = None;
-                        plan.filter = fallback;
-                        replan = true;
-                    }
-                }
-            }
-            if plan.filter.is_none()
-                && plan.filename.is_none()
-                && plan.relation.is_none()
-                && !plan.reverse_reachable
-                && matches!(
-                    query.order.as_slice(),
-                    [ItemQueryOrder::Title { .. } | ItemQueryOrder::Time { .. }]
-                )
-                && relations::small_descendants(&input, &tx, key, &query.scope).await?
-            {
-                plan.small_descendants = true;
-                replan = true;
-            }
-            if replan {
-                prepared = prepare_query(&input, backend, key, &query, after, limit, &plan)?;
-            }
-            if plan.filter.is_none()
-                && plan.filename.is_none()
-                && plan.relation.is_none()
-                && !plan.small_descendants
-                && !plan.reverse_reachable
-                && matches!(query.scope, ItemQueryScope::Reachable { .. })
-            {
-                let cursor = ordering::decode(after, &prepared.binding, &query)?;
-                if let Some(mut select) =
-                    ordering::prefix_select(&input, key, &query, cursor.as_ref(), limit)?
-                {
-                    apply_matching(
-                        &input,
-                        &mut select,
-                        key,
-                        &query,
-                        false,
-                        &CandidatePlan {
-                            reverse_reachable: true,
-                            ..CandidatePlan::default()
-                        },
-                    )?;
-                    prepared.prefix_proof =
-                        select_if_sufficient(&tx, &mut prepared, select, &mode, limit).await?;
-                }
-                // Keep the cheap bounded prefix first. Only its same-snapshot
-                // insufficiency permits the unbounded present-time stream.
-                if prepared.prefix_proof == Some(false)
-                    && let Some(select) =
-                        ordering::forward_time_select(&input, key, &query, cursor.as_ref(), limit)?
-                {
-                    prepared.forward_time_proof =
-                        select_if_sufficient(&tx, &mut prepared, select, &mode, limit).await?;
-                }
-            }
-            Ok(prepared)
-        }
-        .await;
-        match prepared {
-            Ok(prepared) => Ok((tx, prepared)),
-            Err(error) => {
-                db!(tx.rollback())?;
-                Err(error)
-            }
-        }
+        item_query_prepared_tx(tx, key, expected, &query, after, limit, mode).await
     }
 
     /// Begin an Item read transaction, nesting inside a pinned snapshot
@@ -732,18 +821,7 @@ impl Store {
         if let Some(snapshot) = &self.item_read_snapshot {
             return Ok(snapshot.tx.begin().await?);
         }
-        // PostgreSQL needs repeatable-read to bind declaration admission to the
-        // query snapshot. SQLite's deferred read transaction already does this,
-        // including the synchronous OPFS driver; it never acquires a write lock.
-        let (isolation, access) = if self.connection.get_database_backend() == DbBackend::Postgres {
-            (
-                Some(IsolationLevel::RepeatableRead),
-                Some(AccessMode::ReadOnly),
-            )
-        } else {
-            (None, None)
-        };
-        Ok(db!(self.connection.begin_with_config(isolation, access))?)
+        begin_item_read_snapshot(&self.connection).await
     }
 
     /// Query live metadata without loading bodies, checkpoints or a whole graph.
@@ -780,38 +858,9 @@ impl Store {
         after: &str,
         limit: u32,
     ) -> ItemResult<ItemList> {
-        let (tx, prepared) = self
-            .item_query_prepared(key, expected, query, after, limit, QueryMode::Page)
-            .await?;
-        let result = async {
-            let mut rows = match prepared.ordered_rows {
-                Some(rows) => rows,
-                None => db!(tx.query_all(&prepared.select))?,
-            };
-            let has_more = rows.len() > limit as usize;
-            rows.truncate(limit as usize);
-            let mut through = after.to_owned();
-            let mut entries = Vec::with_capacity(rows.len());
-            for row in rows {
-                let entry = ItemEntry {
-                    item: queries::summary(&row)?,
-                    edge: if prepared.has_edge {
-                        Some(queries::edge_value(&row)?)
-                    } else {
-                        None
-                    },
-                };
-                through = ordering::encode(&prepared.binding, &prepared.query, &row, &entry)?;
-                entries.push(entry);
-            }
-            Ok(ItemList {
-                entries,
-                through,
-                has_more,
-            })
-        }
-        .await;
-        queries::finish_read(tx, result).await
+        let query = normalize::query(query)?;
+        let tx = self.item_query_snapshot().await?;
+        query_live_tx(tx, key, expected, &query, after, limit).await
     }
 
     /// Explain the same admitted query and snapshot contract as item_query.

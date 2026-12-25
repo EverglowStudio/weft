@@ -808,6 +808,15 @@ async fn assert_item_org_and_watch_rpcs_denied(
         &format!("changes({tag})"),
     );
     assert_denied(
+        item_rpc
+            .change_summary_page(pb::ItemChangeSummaryPageRequest {
+                space: raw_space.clone().into(),
+                ..Default::default()
+            })
+            .await,
+        &format!("change_summary_page({tag})"),
+    );
+    assert_denied(
         client.item_rebuild(target.key.clone()).await,
         &format!("rebuild({tag})"),
     );

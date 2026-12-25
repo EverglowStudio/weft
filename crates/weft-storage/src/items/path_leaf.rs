@@ -1,5 +1,5 @@
 //! Byte-exact last-component predicates over existing Property EAV rows.
-use super::{ItemError, ItemResult, physical_keys, query_source::QuerySource};
+use super::{ItemError, ItemResult, query_source::QuerySource};
 use sea_orm::{
     DbBackend,
     sea_query::{Alias, Cond, Expr, ExprTrait, Func},
@@ -139,7 +139,7 @@ pub(super) fn condition(
     )
     .eq(Expr::Constant(0_i32.into()));
     let mut result = Cond::all()
-        .add(column("path_id").eq(physical_keys::path_expr(space, path)?))
+        .add(column("path_id").eq(input.path_expr_in(space, path)?))
         .add(no_nul);
     let seek = |condition: Expr| {
         if backend == DbBackend::Sqlite {

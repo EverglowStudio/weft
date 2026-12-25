@@ -1,9 +1,13 @@
 //! Table bindings for a live metadata query snapshot.
-use super::{ItemError, ItemReadVersion, ItemResult, ItemSpaceKey, physical_keys::OwnerKind};
+use super::{
+    ItemEdgePredicate, ItemError, ItemFilter, ItemPredicate, ItemQuery, ItemQueryOrder,
+    ItemQueryScope, ItemReadVersion, ItemResult, ItemSpaceKey, physical_keys::OwnerKind,
+};
 use sea_orm::{
     ConnectionTrait, DatabaseTransaction, DbBackend,
     sea_query::{Alias, Cond, Expr, ExprTrait, Func, IntoTableRef, SelectStatement, TableRef},
 };
+use std::collections::{BTreeSet, HashMap};
 
 /// A query-local owner carries both its physical key and public identity.
 #[derive(Clone)]
@@ -267,8 +271,143 @@ pub(super) struct QuerySource {
     backend: DbBackend,
     version: ItemReadVersion,
     pub(super) covering_points: bool,
+    // On PostgreSQL, pulling up more than ~join_collapse_limit EXISTS sublinks
+    // into a single query block pushes the planner past geqo_threshold and into
+    // combinatorial join search. Fence high-fanout witness queries with
+    // `EXISTS(...) = TRUE` while keeping normal queries eligible for Semi/Anti
+    // Join pullup.
+    pg_fence_sublinks: bool,
     // None is a pure builder; Some(None) is an already-resolved absent space.
     space_id: Option<Option<i64>>,
+    // Dictionary IDs pre-resolved in the same read snapshot so planners can
+    // match concrete bound integers against table statistics instead of opaque
+    // scalar subqueries. Absent keys store `None` and bind typed NULL.
+    resolved_names: HashMap<String, Option<i64>>,
+    resolved_paths: HashMap<Vec<String>, Option<i64>>,
+}
+
+const PG_MAX_PULLUP_WITNESSES: usize = 8;
+
+fn count_edge_witnesses(predicate: &ItemEdgePredicate) -> usize {
+    match predicate {
+        ItemEdgePredicate::And { predicates } | ItemEdgePredicate::Or { predicates } => {
+            predicates.iter().map(count_edge_witnesses).sum()
+        }
+        ItemEdgePredicate::Not { predicate } => count_edge_witnesses(predicate),
+        ItemEdgePredicate::Filter { filter } => filter.types.len() + filter.properties.len(),
+        ItemEdgePredicate::PropertyState { .. } => 1,
+    }
+}
+
+fn count_item_witnesses(predicate: &ItemPredicate) -> usize {
+    match predicate {
+        ItemPredicate::And { predicates } | ItemPredicate::Or { predicates } => {
+            predicates.iter().map(count_item_witnesses).sum()
+        }
+        ItemPredicate::Not { predicate } => count_item_witnesses(predicate),
+        ItemPredicate::Filter { filter } => filter.types.len() + filter.properties.len(),
+        ItemPredicate::PathLeaf { .. } | ItemPredicate::PropertyState { .. } => 1,
+        ItemPredicate::ScopeEdge { predicate } => count_edge_witnesses(predicate),
+        ItemPredicate::Relation { filter } => 1 + count_edge_witnesses(&filter.edge_predicate),
+        ItemPredicate::Exists {
+            edge_predicate,
+            target_predicate,
+            ..
+        } => 1 + count_edge_witnesses(edge_predicate) + count_item_witnesses(target_predicate),
+        ItemPredicate::Ids { .. }
+        | ItemPredicate::Title { .. }
+        | ItemPredicate::FileHash { .. }
+        | ItemPredicate::Scope { .. } => 0,
+    }
+}
+
+fn collect_filter_refs<'a>(
+    filter: &'a ItemFilter,
+    names: &mut BTreeSet<&'a str>,
+    paths: &mut BTreeSet<&'a [String]>,
+) {
+    for type_id in &filter.types {
+        names.insert(type_id.as_str());
+    }
+    for property in &filter.properties {
+        if !property.path.is_empty() {
+            paths.insert(property.path.as_slice());
+        }
+    }
+}
+
+fn collect_edge_refs<'a>(
+    predicate: &'a ItemEdgePredicate,
+    names: &mut BTreeSet<&'a str>,
+    paths: &mut BTreeSet<&'a [String]>,
+) {
+    match predicate {
+        ItemEdgePredicate::And { predicates } | ItemEdgePredicate::Or { predicates } => {
+            for p in predicates {
+                collect_edge_refs(p, names, paths);
+            }
+        }
+        ItemEdgePredicate::Not { predicate } => collect_edge_refs(predicate, names, paths),
+        ItemEdgePredicate::Filter { filter } => collect_filter_refs(filter, names, paths),
+        ItemEdgePredicate::PropertyState { property, .. } => {
+            names.insert(property.as_str());
+        }
+    }
+}
+
+fn collect_scope_refs<'a>(scope: &'a ItemQueryScope, names: &mut BTreeSet<&'a str>) {
+    match scope {
+        ItemQueryScope::All => {}
+        ItemQueryScope::Roots { relation }
+        | ItemQueryScope::Children { relation, .. }
+        | ItemQueryScope::Parents { relation, .. }
+        | ItemQueryScope::Reachable { relation, .. } => {
+            names.insert(relation.as_str());
+        }
+    }
+}
+
+fn collect_predicate_refs<'a>(
+    predicate: &'a ItemPredicate,
+    names: &mut BTreeSet<&'a str>,
+    paths: &mut BTreeSet<&'a [String]>,
+) {
+    match predicate {
+        ItemPredicate::And { predicates } | ItemPredicate::Or { predicates } => {
+            for p in predicates {
+                collect_predicate_refs(p, names, paths);
+            }
+        }
+        ItemPredicate::Not { predicate } => collect_predicate_refs(predicate, names, paths),
+        ItemPredicate::Filter { filter } => collect_filter_refs(filter, names, paths),
+        ItemPredicate::PathLeaf { path, .. } => {
+            if !path.is_empty() {
+                paths.insert(path.as_slice());
+            }
+        }
+        ItemPredicate::PropertyState { property, .. } => {
+            names.insert(property.as_str());
+        }
+        ItemPredicate::Scope { scope } => collect_scope_refs(scope, names),
+        ItemPredicate::ScopeEdge { predicate } => collect_edge_refs(predicate, names, paths),
+        ItemPredicate::Relation { filter } => {
+            names.insert(filter.relation.as_str());
+            collect_edge_refs(&filter.edge_predicate, names, paths);
+        }
+        ItemPredicate::Exists {
+            relation,
+            edge_predicate,
+            target_predicate,
+            ..
+        } => {
+            names.insert(relation.as_str());
+            collect_edge_refs(edge_predicate, names, paths);
+            collect_predicate_refs(target_predicate, names, paths);
+        }
+        ItemPredicate::Ids { .. }
+        | ItemPredicate::Title { .. }
+        | ItemPredicate::FileHash { .. } => {}
+    }
 }
 
 impl QuerySource {
@@ -281,11 +420,14 @@ impl QuerySource {
         Self {
             backend,
             covering_points: false,
+            pg_fence_sublinks: false,
             space_id: None,
             version: ItemReadVersion {
                 epoch: String::new(),
                 change_head: 0,
             },
+            resolved_names: HashMap::new(),
+            resolved_paths: HashMap::new(),
         }
     }
 
@@ -302,8 +444,46 @@ impl QuerySource {
             backend: tx.get_database_backend(),
             version,
             covering_points: false,
+            pg_fence_sublinks: false,
             space_id: Some(super::physical_keys::find_space(tx, key).await?),
+            resolved_names: HashMap::new(),
+            resolved_paths: HashMap::new(),
         })
+    }
+
+    /// Resolve the space and every dictionary name/path referenced by `query`
+    /// inside the same read snapshot.
+    pub(super) async fn resolve_for_query(
+        tx: &DatabaseTransaction,
+        key: &ItemSpaceKey,
+        query: &ItemQuery,
+    ) -> ItemResult<Self> {
+        let mut source = Self::resolve(tx, key).await?;
+        source.pg_fence_sublinks = source.backend == DbBackend::Postgres
+            && count_item_witnesses(&query.predicate) > PG_MAX_PULLUP_WITNESSES;
+        let Some(space_id) = source.resolved_space_id() else {
+            return Ok(source);
+        };
+        let mut names = BTreeSet::new();
+        let mut paths = BTreeSet::new();
+        collect_scope_refs(&query.scope, &mut names);
+        collect_predicate_refs(&query.predicate, &mut names, &mut paths);
+        for order in &query.order {
+            if let ItemQueryOrder::Time { path, .. } = order
+                && !path.is_empty()
+            {
+                paths.insert(path.as_slice());
+            }
+        }
+        if !names.is_empty() {
+            let names: Vec<&str> = names.into_iter().collect();
+            source.resolved_names = super::physical_keys::find_names(tx, space_id, &names).await?;
+        }
+        if !paths.is_empty() {
+            let paths: Vec<&[String]> = paths.into_iter().collect();
+            source.resolved_paths = super::physical_keys::find_paths(tx, space_id, &paths).await?;
+        }
+        Ok(source)
     }
 
     /// Resolve a relation once in the caller's snapshot so the planner sees
@@ -317,6 +497,41 @@ impl QuerySource {
             Some(space) => super::physical_keys::find_name(tx, space, name).await,
             None => Ok(None),
         }
+    }
+
+    pub(super) fn name_expr(&self, key: &ItemSpaceKey, name: &str) -> Expr {
+        self.name_expr_in(self.dictionary_space(key), name)
+    }
+
+    pub(super) fn name_expr_in(&self, fallback_space: Expr, name: &str) -> Expr {
+        if self.space_id.is_some() {
+            if let Some(resolved) = self.resolved_names.get(name) {
+                return Expr::val(*resolved);
+            }
+            if self.space_id == Some(None) {
+                return Expr::val(None::<i64>);
+            }
+        }
+        super::physical_keys::name_expr(fallback_space, name)
+    }
+
+    pub(super) fn path_expr(&self, key: &ItemSpaceKey, path: &[String]) -> ItemResult<Expr> {
+        self.path_expr_in(self.dictionary_space(key), path)
+    }
+
+    pub(super) fn path_expr_in(&self, fallback_space: Expr, path: &[String]) -> ItemResult<Expr> {
+        if path.is_empty() {
+            return Err(ItemError::InvalidPage);
+        }
+        if self.space_id.is_some() {
+            if let Some(resolved) = self.resolved_paths.get(path) {
+                return Ok(Expr::val(*resolved));
+            }
+            if self.space_id == Some(None) {
+                return Ok(Expr::val(None::<i64>));
+            }
+        }
+        super::physical_keys::path_expr(fallback_space, path)
     }
 
     #[cfg(test)]
@@ -352,6 +567,14 @@ impl QuerySource {
 
     pub(super) fn backend(&self) -> DbBackend {
         self.backend
+    }
+
+    pub(super) fn fence_value_witness(&self) -> bool {
+        self.backend == DbBackend::Sqlite || self.pg_fence_sublinks
+    }
+
+    pub(super) fn fence_sublink(&self) -> bool {
+        self.backend == DbBackend::Postgres && self.pg_fence_sublinks
     }
 
     pub(super) fn space(&self, key: &ItemSpaceKey) -> Expr {

@@ -183,9 +183,7 @@ fn root_visible_at(input: &QuerySource, alias: &str, relation: &str) -> SimpleEx
         .and_where(physical_keys::same_space("e", alias))
         .and_where(eq_col("e", "child_key", alias, "local_id"))
         .and_where(col("e", "alive").eq(true))
-        .and_where(
-            col("e", "relation_id").eq(physical_keys::name_expr(col(alias, "space_id"), relation)),
-        )
+        .and_where(col("e", "relation_id").eq(input.name_expr_in(col(alias, "space_id"), relation)))
         .join(
             JoinType::InnerJoin,
             input.table_as(QueryTable::Item, "p"),
@@ -283,10 +281,9 @@ fn directory_visible_at(input: &QuerySource, alias: &str) -> SimpleExpr {
         .expr(Expr::val(1))
         .from(input.table_as(QueryTable::Type, "dt"))
         .cond_where(input.owner_match("dt", &OwnerRef::item(alias)))
-        .and_where(col("dt", "type_id").eq(physical_keys::name_expr(
-            col(alias, "space_id"),
-            DIRECTORY_TYPE,
-        )))
+        .and_where(
+            col("dt", "type_id").eq(input.name_expr_in(col(alias, "space_id"), DIRECTORY_TYPE)),
+        )
         .to_owned();
     col(alias, "kind").ne("metadata").or(Expr::exists(typed))
 }
@@ -311,17 +308,16 @@ pub(super) fn scope_query(
     query
         .from(input.table_as(QueryTable::Item, "i"))
         .cond_where(input.scope(key, "i"))
-        .and_where(col("i", "alive").eq(true));
+        .and_where(col("i", "alive").eq(Expr::Constant(true.into())));
     if let Some((anchor, relation, anchor_column, neighbor_column)) = neighbor {
         let edge_scope = Cond::all()
             .add(col("e", anchor_column).eq(physical_keys::item_key(
                 input.dictionary_space(key),
                 physical_keys::uuid_bytes(anchor)?,
             )))
-            .add(col("e", "relation_id").eq(physical_keys::name_expr(
-                input.space(key),
-                relation.as_str(),
-            )))
+            .add(
+                col("e", "relation_id").eq(input.name_expr_in(input.space(key), relation.as_str())),
+            )
             .add(col("e", "alive").eq(true));
         query.cond_where(edge_scope);
         let edges = input.table_as(QueryTable::Edge, "e");
@@ -379,10 +375,9 @@ pub(super) fn parent_ids_query(
         .order_by((Alias::new("parent"), Alias::new("item_id")), Order::Asc)
         .limit(limit as u64);
     if let Some(relation) = relation {
-        query.and_where(col("e", "relation_id").eq(physical_keys::name_expr(
-            input.dictionary_space(key),
-            crdt::identifier(relation)?,
-        )));
+        query.and_where(
+            col("e", "relation_id").eq(input.name_expr(key, &crdt::identifier(relation)?)),
+        );
     }
     if let Some(after) = after {
         query.and_where(col("parent", "item_id").gt(physical_keys::uuid_bytes(after)?));
@@ -493,6 +488,247 @@ pub(super) fn projected_types(json: &str) -> ItemResult<Vec<String>> {
     Ok(values)
 }
 
+async fn item_get_tx(
+    tx: DatabaseTransaction,
+    key: &ItemSpaceKey,
+    item_id: &str,
+) -> ItemResult<Option<Item>> {
+    let result = async {
+        let input = QuerySource::resolve(&tx, key).await?;
+        let query = Query::select()
+            .columns(
+                QueryTable::Item
+                    .columns()
+                    .iter()
+                    .map(|column| Alias::new(*column)),
+            )
+            .from(input.table(QueryTable::Item))
+            .cond_where(input.scope(key, QueryTable::Item.name()))
+            .and_where(Expr::col(Alias::new("item_id")).eq(physical_keys::uuid_bytes(item_id)?))
+            .to_owned();
+        let row = db!(tx.query_one(&query))?;
+        row.map(|row| item_value(item::Model::from_query_result(&row, "")?))
+            .transpose()
+    }
+    .await;
+    finish_read(tx, result).await
+}
+
+async fn file_binding_tx(
+    tx: DatabaseTransaction,
+    publication_objects_present: &std::sync::atomic::AtomicBool,
+    key: &ItemSpaceKey,
+    hash: &str,
+    missing: bool,
+) -> ItemResult<Option<(u64, FileHashAuthorization)>> {
+    let result = async {
+        let input = QuerySource::resolve(&tx, key).await?;
+        let Some(space_id) = input.resolved_space_id() else {
+            return Ok(None);
+        };
+        let has_pub = has_publication_objects(&tx, publication_objects_present).await?;
+        let Some((size, lineage_hashes)) =
+            find_authorized_lineage(&tx, &input, space_id, key, has_pub, hash, missing).await?
+        else {
+            return Ok(None);
+        };
+        let epochs = read_file_revocation_epochs(&tx, key, &lineage_hashes).await?;
+        let lineage = lineage_hashes
+            .into_iter()
+            .map(|h| {
+                let epoch = epochs.get(&h).copied().unwrap_or(0);
+                (h, epoch)
+            })
+            .collect();
+        Ok(Some((
+            size,
+            FileHashAuthorization {
+                space_epoch: input.space_epoch().to_owned(),
+                lineage,
+            },
+        )))
+    }
+    .await;
+    finish_read(tx, result).await
+}
+
+fn valid_expected_file_auth(hash: &str, expected: &FileHashAuthorization) -> bool {
+    !expected.space_epoch.is_empty()
+        && !expected.lineage.is_empty()
+        && expected.lineage.len() <= MAX_DERIVED_LINEAGE_DEPTH + 1
+        && expected.lineage[0].0 == hash
+        && expected.lineage.iter().all(|(h, _)| valid_file_hash(h))
+}
+
+async fn verify_file_hash_authorization_tx(
+    tx: DatabaseTransaction,
+    publication_objects_present: &std::sync::atomic::AtomicBool,
+    key: &ItemSpaceKey,
+    hash: &str,
+    expected: &FileHashAuthorization,
+) -> ItemResult<bool> {
+    let result = async {
+        let input = QuerySource::resolve(&tx, key).await?;
+        let Some(space_id) = input.resolved_space_id() else {
+            return Ok(false);
+        };
+        if input.space_epoch() != expected.space_epoch {
+            return Ok(false);
+        }
+        let expected_hashes: Vec<String> =
+            expected.lineage.iter().map(|(h, _)| h.clone()).collect();
+        let epochs = read_file_revocation_epochs(&tx, key, &expected_hashes).await?;
+        for (h, bound_epoch) in &expected.lineage {
+            if epochs.get(h).copied().unwrap_or(0) != *bound_epoch {
+                return Ok(false);
+            }
+        }
+        let has_pub = has_publication_objects(&tx, publication_objects_present).await?;
+        Ok(
+            find_authorized_lineage(&tx, &input, space_id, key, has_pub, hash, false)
+                .await?
+                .is_some(),
+        )
+    }
+    .await;
+    finish_read(tx, result).await
+}
+
+async fn item_snapshot_in(
+    conn: &impl ConnectionTrait,
+    key: &ItemSpaceKey,
+    item_id: &str,
+) -> ItemResult<ItemSnapshot> {
+    use sea_orm::FromQueryResult;
+    crdt::validate_key(key)?;
+    crdt::node_id(item_id)?;
+    let mut query = Query::select();
+    for &column in QueryTable::Item.columns() {
+        query.column((Alias::new("weft_item"), Alias::new(column)));
+    }
+    for column in [
+        "app_id",
+        "workspace_id",
+        "schema_version",
+        "epoch",
+        "change_head",
+        "recover_after",
+        "peer_id",
+        "head",
+        "applied_version",
+        "pending",
+        "raw_bytes",
+        "projection_bytes",
+        "item_records",
+        "edge_records",
+        "item_count",
+        "edge_count",
+        "rebuild_required",
+    ] {
+        query.expr_as(
+            col("weft_item_space", column),
+            Alias::new(format!("space_{column}")),
+        );
+    }
+    query
+        .from(Alias::new("weft_item"))
+        .join(
+            JoinType::InnerJoin,
+            Alias::new("weft_item_space"),
+            Cond::all()
+                .add(col("weft_item_space", "app_id").eq(&key.app_id))
+                .add(col("weft_item_space", "workspace_id").eq(&key.workspace_id)),
+        )
+        .cond_where(physical_keys::scope(key, "weft_item"))
+        .and_where(col("weft_item", "item_id").eq(physical_keys::uuid_bytes(item_id)?));
+    let row = db!(conn.query_one(&query))?.ok_or(ItemError::NotFound)?;
+    Ok(ItemSnapshot {
+        item: item_value(item::Model::from_query_result(&row, "")?)?,
+        state: persistence::state(&super::entities::space::Model::from_query_result(
+            &row, "space_",
+        )?)?,
+    })
+}
+
+impl crate::ItemReadHandle {
+    pub async fn item_get(&self, key: &ItemSpaceKey, item_id: &str) -> ItemResult<Option<Item>> {
+        crdt::validate_key(key)?;
+        crdt::node_id(item_id)?;
+        let tx = self.item_query_snapshot().await?;
+        item_get_tx(tx, key, item_id).await
+    }
+
+    pub async fn item_snapshot(
+        &self,
+        key: &ItemSpaceKey,
+        item_id: &str,
+    ) -> ItemResult<ItemSnapshot> {
+        item_snapshot_in(&self.connection, key, item_id).await
+    }
+
+    pub async fn item_has_ready_file_hash(
+        &self,
+        key: &ItemSpaceKey,
+        hash: &str,
+    ) -> ItemResult<bool> {
+        Ok(self.authorize_ready_file_hash(key, hash).await?.is_some())
+    }
+
+    pub async fn authorize_ready_file_hash(
+        &self,
+        key: &ItemSpaceKey,
+        hash: &str,
+    ) -> ItemResult<Option<FileHashAuthorization>> {
+        crdt::validate_key(key)?;
+        if !valid_file_hash(hash) {
+            return Err(ItemError::InvalidMutation);
+        }
+        let tx = self.item_query_snapshot().await?;
+        Ok(
+            file_binding_tx(tx, &self.publication_objects_present, key, hash, false)
+                .await?
+                .map(|(_, auth)| auth),
+        )
+    }
+
+    pub async fn missing_file_binding(
+        &self,
+        key: &ItemSpaceKey,
+        hash: &str,
+    ) -> ItemResult<Option<(u64, FileHashAuthorization)>> {
+        crdt::validate_key(key)?;
+        if !valid_file_hash(hash) {
+            return Err(ItemError::InvalidMutation);
+        }
+        let tx = self.item_query_snapshot().await?;
+        file_binding_tx(tx, &self.publication_objects_present, key, hash, true).await
+    }
+
+    pub async fn verify_file_hash_authorization(
+        &self,
+        key: &ItemSpaceKey,
+        hash: &str,
+        expected: &FileHashAuthorization,
+    ) -> ItemResult<bool> {
+        crdt::validate_key(key)?;
+        if !valid_file_hash(hash) {
+            return Err(ItemError::InvalidMutation);
+        }
+        if !valid_expected_file_auth(hash, expected) {
+            return Ok(false);
+        }
+        let tx = self.item_query_snapshot().await?;
+        verify_file_hash_authorization_tx(
+            tx,
+            &self.publication_objects_present,
+            key,
+            hash,
+            expected,
+        )
+        .await
+    }
+}
+
 impl Store {
     /// Bounded discovery of local selections; no Item body or CRDT state is loaded.
     pub async fn item_selected_spaces(&self) -> ItemResult<Vec<ItemSpaceKey>> {
@@ -522,25 +758,7 @@ impl Store {
         crdt::validate_key(key)?;
         crdt::node_id(item_id)?;
         let tx = self.item_query_snapshot().await?;
-        let result = async {
-            let input = QuerySource::resolve(&tx, key).await?;
-            let query = Query::select()
-                .columns(
-                    QueryTable::Item
-                        .columns()
-                        .iter()
-                        .map(|column| Alias::new(*column)),
-                )
-                .from(input.table(QueryTable::Item))
-                .cond_where(input.scope(key, QueryTable::Item.name()))
-                .and_where(Expr::col(Alias::new("item_id")).eq(physical_keys::uuid_bytes(item_id)?))
-                .to_owned();
-            let row = db!(tx.query_one(&query))?;
-            row.map(|row| item_value(item::Model::from_query_result(&row, "")?))
-                .transpose()
-        }
-        .await;
-        finish_read(tx, result).await
+        item_get_tx(tx, key, item_id).await
     }
 
     /// Read only the metadata header, including the retained file identity.
@@ -615,35 +833,7 @@ impl Store {
             return Err(ItemError::InvalidMutation);
         }
         let tx = self.item_query_snapshot().await?;
-        let result = async {
-            let input = QuerySource::resolve(&tx, key).await?;
-            let Some(space_id) = input.resolved_space_id() else {
-                return Ok(None);
-            };
-            let has_pub = has_publication_objects(&tx).await?;
-            let Some((size, lineage_hashes)) =
-                find_authorized_lineage(&tx, &input, space_id, key, has_pub, hash, missing).await?
-            else {
-                return Ok(None);
-            };
-            let epochs = read_file_revocation_epochs(&tx, key, &lineage_hashes).await?;
-            let lineage = lineage_hashes
-                .into_iter()
-                .map(|h| {
-                    let epoch = epochs.get(&h).copied().unwrap_or(0);
-                    (h, epoch)
-                })
-                .collect();
-            Ok(Some((
-                size,
-                FileHashAuthorization {
-                    space_epoch: input.space_epoch().to_owned(),
-                    lineage,
-                },
-            )))
-        }
-        .await;
-        finish_read(tx, result).await
+        file_binding_tx(tx, &self.publication_objects_present, key, hash, missing).await
     }
 
     /// Revalidate a previously issued `FileHashAuthorization` against live storage state.
@@ -660,40 +850,18 @@ impl Store {
         if !valid_file_hash(hash) {
             return Err(ItemError::InvalidMutation);
         }
-        if expected.space_epoch.is_empty()
-            || expected.lineage.is_empty()
-            || expected.lineage.len() > MAX_DERIVED_LINEAGE_DEPTH + 1
-            || expected.lineage[0].0 != hash
-            || !expected.lineage.iter().all(|(h, _)| valid_file_hash(h))
-        {
+        if !valid_expected_file_auth(hash, expected) {
             return Ok(false);
         }
         let tx = self.item_query_snapshot().await?;
-        let result = async {
-            let input = QuerySource::resolve(&tx, key).await?;
-            let Some(space_id) = input.resolved_space_id() else {
-                return Ok(false);
-            };
-            if input.space_epoch() != expected.space_epoch {
-                return Ok(false);
-            }
-            let expected_hashes: Vec<String> =
-                expected.lineage.iter().map(|(h, _)| h.clone()).collect();
-            let epochs = read_file_revocation_epochs(&tx, key, &expected_hashes).await?;
-            for (h, bound_epoch) in &expected.lineage {
-                if epochs.get(h).copied().unwrap_or(0) != *bound_epoch {
-                    return Ok(false);
-                }
-            }
-            let has_pub = has_publication_objects(&tx).await?;
-            Ok(
-                find_authorized_lineage(&tx, &input, space_id, key, has_pub, hash, false)
-                    .await?
-                    .is_some(),
-            )
-        }
-        .await;
-        finish_read(tx, result).await
+        verify_file_hash_authorization_tx(
+            tx,
+            &self.publication_objects_present,
+            key,
+            hash,
+            expected,
+        )
+        .await
     }
 
     pub async fn item_snapshot(
@@ -701,55 +869,7 @@ impl Store {
         key: &ItemSpaceKey,
         item_id: &str,
     ) -> ItemResult<ItemSnapshot> {
-        use sea_orm::FromQueryResult;
-        crdt::validate_key(key)?;
-        crdt::node_id(item_id)?;
-        let mut query = Query::select();
-        for &column in QueryTable::Item.columns() {
-            query.column((Alias::new("weft_item"), Alias::new(column)));
-        }
-        for column in [
-            "app_id",
-            "workspace_id",
-            "schema_version",
-            "epoch",
-            "change_head",
-            "recover_after",
-            "peer_id",
-            "head",
-            "applied_version",
-            "pending",
-            "raw_bytes",
-            "projection_bytes",
-            "item_records",
-            "edge_records",
-            "item_count",
-            "edge_count",
-            "rebuild_required",
-        ] {
-            query.expr_as(
-                col("weft_item_space", column),
-                Alias::new(format!("space_{column}")),
-            );
-        }
-        query
-            .from(Alias::new("weft_item"))
-            .join(
-                JoinType::InnerJoin,
-                Alias::new("weft_item_space"),
-                Cond::all()
-                    .add(col("weft_item_space", "app_id").eq(&key.app_id))
-                    .add(col("weft_item_space", "workspace_id").eq(&key.workspace_id)),
-            )
-            .cond_where(physical_keys::scope(key, "weft_item"))
-            .and_where(col("weft_item", "item_id").eq(physical_keys::uuid_bytes(item_id)?));
-        let row = db!(self.connection.query_one(&query))?.ok_or(ItemError::NotFound)?;
-        Ok(ItemSnapshot {
-            item: item_value(item::Model::from_query_result(&row, "")?)?,
-            state: persistence::state(&super::entities::space::Model::from_query_result(
-                &row, "space_",
-            )?)?,
-        })
+        item_snapshot_in(&self.connection, key, item_id).await
     }
 
     pub async fn item_children(
@@ -1348,7 +1468,13 @@ async fn read_file_revocation_epochs(
     Ok(epochs)
 }
 
-async fn has_publication_objects(tx: &DatabaseTransaction) -> ItemResult<bool> {
+async fn has_publication_objects(
+    tx: &DatabaseTransaction,
+    present: &std::sync::atomic::AtomicBool,
+) -> ItemResult<bool> {
+    if present.load(std::sync::atomic::Ordering::Acquire) {
+        return Ok(true);
+    }
     let mut query = Query::select();
     match tx.get_database_backend() {
         sea_orm::DbBackend::Sqlite => {
@@ -1372,7 +1498,12 @@ async fn has_publication_objects(tx: &DatabaseTransaction) -> ItemResult<bool> {
         }
         _ => return Err(ItemError::Schema),
     }
-    Ok(db!(tx.query_one(&query))?.is_some())
+    let found = db!(tx.query_one(&query))?.is_some();
+    if found {
+        // Publication tables are never dropped at runtime; cache only presence.
+        present.store(true, std::sync::atomic::Ordering::Release);
+    }
+    Ok(found)
 }
 
 async fn find_authorized_lineage(

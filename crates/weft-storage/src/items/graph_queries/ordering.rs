@@ -238,8 +238,7 @@ pub(super) fn prefix_select(
                 .cond_where(input.scope(key, "time_prefix"))
                 .cond_where(input.owner_match("time_prefix", &OwnerRef::item("i")))
                 .and_where(
-                    col("time_prefix", "path_id")
-                        .eq(physical_keys::path_expr(input.space(key), path)?),
+                    col("time_prefix", "path_id").eq(input.path_expr_in(input.space(key), path)?),
                 );
             (
                 col("time_prefix", "time_key"),
@@ -340,10 +339,7 @@ pub(super) fn forward_time_select(
         .cross_join(input.table_as(QueryTable::Item, "i"))
         .cond_where(input.scope(key, "time_forward"))
         .cond_where(input.owner_match("time_forward", &OwnerRef::item("i")))
-        .and_where(
-            col("time_forward", "path_id")
-                .eq(physical_keys::path_expr(input.dictionary_space(key), path)?),
-        );
+        .and_where(col("time_forward", "path_id").eq(input.path_expr(key, path)?));
     if let Some(cursor) = cursor {
         let SortKey::Time { value: Some(value) } = &cursor.keys[0] else {
             return Err(ItemError::InvalidPage);
@@ -463,10 +459,9 @@ pub(in crate::items) fn ordered_terms<T: PageOrder>(
                     _ => (format!("time_order_{index}"), OwnerRef::item("i")),
                 };
                 // Existing projection: at most one earliest valid i64 per owner/path.
-                let matching = input.owner_match(&alias, &owner).add(
-                    col(&alias, "path_id")
-                        .eq(physical_keys::path_expr(input.dictionary_space(key), path)?),
-                );
+                let matching = input
+                    .owner_match(&alias, &owner)
+                    .add(col(&alias, "path_id").eq(input.path_expr(key, path)?));
                 select.join(
                     JoinType::LeftJoin,
                     input.table_as(QueryTable::Time, &alias),

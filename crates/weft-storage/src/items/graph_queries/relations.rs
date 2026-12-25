@@ -50,8 +50,7 @@ fn candidate_edges(
         .cond_where(input.scope(key, "rc"))
         .and_where(col("rc", target).in_subquery(target_keys))
         .and_where(
-            col("rc", "relation_id")
-                .eq(physical_keys::name_expr(input.space(key), &clause.relation)),
+            col("rc", "relation_id").eq(input.name_expr_in(input.space(key), &clause.relation)),
         )
         .and_where(col("rc", "alive").eq(true))
         .to_owned())
@@ -136,9 +135,7 @@ fn descendant_adjacency(
         .from(input.table_as(QueryTable::Edge, "sd"))
         .cond_where(input.scope(key, "sd"))
         .and_where(col("sd", "parent_key").is_in(frontier.iter().cloned()))
-        .and_where(
-            col("sd", "relation_id").eq(physical_keys::name_expr(input.space(key), relation)),
-        )
+        .and_where(col("sd", "relation_id").eq(input.name_expr_in(input.space(key), relation)))
         .and_where(col("sd", "alive").eq(true))
         .limit(limit)
         .to_owned()
@@ -330,10 +327,7 @@ fn reachable_query(
             Cond::all()
                 .add(input.scope(key, "re"))
                 .add(col("re", source).eq(col("r", "id")))
-                .add(
-                    col("re", "relation_id")
-                        .eq(physical_keys::name_expr(input.space(key), relation)),
-                )
+                .add(col("re", "relation_id").eq(input.name_expr_in(input.space(key), relation)))
                 .add(col("re", "alive").eq(true)),
         )
         .cross_join(input.table_as(QueryTable::Item, "rn"))
@@ -390,6 +384,7 @@ pub(super) fn evidence(
     depth: usize,
     relation: &str,
     direction: ItemRelationDirection,
+    fence_target: bool,
 ) -> (SelectStatement, String, String, Expr) {
     let edge = if depth == 0 {
         "re".into()
@@ -404,24 +399,27 @@ pub(super) fn evidence(
     let (source, target) = endpoints(direction);
     // Keep a constant target from driving its full fanout for every owner.
     // The expression barrier preserves the integer key while the owner adjacency
-    // remains the searchable endpoint on both database backends.
-    let target_key: Expr = Func::coalesce([col(&edge, target), col(&edge, target)]).into();
+    // remains the searchable endpoint. On PostgreSQL, arbitrary Exists target
+    // predicates omit the COALESCE wrapper so the planner retains column stats
+    // on the edge endpoint column.
+    let target_key: Expr = if fence_target || input.backend() == DbBackend::Sqlite {
+        Func::coalesce([col(&edge, target), col(&edge, target)]).into()
+    } else {
+        col(&edge, target)
+    };
     let mut evidence = Query::select();
     evidence
         .from(input.table_as(QueryTable::Edge, &edge))
         .and_where(physical_keys::same_space(&edge, owner))
         .and_where(col(&edge, source).eq(col(owner, "local_id")))
-        .and_where(col(&edge, "relation_id").eq(physical_keys::name_expr(
-            input.dictionary_space(key),
-            relation,
-        )))
-        .and_where(col(&edge, "alive").eq(true))
+        .and_where(col(&edge, "relation_id").eq(input.name_expr(key, relation)))
+        .and_where(col(&edge, "alive").eq(Expr::Constant(true.into())))
         .cross_join(input.table_as(QueryTable::Item, &node))
         .cond_where(
             Cond::all()
                 .add(physical_keys::same_space(&node, &edge))
                 .add(input.item_point(col(&node, "local_id"), target_key))
-                .add(col(&node, "alive").eq(true)),
+                .add(col(&node, "alive").eq(Expr::Constant(true.into()))),
         );
     let target_id = col(&node, "item_id");
     if input.covering_points {
@@ -449,6 +447,7 @@ pub(super) fn membership(
                 depth,
                 relation,
                 ItemRelationDirection::Incoming,
+                true,
             );
             query.expr(Expr::val(1));
             Expr::exists(query).not()
@@ -463,7 +462,8 @@ pub(super) fn membership(
             } else {
                 ItemRelationDirection::Outgoing
             };
-            let (mut query, _, _, target) = evidence(input, key, owner, depth, relation, direction);
+            let (mut query, _, _, target) =
+                evidence(input, key, owner, depth, relation, direction, true);
             query
                 .expr(Expr::val(1))
                 .and_where(target.eq(physical_keys::uuid_bytes(parent)?));

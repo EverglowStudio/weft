@@ -1,6 +1,7 @@
 //! Protobuf conversion stays in Rust; hosts only transport bytes.
 use super::*;
 mod body;
+mod change_summary;
 mod date;
 mod discovery;
 mod graph;
@@ -10,6 +11,7 @@ mod query_page;
 mod selection;
 mod source_path;
 pub use body::*;
+pub use change_summary::*;
 pub use date::*;
 pub use discovery::*;
 pub use graph::*;

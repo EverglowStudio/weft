@@ -378,6 +378,123 @@ pub(crate) async fn find_name(
         .transpose()
 }
 
+pub(crate) async fn find_path(
+    tx: &DatabaseTransaction,
+    space_id: i64,
+    path: &[String],
+) -> ItemResult<Option<i64>> {
+    if space_id <= 0 {
+        return Err(ItemError::Schema);
+    }
+    if path.is_empty() {
+        return Err(ItemError::InvalidPage);
+    }
+    let query = path_query(space_id.into(), path)?;
+    db!(tx.query_one(&query))?
+        .map(|row| positive(&row, "path_id"))
+        .transpose()
+}
+
+pub(crate) async fn find_names(
+    tx: &DatabaseTransaction,
+    space_id: i64,
+    names: &[&str],
+) -> ItemResult<HashMap<String, Option<i64>>> {
+    if space_id <= 0 {
+        return Err(ItemError::Schema);
+    }
+    let mut resolved: HashMap<String, Option<i64>> =
+        names.iter().map(|&name| (name.to_owned(), None)).collect();
+    if resolved.is_empty() {
+        return Ok(resolved);
+    }
+    if resolved.len() == 1 {
+        let name = names[0];
+        if let Some(id) = find_name(tx, space_id, name).await? {
+            resolved.insert(name.to_owned(), Some(id));
+        }
+        return Ok(resolved);
+    }
+    let unique: Vec<&str> = resolved.keys().map(String::as_str).collect();
+    let mut found = Vec::new();
+    for chunk in unique.chunks(128) {
+        let query = Query::select()
+            .columns([Alias::new("name"), Alias::new("name_id")])
+            .from(Alias::new(NAMES))
+            .and_where(col("space_id").eq(space_id))
+            .and_where(col("name").is_in(chunk.iter().copied()))
+            .to_owned();
+        for row in db!(tx.query_all(&query))? {
+            let name: String = row.try_get("", "name")?;
+            let id = positive(&row, "name_id")?;
+            found.push((name, id));
+        }
+    }
+    for (name, id) in found {
+        resolved.insert(name, Some(id));
+    }
+    Ok(resolved)
+}
+
+pub(crate) async fn find_paths(
+    tx: &DatabaseTransaction,
+    space_id: i64,
+    paths: &[&[String]],
+) -> ItemResult<HashMap<Vec<String>, Option<i64>>> {
+    if space_id <= 0 {
+        return Err(ItemError::Schema);
+    }
+    let mut resolved: HashMap<Vec<String>, Option<i64>> = HashMap::new();
+    let mut encoded_map: HashMap<String, Vec<String>> = HashMap::new();
+    for &path in paths {
+        if path.is_empty() {
+            return Err(ItemError::InvalidPage);
+        }
+        if resolved.contains_key(path) {
+            continue;
+        }
+        let encoded = serde_json::to_string(path).map_err(|_| ItemError::InvalidPage)?;
+        resolved.insert(path.to_vec(), None);
+        encoded_map.insert(encoded, path.to_vec());
+    }
+    if resolved.is_empty() {
+        return Ok(resolved);
+    }
+    if resolved.len() == 1 {
+        let path = paths[0];
+        if let Some(id) = find_path(tx, space_id, path).await? {
+            resolved.insert(path.to_vec(), Some(id));
+        }
+        return Ok(resolved);
+    }
+    let entries: Vec<(&str, Vec<u8>)> = encoded_map
+        .keys()
+        .map(|encoded| {
+            (
+                encoded.as_str(),
+                blake3::hash(encoded.as_bytes()).as_bytes().to_vec(),
+            )
+        })
+        .collect();
+    for chunk in entries.chunks(64) {
+        let query = Query::select()
+            .columns([Alias::new("path"), Alias::new("path_id")])
+            .from(Alias::new(PATHS))
+            .and_where(col("space_id").eq(space_id))
+            .and_where(col("path_hash").is_in(chunk.iter().map(|(_, hash)| hash.clone())))
+            .and_where(col("path").is_in(chunk.iter().map(|(path, _)| *path)))
+            .to_owned();
+        for row in db!(tx.query_all(&query))? {
+            let encoded: String = row.try_get("", "path")?;
+            let id = positive(&row, "path_id")?;
+            if let Some(path) = encoded_map.get(&encoded) {
+                resolved.insert(path.clone(), Some(id));
+            }
+        }
+    }
+    Ok(resolved)
+}
+
 pub(crate) async fn intern_name(
     tx: &DatabaseTransaction,
     space_id: i64,

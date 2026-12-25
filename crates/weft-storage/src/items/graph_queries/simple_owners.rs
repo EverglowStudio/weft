@@ -66,6 +66,7 @@ pub(super) fn matching(
             col("range_property", "owner_kind").eq(Expr::Constant(OwnerKind::Item.as_i64().into())),
         )
         .cond_where(filters::property_condition(
+            input,
             "range_property",
             properties[lower],
             input.dictionary_space(key),
@@ -102,10 +103,7 @@ pub(super) fn matching(
         let alias = format!("simple_type_{index}");
         let condition = input
             .owner_match(&alias, &owner)
-            .add(col(&alias, "type_id").eq(physical_keys::name_expr(
-                input.dictionary_space(key),
-                type_id,
-            )));
+            .add(col(&alias, "type_id").eq(input.name_expr(key, type_id)));
         if index == 0 {
             select
                 .cross_join(input.table_as(QueryTable::Type, &alias))
@@ -116,7 +114,11 @@ pub(super) fn matching(
                 .from(input.table_as(QueryTable::Type, &alias))
                 .cond_where(condition)
                 .to_owned();
-            select.and_where(Expr::exists(witness).eq(Expr::Constant(true.into())));
+            if input.backend() == DbBackend::Sqlite {
+                select.and_where(Expr::exists(witness).eq(Expr::Constant(true.into())));
+            } else {
+                select.and_where(Expr::exists(witness));
+            }
         }
     }
     let equality = properties
@@ -128,7 +130,8 @@ pub(super) fn matching(
             continue;
         }
         let alias = format!("simple_property_{index}");
-        let condition = filters::property_condition(&alias, property, input.dictionary_space(key))?;
+        let condition =
+            filters::property_condition(input, &alias, property, input.dictionary_space(key))?;
         if Some(index) == equality {
             select
                 .cross_join(input.table_as(filters::property_table(property)?, &alias))
@@ -142,8 +145,12 @@ pub(super) fn matching(
                 .cond_where(condition)
                 .to_owned();
             // Bounds on an array may be satisfied by different members. Keep
-            // EXISTS scalar so SQLite cannot expand its multi-value witnesses.
-            select.and_where(Expr::exists(witness).eq(Expr::Constant(true.into())));
+            // EXISTS scalar on SQLite so it cannot expand multi-value witnesses.
+            if input.backend() == DbBackend::Sqlite {
+                select.and_where(Expr::exists(witness).eq(Expr::Constant(true.into())));
+            } else {
+                select.and_where(Expr::exists(witness));
+            }
         }
     }
     select

@@ -17,6 +17,7 @@ mod eav;
 mod entities;
 mod graph_index;
 mod graph_queries;
+pub(crate) use graph_queries::begin_item_read_snapshot;
 mod graph_schema;
 mod mutation;
 mod ordering;

@@ -41,6 +41,7 @@ service ItemService {
   rpc Pending(PendingRequest) returns (PendingPage);
   rpc Recover(RecoverRequest) returns (SpaceState);
   rpc Changes(PageRequest) returns (ChangePage);
+  rpc ChangeSummaryPage(ItemChangeSummaryPageRequest) returns (ItemChangeSummaryPageResponse);
   rpc Watch(ItemSpaceKey) returns (stream SpaceState);
   rpc Rebuild(ItemSpaceKey) returns (SpaceState);
   rpc Pair(PairRequest) returns (PeerStatus);
@@ -238,6 +239,50 @@ message RecoverRequest { ItemSpaceKey space = 1; uint32 limit = 2; }
 // Only atomic projection application appends this independent local journal.
 message AppliedChange { uint64 sequence = 1; string batch_id = 2; repeated string doc_ids = 3; }
 message ChangePage { SpaceState state = 1; uint64 through = 2; bool has_more = 3; repeated AppliedChange entries = 4; }
+message ItemReadVersion { string epoch = 1; uint64 change_head = 2; }
+message ItemChangeSummaryPageRequest {
+  ItemSpaceKey space = 1;
+  ItemReadVersion from = 2;
+  ItemReadVersion expected = 3;
+  optional uint64 through_change_head = 4;
+  bool include_multi = 5;
+  bool skip_property_only_commits = 6;
+}
+message ItemPropertyPathSegments { repeated string segments = 1; }
+message AddedItemRelation { string relation = 1; string parent = 2; string child = 3; }
+message ItemChangeSummary {
+  bool definitions_changed = 1;
+  bool items_overflow = 2;
+  bool edges_overflow = 3;
+  bool sets_overflow = 4;
+  repeated string touched_types = 5;
+  repeated string membership_types = 6;
+  repeated string removed_membership_types = 7;
+  bool removed_membership_types_unknown = 8;
+  bool untyped_membership = 9;
+  bool lifecycle_membership = 10;
+  repeated string title_types = 11;
+  bool untyped_titles = 12;
+  repeated string properties = 13;
+  repeated ItemPropertyPathSegments property_paths = 14;
+  repeated string relations = 15;
+  bool files_changed = 16;
+  repeated string touched_item_ids = 17;
+  repeated string created_item_ids = 18;
+  repeated string membership_item_ids = 19;
+  repeated string title_item_ids = 20;
+  repeated string untyped_item_ids = 21;
+  repeated string file_item_ids = 22;
+  repeated string edge_endpoint_ids = 23;
+  bool existing_edges_changed = 24;
+  bool edge_reparented = 25;
+  repeated AddedItemRelation added_edges = 26;
+}
+message ItemChangeSummaryPageResponse {
+  bool available = 1;
+  ItemReadVersion through = 2;
+  ItemChangeSummary summary = 3;
+}
 // Node-local selection and verified availability never enter the CRDT journal.
 message LocalFileState {
   string item_id = 1;

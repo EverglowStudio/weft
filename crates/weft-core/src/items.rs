@@ -1,5 +1,6 @@
 //! Typed Item commands and SQL queries share one actor and one Connect service.
 mod body;
+mod change_summary;
 mod date;
 mod organization;
 mod property_reads;
@@ -14,6 +15,7 @@ pub use body::{
     ListItemBodies, MutateItemBody, PageItemBody, PageItemBodyChanges, ReadItemBodyStates,
     SelectItemBody,
 };
+pub use change_summary::*;
 pub use date::*;
 pub use organization::*;
 pub use property_reads::*;
@@ -120,6 +122,8 @@ pub(crate) fn error(value: ItemError) -> ConnectError {
 #[derive(Clone)]
 pub(crate) struct ItemAccess {
     tx: mpsc::Sender<Operation>,
+    read_handle: weft_storage::ItemReadHandle,
+    item_reads: crate::service::ReadLane,
     pub(crate) sync_extensions: watch::Receiver<Vec<Arc<dyn crate::item_sync::SyncRoundExtension>>>,
     pub(crate) item_pull_pause: Arc<crate::item_sync::PullPauseRegistry>,
     active_pull: Option<Arc<crate::item_sync::ActiveRemotePullGuard>>,
@@ -134,6 +138,8 @@ impl Owner {
     pub(crate) fn item_access(&self) -> ItemAccess {
         ItemAccess {
             tx: self.tx.clone(),
+            read_handle: self.read_handle.clone(),
+            item_reads: self.item_reads.clone(),
             sync_extensions: self.sync_extensions.subscribe(),
             item_pull_pause: self.item_pull_pause.clone(),
             active_pull: None,
@@ -203,6 +209,40 @@ impl ItemAccess {
             .map_err(|_| ConnectError::unavailable("owner unavailable"))?
     }
 
+    /// Execute a read-only Item query on the bounded `item_reads` lane when a
+    /// concurrent read pool is available and no remote pull guard is attached.
+    /// Falls back to the serialized actor for single-connection in-memory
+    /// SQLite, wasm32, and active pull rounds.
+    pub(crate) async fn run_item_read<T, F>(&self, operation: F) -> Result<T, ConnectError>
+    where
+        T: Send + 'static,
+        F: for<'a> FnOnce(
+                &'a weft_storage::ItemReadHandle,
+            ) -> StorageFuture<'a, Result<T, ConnectError>>
+            + Send
+            + 'static,
+    {
+        if self.stop.is_cancelled() || self.stats.closed.load(std::sync::atomic::Ordering::Acquire)
+        {
+            return Err(ConnectError::failed_precondition("owner is closed"));
+        }
+        if !self.read_handle.concurrent_reads() || self.active_pull.is_some() {
+            return self
+                .submit(false, move |store| {
+                    let handle = store.read_handle();
+                    Box::pin(async move { operation(&handle).await })
+                })
+                .await;
+        }
+        let permit = self
+            .item_reads
+            .acquire(&self.stop, &self.stats.closed)
+            .await?;
+        let result = operation(&self.read_handle).await;
+        drop(permit);
+        result
+    }
+
     pub(crate) async fn item_apply(
         &self,
         request: ApplyItems,
@@ -246,9 +286,9 @@ impl ItemAccess {
         .await
     }
     pub(crate) async fn item_get(&self, request: GetItem) -> Result<Item, ConnectError> {
-        self.submit(false, move |store| {
+        self.run_item_read(move |reads| {
             Box::pin(async move {
-                store
+                reads
                     .item_get(&request.space, &request.item_id)
                     .await
                     .map_err(error)?
@@ -261,9 +301,9 @@ impl ItemAccess {
         &self,
         request: GetItem,
     ) -> Result<ItemSnapshot, ConnectError> {
-        self.submit(false, move |store| {
+        self.run_item_read(move |reads| {
             Box::pin(async move {
-                store
+                reads
                     .item_snapshot(&request.space, &request.item_id)
                     .await
                     .map_err(error)
@@ -288,9 +328,9 @@ impl ItemAccess {
         .await
     }
     pub(crate) async fn item_query(&self, request: QueryItems) -> Result<ItemList, ConnectError> {
-        self.submit(false, move |store| {
+        self.run_item_read(move |reads| {
             Box::pin(async move {
-                store
+                reads
                     .item_query(
                         &request.space,
                         &request.query,
@@ -506,6 +546,11 @@ impl Owner {
     owner_method!(item_children, ListItems, ItemList);
     owner_method!(item_query, QueryItems, ItemList);
     owner_method!(item_query_page, QueryItemPage, ItemQueryPage);
+    owner_method!(
+        item_change_summary_page,
+        ItemChangeSummaryPageRequest,
+        ItemChangeSummaryPageResponse
+    );
     owner_method!(item_properties, ReadItemProperties, ItemPropertiesPage);
     owner_method!(item_date_groups, DateGroups, DateGroupPage);
     owner_method!(item_date_members, DateMembers, DateMemberPage);
@@ -667,6 +712,13 @@ impl Client {
         ItemQueryPage,
         query_page_with_options,
         query_page
+    );
+    client_method!(
+        item_change_summary_page,
+        ItemChangeSummaryPageRequest,
+        ItemChangeSummaryPageResponse,
+        change_summary_page_with_options,
+        change_summary_page
     );
     client_method!(
         item_source_children,
@@ -1057,6 +1109,7 @@ impl_wire_space!(
     pb::SchemaIssuesRequest,
     pb::ChildrenWindowRequest,
     pb::PageRequest,
+    pb::ItemChangeSummaryPageRequest,
     pb::ManifestRequest,
     pb::FragmentRequest,
     pb::ReceiveFragmentRequest,
@@ -1418,6 +1471,12 @@ impl pb::ItemService for Handler {
     handler_method!(pending, pb::PendingRequest, pb::PendingPage, item_pending);
     handler_method!(recover, pb::RecoverRequest, pb::SpaceState, item_recover);
     handler_method!(changes, pb::PageRequest, pb::ChangePage, item_changes);
+    handler_method!(
+        change_summary_page,
+        pb::ItemChangeSummaryPageRequest,
+        pb::ItemChangeSummaryPageResponse,
+        item_change_summary_page
+    );
     handler_method!(rebuild, pb::ItemSpaceKey, pb::SpaceState, item_rebuild);
 
     async fn watch(

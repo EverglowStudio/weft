@@ -16,6 +16,7 @@ fn owner_query(
 }
 
 pub(super) fn property_condition(
+    input: &QuerySource,
     alias: &str,
     property: &ItemPropertyFilter,
     space: Expr,
@@ -26,7 +27,7 @@ pub(super) fn property_condition(
     let value = super::super::eav::Value::from_scalar(&property.value)?;
     Ok(value
         .condition(alias, property.operator)?
-        .add(col(alias, "path_id").eq(physical_keys::path_expr(space, &property.path)?)))
+        .add(col(alias, "path_id").eq(input.path_expr_in(space, &property.path)?)))
 }
 
 pub(super) fn property_table(property: &ItemPropertyFilter) -> ItemResult<QueryTable> {
@@ -65,15 +66,20 @@ fn owner_value_witness(
     exists
         .expr(Expr::Constant(1.into()))
         .cond_where(input.scalar_owner_match("fp", owner))
-        .and_where(
-            col("fp", "path_id").eq(physical_keys::path_expr(input.dictionary_space(key), path)?),
-        )
+        .and_where(col("fp", "path_id").eq(input.path_expr(key, path)?))
         .cond_where(condition);
     // Put the complete witness in both native arms before temporal validity.
     let exists = input.indexed_select(table, "fp", exists);
-    // Preserve scalar multi-value witnesses: SQLite can hoist a bare EXISTS
-    // into a join and miss its early exit behind a later unique Type lookup.
-    Ok(Expr::exists(exists).eq(Expr::Constant(true.into())))
+    // Preserve scalar multi-value witnesses on SQLite, where a bare EXISTS can
+    // be hoisted into a join and miss its early exit behind a later unique Type
+    // lookup. On PostgreSQL, emit bare EXISTS for normal queries so the planner
+    // can pull up Semi Joins, and fence only high-fanout queries to avoid
+    // combinatorial join planning past geqo_threshold.
+    if input.fence_value_witness() {
+        Ok(Expr::exists(exists).eq(Expr::Constant(true.into())))
+    } else {
+        Ok(Expr::exists(exists))
+    }
 }
 
 /// Keep the set inside EXISTS so NOT rejects an owner with any matching
@@ -124,6 +130,19 @@ pub(super) fn string_disjunction(
     .map(Some)
 }
 
+fn balanced_all(exprs: &[Expr]) -> Cond {
+    if exprs.len() <= 8 {
+        return exprs
+            .iter()
+            .cloned()
+            .fold(Cond::all(), |cond, expr| cond.add(expr));
+    }
+    let mid = exprs.len() / 2;
+    Cond::all()
+        .add(balanced_all(&exprs[..mid]))
+        .add(balanced_all(&exprs[mid..]))
+}
+
 /// Every leaf returns a two-valued EXISTS condition, so NOT includes missing
 /// fields rather than inheriting SQL NULL's three-valued comparison semantics.
 pub(super) fn condition(
@@ -137,19 +156,21 @@ pub(super) fn condition(
     }
     // Nested owners share the request space; dictionary scalars need not
     // correlate with each owner row. Keep owner-table space checks unchanged.
-    let mut condition = Cond::all();
+    let mut exprs = Vec::with_capacity(filter.types.len() + filter.properties.len());
     for type_id in &filter.types {
         let mut exists = owner_query(input, QueryTable::Type, "ft", owner);
-        exists.and_where(col("ft", "type_id").eq(physical_keys::name_expr(
-            input.dictionary_space(key),
-            type_id,
-        )));
-        condition = condition.add(Expr::exists(exists));
+        exists.and_where(col("ft", "type_id").eq(input.name_expr(key, type_id)));
+        let expr = if input.fence_sublink() {
+            Expr::exists(exists).eq(Expr::Constant(true.into()))
+        } else {
+            Expr::exists(exists)
+        };
+        exprs.push(expr);
     }
     for property in &filter.properties {
-        condition = condition.add(owner_property_witness(input, key, owner, property)?);
+        exprs.push(owner_property_witness(input, key, owner, property)?);
     }
-    Ok(condition)
+    Ok(balanced_all(&exprs))
 }
 
 pub(super) fn presence(
@@ -159,12 +180,16 @@ pub(super) fn presence(
     owner: &OwnerRef,
 ) -> Expr {
     let mut exists = owner_query(input, QueryTable::Presence, "presence", owner);
-    exists.and_where(
-        col("presence", "property_id").eq(physical_keys::name_expr(owner.space(), property)),
-    );
+    exists
+        .and_where(col("presence", "property_id").eq(input.name_expr_in(owner.space(), property)));
+    let expr = if input.fence_sublink() {
+        Expr::exists(exists).eq(Expr::Constant(true.into()))
+    } else {
+        Expr::exists(exists)
+    };
     match state {
-        ItemPropertyState::Present => Expr::exists(exists),
-        ItemPropertyState::Missing => Expr::exists(exists).not(),
+        ItemPropertyState::Present => expr,
+        ItemPropertyState::Missing => expr.not(),
     }
 }
 
@@ -330,6 +355,7 @@ pub(super) async fn small_candidate(
                 .cond_where(input.scope(key, "bounded_property"))
                 .and_where(col("bounded_property", "owner_kind").eq(OwnerKind::Item.as_i64()))
                 .cond_where(property_condition(
+                    input,
                     "bounded_property",
                     property,
                     input.space(key),
@@ -341,7 +367,7 @@ pub(super) async fn small_candidate(
                 .and_where(col("bounded_property", "owner_kind").eq(OwnerKind::Item.as_i64()))
                 .and_where(
                     col("bounded_property", "path_id")
-                        .eq(physical_keys::path_expr(input.space(key), &property.path)?),
+                        .eq(input.path_expr_in(input.space(key), &property.path)?),
                 )
                 .and_where(match property.operator {
                     ItemPropertyOperator::Lt => col("bounded_property", "time_key").lt(bound),
@@ -384,8 +410,7 @@ fn bounded_integer_owners(
         .cond_where(input.scope(key, "candidate"))
         .and_where(col("candidate", "owner_kind").eq(OwnerKind::Item.as_i64()))
         .and_where(
-            col("candidate", "path_id")
-                .eq(physical_keys::path_expr(input.space(key), &property.path)?),
+            col("candidate", "path_id").eq(input.path_expr_in(input.space(key), &property.path)?),
         )
         .and_where(match property.operator {
             ItemPropertyOperator::Lt => col("candidate", "time_key").lt(bound),
@@ -403,9 +428,7 @@ fn bounded_integer_owners(
         .from(input.table_as(QueryTable::Type, "range_type"))
         .cond_where(input.scope(key, "range_type"))
         .and_where(col("range_type", "owner_kind").eq(OwnerKind::Item.as_i64()))
-        .and_where(
-            col("range_type", "type_id").eq(physical_keys::name_expr(input.space(key), type_id)),
-        );
+        .and_where(col("range_type", "type_id").eq(input.name_expr_in(input.space(key), type_id)));
     Ok(query_dsl::bounded_driver(name, limited, chosen, typed))
 }
 
@@ -432,6 +455,7 @@ fn bounded_integer_lower_owners(
         .cond_where(input.scope(key, "range_property"))
         .and_where(col("range_property", "owner_kind").eq(OwnerKind::Item.as_i64()))
         .cond_where(property_condition(
+            input,
             "range_property",
             property,
             input.space(key),
@@ -479,6 +503,7 @@ fn bounded_integer_lower_owners(
             complete
                 .cross_join(input.table_as(property_table(property)?, "range_fallback"))
                 .cond_where(property_condition(
+                    input,
                     "range_fallback",
                     property,
                     input.space(key),
@@ -488,7 +513,7 @@ fn bounded_integer_lower_owners(
         complete
             .cross_join(input.table_as(QueryTable::Type, "range_fallback"))
             .and_where(
-                col("range_fallback", "type_id").eq(physical_keys::name_expr(
+                col("range_fallback", "type_id").eq(input.name_expr_in(
                     input.space(key),
                     fallback
                         .filter
@@ -571,6 +596,7 @@ pub(super) fn apply_candidate(
             .cond_where(input.scope(key, "range_value"))
             .and_where(col("range_value", "owner_kind").eq(OwnerKind::Item.as_i64()))
             .cond_where(property_condition(
+                input,
                 "range_value",
                 property,
                 input.dictionary_space(key),
@@ -590,12 +616,17 @@ pub(super) fn apply_candidate(
     if let Some(index) = property_candidate {
         let property = &filter.properties[index];
         if !gated && native_range.is_none() {
-            query.cond_where(property_condition("candidate", property, input.space(key))?);
+            query.cond_where(property_condition(
+                input,
+                "candidate",
+                property,
+                input.space(key),
+            )?);
         }
     }
     if let Some(type_id) = type_candidate.filter(|_| !gated) {
         query.and_where(
-            col("candidate", "type_id").eq(physical_keys::name_expr(input.space(key), type_id)),
+            col("candidate", "type_id").eq(input.name_expr_in(input.space(key), type_id)),
         );
     }
     let mut gate = Cond::all();
@@ -604,9 +635,7 @@ pub(super) fn apply_candidate(
             continue;
         }
         let mut exists = owner_query(input, QueryTable::Type, "ft", &OwnerRef::item("i"));
-        exists.and_where(
-            col("ft", "type_id").eq(physical_keys::name_expr(input.space(key), type_id)),
-        );
+        exists.and_where(col("ft", "type_id").eq(input.name_expr_in(input.space(key), type_id)));
         let condition = Expr::exists(exists);
         if gated {
             gate = gate.add(condition);
@@ -921,9 +950,9 @@ mod tests {
             );
             assert_eq!(sql[then..].matches("THEN TRUE").count(), 2);
             assert_eq!(sql.matches("ELSE FALSE").count(), 6);
-            // Native integer bounds and literal CASE booleans keep both
+            // Native integer bounds and literal alive/CASE booleans keep both
             // dialects within the same fixed parameter budget.
-            assert_eq!(bindings.0.len(), 68);
+            assert_eq!(bindings.0.len(), 62);
             assert!(bindings.0.len() <= MAX_BINDINGS);
         }
     }
