@@ -28,6 +28,7 @@ pub trait OwnerCloseHook: std::any::Any + Send + Sync {
     fn close(&self) -> StorageFuture<'_, Result<(), ConnectError>>;
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 struct ReadLaneInner {
     semaphore: Arc<tokio::sync::Semaphore>,
     closed: std::sync::atomic::AtomicBool,
@@ -39,11 +40,13 @@ struct ReadLaneInner {
 
 /// RAII guard for an admitted concurrent storage read. Releases the permit and
 /// decrements the in-flight counter on drop, waking shutdown drain when zero.
+#[cfg(not(target_arch = "wasm32"))]
 pub(crate) struct ReadLaneGuard {
     lane: Arc<ReadLaneInner>,
     permit: Option<tokio::sync::OwnedSemaphorePermit>,
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 impl Drop for ReadLaneGuard {
     fn drop(&mut self) {
         self.permit.take();
@@ -54,9 +57,11 @@ impl Drop for ReadLaneGuard {
 }
 
 /// A bounded lane for concurrent storage reads outside the serialized actor.
+#[cfg(not(target_arch = "wasm32"))]
 #[derive(Clone)]
 pub(crate) struct ReadLane(Arc<ReadLaneInner>);
 
+#[cfg(not(target_arch = "wasm32"))]
 impl ReadLane {
     fn new(max_permits: u32) -> Self {
         Self(Arc::new(ReadLaneInner {
@@ -142,8 +147,11 @@ pub struct Owner {
     pub(crate) item_pull_pause: Arc<crate::item_sync::PullPauseRegistry>,
     pub(crate) auto_select_bodies: watch::Sender<Option<crate::items::BodySelectionPolicy>>,
     pub(crate) tx: mpsc::Sender<Operation>,
+    #[cfg(not(target_arch = "wasm32"))]
     pub(crate) read_handle: weft_storage::ItemReadHandle,
+    #[cfg(not(target_arch = "wasm32"))]
     pub(crate) file_auth_reads: ReadLane,
+    #[cfg(not(target_arch = "wasm32"))]
     pub(crate) item_reads: ReadLane,
     pub(crate) change_version: watch::Receiver<u64>,
     changes: watch::Receiver<Result<(), ConnectError>>,
@@ -255,20 +263,30 @@ impl Owner {
                 return Err(storage_error(error));
             }
         };
-        let read_handle = store.read_handle();
-        let (file_auth_permits, item_read_permits) = if !read_handle.concurrent_reads() {
-            (0, 0)
-        } else if read_handle.backend() == weft_storage::sea_orm::DbBackend::Postgres {
-            // Budget: 1 LISTEN + 1 actor + 6 auth + 4 item reads = 12 <= 16.
-            (6, 4)
-        } else {
-            // Budget: 2 auth + 2 item reads = 4 == SQLITE_READ_POOL_MAX_CONNECTIONS.
-            (2, 2)
+        #[cfg(not(target_arch = "wasm32"))]
+        let (read_handle, file_auth_reads, item_reads, actor_file_auth_reads, actor_item_reads) = {
+            let read_handle = store.read_handle();
+            let (file_auth_permits, item_read_permits) = if !read_handle.concurrent_reads() {
+                (0, 0)
+            } else if read_handle.backend() == weft_storage::sea_orm::DbBackend::Postgres {
+                // Budget: 1 LISTEN + 1 actor + 6 auth + 4 item reads = 12 <= 16.
+                (6, 4)
+            } else {
+                // Budget: 2 auth + 2 item reads = 4 == SQLITE_READ_POOL_MAX_CONNECTIONS.
+                (2, 2)
+            };
+            let file_auth_reads = ReadLane::new(file_auth_permits);
+            let item_reads = ReadLane::new(item_read_permits);
+            let actor_file_auth_reads = file_auth_reads.clone();
+            let actor_item_reads = item_reads.clone();
+            (
+                read_handle,
+                file_auth_reads,
+                item_reads,
+                actor_file_auth_reads,
+                actor_item_reads,
+            )
         };
-        let file_auth_reads = ReadLane::new(file_auth_permits);
-        let item_reads = ReadLane::new(item_read_permits);
-        let actor_file_auth_reads = file_auth_reads.clone();
-        let actor_item_reads = item_reads.clone();
         let (tx, mut rx) = mpsc::channel(16);
         let (changed, change_version) = watch::channel(0u64);
         let (events, notifications) = watch::channel(Ok(()));
@@ -309,8 +327,11 @@ impl Owner {
                 // Close both concurrent read lanes and wait for every admitted read
                 // to finish before closing the shared database pools, even if
                 // Owner::close() was dropped mid-flight or Owner was dropped directly.
-                actor_file_auth_reads.drain().await;
-                actor_item_reads.drain().await;
+                #[cfg(not(target_arch = "wasm32"))]
+                {
+                    actor_file_auth_reads.drain().await;
+                    actor_item_reads.drain().await;
+                }
                 store.close().await.map_err(storage_error)
             },
             || Err(closed()),
@@ -328,8 +349,11 @@ impl Owner {
             item_pull_pause: Arc::new(crate::item_sync::PullPauseRegistry::default()),
             auto_select_bodies: watch::channel(None).0,
             tx,
+            #[cfg(not(target_arch = "wasm32"))]
             read_handle,
+            #[cfg(not(target_arch = "wasm32"))]
             file_auth_reads,
+            #[cfg(not(target_arch = "wasm32"))]
             item_reads,
             change_version,
             changes: notifications,
@@ -405,21 +429,32 @@ impl Owner {
             + 'static,
     {
         self.ensure_open()?;
-        if !self.read_handle.concurrent_reads() {
-            return self
-                .storage(move |store| {
-                    let handle = store.read_handle();
-                    Box::pin(async move { operation(&handle).await })
-                })
-                .await;
+        #[cfg(target_arch = "wasm32")]
+        {
+            self.storage(move |store| {
+                let handle = store.read_handle();
+                Box::pin(async move { operation(&handle).await })
+            })
+            .await
         }
-        let permit = self
-            .file_auth_reads
-            .acquire(&self.stop, &self.stats.closed)
-            .await?;
-        let result = operation(&self.read_handle).await;
-        drop(permit);
-        result
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            if !self.read_handle.concurrent_reads() {
+                return self
+                    .storage(move |store| {
+                        let handle = store.read_handle();
+                        Box::pin(async move { operation(&handle).await })
+                    })
+                    .await;
+            }
+            let permit = self
+                .file_auth_reads
+                .acquire(&self.stop, &self.stats.closed)
+                .await?;
+            let result = operation(&self.read_handle).await;
+            drop(permit);
+            result
+        }
     }
     pub fn ensure_open(&self) -> Result<(), ConnectError> {
         if self.stop.is_cancelled() || self.stats.closed.load(Ordering::Acquire) {
@@ -515,13 +550,19 @@ impl Owner {
             None => None,
         };
         self.body_sync_queues.begin_close();
-        self.file_auth_reads.begin_close();
-        self.item_reads.begin_close();
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            self.file_auth_reads.begin_close();
+            self.item_reads.begin_close();
+        }
         self.stop.cancel();
         self.close_item_peers().await;
         // Drain every admitted concurrent read (the actor also drains before store.close()).
-        self.file_auth_reads.drain().await;
-        self.item_reads.drain().await;
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            self.file_auth_reads.drain().await;
+            self.item_reads.drain().await;
+        }
         let result = self.done.wait().await;
         #[cfg(not(target_arch = "wasm32"))]
         if let Some(error) = hook_error {
@@ -554,8 +595,11 @@ impl Drop for Owner {
         }
         self.stats.closed.store(true, Ordering::Release);
         self.body_sync_queues.begin_close();
-        self.file_auth_reads.begin_close();
-        self.item_reads.begin_close();
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            self.file_auth_reads.begin_close();
+            self.item_reads.begin_close();
+        }
         self.stop.cancel();
     }
 }

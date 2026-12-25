@@ -122,7 +122,9 @@ pub(crate) fn error(value: ItemError) -> ConnectError {
 #[derive(Clone)]
 pub(crate) struct ItemAccess {
     tx: mpsc::Sender<Operation>,
+    #[cfg(not(target_arch = "wasm32"))]
     read_handle: weft_storage::ItemReadHandle,
+    #[cfg(not(target_arch = "wasm32"))]
     item_reads: crate::service::ReadLane,
     pub(crate) sync_extensions: watch::Receiver<Vec<Arc<dyn crate::item_sync::SyncRoundExtension>>>,
     pub(crate) item_pull_pause: Arc<crate::item_sync::PullPauseRegistry>,
@@ -138,7 +140,9 @@ impl Owner {
     pub(crate) fn item_access(&self) -> ItemAccess {
         ItemAccess {
             tx: self.tx.clone(),
+            #[cfg(not(target_arch = "wasm32"))]
             read_handle: self.read_handle.clone(),
+            #[cfg(not(target_arch = "wasm32"))]
             item_reads: self.item_reads.clone(),
             sync_extensions: self.sync_extensions.subscribe(),
             item_pull_pause: self.item_pull_pause.clone(),
@@ -226,21 +230,32 @@ impl ItemAccess {
         {
             return Err(ConnectError::failed_precondition("owner is closed"));
         }
-        if !self.read_handle.concurrent_reads() || self.active_pull.is_some() {
-            return self
-                .submit(false, move |store| {
-                    let handle = store.read_handle();
-                    Box::pin(async move { operation(&handle).await })
-                })
-                .await;
+        #[cfg(target_arch = "wasm32")]
+        {
+            self.submit(false, move |store| {
+                let handle = store.read_handle();
+                Box::pin(async move { operation(&handle).await })
+            })
+            .await
         }
-        let permit = self
-            .item_reads
-            .acquire(&self.stop, &self.stats.closed)
-            .await?;
-        let result = operation(&self.read_handle).await;
-        drop(permit);
-        result
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            if !self.read_handle.concurrent_reads() || self.active_pull.is_some() {
+                return self
+                    .submit(false, move |store| {
+                        let handle = store.read_handle();
+                        Box::pin(async move { operation(&handle).await })
+                    })
+                    .await;
+            }
+            let permit = self
+                .item_reads
+                .acquire(&self.stop, &self.stats.closed)
+                .await?;
+            let result = operation(&self.read_handle).await;
+            drop(permit);
+            result
+        }
     }
 
     pub(crate) async fn item_apply(
