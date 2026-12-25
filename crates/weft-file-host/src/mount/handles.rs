@@ -1,20 +1,34 @@
 mod observation;
+#[cfg(all(test, target_os = "macos"))]
+mod tests;
 
 use super::{Inner, MAX_HANDLES, refresh, snapshot};
 use crate::{Error, Result};
 use bytes::Bytes;
+use futures::{StreamExt, stream::FuturesUnordered};
 use std::{
+    collections::VecDeque,
     sync::{Arc, Mutex},
     time::Instant,
 };
 use weft_core::{
     CancellationToken,
-    files::{FileError, FileUse, Manifest},
+    files::{CHUNK_SIZE, FileError, FileUse, Manifest},
 };
-use weft_file_cache::{CacheReader, Priority};
+use weft_file_cache::{CacheError, CacheReader, Priority};
 use weft_mount_bridge as wire;
 use weft_mount_catalog::{OccurrenceId, OpenFile};
 use weft_writeback::{OpenWrite, Source, WriteHandle};
+
+const MAX_CONCURRENT_REQUEST_BLOCKS: usize = 2;
+
+#[derive(Clone, Copy, Debug)]
+struct BlockSpan {
+    offset: u64,
+    end: u64,
+    dest: usize,
+    len: usize,
+}
 
 #[derive(Clone)]
 enum Resource {
@@ -493,35 +507,9 @@ impl Inner {
             let size = reader.manifest().size;
             let start = request.offset.min(size);
             let end = start.saturating_add(u64::from(request.length)).min(size);
-            let mut data = Vec::with_capacity((end - start) as usize);
-            let mut at = start;
-            while at < end {
-                if cancel.is_cancelled() {
-                    return Err(Error::Cache(weft_file_cache::CacheError::Cancelled));
-                }
-                let task = reader
-                    .read_at(at, end, Priority::Foreground, cancel.clone())
-                    .map_err(|error| self.map_reader_error(handle, error))?;
-                let (result, report) = tokio::select! {
-                    biased;
-                    _ = cancel.cancelled() => {
-                        tracing::info!(target: "weft::mount_read", event = "mount.read.cancel",
-                            reader = handle.observation.id, read, active = reader.active_requests());
-                        return Err(Error::Cache(weft_file_cache::CacheError::Cancelled));
-                    }
-                    result = task.wait_observed() => result,
-                };
-                let result = result.map_err(|error| self.map_reader_error(handle, error));
-                handle
-                    .observation
-                    .block(read, at, report, result.as_ref().err());
-                let buffer = result?;
-                if buffer.is_empty() {
-                    return Err(Error::Invalid("reader made no progress"));
-                }
-                data.extend_from_slice(buffer.as_slice());
-                at += buffer.len() as u64;
-            }
+            let data = self
+                .read_cached_range(&reader, handle, read, start, end, &cancel)
+                .await?;
             // An old FD must never publish old file size under a newer sequence.
             return Ok(wire::ReadResult {
                 data,
@@ -578,6 +566,181 @@ impl Inner {
                 Ok(wire::ReadResult { data, snapshot })
             }
         }
+    }
+
+    async fn read_cached_range(
+        &self,
+        reader: &CacheReader,
+        handle: &Handle,
+        read: u64,
+        start: u64,
+        end: u64,
+        cancel: &CancellationToken,
+    ) -> Result<Vec<u8>> {
+        if start >= end {
+            return Ok(Vec::new());
+        }
+        let chunk_size = CHUNK_SIZE as u64;
+        let first_len = (end - start).min(chunk_size - (start % chunk_size));
+        let first_end = start + first_len;
+
+        // Zero-overhead fast path when the read lies within a single cache block.
+        if first_end == end {
+            if cancel.is_cancelled() {
+                return Err(Error::Cache(CacheError::Cancelled));
+            }
+            let task = reader
+                .read_at(start, end, Priority::Foreground, cancel.clone())
+                .map_err(|error| self.map_reader_error(handle, error))?;
+            let (result, report) = tokio::select! {
+                biased;
+                _ = cancel.cancelled() => {
+                    tracing::info!(
+                        target: "weft::mount_read",
+                        event = "mount.read.cancel",
+                        reader = handle.observation.id,
+                        read,
+                        active = reader.active_requests(),
+                    );
+                    return Err(Error::Cache(CacheError::Cancelled));
+                }
+                result = task.wait_observed() => result,
+            };
+            let result = result.map_err(|error| self.map_reader_error(handle, error));
+            handle
+                .observation
+                .block(read, start, report, result.as_ref().err());
+            let buffer = result?;
+            let expected = (end - start) as usize;
+            if buffer.is_empty() {
+                return Err(Error::Invalid("reader made no progress"));
+            }
+            if buffer.len() != expected {
+                return Err(Error::Invalid("reader returned short block"));
+            }
+            let data = buffer.as_slice().to_vec();
+            drop(buffer);
+            return Ok(data);
+        }
+
+        // Cross-block read: pre-allocate the destination slice and issue up to
+        // MAX_CONCURRENT_REQUEST_BLOCKS cache requests concurrently, copying and
+        // immediately dropping each ReadBuffer as soon as it completes so its
+        // resident reservation is released for any waiting sibling block.
+        let total_len = usize::try_from(end - start).map_err(|_| Error::Invalid("read bound"))?;
+        let mut data = vec![0u8; total_len];
+        let mut pending = VecDeque::new();
+        let mut at = start;
+        while at < end {
+            let len = (end - at).min(chunk_size - (at % chunk_size));
+            let block_end = at + len;
+            pending.push_back(BlockSpan {
+                offset: at,
+                end: block_end,
+                dest: (at - start) as usize,
+                len: len as usize,
+            });
+            at = block_end;
+        }
+
+        let mut concurrency = MAX_CONCURRENT_REQUEST_BLOCKS;
+        let mut in_flight = FuturesUnordered::new();
+        let mut deferred_busy = Vec::new();
+        let mut made_progress = false;
+
+        while !pending.is_empty() || !in_flight.is_empty() || !deferred_busy.is_empty() {
+            if in_flight.is_empty() && !deferred_busy.is_empty() {
+                if made_progress {
+                    made_progress = false;
+                    for (span, _, _) in deferred_busy.drain(..).rev() {
+                        pending.push_front(span);
+                    }
+                } else {
+                    let (span, report, error) = deferred_busy.remove(0);
+                    let error = self.map_reader_error(handle, error);
+                    handle
+                        .observation
+                        .block(read, span.offset, report, Some(&error));
+                    return Err(error);
+                }
+            }
+
+            while in_flight.len() < concurrency {
+                let Some(span) = pending.pop_front() else {
+                    break;
+                };
+                if cancel.is_cancelled() {
+                    return Err(Error::Cache(CacheError::Cancelled));
+                }
+                match reader.read_at(span.offset, span.end, Priority::Foreground, cancel.clone()) {
+                    Ok(task) => {
+                        let can_retry_busy = concurrency > 1;
+                        in_flight.push(async move {
+                            (span, can_retry_busy, task.wait_observed().await)
+                        });
+                    }
+                    Err(CacheError::Busy) if !in_flight.is_empty() => {
+                        // At least one sibling block is already in flight; drain it
+                        // and release its request slot before retrying sequentially.
+                        pending.push_front(span);
+                        concurrency = 1;
+                        break;
+                    }
+                    Err(error) => {
+                        return Err(self.map_reader_error(handle, error));
+                    }
+                }
+            }
+
+            let (span, can_retry_busy, (result, report)) = tokio::select! {
+                biased;
+                _ = cancel.cancelled() => {
+                    tracing::info!(
+                        target: "weft::mount_read",
+                        event = "mount.read.cancel",
+                        reader = handle.observation.id,
+                        read,
+                        active = reader.active_requests(),
+                    );
+                    return Err(Error::Cache(CacheError::Cancelled));
+                }
+                Some(completed) = in_flight.next() => completed,
+            };
+
+            match result {
+                Ok(buffer) => {
+                    handle.observation.block(read, span.offset, report, None);
+                    if buffer.is_empty() {
+                        return Err(Error::Invalid("reader made no progress"));
+                    }
+                    if buffer.len() != span.len {
+                        return Err(Error::Invalid("reader returned short block"));
+                    }
+                    data[span.dest..span.dest + span.len].copy_from_slice(buffer.as_slice());
+                    drop(buffer);
+                    made_progress = true;
+                }
+                Err(CacheError::Busy)
+                    if can_retry_busy
+                        && report.block_id.is_none()
+                        && (made_progress || !in_flight.is_empty()) =>
+                {
+                    // Scheduler rejected a queued sibling at resident-memory admission
+                    // before starting work; retry sequentially after in-flight buffers drop.
+                    deferred_busy.push((span, report, CacheError::Busy));
+                    concurrency = 1;
+                }
+                Err(error) => {
+                    let error = self.map_reader_error(handle, error);
+                    handle
+                        .observation
+                        .block(read, span.offset, report, Some(&error));
+                    return Err(error);
+                }
+            }
+        }
+
+        Ok(data)
     }
 
     pub(super) async fn write_handle(
