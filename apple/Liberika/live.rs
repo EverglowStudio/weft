@@ -415,8 +415,19 @@ fn display(width: u32, height: u32, scale: f64, delay: f64) -> MediaResult<Displ
     })
 }
 
+const SIDECAR: &str = "sidecar";
+
+fn public_track_id(kind: TrackKind, id: i64, external: Option<i64>) -> String {
+    if kind == TrackKind::Subtitle && Some(id) == external {
+        SIDECAR.into()
+    } else {
+        id.to_string()
+    }
+}
+
 struct Renderer {
     runtime: PresenterRuntime,
+    external_subtitle: Option<i64>,
     dolby_vision_profile: Option<u8>,
     generation: u64,
     capabilities: BackendCapabilities,
@@ -463,7 +474,6 @@ impl Renderer {
         let subtitle = sidecars.subtitle.clone().map(subtitle_reader);
         // Each open assigns a fresh native ID to the same single sidecar.
         // Keep its session ID stable, including while subtitles are disabled.
-        const SIDECAR: &str = "sidecar";
         let external = subtitle
             .as_ref()
             .map(|text| backend(runtime.add_external_subtitle(text.uri())).map(|track| track.id))
@@ -498,11 +508,7 @@ impl Renderer {
                     _ => return None,
                 };
                 Some(TrackInfo {
-                    id: if kind == TrackKind::Subtitle && Some(t.id) == external {
-                        SIDECAR.into()
-                    } else {
-                        t.id.to_string()
-                    },
+                    id: public_track_id(kind, t.id, external),
                     kind,
                     label: t
                         .title
@@ -533,6 +539,7 @@ impl Renderer {
         }
         Ok(Self {
             runtime,
+            external_subtitle: external,
             generation: update.request.generation,
             capabilities,
             size: (screen.width, screen.height, screen.scale),
@@ -563,6 +570,19 @@ impl Renderer {
                 req,
                 BackendEvent::Opened {
                     capabilities: self.capabilities.clone(),
+                },
+            )?;
+            // Defaults and external tracks can differ from the requested IDs.
+            // Publish only the selection confirmed by this generation's presenter.
+            let selected = self.runtime.track_selection();
+            report(
+                session,
+                req,
+                BackendEvent::TracksSelected {
+                    audio: selected.audio.map(|id| id.to_string()),
+                    subtitle: selected
+                        .subtitle
+                        .map(|id| public_track_id(TrackKind::Subtitle, id, self.external_subtitle)),
                 },
             )?;
         }
@@ -1198,6 +1218,10 @@ mod tests {
         })
         .await;
         assert!(visible.overlays.selected.is_some());
+        assert_eq!(
+            session.snapshot().observed_subtitle_track.as_deref(),
+            Some(SIDECAR)
+        );
         let change = |kind, id| {
             session
                 .command(MediaCommand::SelectTrack { kind, id })
@@ -1207,6 +1231,7 @@ mod tests {
         let disabled = change(TrackKind::Subtitle, None);
         let hidden = wait(&player, |s| s.generation == disabled).await;
         assert!(!hidden.overlays.subtitle && hidden.overlays.selected.is_none());
+        assert_eq!(session.snapshot().observed_subtitle_track, None);
         assert!(
             (6_000_000..7_000_000).contains(&hidden.position_us),
             "{hidden:?}"
@@ -1223,6 +1248,10 @@ mod tests {
             s.generation == enabled && s.overlays.sidecar && s.overlays.selected.is_some()
         })
         .await;
+        assert_eq!(
+            session.snapshot().observed_subtitle_track.as_deref(),
+            Some(SIDECAR)
+        );
         assert_eq!(
             timeout(Duration::from_secs(5), player.close())
                 .await
