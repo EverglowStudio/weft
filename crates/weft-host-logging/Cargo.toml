@@ -6,11 +6,15 @@ rust-version.workspace = true
 license.workspace = true
 publish.workspace = true
 
+[features]
+rust-state-breadcrumb = ["dep:rust-state"]
+
 [dependencies]
 uuid = { version = "1", features = ["v7", "js"] }
 weft-core = { path = "../weft-core" }
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+rust-state = { workspace = true, optional = true, features = ["tracing"] }
 tracing.workspace = true
 tracing-subscriber = { version = "=0.3.23", default-features = false, features = ["registry", "std"] }
 serde.workspace = true
@@ -19,7 +23,6 @@ tokio.workspace = true
 thiserror.workspace = true
 
 [target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]
-rust-state = { workspace = true, features = ["tracing"] }
 tempfile = "3"
 futures.workspace = true
 tokio = { workspace = true, features = ["rt-multi-thread", "time"] }
@@ -29,3 +32,7 @@ weft-storage = { path = "../weft-storage" }
 [target.'cfg(all(unix, not(target_arch = "wasm32")))'.dev-dependencies]
 weft-ingest = { path = "../weft-ingest" }
 weft-plugin-host = { path = "../weft-plugin-host" }
+
+[[test]]
+name = "breadcrumb"
+required-features = ["rust-state-breadcrumb"]
