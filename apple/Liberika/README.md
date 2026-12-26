@@ -37,8 +37,9 @@ the Rust owner side. Each `read(offset, length, stop)` returns a Send future
 yielding `erika::source::Result<Vec<u8>>`. Pin one revision per registration.
 Provide exactly the requested length or fail. Each request is at most 256 KiB.
 Open-ended text sidecars are capped at 8 MiB. The reader must honor the Tokio
-cancellation token and finish cleanup before returning, for example with
-`ReadTask::wait_drained(&stop)`. A non-cooperative reader can stall shutdown.
+cancellation token and finish cleanup before returning. See session.rs for
+how the Tokio cancellation signal reaches Weft’s distinct cancellation token
+and `ReadTask::wait_drained`. A non-cooperative reader can stall shutdown.
 
 Run `probe()`, opens and playback on blocking threads with a live multi-thread
 Tokio runtime. Use `request()` for Presenter or VideoPlaybackEngine and
@@ -50,12 +51,55 @@ cursors and wake blocked reads. Close the presenter, drain workers and then
 drop the registrations before releasing the backing source. The adapter
 neither owns nor acknowledges the product MediaSession.
 
+## Weft session integration
+
+Run `weft/apple/Liberika/build.sh session` to build the separate Rust consumer
+and decode the same two MP4 files through real LocalFileSource sessions.
+The test also cancels a blocked read and checks for one source close and zero
+remaining reservations. The consumer has its own resolution in
+`.artifacts/erika/session` so no shipping lockfile changes.
+
+For another Rust consumer, run `weft/apple/Liberika/build.sh prepare` once,
+source `weft/apple/Liberika/host-env.sh` in the shell running Cargo and add
+a path dependency on this directory named `weft-liberika`. Resolve weft-media
+to the same local crate as the session owner, including a root Cargo patch
+when the consumer otherwise uses a Git source. Use a multi-thread Tokio runtime.
+
+```rust,ignore
+let report = weft_liberika::decode_session(opened.session.clone(), 6_000_000).await?;
+assert_eq!(report.seeked.pts_us, 6_000_000);
+assert!(report.close.first_error.is_none());
+```
+
+`decode_session` owns one fresh session through terminal close. It observes
+software video and PCM on a blocking worker, reports actual open and playback,
+then reopens a generation-pinned reader for seek. The report includes frame
+PTS in microseconds, dimensions, luma sums, PCM frame counts and close status.
+Errors remain observable on the session. Dropping the waiter initiates close.
+The worker acknowledges closure after dropping its decoders. No displayed-frame
+event is inferred. To supply input to a separate backend owner instead, use
+`register_session(session, generation)` from an entered Tokio runtime. Retire
+the registration and reopen for each new generation.
+
 ## Apple cross-builds
 
-`build.sh aarch64-apple-ios-macabi` and `build.sh aarch64-apple-tvos` invoke
-locked library builds with libass and the embedded font. They require a Rust
-standard library for the target and matching upstream native archives in
-`.artifacts/erika/upstream/third_party/dist/<target>/lgpl/` (FFmpeg, zlib,
-dav1d, patched libass, FreeType, HarfBuzz and FriBidi). Supply the correct
-target artifacts separately. The pinned upstream dependency builder has no
-Catalyst target. These commands do not create an XCFramework or sign an app.
+Run these separately on an Apple Silicon Mac with Xcode, Rust (including
+rust-src and the iOS and Catalyst targets), Python 3 with venv, pkg-config,
+Ninja and CMake. The first run downloads Meson into a private venv and uses
+upstream xtask to fetch and build FFmpeg, zlib, dav1d, patched libass,
+FreeType, HarfBuzz and FriBidi. The Catalyst patch selects macosx with an
+explicit macabi target and requests Metal-compatible CoreVideo buffers.
+The tvOS build uses Cargo build-std in the private target directory.
+
+```sh
+weft/apple/Liberika/build.sh aarch64-apple-ios-macabi
+weft/apple/Liberika/build.sh aarch64-apple-ios
+weft/apple/Liberika/build.sh aarch64-apple-tvos
+```
+
+Each command targets the upstream C API with libass and the embedded font.
+Native archives live under `.artifacts/erika/upstream/third_party/dist/<target>/lgpl`.
+The script copies the static C API and header to `.artifacts/erika/apple/<target>`,
+links a small C executable and inspects its Mach-O platform. These are build
+checks for liberika, independent of the Rust session smoke binary. They do
+not create an XCFramework, install an app or verify device playback.

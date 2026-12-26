@@ -11,36 +11,45 @@ out="$PWD/.artifacts/erika"
 src="$out/upstream"
 target=${1:-host}
 case "$target" in
-    host) sdk=macosx ;;
+    host|session|prepare) sdk=macosx ;;
+    aarch64-apple-ios) sdk=iphoneos ;;
     aarch64-apple-ios-macabi) sdk=macosx ;;
     aarch64-apple-tvos) sdk=appletvos ;;
-    *) echo 'expected host, aarch64-apple-ios-macabi or aarch64-apple-tvos' >&2; exit 2 ;;
+    *) echo 'expected prepare, host, session or an Apple device triple' >&2; exit 2 ;;
 esac
 mkdir -p "$src"
 log=$(mktemp "$out/$target.XXXXXX")
 echo "Build log: $log"
 exec >"$log" 2>&1
 
-# Re-extract tracked files before applying the patch. Keep Cargo outputs local.
-git -C "$repo" archive "$revision" | tar -xf - -C "$src"
-patch -d "$src" -p1 -F0 -f < "$here/liberika.patch"
-cp "$here/controlled.rs" "$src/crates/erika/src/source/"
-mkdir -p "$src/crates/erika/src/bin"
-cp "$here/smoke.rs" "$src/crates/erika/src/bin/weft_smoke.rs"
+# The pinned checkout and the consumer package each have a private target directory.
+stamp=$(cat "$here"/{liberika.patch,catalyst.patch,catalyst-video.patch,controlled.rs,smoke.rs} | shasum -a 256 | cut -d' ' -f1)
+if [[ ! -f "$src/.prepared-$revision" || $(cat "$src/.prepared-$revision") != "$stamp" ]]; then
+    git -C "$repo" archive "$revision" | tar -xf - -C "$src"
+    patch -d "$src" -p1 -F0 -f < "$here/liberika.patch"
+    patch -d "$src" -p1 -F0 -f < "$here/catalyst.patch"
+    cp "$here/catalyst-video.patch" "$src/xtask/src/"
+    cp "$here/controlled.rs" "$src/crates/erika/src/source/"
+    mkdir -p "$src/crates/erika/src/bin"
+    cp "$here/smoke.rs" "$src/crates/erika/src/bin/weft_smoke.rs"
+    echo "$stamp" > "$src/.prepared-$revision"
+fi
+[[ "$target" != prepare ]] || exit 0
 
-export CARGO_BUILD_JOBS=2 CARGO_PROFILE_DEV_DEBUG=0 CARGO_PROFILE_TEST_DEBUG=0
-export CARGO_INCREMENTAL=0 CARGO_TARGET_DIR="$src/target"
-export CC="$(xcrun --find clang)" CXX="$(xcrun --find clang++)"
-export LIBCLANG_PATH="$(dirname "$CC")/../lib"
-sysroot=$(xcrun --sdk "$sdk" --show-sdk-path)
-export BINDGEN_EXTRA_CLANG_ARGS="-isysroot $sysroot -isystem $sysroot/usr/include/c++/v1"
-args=(--locked --manifest-path "$src/Cargo.toml" -p erika --no-default-features)
-if [[ "$target" == host ]]; then
-    export ERIKA_USE_SYSTEM_LIBS=1
+source "$here/host-env.sh"
+export CARGO_TARGET_DIR="$src/target"
+fixtures=${2:-$PWD/.artifacts/media26/fixtures}
+if [[ "$target" == session ]]; then
+    # Keep the consumer's generated dependency resolution outside both source repos.
+    mkdir -p "$out/session"
+    cp "$here"/Cargo.toml "$here"/*.rs "$out/session/"
+    export CARGO_TARGET_DIR="$out/session/target"
+    cargo build --manifest-path "$out/session/Cargo.toml" --bin session-smoke
+    "$CARGO_TARGET_DIR/debug/session-smoke" "$fixtures"
+elif [[ "$target" == host ]]; then
     pkg-config --modversion libavcodec libavformat libavutil
-    cargo build "${args[@]}" --bin weft_smoke
-    "$CARGO_TARGET_DIR/debug/weft_smoke" "${2:-$PWD/.artifacts/media26/fixtures}"
+    cargo build --locked --manifest-path "$src/Cargo.toml" -p erika --no-default-features --bin weft_smoke
+    "$CARGO_TARGET_DIR/debug/weft_smoke" "$fixtures"
 else
-    export ERIKA_USE_SYSTEM_LIBS=0 ERIKA_NATIVE_TARGET="$target"
-    cargo build "${args[@]}" --lib --target "$target" --features embedded-fallback-font,libass
+    "$here/apple.sh" "$src" "$target" "$sdk"
 fi

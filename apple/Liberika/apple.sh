@@ -1,0 +1,59 @@
+#!/bin/bash
+# Invoked by build.sh with an extracted, patched source tree.
+set -euo pipefail
+src=$1
+target=$2
+sdk=$3
+out=$(dirname "$src")
+tools="$out/tools"
+if [[ ! -x "$tools/bin/meson" ]]; then
+    python3 -m venv "$tools"
+    "$tools/bin/pip" install --no-cache-dir meson==1.13.1
+fi
+export PATH="$tools/bin:$(dirname "$CC"):$PATH"
+export SDKROOT="$(xcrun --sdk macosx --show-sdk-path)"
+unset ERIKA_USE_SYSTEM_LIBS
+export ERIKA_NATIVE_TARGET="$target"
+cargo run --manifest-path "$src/Cargo.toml" --locked -p xtask -- \
+    deps build --all --profile lgpl --jobs 2 --target "$target"
+
+unset SDKROOT
+sysroot=$(xcrun --sdk "$sdk" --show-sdk-path)
+flags=()
+case "$target" in
+    aarch64-apple-ios-macabi)
+        export IPHONEOS_DEPLOYMENT_TARGET=16.0
+        triple=arm64-apple-ios16.0-macabi
+        ;;
+    aarch64-apple-ios)
+        export IPHONEOS_DEPLOYMENT_TARGET=16.0
+        triple=arm64-apple-ios16.0
+        ;;
+    aarch64-apple-tvos)
+        export TVOS_DEPLOYMENT_TARGET=16.0
+        triple=arm64-apple-tvos16.0
+        # Build the missing target std from rust-src into this private target dir.
+        export RUSTC_BOOTSTRAP=1
+        flags=(-Z build-std=std,panic_abort)
+        ;;
+esac
+export BINDGEN_EXTRA_CLANG_ARGS="-target $triple -isysroot $sysroot -isystem $sysroot/usr/include/c++/v1"
+cargo build ${flags[@]+"${flags[@]}"} --manifest-path "$src/Cargo.toml" --locked \
+    --target "$target" -p erika_capi --lib --no-default-features --features embedded-fallback-font,libass
+lib="$CARGO_TARGET_DIR/$target/debug/liberika_capi.a"
+dest="$out/apple/$target"
+mkdir -p "$dest"
+cp "$src/crates/erika_capi/include/erika.h" "$lib" "$dest/"
+xcrun --sdk "$sdk" clang -target "$triple" -isysroot "$sysroot" -I"$dest" \
+    -x c - -x none "$dest/liberika_capi.a" -o "$dest/link-check" \
+    -lc++ -liconv -lbz2 -lz -framework Foundation -framework CoreFoundation \
+    -framework CoreMedia -framework CoreVideo -framework VideoToolbox \
+    -framework Metal -framework QuartzCore -framework CoreGraphics \
+    -framework CoreText -framework AudioToolbox -framework Security -framework SystemConfiguration <<'C'
+#include "erika.h"
+int main(void) {
+    erika_destroy(erika_create());
+    return 0;
+}
+C
+xcrun vtool -show-build "$dest/link-check"

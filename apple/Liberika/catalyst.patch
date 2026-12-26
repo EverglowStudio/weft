@@ -1,0 +1,173 @@
+--- original/xtask/src/main.rs
++++ upstream/xtask/src/main.rs
+@@ -396,6 +396,7 @@
+ enum NativeTarget {
+     Host,
+     Aarch64Macos,
++    Aarch64Catalyst,
+     X86_64Macos,
+     Aarch64Ios,
+     Aarch64IosSimulator,
+@@ -432,6 +433,7 @@
+             "host" => Ok(Self::Host),
+             "aarch64-apple-darwin" => Ok(Self::Aarch64Macos),
+             "x86_64-apple-darwin" => Ok(Self::X86_64Macos),
++            "aarch64-apple-ios-macabi" => Ok(Self::Aarch64Catalyst),
+             "aarch64-apple-ios" => Ok(Self::Aarch64Ios),
+             "aarch64-apple-ios-sim" => Ok(Self::Aarch64IosSimulator),
+             "x86_64-apple-ios" => Ok(Self::X86_64IosSimulator),
+@@ -457,6 +459,7 @@
+             Self::Host => None,
+             Self::Aarch64Macos => Some("aarch64-apple-darwin"),
+             Self::X86_64Macos => Some("x86_64-apple-darwin"),
++            Self::Aarch64Catalyst => Some("aarch64-apple-ios-macabi"),
+             Self::Aarch64Ios => Some("aarch64-apple-ios"),
+             Self::Aarch64IosSimulator => Some("aarch64-apple-ios-sim"),
+             Self::X86_64IosSimulator => Some("x86_64-apple-ios"),
+@@ -479,7 +482,7 @@
+     fn sdk(self) -> Option<&'static str> {
+         match self {
+             Self::Host => None,
+-            Self::Aarch64Macos | Self::X86_64Macos => Some("macosx"),
++            Self::Aarch64Macos | Self::X86_64Macos | Self::Aarch64Catalyst => Some("macosx"),
+             Self::Aarch64Ios => Some("iphoneos"),
+             Self::Aarch64IosSimulator | Self::X86_64IosSimulator => Some("iphonesimulator"),
+             Self::Aarch64Tvos => Some("appletvos"),
+@@ -501,6 +504,7 @@
+         match self {
+             Self::Host => None,
+             Self::Aarch64Macos
++            | Self::Aarch64Catalyst
+             | Self::Aarch64Ios
+             | Self::Aarch64IosSimulator
+             | Self::Aarch64Tvos
+@@ -523,6 +527,7 @@
+         match self {
+             Self::Host => None,
+             Self::Aarch64Macos
++            | Self::Aarch64Catalyst
+             | Self::Aarch64Ios
+             | Self::Aarch64IosSimulator
+             | Self::Aarch64Tvos
+@@ -545,6 +550,7 @@
+         match self {
+             Self::Host => None,
+             Self::Aarch64Macos
++            | Self::Aarch64Catalyst
+             | Self::Aarch64Ios
+             | Self::Aarch64IosSimulator
+             | Self::Aarch64Tvos
+@@ -607,6 +613,7 @@
+             self,
+             Self::Aarch64Macos
+                 | Self::X86_64Macos
++                | Self::Aarch64Catalyst
+                 | Self::Aarch64Ios
+                 | Self::Aarch64IosSimulator
+                 | Self::X86_64IosSimulator
+@@ -663,6 +670,10 @@
+                 env::var("MACOSX_DEPLOYMENT_TARGET").unwrap_or_else(|_| "11.0".to_string()),
+                 "-mmacosx-version-min",
+             )),
++            Self::Aarch64Catalyst => Some((
++                env::var("IPHONEOS_DEPLOYMENT_TARGET").unwrap_or_else(|_| "16.0".to_string()),
++                "--target",
++            )),
+             Self::Aarch64Ios => Some((
+                 env::var("IPHONEOS_DEPLOYMENT_TARGET").unwrap_or_else(|_| "13.0".to_string()),
+                 "-miphoneos-version-min",
+@@ -2043,11 +2054,19 @@
+         .arg(format!("-DCMAKE_RANLIB={}", config.ranlib.display()))
+         .arg(format!("-DCMAKE_OSX_SYSROOT={}", config.sdk_root.display()))
+         .arg(format!("-DCMAKE_OSX_ARCHITECTURES={}", config.arch))
+-        .arg(format!("-DCMAKE_SYSTEM_PROCESSOR={}", config.arch))
+-        .arg(format!(
+-            "-DCMAKE_OSX_DEPLOYMENT_TARGET={}",
+-            config.deployment_target
+-        ));
++        .arg(format!("-DCMAKE_SYSTEM_PROCESSOR={}", config.arch));
++    if target == NativeTarget::Aarch64Catalyst {
++        let triple = format!("arm64-apple-ios{}-macabi", config.deployment_target);
++        command
++            .arg("-DCMAKE_SYSTEM_NAME=Darwin")
++            .arg(format!("-DCMAKE_C_COMPILER_TARGET={triple}"))
++            .arg(format!("-DCMAKE_CXX_COMPILER_TARGET={triple}"));
++        return apply_apple_target_env(command, target);
++    }
++    command.arg(format!(
++        "-DCMAKE_OSX_DEPLOYMENT_TARGET={}",
++        config.deployment_target
++    ));
+     if target.is_ios() {
+         command.arg("-DCMAKE_SYSTEM_NAME=iOS");
+     } else if target.is_tvos() {
+@@ -2250,6 +2269,9 @@
+     };
+     clear_apple_deployment_target_env(command);
+     command.env("SDKROOT", &config.sdk_root);
++    if target == NativeTarget::Aarch64Catalyst {
++        return Ok(());
++    }
+     if target.is_ios() {
+         command.env("IPHONEOS_DEPLOYMENT_TARGET", &config.deployment_target);
+     } else if target.is_tvos() {
+@@ -2270,13 +2292,21 @@
+     }
+ }
+
++fn apple_deployment_arg(config: &AppleToolchain) -> String {
++    if config.deployment_flag == "--target" {
++        format!("--target=arm64-apple-ios{}-macabi", config.deployment_target)
++    } else {
++        format!("{}={}", config.deployment_flag, config.deployment_target)
++    }
++}
++
+ fn apple_arch_flags(config: &AppleToolchain) -> Vec<String> {
+     vec![
+         "-arch".to_string(),
+         config.arch.to_string(),
+         "-isysroot".to_string(),
+         config.sdk_root.display().to_string(),
+-        format!("{}={}", config.deployment_flag, config.deployment_target),
++        apple_deployment_arg(config),
+     ]
+ }
+
+@@ -2976,6 +3006,9 @@
+ }
+
+ fn build_ffmpeg(layout: &WorkspaceLayout, options: DepsOptions) -> Result<()> {
++    if options.target == NativeTarget::Aarch64Catalyst {
++        apply_unified_patch(&layout.ffmpeg_source_dir, include_str!("catalyst-video.patch"))?;
++    }
+     let marker_is_current = ffmpeg_build_marker_is_current(layout, options);
+     if marker_is_current && !options.force {
+         println!(
+@@ -3066,16 +3099,10 @@
+         configure.arg(format!("--sysroot={}", config.sdk_root.display()));
+         extra_cflags.push(format!("-arch {}", config.arch));
+         extra_cflags.push(format!("-isysroot {}", config.sdk_root.display()));
+-        extra_cflags.push(format!(
+-            "{}={}",
+-            config.deployment_flag, config.deployment_target
+-        ));
++        extra_cflags.push(apple_deployment_arg(&config));
+         extra_ldflags.push(format!("-arch {}", config.arch));
+         extra_ldflags.push(format!("-isysroot {}", config.sdk_root.display()));
+-        extra_ldflags.push(format!(
+-            "{}={}",
+-            config.deployment_flag, config.deployment_target
+-        ));
++        extra_ldflags.push(apple_deployment_arg(&config));
+         extra_cflags.push(format!(
+             "-I{}",
+             ffmpeg_flag_path_arg(&layout.zlib_prefix.join("include"))
+@@ -3097,6 +3124,7 @@
+         clear_apple_deployment_target_env(&mut configure);
+         configure.env("SDKROOT", &config.sdk_root);
+         match options.target {
++            NativeTarget::Aarch64Catalyst => {}
+             NativeTarget::Aarch64Macos | NativeTarget::X86_64Macos => {
+                 configure.env("MACOSX_DEPLOYMENT_TARGET", &config.deployment_target);
+             }
