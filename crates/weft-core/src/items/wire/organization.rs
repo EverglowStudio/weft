@@ -770,8 +770,8 @@ mod tests {
 
     #[test]
     fn organization_prefixes_are_sorted_positive_operation_counts() {
-        assert!(valid_versions(&vec![]));
-        assert!(valid_versions(&vec![
+        assert!(valid_versions(&[]));
+        assert!(valid_versions(&[
             ItemPeerVersion {
                 peer_id: 1,
                 counter: 1
