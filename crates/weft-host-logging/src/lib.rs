@@ -15,6 +15,14 @@ pub use file::{ACTIVE_FILE, HISTORY_FILES, MAX_FILE_BYTES, OutputError};
 #[cfg(not(target_arch = "wasm32"))]
 pub use record::{MAX_FIELDS, MAX_RECORD_BYTES};
 
+mod ring;
+pub use ring::{
+    ClientLogEntry, ClientLogRing, ClientLogRingLayer, ClientLogSnapshot,
+    DEFAULT_NATIVE_RING_BYTES, DEFAULT_RING_MAX_ENTRIES, DEFAULT_WASM_RING_BYTES,
+};
+#[cfg(target_arch = "wasm32")]
+pub use ring::MAX_FIELDS;
+
 pub mod diagnostic;
 pub use diagnostic::{FfiErrorKind, MAX_ERROR_DEPTH, MAX_FIELD_BYTES};
 

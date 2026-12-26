@@ -38,24 +38,7 @@ impl<S: Subscriber> Layer<S> for EventLayer {
 }
 
 // Explicit source boundaries, not target allowlists or text/URL scrubbing.
-const RESTRICTED: &[&str] = &[
-    "context",
-    "opaque_context",
-    "provider_context",
-    "credentials",
-    "password",
-    "authorization",
-    "cookie",
-    "set_cookie",
-    "token",
-    "access_token",
-    "refresh_token",
-    "secret",
-    "private_key",
-    "database_url",
-    "request",
-    "response",
-];
+use crate::ring::RESTRICTED_FIELDS as RESTRICTED;
 
 fn encode(event: &Event<'_>) -> Result<Encoded, Rejection> {
     let meta = event.metadata();
