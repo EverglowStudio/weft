@@ -13,9 +13,11 @@ target=${1:-host}
 case "$target" in
     host|session|prepare) sdk=macosx ;;
     aarch64-apple-ios) sdk=iphoneos ;;
+    aarch64-apple-ios-sim) sdk=iphonesimulator ;;
     aarch64-apple-ios-macabi) sdk=macosx ;;
     aarch64-apple-tvos) sdk=appletvos ;;
-    *) echo 'expected prepare, host, session or an Apple device triple' >&2; exit 2 ;;
+    aarch64-apple-tvos-sim) sdk=appletvsimulator ;;
+    *) echo 'expected prepare, host, session or an Apple target triple' >&2; exit 2 ;;
 esac
 mkdir -p "$src"
 log=$(mktemp "$out/$target.XXXXXX")
@@ -51,5 +53,5 @@ elif [[ "$target" == host ]]; then
     cargo build --locked --manifest-path "$src/Cargo.toml" -p erika --no-default-features --bin weft_smoke
     "$CARGO_TARGET_DIR/debug/weft_smoke" "$fixtures"
 else
-    "$here/apple.sh" "$src" "$target" "$sdk"
+    "$here/apple.sh" "$src" "$target" "$sdk" "${2:-full}"
 fi
