@@ -97,7 +97,10 @@ async fn rust_state_breadcrumb_debug_events_pass_event_layer_unrejected() {
         .await
         .expect("fact deadline")
         .expect("fact emitted");
-    assert!(matches!(fact, Event::Item { value: 42, .. }), "unexpected fact: {fact:?}");
+    assert!(
+        matches!(fact, Event::Item { value: 42, .. }),
+        "unexpected fact: {fact:?}"
+    );
 
     engine.shutdown().await.expect("shutdown engine");
     let counts = tokio::time::timeout(TIMEOUT, logging.close())

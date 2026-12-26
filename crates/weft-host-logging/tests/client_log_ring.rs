@@ -17,8 +17,9 @@ use weft_host_logging::{ClientLogEntry, ClientLogRing, ClientLogRingLayer, MAX_F
 fn ring_bounds_entries_and_bytes_evicting_oldest_and_revoking_completely() {
     let clock = Arc::new(AtomicU64::new(100));
     let clock_reader = Arc::clone(&clock);
-    let ring =
-        ClientLogRing::with_clock(3, 120, move || clock_reader.fetch_add(10, Ordering::Relaxed));
+    let ring = ClientLogRing::with_clock(3, 120, move || {
+        clock_reader.fetch_add(10, Ordering::Relaxed)
+    });
 
     // Entry count cap (3) evicts oldest entries.
     for i in 0..5 {
@@ -77,10 +78,7 @@ fn ring_bounds_entries_and_bytes_evicting_oldest_and_revoking_completely() {
     assert!(ring.export().is_none());
 
     // Pre-revoke export handle MUST fail closed while revoked AND after reauthorize.
-    assert_eq!(
-        pre_revoke_export.validate(),
-        Err("client_log_ring.revoked")
-    );
+    assert_eq!(pre_revoke_export.validate(), Err("client_log_ring.revoked"));
     assert_eq!(
         pre_revoke_export.with_validated_snapshot(|s| s.entries.len()),
         Err("client_log_ring.revoked")
@@ -102,7 +100,11 @@ fn ring_bounds_entries_and_bytes_evicting_oldest_and_revoking_completely() {
         Err("client_log_ring.revoked")
     );
     ring.push_event("INFO", "weft::ui", "after-reauthorize", BTreeMap::new());
-    let fresh = ring.export().expect("export after reauthorize").into_snapshot().unwrap();
+    let fresh = ring
+        .export()
+        .expect("export after reauthorize")
+        .into_snapshot()
+        .unwrap();
     assert_eq!(fresh.entries.len(), 1);
     assert_eq!(fresh.entries[0].message, "after-reauthorize");
 }
@@ -164,8 +166,9 @@ fn inflight_event_stalled_during_clock_is_dropped_after_revoke_and_reauthorize()
     });
 
     let bound_old_layer = ring.bind_layer().expect("bind old-account layer");
-    let live_dispatch =
-        tracing::Dispatch::new(tracing_subscriber::registry().with(ClientLogRingLayer::new(ring.clone())));
+    let live_dispatch = tracing::Dispatch::new(
+        tracing_subscriber::registry().with(ClientLogRingLayer::new(ring.clone())),
+    );
     let producer_dispatch = live_dispatch.clone();
     let producer = thread::spawn(move || {
         tracing::dispatcher::with_default(&producer_dispatch, || {
