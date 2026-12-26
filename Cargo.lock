@@ -3017,7 +3017,7 @@ dependencies = [
 [[package]]
 name = "rust-runtime"
 version = "0.1.0"
-source = "git+https://github.com/EverglowStudio/rust-runtime.git?rev=6de651651396ddaefcdfbb7b460ca4f1bb23cb96#6de651651396ddaefcdfbb7b460ca4f1bb23cb96"
+source = "git+https://github.com/EverglowStudio/rust-runtime.git?rev=fbcd3f6bd05eab3496265fa38371fb2a5a3f52ae#fbcd3f6bd05eab3496265fa38371fb2a5a3f52ae"
 dependencies = [
  "async-compat",
  "futures-channel",
@@ -3034,7 +3034,7 @@ dependencies = [
 [[package]]
 name = "rust-state"
 version = "0.1.0"
-source = "git+https://github.com/EverglowStudio/rust-state.git?rev=9be0c6f8e225ebbc3a091b9df1af549277ca4acd#9be0c6f8e225ebbc3a091b9df1af549277ca4acd"
+source = "git+https://github.com/EverglowStudio/rust-state.git?rev=e0f59b3d4a0ce997ed6fc9d3bf3aa4d5dfbaef4d#e0f59b3d4a0ce997ed6fc9d3bf3aa4d5dfbaef4d"
 dependencies = [
  "futures-util",
  "rust-runtime",

@@ -2313,7 +2313,7 @@ dependencies = [
 [[package]]
 name = "rust-runtime"
 version = "0.1.0"
-source = "git+https://github.com/EverglowStudio/rust-runtime.git?rev=6de651651396ddaefcdfbb7b460ca4f1bb23cb96#6de651651396ddaefcdfbb7b460ca4f1bb23cb96"
+source = "git+https://github.com/EverglowStudio/rust-runtime.git?rev=fbcd3f6bd05eab3496265fa38371fb2a5a3f52ae#fbcd3f6bd05eab3496265fa38371fb2a5a3f52ae"
 dependencies = [
  "async-compat",
  "futures-channel",
