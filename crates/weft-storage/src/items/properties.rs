@@ -159,6 +159,64 @@ fn atomic(value: &Value) -> ItemResult<LoroValue> {
     })
 }
 
+// Loro encodes inert maps in native hash-table order, which varies with
+// pointer width. Only registered definitions need identical Updates bytes.
+const DEFINITION_TAG: u8 = b'd';
+
+fn is_definition(meta: &LoroMap, key: &str) -> bool {
+    key == SCHEMA_DEFINITION_PROPERTY
+        && matches!(
+            meta.get(crdt::SCHEMA_REGISTRATION),
+            Some(ValueOrContainer::Value(LoroValue::String(_)))
+        )
+}
+
+fn definition_bytes(value: &mut Value) -> ItemResult<Vec<u8>> {
+    value.sort_all_objects();
+    let mut bytes = transport::bounded_json(value, MAX_ITEM_PROPERTIES_BYTES)?;
+    bytes.insert(0, DEFINITION_TAG);
+    Ok(bytes)
+}
+
+fn atomic_property(meta: &LoroMap, key: &str, value: &Value) -> ItemResult<LoroValue> {
+    if value.is_object() && is_definition(meta, key) {
+        return Ok(LoroValue::Binary(
+            definition_bytes(&mut value.clone())?.into(),
+        ));
+    }
+    atomic(value)
+}
+
+fn read_property(
+    meta: &LoroMap,
+    key: &str,
+    value: ValueOrContainer,
+    budget: &mut Budget,
+) -> ItemResult<Value> {
+    if is_definition(meta, key) {
+        match &value {
+            ValueOrContainer::Value(LoroValue::Map(_)) => return Err(ItemError::Schema),
+            ValueOrContainer::Value(LoroValue::Binary(bytes))
+                if bytes.first() == Some(&DEFINITION_TAG) =>
+            {
+                let payload = &bytes[1..];
+                if payload.len() > budget.0.min(MAX_ITEM_PROPERTIES_BYTES) {
+                    return Err(ItemError::Capacity);
+                }
+                let mut object: Value =
+                    serde_json::from_slice(payload).map_err(|_| ItemError::Schema)?;
+                validate_json(&object, 1, budget)?;
+                if !object.is_object() || definition_bytes(&mut object)? != bytes.as_slice() {
+                    return Err(ItemError::Schema);
+                }
+                return Ok(object);
+            }
+            _ => {}
+        }
+    }
+    read_value(value, 1, budget)
+}
+
 fn decode_number(bytes: &[u8]) -> ItemResult<Number> {
     if bytes.len() != 9 {
         return Err(ItemError::Schema);
@@ -293,7 +351,10 @@ fn read_bounded(meta: &LoroMap, budget: &mut Budget) -> ItemResult<ItemPropertie
                     return Err(ItemError::Schema);
                 }
                 budget.key(prop_key)?;
-                values.insert(prop_key.to_owned(), read_value(value, 1, budget)?);
+                values.insert(
+                    prop_key.to_owned(),
+                    read_property(meta, prop_key, value, budget)?,
+                );
                 Ok(())
             })();
         }
@@ -491,7 +552,7 @@ pub(super) fn initialize_validated(
     for (key, value) in values {
         let property = prefixed(key);
         if atomic_keys.is_some_and(|keys| keys.contains(key)) {
-            meta.insert(&property, atomic(value)?)
+            meta.insert(&property, atomic_property(meta, key, value)?)
                 .map_err(crdt::loro_error)?;
         } else {
             initialize_map_value(meta, &property, value)?;
@@ -619,7 +680,12 @@ pub(super) fn edit(meta: &LoroMap, mutations: &[ItemPropertyMutation]) -> ItemRe
         match mutation {
             ItemPropertyMutation::MapSet { path, key, value } => {
                 if path.is_empty() {
-                    map_value(meta, &prefixed(key), value)?;
+                    if let ItemPropertyValue::Atomic(value) = value {
+                        meta.insert(&prefixed(key), atomic_property(meta, key, value)?)
+                            .map_err(|_| ItemError::Crdt)?;
+                    } else {
+                        map_value(meta, &prefixed(key), value)?;
+                    }
                 } else {
                     let Container::Map(map) = resolve(meta, path)? else {
                         return Err(ItemError::InvalidMutation);

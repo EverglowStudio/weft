@@ -59,6 +59,16 @@ async fn independent_schema_installations_converge() {
         b.item_receive_manifest(&key, &manifest).await,
         Err(ItemError::Conflict)
     );
+    // A replica without a local installation must decode the original raw
+    // fragments, including after a complete projection rebuild.
+    let fresh = Store::open("sqlite::memory:").await.unwrap();
+    item_support::forward(&a, &fresh, &key).await;
+    fresh.item_rebuild(&key).await.unwrap();
+    for id in first.created_items.values() {
+        let expected = a.item_get(&key, id).await.unwrap().unwrap();
+        assert_eq!(fresh.item_get(&key, id).await.unwrap(), Some(expected));
+    }
+    assert!(issues(&fresh, &key).await.is_empty());
     let left = mutate(
         &a,
         &key,

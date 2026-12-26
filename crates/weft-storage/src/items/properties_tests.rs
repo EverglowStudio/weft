@@ -803,3 +803,173 @@ fn byte_counter_matches_compact_json_for_escapes_and_nested_values() {
         serde_json::to_vec(&value).unwrap().len()
     );
 }
+
+fn registered_meta(doc: &LoroDoc, kind: &str, value: &Value) -> LoroMap {
+    let meta = doc.get_map("meta");
+    let registration = graph_schema::registration(
+        ItemContentKind::Metadata,
+        &[kind.to_owned()],
+        &[(SCHEMA_DEFINITION_PROPERTY.into(), value.clone())].into(),
+    )
+    .unwrap()
+    .unwrap();
+    meta.insert(crdt::SCHEMA_REGISTRATION, registration.as_str())
+        .unwrap();
+    meta
+}
+
+#[test]
+fn schema_atomic_definitions_have_canonical_register_bytes() {
+    for (kind, value, bytes) in [
+        (
+            PROPERTY_SCHEMA_TYPE,
+            serde_json::to_value(ItemPropertyDefinition {
+                name: "score".into(),
+                value_type: ItemSchemaValueType::Unsigned,
+                value_index: true,
+                cardinality: ItemSchemaCardinality::One,
+                ref_types: vec![],
+            })
+            .unwrap(),
+            r#"d{"cardinality":"one","name":"score","ref_types":[],"value_index":true,"value_type":"unsigned"}"#,
+        ),
+        (
+            RELATION_SCHEMA_TYPE,
+            serde_json::to_value(ItemRelationDefinition {
+                name: "authors".into(),
+                source_types: vec!["person".into()],
+                target_types: vec!["work".into()],
+                cardinality: ItemSchemaCardinality::Many,
+            })
+            .unwrap(),
+            r#"d{"cardinality":"many","name":"authors","source_types":["person"],"target_types":["work"]}"#,
+        ),
+        (
+            TYPE_SCHEMA_TYPE,
+            serde_json::to_value(ItemTypeDefinition {
+                name: "person".into(),
+            })
+            .unwrap(),
+            r#"d{"name":"person"}"#,
+        ),
+        (
+            TYPE_SCHEMA_TYPE,
+            json!({"name":"person","extra":[{"z":u64::MAX,"a":{"π":-0.0,"b":true}}]}),
+            r#"d{"extra":[{"a":{"b":true,"π":-0.0},"z":18446744073709551615}],"name":"person"}"#,
+        ),
+    ] {
+        let source = doc(1);
+        let meta = registered_meta(&source, kind, &value);
+        let expected = ItemProperties::from([(SCHEMA_DEFINITION_PROPERTY.into(), value.clone())]);
+        initialize(&meta, &expected).unwrap();
+        edit(
+            &meta,
+            &[map_set(
+                vec![],
+                SCHEMA_DEFINITION_PROPERTY,
+                ItemPropertyValue::Atomic(value),
+            )],
+        )
+        .unwrap();
+        assert_eq!(
+            meta.get(&prefixed(SCHEMA_DEFINITION_PROPERTY))
+                .unwrap()
+                .into_value()
+                .unwrap(),
+            LoroValue::Binary(bytes.as_bytes().to_vec().into())
+        );
+        assert_eq!(converge(&source, &doc(2)), expected);
+    }
+}
+
+#[test]
+fn only_registered_top_level_definition_objects_use_the_binary_register() {
+    let value = json!({"name":"person"});
+    let key = SCHEMA_DEFINITION_PROPERTY;
+    let full = prefixed(key);
+    let values = ItemProperties::from([(key.into(), value.clone())]);
+    let keys = BTreeSet::from([key.to_owned()]);
+    let source = doc(1);
+    let meta = registered_meta(&source, TYPE_SCHEMA_TYPE, &value);
+    initialize_validated(&meta, &values, Some(&keys)).unwrap();
+    let register = meta.get(&full).unwrap().into_value().unwrap();
+    assert!(matches!(register, LoroValue::Binary(_)));
+    assert_eq!(read(&meta).unwrap(), values);
+
+    let ordinary = source.get_map("ordinary");
+    initialize_validated(&ordinary, &values, Some(&keys)).unwrap();
+    assert!(matches!(
+        ordinary.get(&full),
+        Some(ValueOrContainer::Value(LoroValue::Map(_)))
+    ));
+    assert_eq!(read(&ordinary).unwrap(), values);
+    ordinary.insert(&full, register.clone()).unwrap();
+    assert_eq!(read(&ordinary), Err(ItemError::Schema));
+
+    set(&meta, "other", Some(&json!({}))).unwrap();
+    edit(
+        &meta,
+        &[map_set(
+            path(&["other"]),
+            key,
+            ItemPropertyValue::Atomic(value.clone()),
+        )],
+    )
+    .unwrap();
+    let Container::Map(nested) = container(&meta, &path(&["other"])) else {
+        unreachable!()
+    };
+    assert!(matches!(
+        nested.get(key),
+        Some(ValueOrContainer::Value(LoroValue::Map(_)))
+    ));
+    nested.insert(key, register).unwrap();
+    assert_eq!(read(&meta), Err(ItemError::Schema));
+}
+
+#[test]
+fn definition_register_rejects_malformed_noncanonical_and_oversized_payloads() {
+    let source = doc(1);
+    let value = json!({"name":"person"});
+    let meta = registered_meta(&source, TYPE_SCHEMA_TYPE, &value);
+    let full = prefixed(SCHEMA_DEFINITION_PROPERTY);
+    meta.insert(&full, atomic(&value).unwrap()).unwrap();
+    assert_eq!(read(&meta), Err(ItemError::Schema));
+    for invalid in [
+        "d",
+        "d[]",
+        "d{",
+        "d{ }",
+        r#"d{"b":1,"a":2}"#,
+        r#"d{"a":1,"a":2}"#,
+    ] {
+        meta.insert(&full, LoroValue::Binary(invalid.as_bytes().to_vec().into()))
+            .unwrap();
+        assert_eq!(read(&meta), Err(ItemError::Schema));
+    }
+    for invalid in [
+        format!("d{{\"a\":\"{}\"}}", "a".repeat(MAX_ITEM_PROPERTIES_BYTES)),
+        format!(
+            "d{{\"a\":{}1{}}}",
+            "[".repeat(MAX_PROPERTY_DEPTH),
+            "]".repeat(MAX_PROPERTY_DEPTH)
+        ),
+    ] {
+        meta.insert(&full, LoroValue::Binary(invalid.into_bytes().into()))
+            .unwrap();
+        assert_eq!(read(&meta), Err(ItemError::Capacity));
+    }
+    meta.insert(
+        &full,
+        LoroValue::Binary(br#"d{"name":"person"}"#.to_vec().into()),
+    )
+    .unwrap();
+    let exact = br#"{"definition":{"name":"person"}}"#.len();
+    let mut budget = Budget(exact);
+    read_bounded(&meta, &mut budget).unwrap();
+    assert_eq!(budget.0, 0);
+    assert_eq!(
+        read_bounded(&meta, &mut Budget(exact - 1)),
+        Err(ItemError::Capacity)
+    );
+}
