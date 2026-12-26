@@ -293,6 +293,61 @@ struct AdmittedPlan<'a> {
     expected: Option<Vec<u8>>,
 }
 
+impl AdmittedPlan<'_> {
+    fn is_schema(&self) -> bool {
+        self.expected.is_none()
+            && self.atomic_keys.is_none()
+            && !self.records.is_empty()
+            && self.records.chunks(2).all(schema_declaration)
+    }
+}
+
+impl ApplyItems {
+    /// Predict IDs only for a standalone schema declaration. Installation still
+    /// checks the current space for conflicts and schema violations.
+    pub fn schema_items(&self) -> ItemResult<BTreeMap<String, String>> {
+        crdt::validate_key(&self.space)?;
+        if !crdt::valid_id(&self.command_id) {
+            return Err(ItemError::InvalidMutation);
+        }
+        let plan = MutationPlan {
+            key: &self.space,
+            command_id: &self.command_id,
+            expected_version: self.expected_version.as_deref(),
+            mutations: &self.mutations,
+        };
+        let (admitted, digest) = plan.admit()?;
+        if !admitted.is_schema() {
+            return Err(ItemError::InvalidMutation);
+        }
+        let mut items = BTreeMap::new();
+        for mutation in admitted.records.iter().step_by(2) {
+            let ItemMutation::Create {
+                temp_id,
+                kind,
+                types,
+                title,
+                properties,
+                ..
+            } = mutation
+            else {
+                return Err(ItemError::InvalidMutation);
+            };
+            if !crdt::valid_id(temp_id) || items.contains_key(temp_id) {
+                return Err(ItemError::InvalidMutation);
+            }
+            crdt::validate_text(title, MAX_ITEM_TITLE_BYTES)?;
+            crdt::validate_properties(properties)?;
+            graph_schema::registration(*kind, types, properties)?;
+            items.insert(
+                temp_id.clone(),
+                schema_uuid(&digest, b"item", temp_id).to_string(),
+            );
+        }
+        Ok(items)
+    }
+}
+
 impl<'a> MutationPlan<'a> {
     fn admit(&self) -> ItemResult<(AdmittedPlan<'a>, Vec<u8>)> {
         let Self {
@@ -473,25 +528,24 @@ impl Store {
                 command::replay(persistence::state(&row)?, &old, &digest, intent.is_some())?;
             return Ok((result, vec![]));
         }
-        let AdmittedPlan {
-            atomic_keys,
-            records: mutations,
-            expected,
-        } = match admitted {
+        let admitted = match admitted {
             Some(admitted) => admitted,
             None => plan.admit()?.0,
         };
-        if expected.as_ref().is_some_and(|v| v != &row.applied_version) {
+        if admitted
+            .expected
+            .as_ref()
+            .is_some_and(|v| v != &row.applied_version)
+        {
             return Err(ItemError::StaleVersion);
         }
         // Every intermediate flush belongs to this one applied operation.
         let next = row.change_head.checked_add(1).ok_or(ItemError::Capacity)?;
         // Each independent schema installation is a one-operation writer on
         // its own shards. Nothing in its manifest may depend on local history.
-        let schema = intent.is_none()
-            && expected.is_none()
-            && atomic_keys.is_none()
-            && mutations.chunks(2).all(schema_declaration);
+        let schema = intent.is_none() && admitted.is_schema();
+        let atomic_keys = admitted.atomic_keys;
+        let mutations = admitted.records;
         let (base_version, peer, batch_uuid) = if schema {
             let batch = schema_uuid(&digest, b"batch", "");
             (vec![], schema_peer(&digest), batch)

@@ -357,6 +357,89 @@ async fn http_property_null_and_removal_have_distinct_values_and_receipts() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn schema_prediction_matches_sqlite_and_binds_the_whole_command() {
+    let scope = key();
+    let declaration = |command_id: &'static str, indexed| {
+        let mut schema = schema::SchemaSet::new(command_id);
+        schema.item_type("app:record").named_property(
+            "tag".into(),
+            ItemPropertyDefinition {
+                name: "app:tag".into(),
+                value_index: indexed,
+                value_type: ItemSchemaValueType::String,
+                cardinality: ItemSchemaCardinality::One,
+                ref_types: vec![],
+            },
+        );
+        schema
+    };
+    let schema = declaration("app:schema:v1", true);
+    let expected = schema.created_items(scope.clone()).unwrap();
+    for other in [
+        schema.created_items(key()).unwrap(),
+        declaration("app:schema:v2", true)
+            .created_items(scope.clone())
+            .unwrap(),
+        declaration("app:schema:v1", false)
+            .created_items(scope.clone())
+            .unwrap(),
+    ] {
+        for name in ["schema-0", "tag"] {
+            assert_ne!(expected[name], other[name]);
+        }
+    }
+
+    let owner = Owner::open("sqlite::memory:").await.unwrap();
+    let client = Client::direct(owner.clone());
+    let result = client
+        .item_apply(schema.command(scope.clone()).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(result.created_items, expected);
+    for item_id in expected.into_values() {
+        let item = client
+            .item_get(GetItem {
+                space: scope.clone(),
+                item_id: item_id.clone(),
+            })
+            .await
+            .unwrap();
+        assert_eq!(item.summary.id, item_id);
+    }
+    client.close().await;
+    owner.close().await.unwrap();
+}
+
+#[test]
+fn schema_prediction_rejects_ordinary_commands_and_invalid_declarations() {
+    let scope = key();
+    let ordinary = command(
+        &scope,
+        "ordinary",
+        vec![create("root", ItemContentKind::Metadata, "root")],
+    );
+    assert_eq!(ordinary.schema_items(), Err(ItemError::InvalidMutation));
+    let mut conditional = schema::SchemaSet::directories()
+        .command(scope.clone())
+        .unwrap();
+    conditional.expected_version = Some(vec![]);
+    assert_eq!(conditional.schema_items(), Err(ItemError::InvalidMutation));
+
+    let mut schema = schema::SchemaSet::new("app:schema");
+    assert_eq!(
+        schema.created_items(scope.clone()).unwrap_err().code,
+        ErrorCode::InvalidArgument
+    );
+    for i in 0..=MAX_ITEM_MUTATIONS / 2 {
+        schema.item_type(&format!("app:type-{i}"));
+    }
+    assert_eq!(
+        schema.created_items(scope).unwrap_err().code,
+        ErrorCode::ResourceExhausted
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn persistent_pairing_merges_offline_items_properties_and_edges_then_reopens() {
     let directory = tempfile::tempdir().unwrap();
     let database = format!("sqlite:{}", directory.path().join("local.db").display());

@@ -7,6 +7,7 @@ use super::{
     TYPE_SCHEMA_TYPE,
 };
 use crate::ConnectError;
+use std::collections::BTreeMap;
 
 #[derive(serde::Serialize)]
 #[serde(untagged)]
@@ -88,6 +89,14 @@ impl SchemaSet {
             expected_version: None,
             mutations: self.mutations()?,
         })
+    }
+
+    /// Predict receipt keys and Item IDs for this exact declaration without installing it.
+    pub fn created_items(
+        &self,
+        space: ItemSpaceKey,
+    ) -> Result<BTreeMap<String, String>, ConnectError> {
+        self.command(space)?.schema_items().map_err(super::error)
     }
 
     pub fn mutations(&self) -> Result<Vec<ItemMutation>, ConnectError> {
