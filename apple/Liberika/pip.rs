@@ -46,7 +46,7 @@ unsafe extern "C" {}
 
 #[link(name = "CoreFoundation", kind = "framework")]
 unsafe extern "C" {
-    fn CFRelease(value: Ref);
+    fn CFRelease(value: *const c_void);
     fn CFDictionarySetValue(dict: Ref, key: Ref, value: Ref);
     fn CFArrayGetValueAtIndex(array: Ref, index: isize) -> Ref;
     static kCFBooleanTrue: Ref;

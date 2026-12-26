@@ -78,7 +78,7 @@ struct Display {
 struct Update {
     request: BackendRequest,
     input: Option<Arc<Registration>>,
-    subtitle_override: bool,
+    subtitle_disabled: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -214,9 +214,6 @@ impl Player {
         let control = session.clone();
         handle.spawn(async move {
             let mut latest: Option<Update> = None;
-            // Before the first explicit selection, preserve the initial subtitle
-            // (including a supplied sidecar). Afterwards None means disabled.
-            let mut subtitle_override = false;
             while let Some(request) = requests.next().await {
                 let closing = request.target.intent == PlaybackIntent::Closed;
                 let mut input = latest.take().and_then(|old| {
@@ -235,11 +232,11 @@ impl Player {
                         request.generation,
                     )));
                 }
-                subtitle_override |= request.target.subtitle_track.is_some();
+
                 latest = Some(Update {
+                    subtitle_disabled: control.subtitles_disabled(request.generation),
                     request,
                     input,
-                    subtitle_override,
                 });
                 if updates.send(latest.clone()).is_err() || closing {
                     break;
@@ -259,15 +256,7 @@ impl Player {
                 )
             }))
             .unwrap_or(Err(MediaError::Worker));
-            let mut result = MediaCloseResult::default();
-            if let Err(e) = task {
-                if !matches!(
-                    e,
-                    MediaError::Stale | MediaError::Closed | MediaError::Cancelled
-                ) {
-                    result.first_error = Some(e);
-                }
-            }
+            let result = task.unwrap_or_else(|error| renderer_result(Err(error), [Ok(()), Ok(())]));
             if let Ok(close) = owner.command(MediaCommand::Close) {
                 let _ = report(&owner, &close, BackendEvent::Closed { result });
             }
@@ -429,7 +418,7 @@ struct Renderer {
     pip_frames: u64,
     detached: bool,
     next_capture: Instant,
-    applied: Option<PlaybackTarget>,
+    opened: bool,
     missing_seek: bool,
     #[cfg(all(test, target_os = "macos"))]
     open_id: usize,
@@ -441,11 +430,16 @@ fn backend<T, E>(result: Result<T, E>) -> MediaResult<T> {
     result.map_err(|_| MediaError::Backend)
 }
 
+fn resume_position(target: &PlaybackTarget, observed: Option<u64>) -> Option<u64> {
+    target.seek_us.or(observed)
+}
+
 impl Renderer {
     fn open(
         layer: &Layer,
         screen: Display,
         update: &Update,
+        observed: Option<u64>,
         sidecars: &Sidecars,
         mut runtime: PresenterRuntime,
     ) -> MediaResult<Self> {
@@ -458,12 +452,28 @@ impl Renderer {
         backend(runtime.attach_surface(PlatformSurface::Metal(metal)))?;
         backend(runtime.open(reg.request()))?;
         let subtitle = sidecars.subtitle.clone().map(subtitle_reader);
-        if let Some(text) = &subtitle {
-            let track = backend(runtime.add_external_subtitle(text.uri()))?;
-            backend(runtime.select_subtitle_track(Some(track.id)))?;
+        // Each open assigns a fresh native ID to the same single sidecar.
+        // Keep its session ID stable, including while subtitles are disabled.
+        const SIDECAR: &str = "sidecar";
+        let external = subtitle
+            .as_ref()
+            .map(|text| backend(runtime.add_external_subtitle(text.uri())).map(|track| track.id))
+            .transpose()?;
+        // Both kinds of track command replace the generation. Apply them
+        // before seeking so track transitions cannot reset the restored clock.
+        let target = &update.request.target;
+        let track = |id: &str| id.parse::<i64>().map_err(|_| MediaError::InvalidInput);
+        if let Some(id) = &target.audio_track {
+            backend(runtime.select_audio_track(Some(track(id)?)))?;
         }
-        if update.subtitle_override && update.request.target.subtitle_track.is_none() {
-            backend(runtime.select_subtitle_track(None))?;
+        let selected = match target.subtitle_track.as_deref() {
+            Some(SIDECAR) => Some(external.ok_or(MediaError::InvalidInput)?),
+            Some(id) => Some(track(id)?),
+            None if update.subtitle_disabled => None,
+            None => external,
+        };
+        if selected.is_some() || update.subtitle_disabled {
+            backend(runtime.select_subtitle_track(selected))?;
         }
         let available = runtime.tracks();
         let dolby_vision_profile = available
@@ -479,7 +489,11 @@ impl Renderer {
                     _ => return None,
                 };
                 Some(TrackInfo {
-                    id: t.id.to_string(),
+                    id: if kind == TrackKind::Subtitle && Some(t.id) == external {
+                        SIDECAR.into()
+                    } else {
+                        t.id.to_string()
+                    },
                     kind,
                     label: t
                         .title
@@ -505,7 +519,7 @@ impl Renderer {
             duration_us: probe.duration.map(|t| t.as_micros() as u64),
             tracks,
         };
-        if let Some(us) = update.request.target.seek_us {
+        if let Some(us) = resume_position(&update.request.target, observed) {
             backend(runtime.seek(Duration::from_micros(us)))?;
         }
         Ok(Self {
@@ -519,7 +533,7 @@ impl Renderer {
             pip_frames: 0,
             detached: false,
             next_capture: Instant::now(),
-            applied: None,
+            opened: false,
             missing_seek: update.request.target.seek_us.is_some(),
             #[cfg(all(test, target_os = "macos"))]
             open_id: {
@@ -533,7 +547,7 @@ impl Renderer {
     }
 
     fn apply(&mut self, session: &MediaSession, req: &BackendRequest) -> MediaResult<()> {
-        if self.applied.is_none() || session.snapshot().capabilities.is_none() {
+        if !self.opened {
             report(
                 session,
                 req,
@@ -543,31 +557,13 @@ impl Renderer {
             )?;
         }
         let desired = &req.target;
-        let track = |v: &Option<String>| {
-            v.as_ref()
-                .map(|s| s.parse::<i64>().map_err(|_| MediaError::InvalidInput))
-                .transpose()
-        };
-        let old = self.applied.as_ref();
-        if old.and_then(|s| s.audio_track.as_ref()) != desired.audio_track.as_ref() {
-            backend(
-                self.runtime
-                    .select_audio_track(track(&desired.audio_track)?),
-            )?;
-        }
-        if old.and_then(|s| s.subtitle_track.as_ref()) != desired.subtitle_track.as_ref() {
-            backend(
-                self.runtime
-                    .select_subtitle_track(track(&desired.subtitle_track)?),
-            )?;
-        }
         backend(self.runtime.set_playback_rate(desired.rate))?;
         if desired.intent == PlaybackIntent::Playing {
             backend(self.runtime.play())?
         } else {
             backend(self.runtime.pause())?
         }
-        self.applied = Some(desired.clone());
+        self.opened = true;
         Ok(())
     }
 
@@ -681,13 +677,18 @@ impl Renderer {
                     .and_then(|layout| layout.items.first()?.text.chars().next()),
                 tracks: self.runtime.danmaku_tracks().len(),
                 subtitle: !self.runtime.subtitle_text_now().is_empty(),
+                sidecar: self
+                    .runtime
+                    .subtitle_text_now()
+                    .iter()
+                    .any(|cue| cue.text.trim() == "Sidecar"),
                 selected: self.runtime.track_selection().subtitle,
             },
             position_us,
         })
     }
 
-    fn close(mut self) -> MediaResult<()> {
+    fn close(mut self) -> [MediaResult<()>; 2] {
         self._registration.cancel();
         let closed = backend(self.runtime.close());
         let detached = if self.detached {
@@ -695,7 +696,27 @@ impl Renderer {
         } else {
             backend(self.runtime.detach_surface())
         };
-        closed.and(detached)
+        [closed, detached]
+    }
+}
+
+// At most one playback failure and two independent disposal failures.
+// Cancellation of playback must never mask a failure during disposal.
+fn renderer_result(playback: MediaResult<()>, cleanup: [MediaResult<()>; 2]) -> MediaCloseResult {
+    let mut failures = playback
+        .err()
+        .filter(|e| {
+            !matches!(
+                e,
+                MediaError::Stale | MediaError::Closed | MediaError::Cancelled
+            )
+        })
+        .into_iter()
+        .chain(cleanup.into_iter().filter_map(Result::err));
+    MediaCloseResult {
+        first_error: failures.next(),
+        cleanup_errors: failures.collect(),
+        omitted_cleanup_errors: 0,
     }
 }
 
@@ -710,7 +731,7 @@ fn pump(
     mut audio: mpsc::Receiver<SetAudio>,
     mut pip: watch::Receiver<Option<Arc<pip::Sink>>>,
     config: PresenterConfig,
-) -> MediaResult<()> {
+) -> MediaResult<MediaCloseResult> {
     enum Wake {
         Refresh,
         Comments,
@@ -802,17 +823,22 @@ fn pump(
             },
             (None, false) => continue,
         };
+        let reopen = renderer
+            .as_ref()
+            .is_none_or(|r| r.generation != req.generation);
+        // Disposal belongs to the owner, even when a newer command or Close
+        // superseded the request while the previous renderer was draining.
+        if reopen && let Some(previous) = renderer.take() {
+            if let Some(sink) = &output {
+                sink.flush();
+            }
+            let result = renderer_result(Ok(()), previous.close());
+            if result.first_error.is_some() {
+                return Ok(result);
+            }
+        }
         let step = (|| {
-            let reopen = renderer
-                .as_ref()
-                .is_none_or(|r| r.generation != req.generation);
             if reopen {
-                if let Some(previous) = renderer.take() {
-                    if let Some(sink) = &output {
-                        sink.flush();
-                    }
-                    previous.close()?
-                }
                 let mut runtime = match pending.take() {
                     Some(runtime) => runtime,
                     None => new_runtime()?,
@@ -820,7 +846,18 @@ fn pump(
                 if let Some(settings) = settings {
                     settings.apply(&mut runtime);
                 }
-                renderer = Some(Renderer::open(&layer, frame, &update, &sidecars, runtime)?);
+                let snapshot = session.snapshot();
+                if snapshot.generation != req.generation {
+                    return Err(MediaError::Stale);
+                }
+                renderer = Some(Renderer::open(
+                    &layer,
+                    frame,
+                    &update,
+                    snapshot.observed_position_us,
+                    &sidecars,
+                    runtime,
+                )?);
             }
             let active = renderer.as_mut().ok_or(MediaError::Worker)?;
             if reopen || comments_changed || comments.has_changed().unwrap_or(false) {
@@ -873,8 +910,8 @@ fn pump(
     if let Some(sink) = output {
         sink.flush();
     }
-    let cleanup = renderer.map_or(Ok(()), Renderer::close);
-    result.and(cleanup)
+    let cleanup = renderer.map_or([Ok(()), Ok(())], Renderer::close);
+    Ok(renderer_result(result, cleanup))
 }
 
 #[cfg(all(test, target_os = "macos"))]
@@ -891,6 +928,7 @@ mod tests {
         pub marker: Option<char>,
         pub tracks: usize,
         pub subtitle: bool,
+        pub sidecar: bool,
         pub selected: Option<i64>,
     }
 
@@ -915,6 +953,48 @@ mod tests {
             player.draw(640, 360, 1., 1. / 60.).unwrap();
             sleep(Duration::from_millis(12)).await;
         }
+    }
+
+    #[test]
+    fn renderer_failures_survive_drain() {
+        for (playback, first, count) in [
+            (Err(MediaError::Worker), MediaError::Worker, 2),
+            (Err(MediaError::Cancelled), MediaError::Backend, 1),
+            (Ok(()), MediaError::Backend, 1),
+        ] {
+            let result = renderer_result(
+                playback,
+                [Err(MediaError::Backend), Err(MediaError::Backend)],
+            );
+            assert_eq!(result.first_error, Some(first));
+            assert_eq!(result.cleanup_errors, vec![MediaError::Backend; count]);
+            assert_eq!(result.omitted_cleanup_errors, 0);
+        }
+    }
+
+    #[tokio::test]
+    async fn replacement_cleanup_reaches_an_already_closing_session() {
+        let source = LocalFileSource::open(std::env::current_exe().unwrap()).unwrap();
+        let session = MediaSession::open(Arc::new(source)).unwrap();
+        let _backend = session.attach_backend().unwrap();
+        session
+            .command(MediaCommand::SelectTrack {
+                kind: TrackKind::Subtitle,
+                id: None,
+            })
+            .unwrap();
+        session.command(MediaCommand::Close).unwrap();
+        assert_eq!(session.snapshot().phase, MediaPhase::Closing);
+        let result = renderer_result(Ok(()), [Err(MediaError::Backend), Err(MediaError::Backend)]);
+        let close = session.command(MediaCommand::Close).unwrap();
+        report(&session, &close, BackendEvent::Closed { result }).unwrap();
+        let retained = timeout(Duration::from_secs(5), session.close())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(retained.first_error, Some(MediaError::Backend));
+        assert_eq!(retained.cleanup_errors, vec![MediaError::Backend]);
+        assert_eq!(session.snapshot().budget, Default::default());
     }
 
     // Run with WEFT_SILENT_FIXTURE pointing to a silent 12s video with one
@@ -992,9 +1072,14 @@ mod tests {
         })
         .await;
         let off = select(None);
+        let resumed = wait(&player, |s| s.generation == off).await;
+        assert!(
+            (6_000_000..7_000_000).contains(&resumed.position_us),
+            "{resumed:?}"
+        );
         wait(&player, |s| {
             s.generation == off
-                && s.position_us > 600_000
+                && s.position_us >= 6_000_000
                 && s.overlays.selected.is_none()
                 && !s.overlays.subtitle
                 && s.overlays.marker == Some('E')
@@ -1007,6 +1092,70 @@ mod tests {
         assert_eq!(result, Default::default());
         assert_eq!(session.snapshot().budget, Default::default());
         assert_eq!(player.set_comments(None), Err(MediaError::Closed));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[ignore = "requires Metal and WEFT_SILENT_FIXTURE"]
+    async fn disable_default_sidecar_without_prior_selection() {
+        let path = std::env::var_os("WEFT_SILENT_FIXTURE").unwrap();
+        let session = MediaSession::open(Arc::new(LocalFileSource::open(path).unwrap())).unwrap();
+        let player = Player::attach(
+            session.clone(),
+            640,
+            360,
+            1.,
+            Sidecars {
+                subtitle: Some(Arc::new(
+                    b"1\n00:00:00,500 --> 00:00:11,500\nSidecar\n\n".to_vec(),
+                )),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        session.command(MediaCommand::Play).unwrap();
+        let seek = session
+            .command(MediaCommand::Seek {
+                position_us: 6_000_000,
+            })
+            .unwrap();
+        let visible = wait(&player, |s| {
+            s.generation == seek.generation && s.overlays.sidecar
+        })
+        .await;
+        assert!(visible.overlays.selected.is_some());
+        let change = |kind, id| {
+            session
+                .command(MediaCommand::SelectTrack { kind, id })
+                .unwrap()
+                .generation
+        };
+        let disabled = change(TrackKind::Subtitle, None);
+        let hidden = wait(&player, |s| s.generation == disabled).await;
+        assert!(!hidden.overlays.subtitle && hidden.overlays.selected.is_none());
+        assert!(
+            (6_000_000..7_000_000).contains(&hidden.position_us),
+            "{hidden:?}"
+        );
+        let audio = change(TrackKind::Audio, None);
+        let resumed = wait(&player, |s| s.generation == audio).await;
+        assert!(!resumed.overlays.subtitle && resumed.overlays.selected.is_none());
+        assert!(
+            (6_000_000..7_000_000).contains(&resumed.position_us),
+            "{resumed:?}"
+        );
+        let enabled = change(TrackKind::Subtitle, Some("sidecar".into()));
+        wait(&player, |s| {
+            s.generation == enabled && s.overlays.sidecar && s.overlays.selected.is_some()
+        })
+        .await;
+        assert_eq!(
+            timeout(Duration::from_secs(5), player.close())
+                .await
+                .unwrap()
+                .unwrap(),
+            Default::default()
+        );
+        assert_eq!(session.snapshot().budget, Default::default());
     }
 
     pub(super) fn gain(runtime: &mut PresenterRuntime) -> f32 {

@@ -12,6 +12,7 @@ pub(crate) struct Control {
     allocations: BTreeMap<TaskId, Allocation>,
     prefetch_compressed: u64,
     prefetch_decoded: u64,
+    subtitle_disabled: bool,
     pub backend_attached: bool,
     pub backend_released: bool,
     pub close_report: MediaCloseResult,
@@ -148,6 +149,16 @@ impl Feature for Control {
             return Err("media.close.dependencies");
         }
         Ok(())
+    }
+}
+
+impl MediaSession {
+    /// A missing track allows the initial backend default until explicitly disabled.
+    /// Keep this decision across coalesced requests, including seeks and audio changes.
+    pub fn subtitles_disabled(&self, generation: Generation) -> bool {
+        let owner = self.shared.lock();
+        let control = owner.hub.state();
+        control.request.generation == generation && control.subtitle_disabled
     }
 }
 
@@ -406,6 +417,7 @@ impl Control {
             allocations: BTreeMap::new(),
             prefetch_compressed: 0,
             prefetch_decoded: 0,
+            subtitle_disabled: false,
             backend_attached: false,
             backend_released: true,
             close_report: MediaCloseResult::default(),
@@ -452,7 +464,10 @@ impl Control {
                 }
                 match kind {
                     TrackKind::Audio => self.request.target.audio_track = id,
-                    TrackKind::Subtitle => self.request.target.subtitle_track = id,
+                    TrackKind::Subtitle => {
+                        self.subtitle_disabled = id.is_none();
+                        self.request.target.subtitle_track = id;
+                    }
                 }
             }
             MediaCommand::Close => unreachable!(),
