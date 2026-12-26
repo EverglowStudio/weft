@@ -1190,6 +1190,58 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[ignore = "requires Metal and WEFT_AV_FIXTURES"]
+    async fn reports_default_and_changed_tracks_while_paused() {
+        let path = std::path::PathBuf::from(std::env::var_os("WEFT_AV_FIXTURES").unwrap())
+            .join("multi-ass.mkv");
+        let session = MediaSession::open(Arc::new(LocalFileSource::open(path).unwrap())).unwrap();
+        let player = Player::attach(session.clone(), 640, 360, 1., Sidecars::default()).unwrap();
+        player.set_audio(true, 1.).await.unwrap();
+        session.command(MediaCommand::Play).unwrap();
+        wait(&player, |s| s.position_us > 300_000).await;
+        session.command(MediaCommand::Pause).unwrap();
+        wait(&player, |_| session.snapshot().phase == MediaPhase::Paused).await;
+        let initial = session.snapshot();
+        let tracks = &initial.capabilities.as_ref().unwrap().tracks;
+        let audio: Vec<_> = tracks
+            .iter()
+            .filter(|t| t.kind == TrackKind::Audio)
+            .map(|t| t.id.clone())
+            .collect();
+        let text = tracks
+            .iter()
+            .find(|t| t.kind == TrackKind::Subtitle)
+            .unwrap();
+        assert_eq!(audio.len(), 2);
+        assert_eq!(initial.observed_audio_track.as_ref(), Some(&audio[0]));
+        for (kind, id) in [
+            (TrackKind::Audio, Some(audio[1].clone())),
+            (TrackKind::Subtitle, None),
+            (TrackKind::Audio, Some(audio[0].clone())),
+            (TrackKind::Subtitle, Some(text.id.clone())),
+        ] {
+            let before = session.snapshot();
+            let mut audio = before.observed_audio_track.clone();
+            let mut subtitle = before.observed_subtitle_track.clone();
+            match kind {
+                TrackKind::Audio => audio = id.clone(),
+                TrackKind::Subtitle => subtitle = id.clone(),
+            }
+            let req = session
+                .command(MediaCommand::SelectTrack { kind, id })
+                .unwrap();
+            wait(&player, |s| s.generation == req.generation).await;
+            let after = session.snapshot();
+            assert_eq!(after.generation, before.generation + 1);
+            assert_eq!(after.phase, MediaPhase::Paused);
+            assert_eq!(after.observed_audio_track, audio);
+            assert_eq!(after.observed_subtitle_track, subtitle);
+        }
+        assert_eq!(player.close().await.unwrap(), Default::default());
+        assert_eq!(session.snapshot().budget, Default::default());
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     #[ignore = "requires Metal and WEFT_SILENT_FIXTURE"]
     async fn disable_default_sidecar_without_prior_selection() {
         let path = std::env::var_os("WEFT_SILENT_FIXTURE").unwrap();
