@@ -55,7 +55,12 @@ impl MediaSession {
             return Err(MediaError::InvalidInput);
         }
         // Destination + one full source block, including an unaligned short slice.
-        let reservation = length as u64 + READ_BLOCK_BYTES as u64;
+        let assembly = if self.shared.source.assembles_segments() {
+            length.min(READ_BLOCK_BYTES)
+        } else {
+            0
+        };
+        let reservation = (length + READ_BLOCK_BYTES + assembly) as u64;
         let mut lease =
             self.shared
                 .reserve(generation, ResourceKind::Compressed, reservation, priority)?;

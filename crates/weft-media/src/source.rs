@@ -12,10 +12,17 @@ pub struct SourceRead {
 /// the pinned version before and after I/O and returns exactly `length` bytes.
 ///
 /// Implementations must drain their actual I/O before resolving, including after
-/// cancellation. A random read may allocate at most one 256 KiB source block;
+/// cancellation. A random read may allocate at most one 256 KiB source block
+/// plus an explicitly reserved assembly buffer for segmented inputs.
 /// copying across FFI/WASM and decoder-owned buffers require separate accounting.
 pub trait MediaSource: SendOutsideWasm + SyncOutsideWasm + 'static {
     fn descriptor(&self) -> SourceDescriptor;
+
+    /// A segmented source can hold a response and a contiguous result at
+    /// once. Reserve the extra result before admitting any physical reads.
+    fn assembles_segments(&self) -> bool {
+        false
+    }
 
     /// Permit a decoder to reuse already validated, budgeted blocks within
     /// one generation. Local paths and access-controlled readers that must

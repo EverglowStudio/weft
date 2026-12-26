@@ -209,7 +209,8 @@ entry points and the three platform consumers remain separate remote media integ
 
 Requests are at most 1 MiB and are split into 256 KiB block-boundary reads. The
 32 MiB compressed budget covers in-flight destinations, one source scratch block
-per read and retained result buffers. The 128 MiB decoded budget covers reserved
+per read, one additional assembly buffer (at most 256 KiB) for segmented
+sources and retained result buffers. The 128 MiB decoded budget covers reserved
 candidates and retained surfaces/tiles. Reservations count before allocation and
 remain charged after cancellation until release. At most eight operations run;
 adjacent prefetch gets at most two slots and half each byte budget, reserving work
