@@ -209,6 +209,11 @@ impl<F: BorrowMut<File>> ManifestFile<F> {
         Ok(Self { summary, file })
     }
 
+    // Only positioned reads may share the validated descriptor.
+    pub(super) fn verification_table(&mut self) -> &File {
+        self.file.borrow_mut()
+    }
+
     pub fn chunk_hash(&mut self, index: u64) -> FileResult<[u8; 32]> {
         self.summary.chunk_len(index)?;
         self.file
@@ -239,13 +244,17 @@ impl<F: BorrowMut<File>> ManifestFile<F> {
         if bytes.len() != self.summary.chunk_len(index)? {
             return Err(FileError::Integrity("chunk length"));
         }
-        let actual = blake3::hash(bytes);
-        file_io::record(Counter::ChunkHashBytes, bytes.len() as u64);
-        if actual.as_bytes() != &self.chunk_hash(index)? {
-            return Err(FileError::Integrity("chunk hash"));
-        }
-        Ok(())
+        check_chunk(bytes, self.chunk_hash(index)?)
     }
+}
+
+pub(super) fn check_chunk(bytes: &[u8], expected: [u8; 32]) -> FileResult<()> {
+    let actual = blake3::hash(bytes);
+    file_io::record(Counter::ChunkHashBytes, bytes.len() as u64);
+    if actual.as_bytes() != &expected {
+        return Err(FileError::Integrity("chunk hash"));
+    }
+    Ok(())
 }
 
 fn table_offset(index: u64) -> FileResult<u64> {
