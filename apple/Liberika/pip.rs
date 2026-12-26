@@ -124,7 +124,7 @@ fn sample(rgba: &[u8], width: usize, height: usize, pts: Duration) -> MediaResul
     unsafe {
         let surface: Retained<AnyObject> = msg_send![class!(NSDictionary), new];
         let attrs: Retained<AnyObject> = msg_send![class!(NSDictionary),
-            dictionaryWithObject: &*surface forKey: kCVPixelBufferIOSurfacePropertiesKey.cast::<AnyObject>()];
+            dictionaryWithObject: &*surface, forKey: kCVPixelBufferIOSurfacePropertiesKey.cast::<AnyObject>()];
 
         let image = Owned::create(|out| {
             CVPixelBufferCreate(
@@ -227,7 +227,7 @@ impl Sink {
     pub fn flush(&self) {
         // SAFETY: the renderer is retained for this call, and accepts nil completion.
         unsafe {
-            let _: () = msg_send![&*self.renderer, flushWithRemovalOfDisplayedImage: true completionHandler: ptr::null_mut::<Completion>()];
+            let _: () = msg_send![&*self.renderer, flushWithRemovalOfDisplayedImage: true, completionHandler: ptr::null_mut::<Completion>()];
         }
     }
 
