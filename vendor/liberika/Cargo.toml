@@ -1,0 +1,47 @@
+[workspace]
+members = ["crates/erika", "crates/erika_ffmpeg_sys", "crates/erika_plugin"]
+resolver = "2"
+
+[workspace.package]
+edition = "2024"
+license = "MPL-2.0"
+repository = "https://github.com/AimesSoft/liberika"
+rust-version = "1.92"
+version = "0.3.9"
+
+[workspace.dependencies]
+ab_glyph = "0.2.32"
+aho-corasick = "1.1.4"
+anyhow = "1.0.104"
+sha2 = "0.10.9"
+bitflags = "2.10.0"
+bindgen = "0.72.1"
+cc = "1.2.47"
+pkg-config = "0.3.32"
+png = "0.17.16"
+chardetng = "0.1"
+crossbeam-channel = "0.5.15"
+encoding_rs = "0.8"
+fontdb = "0.23.0"
+regex = "1.12.3"
+reqwest = { version = "0.12.28", default-features = false, features = ["rustls-tls"] }
+rustc-hash = "2.1.2"
+serde = { version = "1.0.228", features = ["derive"] }
+serde_json = "1.0.150"
+smallvec = "1.15.1"
+soundtouch = { version = "0.5.4", features = ["bundled"] }
+coreaudio-rs = "0.14.2"
+libc = "0.2.177"
+objc2 = "0.6.3"
+objc2-app-kit = "0.3.2"
+objc2-core-foundation = "0.3.2"
+objc2-core-graphics = "0.3.2"
+objc2-core-video = "0.3.2"
+objc2-foundation = "0.3.2"
+objc2-metal = "0.3.2"
+objc2-quartz-core = "0.3.2"
+thiserror = "2.0.17"
+tokio = { version = "1.52.1", features = ["rt-multi-thread", "time", "sync", "net", "macros"] }
+tokio-util = "0.7.18"
+ureq = { version = "3.3.0", default-features = false, features = ["rustls"] }
+windows = "0.62.2"
