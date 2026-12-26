@@ -3146,9 +3146,17 @@ impl PlaybackSession {
         &mut self,
         demand: PlaybackPumpDemand,
     ) -> Result<DecoderDrainStatus> {
+        // EOF can release an entire decoder reorder buffer. Leave the tail in
+        // the decoder until presentation or seek preroll frees more slots.
+        let budget = video_drain_budget(
+            self.demux_eof,
+            self.video_frames.len(),
+            self.active_video_frame_queue_limit(),
+        );
         let status = drain_video_frames(
             self.video_decoder.as_mut().expect("video decoder exists"),
             &mut self.video_frames,
+            budget,
             self.dolby_vision_profile,
             &mut self.dovi_rpu_diagnostics,
         );
@@ -3156,6 +3164,9 @@ impl PlaybackSession {
         // then failed: the fallback below starts from the backend in use.
         self.observe_video_decoder_route();
         let status = status?;
+        if self.demux_eof {
+            return Ok(status);
+        }
         let video_frame_limit = self.active_video_frame_queue_limit();
         if demand != PlaybackPumpDemand::BufferingAudio {
             trim_video_queue(&mut self.video_frames, video_frame_limit);
@@ -3696,6 +3707,13 @@ impl PlaybackSession {
                 })
                 .to_string(),
             );
+        }
+
+        // Waiting for a video consumer is not a decoder stall. Keep polling
+        // audio independently and never report a full queue as progress.
+        if audio_complete && self.video_frames.len() >= self.active_video_frame_queue_limit() {
+            self.eof_drain_last_progress_at = None;
+            return Ok(made_progress);
         }
 
         let stalled_for = now.saturating_duration_since(
@@ -6730,14 +6748,23 @@ fn trace_clock_correction(
     ));
 }
 
+fn video_drain_budget(demux_eof: bool, queued: usize, limit: usize) -> usize {
+    if demux_eof {
+        limit.saturating_sub(queued)
+    } else {
+        usize::MAX
+    }
+}
+
 fn drain_video_frames(
     decoder: &mut Decoder,
     frames: &mut VecDeque<DecodedVideoFrame>,
+    budget: usize,
     dolby_vision_profile: Option<u8>,
     dovi_rpu_diagnostics: &mut DoviRpuDiagnostics,
 ) -> Result<DecoderDrainStatus> {
     let mut status = DecoderDrainStatus::default();
-    loop {
+    while status.frames < budget {
         match decoder.receive_frame()? {
             DecoderOutputFrame::Frame(frame) => {
                 // The backend that produced this frame: FFmpeg may have
@@ -6762,6 +6789,7 @@ fn drain_video_frames(
             }
         }
     }
+    Ok(status)
 }
 
 /// Per-stream accounting for decoded frames whose Dolby Vision RPU cannot
@@ -7638,6 +7666,29 @@ mod tests {
             assert!(Instant::now() < deadline, "timed out waiting for {stage}");
             std::thread::sleep(Duration::from_millis(2));
         }
+    }
+
+    #[test]
+    fn eof_video_drain_preserves_seek_target_and_tail() {
+        let limit = DEFAULT_VIDEO_FRAME_QUEUE_LIMIT;
+        let mut queued = VecDeque::from([7]);
+        let mut delayed = 8..24;
+        let mut presented = Vec::new();
+        loop {
+            let budget = video_drain_budget(true, queued.len(), limit);
+            queued.extend(delayed.by_ref().take(budget));
+            assert!(queued.len() <= limit);
+            if queued.len() == limit {
+                assert_eq!(video_drain_budget(true, queued.len(), limit), 0);
+            }
+            let Some(frame) = queued.pop_front() else {
+                break;
+            };
+            if frame >= 12 {
+                presented.push(frame);
+            }
+        }
+        assert_eq!(presented, (12..24).collect::<Vec<_>>());
     }
 
     #[test]
