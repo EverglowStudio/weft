@@ -516,6 +516,12 @@ pub mod fd_passing {
     }
 
     /// Send `payload` together with `fds` via `SCM_RIGHTS` over a Unix stream socket.
+    ///
+    /// Callers should keep the source descriptors open until the peer confirms
+    /// receipt (`recv_fds` / `recv_fds_async` has returned) before closing them;
+    /// closing the sender's last copy before receipt was associated with
+    /// intermittent handoff interruptions on macOS under concurrent Unix socket
+    /// activity (whereas keeping sources open until receipt had zero failures).
     pub fn send_fds(
         stream: &StdUnixStream,
         payload: &[u8],
@@ -552,6 +558,9 @@ pub mod fd_passing {
     /// Async convenience wrapper around `SCM_RIGHTS` sending for a Tokio Unix stream.
     /// Duplicates every borrowed descriptor into an owned `CLOEXEC` descriptor before
     /// awaiting writability so concurrent closes can never recycle descriptors across `.await`.
+    ///
+    /// Callers must still keep their original descriptors open until the peer
+    /// acknowledges `recv_fds_async` completion (as `trove-host`'s ingress handoff does).
     pub async fn send_fds_async(
         stream: &TokioUnixStream,
         payload: &[u8],
@@ -905,11 +914,12 @@ mod tests {
         let payload = br#"{"listeners":["tcp","unix"]}"#;
         fd_passing::send_fds(&tx, payload, &[tcp_listener.as_fd(), unix_listener.as_fd()]).unwrap();
 
-        // Drop the sender's copies before accepting on the receiver's descriptors.
+        let (received_payload, mut fds) = fd_passing::recv_fds(&rx, 1024, 4).unwrap();
+
+        // Drop the sender's copies only after the receiver has taken ownership,
+        // matching the async test and production ingress handoff ACK protocol.
         drop(tcp_listener);
         drop(unix_listener);
-
-        let (received_payload, mut fds) = fd_passing::recv_fds(&rx, 1024, 4).unwrap();
         assert_eq!(received_payload, payload);
         assert_eq!(fds.len(), 2);
         for fd in &fds {
