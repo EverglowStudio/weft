@@ -67,7 +67,7 @@ struct Update {
 pub struct Player {
     session: Arc<MediaSession>,
     layer: Arc<Layer>,
-    display: watch::Sender<Display>,
+    display: watch::Sender<Option<Display>>,
     observations: watch::Receiver<Observations>,
 }
 
@@ -119,7 +119,10 @@ impl Player {
             return Err(MediaError::InvalidInput);
         }
         let handle = Handle::try_current().map_err(|_| MediaError::Worker)?;
-        let (display, frames) = watch::channel(display(width, height, scale, 0.)?);
+        display(width, height, scale, 0.)?;
+        // The first display-link sample also confirms that UIKit mounted the layer.
+        // A request can arrive earlier, including while the old episode is draining.
+        let (display, frames) = watch::channel(None);
         let (stats, observations) = watch::channel(Observations::default());
         let (updates, changes) = watch::channel(None);
         let layer = Arc::new(Layer::new());
@@ -196,7 +199,7 @@ impl Player {
         seconds_to_target: f64,
     ) -> MediaResult<()> {
         self.display
-            .send(display(width, height, scale, seconds_to_target)?)
+            .send(Some(display(width, height, scale, seconds_to_target)?))
             .map_err(|_| MediaError::Closed)
     }
     pub async fn close(&self) -> MediaResult<MediaCloseResult> {
@@ -266,7 +269,7 @@ impl Renderer {
             backend(runtime.select_subtitle_track(Some(track.id)))?;
         }
         if let Some(xml) = &sidecars.comments_xml {
-            let timeline = backend(erika::danmaku::DanmakuTimeline::from_bilibili_xml(xml))?;
+            let timeline = backend(erika::danmaku::DanmakuTimeline::parse_auto(xml))?;
             runtime.set_danmaku_timeline(timeline);
         }
         let tracks = runtime
@@ -432,7 +435,7 @@ fn pump(
     session: &Arc<MediaSession>,
     layer: Arc<Layer>,
     mut updates: watch::Receiver<Option<Update>>,
-    mut frames: watch::Receiver<Display>,
+    mut frames: watch::Receiver<Option<Display>>,
     stats: watch::Sender<Observations>,
     sidecars: Sidecars,
 ) -> MediaResult<()> {
@@ -453,7 +456,9 @@ fn pump(
         if req.target.intent == PlaybackIntent::Closed {
             break Ok(());
         }
-        let frame = *frames.borrow_and_update();
+        let Some(frame) = *frames.borrow_and_update() else {
+            continue;
+        };
         let step = (|| {
             if renderer
                 .as_ref()

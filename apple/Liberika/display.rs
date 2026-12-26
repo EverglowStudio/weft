@@ -74,7 +74,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 }
                 if target.is_none() && stats.position_us >= 1_500_000 {
                     println!("{name} before seek {stats:?}");
-                    if stats.danmaku_frames == 0 {
+                    if stats.danmaku_frames == 0 || stats.subtitle_frames == 0 {
                         return Err(MediaError::Backend);
                     }
                     for i in 0..19 {
@@ -95,8 +95,18 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 }
                 if target == Some(stats.generation) && stats.position_us >= 6_600_000 {
                     println!("{name} after seek {stats:?}");
-                    if stats.generation != 21 || stats.position_us > 7_600_000 {
+                    if stats.generation != 21
+                        || stats.position_us > 7_600_000
+                        || stats.danmaku_frames == 0
+                        || stats.subtitle_frames == 0
+                    {
                         return Err(MediaError::Backend);
+                    }
+                    if name == "e1" {
+                        // Switch episodes before the next seek can settle.
+                        session.command(MediaCommand::Seek {
+                            position_us: 9_000_000,
+                        })?;
                     }
                     return Ok(());
                 }
@@ -108,6 +118,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         result?;
         assert_eq!(closed, Default::default());
         assert_eq!(session.snapshot().budget, Default::default());
+        let final_state = session.snapshot();
+        std::thread::sleep(Duration::from_millis(150));
+        assert_eq!(session.snapshot(), final_state);
     }
     Ok(())
 }
