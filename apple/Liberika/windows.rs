@@ -1,12 +1,61 @@
 //! A short decoder read often follows a probe of the same bytes. Keep up to
-//! four MiB of charged, validated blocks per pinned decoder generation.
+//! four MiB of charged, validated blocks per pinned decoder generation,
+//! plus at most two adjacent reads under the session prefetch budget.
 use futures_util::StreamExt;
 use std::collections::VecDeque;
 use std::sync::{Arc, Mutex};
 use weft_media::*;
 
 const BLOCKS: usize = 16;
-type Blocks = VecDeque<(u64, ReadBuffer)>;
+#[derive(Default)]
+struct Blocks {
+    ready: VecDeque<(u64, ReadBuffer)>,
+    pending: VecDeque<(u64, ReadTask)>,
+}
+
+impl Blocks {
+    fn demand(&mut self, reader: &Reader, base: u64, len: usize) -> MediaResult<ReadTask> {
+        let mut demand = None;
+        if let Some(i) = self.pending.iter().position(|(at, _)| *at == base) {
+            demand = self.pending.remove(i);
+        }
+        let task = match demand {
+            Some((_, task)) => task,
+            None => reader
+                .session
+                .read_at(reader.generation, base, len, WorkPriority::Visible)?,
+        };
+        let step = READ_BLOCK_BYTES as u64;
+        let sequential = base == 0 || self.ready.back().is_some_and(|(at, _)| *at + step == base);
+        if !sequential {
+            self.pending.clear();
+            return Ok(task);
+        }
+        // These are ordinary session reads. Dropping an obsolete prediction
+        // cancels the request and the session owns its actual drain.
+        for ahead in 1..=MAX_PREFETCH_IN_FLIGHT {
+            let next = base + step * ahead as u64;
+            if next >= reader.size || self.pending.len() >= MAX_PREFETCH_IN_FLIGHT {
+                break;
+            }
+            if self.ready.iter().any(|(at, _)| *at == next)
+                || self.pending.iter().any(|(at, _)| *at == next)
+            {
+                continue;
+            }
+            let size = (reader.size - next).min(step) as usize;
+            if let Ok(read) = reader.session.read_at(
+                reader.generation,
+                next,
+                size,
+                WorkPriority::AdjacentPrefetch,
+            ) {
+                self.pending.push_back((next, read));
+            }
+        }
+        Ok(task)
+    }
+}
 
 pub(super) struct Reader {
     session: Arc<MediaSession>,
@@ -21,7 +70,7 @@ impl Reader {
         let source = session.snapshot().source;
         let done = CancellationToken::new();
         let blocks = session.reuse_decoder_blocks().then(|| {
-            let blocks = Arc::new(Mutex::new(Some(VecDeque::new())));
+            let blocks = Arc::new(Mutex::new(Some(Blocks::default())));
             let retire = Arc::downgrade(&blocks);
             let mut states = session.states();
             let stop = done.clone();
@@ -96,19 +145,20 @@ impl Reader {
             let len = (self.size - base).min(READ_BLOCK_BYTES as u64) as usize;
             let lo = (start - base) as usize;
             let hi = len.min(lo + length - output.len());
-            {
+            let task = {
                 let mut lock = blocks.lock().unwrap();
                 let queue = lock.as_mut().ok_or(MediaError::Cancelled)?;
-                if let Some(i) = queue.iter().position(|(at, _)| *at == base) {
-                    let block = queue.remove(i).unwrap();
+                if let Some(i) = queue.ready.iter().position(|(at, _)| *at == base) {
+                    let block = queue.ready.remove(i).unwrap();
                     output.extend_from_slice(&block.1.bytes()?[lo..hi]);
-                    queue.push_back(block);
+                    queue.ready.push_back(block);
                     continue;
                 }
-            }
-            let buffer = self.fetch(base, len, cancel).await?;
+                queue.demand(self, base, len)?
+            };
+            let buffer = task.wait_drained(cancel).await?;
             let mut lock = blocks.lock().unwrap();
-            let queue = lock.as_mut().ok_or(MediaError::Cancelled)?;
+            let queue = &mut lock.as_mut().ok_or(MediaError::Cancelled)?.ready;
             output.extend_from_slice(&buffer.bytes()?[lo..hi]);
             if queue.len() == BLOCKS {
                 queue.pop_front();
@@ -183,15 +233,15 @@ mod tests {
         let step = READ_BLOCK_BYTES as u64;
         assert_eq!(reader.read(step - 1, 3, &cancel).await?, [0, 1, 1]);
         assert_eq!(reader.read(step, 2, &cancel).await?, [1, 1]);
-        assert_eq!(source.reads.load(Ordering::SeqCst), 2);
+        assert!((2..=4).contains(&source.reads.load(Ordering::SeqCst)));
         for i in 2..19 {
             assert_eq!(reader.read(i * step, 1, &cancel).await?, [i as u8]);
         }
+        assert_eq!(reader.read(19 * step, 3, &cancel).await?, [19; 3]);
         assert_eq!(
             session.snapshot().budget.compressed_bytes,
-            BLOCKS as u64 * step
+            (BLOCKS as u64 - 1) * step + 3
         );
-        assert_eq!(reader.read(19 * step, 3, &cancel).await?, [19; 3]);
         let next = session.command(MediaCommand::Seek { position_us: 200 })?;
         assert!(reader.read(19 * step, 1, &cancel).await.is_err());
         let second = Reader::new(session.clone(), next.generation);
