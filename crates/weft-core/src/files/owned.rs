@@ -125,7 +125,17 @@ impl OwnedFileWriter {
 
     /// Consume the only writer before returning a candidate; the retained data
     /// descriptor is reopened read-only. No publication occurs here.
-    pub fn finish(mut self, stop: &CancellationToken) -> FileResult<OwnedFile> {
+    pub fn finish(self, stop: &CancellationToken) -> FileResult<OwnedFile> {
+        self.finish_with_journal(stop, None)
+    }
+
+    /// Flush an optional caller-held checkpoint journal with the recovery
+    /// data. The journal confers no authority and never replaces verification.
+    pub fn finish_with_journal(
+        mut self,
+        stop: &CancellationToken,
+        journal: Option<&File>,
+    ) -> FileResult<OwnedFile> {
         check_cancelled(stop)?;
         check_cancelled(&self.lifetime)?;
         let _gate = self.store.check_writer_fence_with_shared_lock()?;
@@ -140,6 +150,9 @@ impl OwnedFileWriter {
                 .parent()
                 .ok_or(FileError::Invalid("recovery file has no parent directory"))?,
         )?;
+        if let Some(journal) = journal {
+            sync_before_directory_flush(journal, &recovery_directory)?;
+        }
         // The same drive flush can persist the sealed table, the raw bytes and
         // the recovery name. Other mounts require their own complete sync.
         let durable_table = cfg!(target_vendor = "apple")
@@ -349,6 +362,25 @@ impl FileStore {
         }
         Ok(owned.summary.clone())
     }
+}
+
+#[cfg(test)]
+#[test]
+fn unflushable_checkpoint_fails_before_publication_and_leaves_recovery_data() {
+    use std::os::{fd::OwnedFd, unix::net::UnixStream};
+
+    let root = tempfile::tempdir().unwrap();
+    let store = FileStore::open(root.path().join("cas")).unwrap();
+    let path = root.path().join("candidate");
+    let stop = CancellationToken::new();
+    let mut writer = store.create_owned_file(&path, 4).unwrap();
+    writer.write(b"file", &stop).unwrap();
+    let (socket, _peer) = UnixStream::pair().unwrap();
+    let invalid = File::from(OwnedFd::from(socket));
+    assert!(writer.finish_with_journal(&stop, Some(&invalid)).is_err());
+    assert_eq!(fs::read(&path).unwrap(), b"file");
+    assert!(store.ready_path(&blake3::hash(b"file").to_hex()).is_err());
+    store.discard_owned_file(&path).unwrap();
 }
 
 #[cfg(test)]

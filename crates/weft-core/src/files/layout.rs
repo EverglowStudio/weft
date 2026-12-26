@@ -295,11 +295,15 @@ pub(super) fn sync_before_directory_flush(file: &File, _directory: &File) -> Fil
     Ok(())
 }
 
-pub(super) fn sync_parent(path: &Path) -> FileResult<()> {
+pub(super) fn open_parent(path: &Path) -> FileResult<File> {
     let parent = path
         .parent()
         .ok_or(FileError::Invalid("file has no parent directory"))?;
-    File::open(parent)?.sync_all()?;
+    Ok(File::open(parent)?)
+}
+
+pub(super) fn sync_parent(path: &Path) -> FileResult<()> {
+    open_parent(path)?.sync_all()?;
     Ok(())
 }
 

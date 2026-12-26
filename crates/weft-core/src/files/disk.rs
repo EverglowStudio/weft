@@ -1,7 +1,10 @@
 use super::{
     CHUNK_SIZE, FileError, FileLock, FileReader, FileResult, MAX_FILE_SIZE, Manifest, ManifestPage,
     check_cancelled, chunk_offset,
-    layout::{ensure_directory, lock_file_result, regular_or_missing, sync_parent},
+    layout::{
+        ensure_directory, lock_file_result, open_parent, regular_or_missing,
+        sync_before_directory_flush,
+    },
     manifest::{ManifestFile, ManifestWriter, write_header},
     reader::{Pins, ReadPin},
     validate_hash,
@@ -424,10 +427,14 @@ impl FileStore {
         check_cancelled(stop)?;
         let mut reader = self.open_reader(hash)?;
         verify_file(&mut reader.file, &mut reader.table, stop)?;
-        reader.file.sync_all()?;
         let path = self.object_path(hash)?;
-        sync_parent(&path)?;
-        sync_parent(&self.manifest_path(hash)?)?;
+        let objects = open_parent(&path)?;
+        let manifests = open_parent(&self.manifest_path(hash)?)?;
+        // Both names are already published. Persist all three inodes before
+        // returning Ready, sharing the last device flush only on one volume.
+        sync_before_directory_flush(&reader.file, &manifests)?;
+        sync_before_directory_flush(&objects, &manifests)?;
+        manifests.sync_all()?;
         check_cancelled(stop)?;
         Ok(path)
     }
