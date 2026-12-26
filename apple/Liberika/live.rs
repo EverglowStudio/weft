@@ -136,14 +136,45 @@ fn subtitle_reader(bytes: Arc<Vec<u8>>) -> Registration {
     )
 }
 
+fn presenter_config(output_channels: u32) -> MediaResult<PresenterConfig> {
+    // The route reports its negotiated capacity, not the source track layout.
+    // Leave source conversion, including normalized downmix, to libswresample.
+    let channels = match output_channels {
+        0 => return Err(MediaError::InvalidInput),
+        1 => 1,
+        2..=5 => 2,
+        6..=7 => 6,
+        _ => 8,
+    };
+    let mut config = PresenterConfig::default();
+    config.player.playback.audio_output =
+        erika::ffmpeg::PcmFormat::f32_interleaved(48_000, channels);
+    Ok(config)
+}
+
 impl Player {
     pub fn attach(
         session: Arc<MediaSession>,
         width: u32,
         height: u32,
         scale: f64,
-        mut sidecars: Sidecars,
+        sidecars: Sidecars,
     ) -> MediaResult<Self> {
+        Self::attach_with_output_channels(session, width, height, scale, sidecars, 2)
+    }
+
+    /// Use the active route's negotiated channel count, not the maximum
+    /// supported by some other device. Surround builds require surround.patch
+    /// for explicit Apple channel labels. The route is fixed for this player.
+    pub fn attach_with_output_channels(
+        session: Arc<MediaSession>,
+        width: u32,
+        height: u32,
+        scale: f64,
+        mut sidecars: Sidecars,
+        output_channels: u32,
+    ) -> MediaResult<Self> {
+        let config = presenter_config(output_channels)?;
         if sidecars
             .subtitle
             .as_ref()
@@ -208,6 +239,7 @@ impl Player {
             let task = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 pump(
                     &owner, surface, changes, frames, stats, sidecars, timelines, commands, output,
+                    config,
                 )
             }))
             .unwrap_or(Err(MediaError::Worker));
@@ -578,6 +610,13 @@ impl Renderer {
             #[cfg(all(test, target_os = "macos"))]
             overlays: tests::Overlays {
                 pip_frames: self.pip_frames,
+                output_channels: self
+                    .runtime
+                    .player()
+                    .config()
+                    .playback
+                    .audio_output
+                    .channels,
                 gain: tests::gain(&mut self.runtime),
                 open_id: self.open_id,
                 marker: self
@@ -614,6 +653,7 @@ fn pump(
     mut comments: watch::Receiver<Option<Arc<String>>>,
     mut audio: mpsc::Receiver<SetAudio>,
     mut pip: watch::Receiver<Option<Arc<pip::Sink>>>,
+    config: PresenterConfig,
 ) -> MediaResult<()> {
     enum Wake {
         Refresh,
@@ -625,7 +665,7 @@ fn pump(
     // presenter for the first open, without probing media or starting output.
     let mut pending = None;
     let mut settings: Option<Audio> = None;
-    let new_runtime = || backend(PresenterRuntime::new(PresenterConfig::default()));
+    let new_runtime = || backend(PresenterRuntime::new(config.clone()));
     let start = Instant::now();
     let mut applied = None;
     let mut output: Option<Arc<pip::Sink>> = None;
@@ -788,6 +828,7 @@ mod tests {
     #[derive(Clone, Copy, Debug, Default)]
     pub(super) struct Overlays {
         pub pip_frames: u64,
+        pub output_channels: u32,
         pub gain: f32,
         pub open_id: usize,
         pub marker: Option<char>,
@@ -965,12 +1006,20 @@ mod tests {
     async fn independent_audio_before_draw_and_after_seek() {
         let path = std::env::var_os("WEFT_SILENT_FIXTURE").unwrap();
         assert!(erika::ffmpeg::probe_path(&path).unwrap().audio.is_empty());
-        let pane = || {
+        let pane = |channels| {
             let session =
                 MediaSession::open(Arc::new(LocalFileSource::open(&path).unwrap())).unwrap();
-            Player::attach(session, 640, 360, 1., Sidecars::default()).unwrap()
+            Player::attach_with_output_channels(
+                session,
+                640,
+                360,
+                1.,
+                Sidecars::default(),
+                channels,
+            )
+            .unwrap()
         };
-        let (a, b) = (pane(), pane());
+        let (a, b) = (pane(6), pane(8));
         for invalid in [-0.01, 1.01, f64::NAN, f64::INFINITY] {
             assert_eq!(
                 a.set_audio(true, invalid).await,
@@ -990,6 +1039,13 @@ mod tests {
         let first = wait(&a, |_| true).await;
         let other = wait(&b, |_| true).await;
         assert_eq!((first.overlays.gain, other.overlays.gain), (0., 0.25));
+        assert_eq!(
+            (
+                first.overlays.output_channels,
+                other.overlays.output_channels
+            ),
+            (6, 8)
+        );
         verify_pcm("e1.mp4", 0., first.overlays.gain);
         verify_pcm("e2.mp4", 0.25, other.overlays.gain);
         a.set_audio(false, 0.5).await.unwrap();
@@ -1001,7 +1057,7 @@ mod tests {
         b.set_audio(false, 0.).await.unwrap();
         wait(&b, |s| s.overlays.gain == 0.).await;
         b.set_audio(true, 1.).await.unwrap();
-        for (player, expected) in [(&a, 0.5), (&b, 0.)] {
+        for (player, expected, channels) in [(&a, 0.5, 6), (&b, 0., 8)] {
             let seek = player
                 .session
                 .command(MediaCommand::Seek {
@@ -1013,6 +1069,7 @@ mod tests {
             })
             .await;
             assert_eq!(reopened.overlays.gain, expected);
+            assert_eq!(reopened.overlays.output_channels, channels);
             assert_eq!(
                 timeout(Duration::from_secs(5), player.close())
                     .await
@@ -1131,3 +1188,7 @@ mod tests {
         assert_eq!(player.set_pip_enabled(true), Err(MediaError::Closed));
     }
 }
+
+#[cfg(all(test, target_os = "macos"))]
+#[path = "surround_tests.rs"]
+mod surround_tests;

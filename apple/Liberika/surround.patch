@@ -1,0 +1,71 @@
+--- a/crates/erika/src/apple.rs
++++ b/crates/erika/src/apple.rs
+@@ -19,6 +19,17 @@
+     Software,
+ }
+
++// AudioChannelLayout with a layout tag and no channel descriptions.
++// FFmpeg interleaves 7.1 rear L/R before side L/R, unlike AudioUnit_7_1.
++fn surround_layout(channels: u32) -> Option<[u32; 3]> {
++    let tag = match channels {
++        6 => (121 << 16) | 6, // MPEG_5_1_A: L R C LFE Ls Rs
++        8 => (189 << 16) | 8, // WAVE_7_1: L R C LFE Rls Rrs Ls Rs
++        _ => return None,
++    };
++    Some([tag, 0, 0])
++}
++
+ #[cfg(any(target_os = "ios", target_os = "tvos"))]
+ pub mod iosaudio {
+     use std::ffi::c_void;
+@@ -95,6 +106,12 @@
+             flags: UInt32,
+             out_queue: *mut AudioQueueRef,
+         ) -> OSStatus;
++        fn AudioQueueSetProperty(
++            queue: AudioQueueRef,
++            property: UInt32,
++            data: *const c_void,
++            size: UInt32,
++        ) -> OSStatus;
+         fn AudioQueueAllocateBuffer(
+             queue: AudioQueueRef,
+             buffer_byte_size: UInt32,
+@@ -220,6 +237,26 @@
+                 return Err(IosAudioQueueOutputError::NotConfigured);
+             }
+
++            if let Some(layout) = super::surround_layout(format.channels) {
++                // SAFETY: AudioQueue copies the tagged layout synchronously
++                // before buffers are allocated and before the first callback.
++                let status = unsafe {
++                    AudioQueueSetProperty(
++                        queue,
++                        u32::from_be_bytes(*b"aqcl"), // kAudioQueueProperty_ChannelLayout
++                        layout.as_ptr().cast(),
++                        std::mem::size_of_val(&layout) as u32,
++                    )
++                };
++                if let Err(error) = check_status(status, "AudioQueueSetProperty(ChannelLayout)") {
++                    // SAFETY: the queue has not started and owns no buffers.
++                    unsafe {
++                        let _ = AudioQueueDispose(queue, true as Boolean);
++                        drop(Box::from_raw(state.as_ptr()));
++                    }
++                    return Err(error);
++                }
++            }
+             let buffer_byte_size = audio_queue_buffer_size(format);
+             let mut buffers = Vec::with_capacity(BUFFER_COUNT);
+             for _ in 0..BUFFER_COUNT {
+@@ -636,6 +673,10 @@
+                 Scope::Input,
+                 Element::Output,
+             )?;
++            if let Some(layout) = super::surround_layout(format.channels) {
++                // kAudioUnitProperty_AudioChannelLayout on the client PCM bus.
++                audio_unit.set_property(19, Scope::Input, Element::Output, Some(&layout))?;
++            }
+             install_render_callback(
+                 &mut audio_unit,
+                 Arc::clone(&self.buffer),
