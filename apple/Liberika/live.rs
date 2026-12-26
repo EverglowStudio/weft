@@ -11,7 +11,7 @@ use erika::{
 };
 use futures_util::StreamExt;
 use objc2::rc::Retained;
-use objc2_quartz_core::CAMetalLayer;
+use objc2_quartz_core::{CAMetalLayer, CATransaction};
 use std::{
     sync::Arc,
     time::{Duration, Instant},
@@ -27,7 +27,12 @@ use weft_media::*;
 struct Layer(usize);
 impl Layer {
     fn new() -> Self {
-        Self(Retained::into_raw(CAMetalLayer::new()) as usize)
+        // CAMetalLayer.init changes its contents. A UniFFI polling thread may
+        // exit without running a run loop, so commit before exporting the layer.
+        CATransaction::begin();
+        let layer = CAMetalLayer::new();
+        CATransaction::commit();
+        Self(Retained::into_raw(layer) as usize)
     }
 
     fn export(&self) -> u64 {
