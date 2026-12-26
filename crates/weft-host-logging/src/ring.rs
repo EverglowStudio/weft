@@ -2,8 +2,9 @@
 //!
 //! Designed to capture `rust_state::breadcrumb` and allowlisted product targets
 //! in memory on both native and `wasm32-unknown-unknown` without filesystem I/O,
-//! `std::time::Instant`, or secret payload retention. Entries map directly onto
-//! `rust_state::recording::bundle::BundleLogEntry`.
+//! `std::time::Instant`, or secret payload retention. Producers and export handles
+//! are bound to an explicit authorization generation so `revoke()` invalidates
+//! in-flight writes and pre-revoke exports fail closed (R13).
 
 use crate::MAX_FIELD_BYTES;
 use serde::{Deserialize, Serialize};
@@ -102,22 +103,60 @@ impl ClientLogEntry {
             .len()
             .saturating_add(self.target.len())
             .saturating_add(self.message.len())
-            .saturating_add(
-                self.fields
-                    .iter()
-                    .fold(0usize, |acc, (k, v)| acc.saturating_add(k.len()).saturating_add(v.len())),
-            )
+            .saturating_add(self.fields.iter().fold(0usize, |acc, (k, v)| {
+                acc.saturating_add(k.len()).saturating_add(v.len())
+            }))
     }
 }
 
-/// Point-in-time snapshot of [`ClientLogRing`].
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+/// Point-in-time inspection snapshot of [`ClientLogRing`].
+/// Intentionally omits `Serialize` so pre-revoke snapshots cannot bypass
+/// [`ClientLogExport`] authorization-generation validation.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ClientLogSnapshot {
     pub entries: Vec<ClientLogEntry>,
     pub bytes: usize,
     pub dropped: u64,
     pub rejected: u64,
     pub revoked_generation: u64,
+    pub auth_generation: u64,
+    pub authorized: bool,
+}
+
+/// Authorization-bound export handle captured from [`ClientLogRing::export`].
+/// Every extraction validates that the ring is still authorized on the exact
+/// same `auth_generation` captured when this handle was created (R13).
+#[derive(Clone, Debug)]
+pub struct ClientLogExport {
+    ring: ClientLogRing,
+    auth_generation: u64,
+    snapshot: ClientLogSnapshot,
+}
+
+impl ClientLogExport {
+    pub fn auth_generation(&self) -> u64 {
+        self.auth_generation
+    }
+
+    pub fn validate(&self) -> Result<(), &'static str> {
+        self.ring.validate_generation(self.auth_generation)
+    }
+
+    pub fn with_validated_snapshot<T>(
+        &self,
+        f: impl FnOnce(&ClientLogSnapshot) -> T,
+    ) -> Result<T, &'static str> {
+        let guard = self.ring.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if !guard.authorized || guard.auth_generation != self.auth_generation {
+            return Err("client_log_ring.revoked");
+        }
+        Ok(f(&self.snapshot))
+    }
+
+    pub fn into_snapshot(self) -> Result<ClientLogSnapshot, &'static str> {
+        self.validate()?;
+        Ok(self.snapshot)
+    }
 }
 
 struct RingInner {
@@ -127,6 +166,8 @@ struct RingInner {
     dropped: u64,
     rejected: u64,
     revoked_generation: u64,
+    auth_generation: u64,
+    authorized: bool,
     entries: VecDeque<ClientLogEntry>,
 }
 
@@ -148,6 +189,8 @@ impl fmt::Debug for ClientLogRing {
             .field("dropped", &guard.dropped)
             .field("rejected", &guard.rejected)
             .field("revoked_generation", &guard.revoked_generation)
+            .field("auth_generation", &guard.auth_generation)
+            .field("authorized", &guard.authorized)
             .finish()
     }
 }
@@ -159,7 +202,7 @@ impl Default for ClientLogRing {
 }
 
 impl ClientLogRing {
-    /// Construct a ring buffer bounded by both entry count and UTF-8 byte budget.
+    /// Construct an authorized ring buffer bounded by both entry count and UTF-8 byte budget.
     pub fn new(max_entries: usize, max_bytes: usize) -> Self {
         Self::with_clock(max_entries, max_bytes, default_clock_ms)
     }
@@ -187,6 +230,8 @@ impl ClientLogRing {
                 dropped: 0,
                 rejected: 0,
                 revoked_generation: 0,
+                auth_generation: 1,
+                authorized: true,
                 entries: VecDeque::new(),
             })),
             clock_ms: Arc::new(clock_ms),
@@ -197,14 +242,61 @@ impl ClientLogRing {
         (self.clock_ms)()
     }
 
-    pub fn record_rejected(&self) {
-        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        guard.rejected = guard.rejected.saturating_add(1);
+    pub fn is_authorized(&self) -> bool {
+        self.inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .authorized
     }
 
-    /// Push a structured entry, enforcing restricted-field rejection, UTF-8 size caps,
-    /// oldest-first eviction, and entry/byte budgets.
-    pub fn push(&self, mut entry: ClientLogEntry) {
+    pub fn auth_generation(&self) -> u64 {
+        self.inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .auth_generation
+    }
+
+    /// Capture the current active authorization generation before formatting or sampling clocks.
+    pub fn capture_authorization(&self) -> Option<u64> {
+        let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        guard.authorized.then_some(guard.auth_generation)
+    }
+
+    pub fn validate_generation(&self, expected_generation: u64) -> Result<(), &'static str> {
+        let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if guard.authorized && guard.auth_generation == expected_generation {
+            Ok(())
+        } else {
+            Err("client_log_ring.revoked")
+        }
+    }
+
+    pub fn record_rejected(&self) {
+        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if guard.authorized {
+            guard.rejected = guard.rejected.saturating_add(1);
+        }
+    }
+
+    fn record_rejected_authorized(&self, expected_generation: u64) {
+        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if guard.authorized && guard.auth_generation == expected_generation {
+            guard.rejected = guard.rejected.saturating_add(1);
+        }
+    }
+
+    /// Push a structured entry under the ring's current authorization generation.
+    /// Returns `false` if revoked or rejected.
+    pub fn push(&self, entry: ClientLogEntry) -> bool {
+        let Some(auth_generation) = self.capture_authorization() else {
+            return false;
+        };
+        self.push_authorized(auth_generation, entry)
+    }
+
+    /// Push a structured entry only if the ring is still authorized on `expected_generation`.
+    /// Stale writes from pre-revoke producers are silently dropped without mutating counters.
+    pub fn push_authorized(&self, expected_generation: u64, mut entry: ClientLogEntry) -> bool {
         if entry.fields.len() > MAX_FIELDS
             || entry.target.len() > MAX_TARGET_BYTES
             || entry
@@ -212,8 +304,8 @@ impl ClientLogRing {
                 .keys()
                 .any(|key| key.len() > MAX_KEY_BYTES || is_restricted_field(key))
         {
-            self.record_rejected();
-            return;
+            self.record_rejected_authorized(expected_generation);
+            return false;
         }
         entry.level = truncate_utf8(&entry.level, 16);
         entry.target = truncate_utf8(&entry.target, MAX_TARGET_BYTES);
@@ -226,9 +318,12 @@ impl ClientLogRing {
         let entry_bytes = entry.utf8_bytes();
 
         let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if !guard.authorized || guard.auth_generation != expected_generation {
+            return false;
+        }
         if guard.max_entries == 0 || entry_bytes > guard.max_bytes {
             guard.dropped = guard.dropped.saturating_add(1);
-            return;
+            return false;
         }
         while guard.entries.len() >= guard.max_entries
             || guard.bytes.saturating_add(entry_bytes) > guard.max_bytes
@@ -241,9 +336,10 @@ impl ClientLogRing {
         }
         guard.bytes = guard.bytes.saturating_add(entry_bytes);
         guard.entries.push_back(entry);
+        true
     }
 
-    /// Convenience helper stamping `timestamp_ms` from this ring's clock.
+    /// Convenience helper capturing authorization before sampling the clock.
     pub fn push_event(
         &self,
         level: &str,
@@ -251,16 +347,23 @@ impl ClientLogRing {
         message: impl Into<String>,
         fields: BTreeMap<String, String>,
     ) {
-        self.push(ClientLogEntry {
-            timestamp_ms: self.now_ms(),
-            level: level.to_owned(),
-            target: target.to_owned(),
-            message: message.into(),
-            fields,
-        });
+        let Some(auth_generation) = self.capture_authorization() else {
+            return;
+        };
+        let timestamp_ms = self.now_ms();
+        let _ = self.push_authorized(
+            auth_generation,
+            ClientLogEntry {
+                timestamp_ms,
+                level: level.to_owned(),
+                target: target.to_owned(),
+                message: message.into(),
+                fields,
+            },
+        );
     }
 
-    /// Capture an immutable snapshot of buffered entries and counters.
+    /// Capture an immutable point-in-time inspection snapshot.
     pub fn snapshot(&self) -> ClientLogSnapshot {
         let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         ClientLogSnapshot {
@@ -269,7 +372,39 @@ impl ClientLogRing {
             dropped: guard.dropped,
             rejected: guard.rejected,
             revoked_generation: guard.revoked_generation,
+            auth_generation: guard.auth_generation,
+            authorized: guard.authorized,
         }
+    }
+
+    /// Capture an authorization-bound export handle; returns `None` while revoked.
+    pub fn export(&self) -> Option<ClientLogExport> {
+        let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if !guard.authorized {
+            return None;
+        }
+        let auth_generation = guard.auth_generation;
+        let snapshot = ClientLogSnapshot {
+            entries: guard.entries.iter().cloned().collect(),
+            bytes: guard.bytes,
+            dropped: guard.dropped,
+            rejected: guard.rejected,
+            revoked_generation: guard.revoked_generation,
+            auth_generation,
+            authorized: true,
+        };
+        Some(ClientLogExport {
+            ring: self.clone(),
+            auth_generation,
+            snapshot,
+        })
+    }
+
+    /// Create a layer permanently pinned to the current authorization generation.
+    /// After `revoke()`, that layer remains disabled even if the ring is later reauthorized.
+    pub fn bind_layer(&self) -> Option<ClientLogRingLayer> {
+        let auth_generation = self.capture_authorization()?;
+        Some(ClientLogRingLayer::new(self.clone()).with_bound_generation(auth_generation))
     }
 
     /// Remove all buffered entries without advancing the revocation generation.
@@ -279,19 +414,37 @@ impl ClientLogRing {
         guard.bytes = 0;
     }
 
-    /// Immediately wipe all buffered entries and counters and advance `revoked_generation`
-    /// on logout or authorization revocation (R13).
+    /// Immediately wipe all buffered entries and counters, disable collection, and
+    /// advance both `revoked_generation` and `auth_generation` (R13). Producers remain
+    /// disabled until [`Self::reauthorize`] is called explicitly.
     pub fn revoke(&self) {
         let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         guard.entries.clear();
         guard.bytes = 0;
         guard.dropped = 0;
         guard.rejected = 0;
+        guard.authorized = false;
         guard.revoked_generation = guard.revoked_generation.saturating_add(1);
+        guard.auth_generation = guard.auth_generation.saturating_add(1);
+    }
+
+    /// Explicitly re-enable collection under a brand-new authorization generation.
+    /// Pre-revoke export handles and generation-bound layers stay permanently invalid.
+    pub fn reauthorize(&self) -> u64 {
+        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if !guard.authorized {
+            guard.authorized = true;
+            guard.auth_generation = guard.auth_generation.saturating_add(1);
+        }
+        guard.auth_generation
     }
 
     pub fn len(&self) -> usize {
-        self.inner.lock().unwrap_or_else(|e| e.into_inner()).entries.len()
+        self.inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .entries
+            .len()
     }
 
     pub fn is_empty(&self) -> bool {
@@ -307,7 +460,10 @@ impl ClientLogRing {
     }
 
     pub fn rejected(&self) -> u64 {
-        self.inner.lock().unwrap_or_else(|e| e.into_inner()).rejected
+        self.inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .rejected
     }
 
     pub fn revoked_generation(&self) -> u64 {
@@ -323,6 +479,7 @@ impl ClientLogRing {
 #[derive(Clone)]
 pub struct ClientLogRingLayer {
     ring: ClientLogRing,
+    bound_generation: Option<u64>,
     allow_all_targets: bool,
     allowed_prefixes: Vec<String>,
 }
@@ -332,6 +489,7 @@ impl ClientLogRingLayer {
     pub fn new(ring: ClientLogRing) -> Self {
         Self {
             ring,
+            bound_generation: None,
             allow_all_targets: false,
             allowed_prefixes: vec![
                 "rust_state::breadcrumb".to_owned(),
@@ -340,6 +498,12 @@ impl ClientLogRingLayer {
                 "aster".to_owned(),
             ],
         }
+    }
+
+    /// Pin this layer permanently to a single authorization generation.
+    pub fn with_bound_generation(mut self, generation: u64) -> Self {
+        self.bound_generation = Some(generation);
+        self
     }
 
     pub fn allow_target_prefix(mut self, prefix: impl Into<String>) -> Self {
@@ -467,13 +631,24 @@ impl Visit for RingVisitor {
 
 impl<S: Subscriber> Layer<S> for ClientLogRingLayer {
     fn on_event(&self, event: &Event<'_>, _: Context<'_, S>) {
+        // Capture and verify authorization generation BEFORE target filtering,
+        // field formatting, or clock reads so pre-revoke producers never leak
+        // into a post-revoke generation (R13).
+        let Some(auth_generation) = self.ring.capture_authorization() else {
+            return;
+        };
+        if let Some(bound) = self.bound_generation
+            && bound != auth_generation
+        {
+            return;
+        }
         let meta = event.metadata();
         let target = meta.target();
         if !self.target_allowed(target) {
             return;
         }
         if target.len() > MAX_TARGET_BYTES {
-            self.ring.record_rejected();
+            self.ring.record_rejected_authorized(auth_generation);
             return;
         }
         for (index, field) in meta.fields().iter().enumerate() {
@@ -481,7 +656,7 @@ impl<S: Subscriber> Layer<S> for ClientLogRingLayer {
                 || field.name().len() > MAX_KEY_BYTES
                 || is_restricted_field(field.name())
             {
-                self.ring.record_rejected();
+                self.ring.record_rejected_authorized(auth_generation);
                 return;
             }
         }
@@ -490,12 +665,16 @@ impl<S: Subscriber> Layer<S> for ClientLogRingLayer {
             fields: BTreeMap::new(),
         };
         event.record(&mut visitor);
-        self.ring.push(ClientLogEntry {
-            timestamp_ms: self.ring.now_ms(),
-            level: meta.level().as_str().to_owned(),
-            target: target.to_owned(),
-            message: visitor.message,
-            fields: visitor.fields,
-        });
+        let timestamp_ms = self.ring.now_ms();
+        let _ = self.ring.push_authorized(
+            auth_generation,
+            ClientLogEntry {
+                timestamp_ms,
+                level: meta.level().as_str().to_owned(),
+                target: target.to_owned(),
+                message: visitor.message,
+                fields: visitor.fields,
+            },
+        );
     }
 }
