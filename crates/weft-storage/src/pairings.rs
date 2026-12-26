@@ -78,6 +78,8 @@ pub enum PairingError {
     InvalidToken,
     #[error("pairing route must be https or ssh_loopback")]
     InvalidRoute,
+    #[error("pairing already exists")]
+    AlreadyExists,
     #[error("pairing capacity reached (64 records including disabled)")]
     Capacity,
     #[error("pairing database writer epoch is fenced")]
@@ -94,8 +96,7 @@ impl From<sea_orm::DbErr> for PairingError {
 
 impl PairingRecord {
     pub fn validate(&self) -> Result<(), PairingError> {
-        validate_key(&self.app_id, &self.workspace_id, &self.id)?;
-        validate_origin(&self.base_url, self.route)?;
+        self.validate_endpoint()?;
         if !(32..=512).contains(&self.bearer_token.len())
             || !self
                 .bearer_token
@@ -104,6 +105,13 @@ impl PairingRecord {
         {
             return Err(PairingError::InvalidToken);
         }
+        Ok(())
+    }
+
+    /// Validate the public endpoint before a user decides whether to provide credentials.
+    pub fn validate_endpoint(&self) -> Result<(), PairingError> {
+        validate_key(&self.app_id, &self.workspace_id, &self.id)?;
+        validate_origin(&self.base_url, self.route)?;
         match self.route {
             PairingRoute::Https => {
                 // Only an exactly empty string selects default trust; invalid nonempty PEM never falls back to public roots or plaintext.
@@ -135,6 +143,22 @@ impl PairingRecord {
 impl Store {
     /// Atomically replace the same namespace/id. enabled=false retains credentials, but callers must not connect automatically.
     pub async fn pairing_save(&self, record: PairingRecord) -> Result<PairingState, PairingError> {
+        self.write_pairing(record, true).await
+    }
+
+    /// A first pairing must not replace an existing record, even if disabled.
+    pub async fn pairing_create(
+        &self,
+        record: PairingRecord,
+    ) -> Result<PairingState, PairingError> {
+        self.write_pairing(record, false).await
+    }
+
+    async fn write_pairing(
+        &self,
+        record: PairingRecord,
+        replace: bool,
+    ) -> Result<PairingState, PairingError> {
         record.validate()?;
         if matches!(self.writer_fence(), WriterFence::ReadOnly) {
             return Err(PairingError::Fenced);
@@ -153,6 +177,9 @@ impl Store {
             ))
             .one(&transaction))?
             .is_some();
+            if exists && !replace {
+                return Err(PairingError::AlreadyExists);
+            }
             if !exists && db!(entity::Entity::find().count(&transaction))? >= MAX_PAIRINGS {
                 return Err(PairingError::Capacity);
             }
@@ -706,6 +733,12 @@ mod tests {
         value.workspace_id = uuid::Uuid::now_v7().to_string();
         let store = Store::open(url).await.unwrap();
         let state = store.pairing_save(value.clone()).await.unwrap();
+        let mut collision = value.clone();
+        collision.bearer_token = "enrollment-test-token-0123456789abcdef".into();
+        assert_eq!(
+            store.pairing_create(collision).await,
+            Err(PairingError::AlreadyExists)
+        );
         assert!(!format!("{state:?}").contains(&value.bearer_token));
         assert_eq!(
             store
@@ -810,6 +843,38 @@ mod tests {
             directory.path().join("pairings.db").display()
         ))
         .await;
+    }
+
+    #[tokio::test]
+    async fn concurrent_first_pairs_cannot_replace_the_winner_or_reenable_a_disabled_peer() {
+        let directory = tempfile::tempdir().unwrap();
+        let url = format!("sqlite://{}", directory.path().join("create.db").display());
+        let a = Store::open(&url).await.unwrap();
+        let b = Store::open(&url).await.unwrap();
+        let left = record();
+        let mut right = left.clone();
+        right.bearer_token = "second-enrollment-test-0123456789abcdef".into();
+        let (one, two) = tokio::join!(
+            a.pairing_create(left.clone()),
+            b.pairing_create(right.clone())
+        );
+        let winner = match (one, two) {
+            (Ok(_), Err(PairingError::AlreadyExists)) => left,
+            (Err(PairingError::AlreadyExists), Ok(_)) => right,
+            other => panic!("expected exactly one writer, got {other:?}"),
+        };
+        let read = || a.pairing_get("trove", &winner.workspace_id, &winner.id);
+        assert_eq!(read().await.unwrap(), Some(winner.clone()));
+        let mut disabled = winner.clone();
+        disabled.enabled = false;
+        a.pairing_save(disabled.clone()).await.unwrap();
+        assert_eq!(
+            b.pairing_create(winner.clone()).await,
+            Err(PairingError::AlreadyExists)
+        );
+        assert_eq!(read().await.unwrap(), Some(disabled));
+        b.close().await.unwrap();
+        a.close().await.unwrap();
     }
 
     async fn capacity_race(url: &str) {

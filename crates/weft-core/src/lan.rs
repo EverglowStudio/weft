@@ -429,6 +429,16 @@ pub fn http_client(trusted_cert_pem: &str) -> Result<HttpClient, ConnectError> {
     Ok(HttpClient::with_tls(Arc::new(tls)))
 }
 
+/// Return the one public certificate shown for an explicit trust decision.
+/// Presenting the fingerprint of only one root in a bundle would be misleading.
+pub fn single_certificate_der(pem: &[u8]) -> Result<Vec<u8>, ConnectError> {
+    let certs = certificates(pem)?;
+    let [cert] = certs.as_slice() else {
+        return Err(invalid("expected one trusted certificate"));
+    };
+    Ok(cert.as_ref().to_vec())
+}
+
 fn certificates(pem: &[u8]) -> Result<Vec<CertificateDer<'static>>, ConnectError> {
     let certificates = CertificateDer::pem_slice_iter(pem)
         .collect::<Result<Vec<_>, _>>()

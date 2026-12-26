@@ -11,12 +11,16 @@ use std::sync::Arc;
 use tokio::sync::oneshot;
 use weft_storage::{
     Store,
-    pairings::{PairingRecord, PairingRoute},
+    pairings::{PairingError, PairingRecord, PairingRoute},
 };
 
 type Reply<T> = oneshot::Sender<Result<T, ConnectError>>;
 pub(crate) enum Command {
-    Save(PairingRecord, Reply<()>),
+    Save {
+        record: PairingRecord,
+        replace: bool,
+        reply: Reply<()>,
+    },
     Restore(Reply<Vec<PairingRecord>>),
     Get(String, String, String, Reply<PairingRecord>),
 }
@@ -35,17 +39,25 @@ pub(crate) async fn execute(store: &Store, command: Command) {
                 });
             let _ = reply.send(result);
         }
-        Command::Save(record, reply) => {
+        Command::Save {
+            record,
+            replace,
+            reply,
+        } => {
             if reply.is_closed() {
                 return;
             }
-            let _ = reply.send(
-                store
-                    .pairing_save(record)
-                    .await
-                    .map(|_| ())
-                    .map_err(|_| ConnectError::invalid_argument("pairing could not be saved")),
-            );
+            let result = if replace {
+                store.pairing_save(record).await
+            } else {
+                store.pairing_create(record).await
+            };
+            let _ = reply.send(result.map(|_| ()).map_err(|error| match error {
+                PairingError::AlreadyExists => {
+                    ConnectError::already_exists("pairing already exists")
+                }
+                _ => ConnectError::invalid_argument("pairing could not be saved"),
+            }));
         }
         Command::Restore(reply) => {
             if reply.is_closed() {
@@ -151,12 +163,6 @@ impl Owner {
             .scope
             .as_option()
             .ok_or_else(|| ConnectError::invalid_argument("pairing scope is required"))?;
-        let index = map_key(&scope.app_id, &scope.workspace_id, &request.pairing_id)?;
-        if self.route_pairings.contains(&index) {
-            return Err(ConnectError::failed_precondition(
-                "pairing belongs to a route session",
-            ));
-        }
         let record = PairingRecord {
             id: request.pairing_id,
             app_id: scope.app_id.clone(),
@@ -171,13 +177,39 @@ impl Owner {
             },
             enabled: request.enabled,
         };
+        self.persist_item_peer(record, true).await
+    }
+
+    /// Trusted local enrollment only. No RPC caller may use this to rotate stored credentials.
+    pub async fn create_item_pairing(
+        self: &Arc<Self>,
+        record: PairingRecord,
+    ) -> Result<PeerStatus, ConnectError> {
+        self.persist_item_peer(record, false).await
+    }
+
+    async fn persist_item_peer(
+        self: &Arc<Self>,
+        record: PairingRecord,
+        replace: bool,
+    ) -> Result<PeerStatus, ConnectError> {
+        let index = map_key(&record.app_id, &record.workspace_id, &record.id)?;
+        if self.route_pairings.contains(&index) {
+            return Err(ConnectError::failed_precondition(
+                "pairing belongs to a route session",
+            ));
+        }
         // Validate transport inputs before replacing persistent configuration so the old configuration remains available for recovery on failure.
         let probe = client(&record)?;
         probe.close().await;
         // Serialize configuration replacement and old task cleanup first, preventing two local calls from leaving orphaned sync tasks.
         let mut peers = self.item_peers.lock().await;
-        self.pairing_submit(|reply| Command::Save(record.clone(), reply))
-            .await?;
+        self.pairing_submit(|reply| Command::Save {
+            record: record.clone(),
+            replace,
+            reply,
+        })
+        .await?;
         if let Some(previous) = peers.remove(&index) {
             previous.close().await;
         }
