@@ -16,6 +16,17 @@ selection. XML identifiers use format terminology. The build scripts use
 system FFmpeg for macOS and select verified target-specific libraries for
 mobile, TV and Catalyst builds.
 
+The bundled LGPL SoundTouch sources, Rust wrapper and FFI are the runtime
+files from the crates.io archives below. Keep both LICENSE files and the
+upstream C++ COPYING.TXT. The local path dependencies use a shared build
+helper to locate the active Xcode SDK for libclang. The import omits
+examples, tests and IDE files and normalizes trailing whitespace.
+
+| Archive | SHA-256 |
+| --- | --- |
+| soundtouch 0.5.4 | `f6a9d07f6efdc0d9e76f0a14bea5f0cfd8b90f3ae2d3d63bd1710867864630e3` |
+| soundtouch-ffi 0.4.1 | `8f6ff07be0b6d38d9244184d1b094dc08c52f5a1d1d23256089c3599faaeb57e` |
+
 The native build tool is maintained in [apple/Liberika](../../apple/Liberika/README.md).
 When updating the pin, review the upstream changes against this import,
 reapply the local modifications in source control, update the native source

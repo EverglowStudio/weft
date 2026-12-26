@@ -1,3 +1,6 @@
+#[path = "../apple_sdk.rs"]
+mod apple_sdk;
+
 use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -426,6 +429,9 @@ fn contains_libclang(path: &Path) -> bool {
 }
 
 fn target_bindgen_clang_args() -> Vec<String> {
+    if env::var("CARGO_CFG_TARGET_VENDOR").as_deref() == Ok("apple") {
+        return apple_sdk::clang_args();
+    }
     if env::var("CARGO_CFG_TARGET_ENV").as_deref() == Ok("ohos") {
         let native_root = ohos_native_root().expect(
             "OpenHarmony native SDK was not found for bindgen; set OHOS_NDK_HOME or OHOS_SDK_NATIVE",

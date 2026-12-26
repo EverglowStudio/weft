@@ -4781,7 +4781,9 @@ impl SubtitleFrameState {
         }
     }
 
-    fn push(&mut self, mut frame: PlayerSubtitleFrame) {
+    fn push(&mut self, frame: PlayerSubtitleFrame) {
+        #[cfg(feature = "libass")]
+        let mut frame = frame;
         let start = subtitle_start(&frame).unwrap_or(frame.media_time);
         self.retain_at(start.saturating_sub(self.lead));
         self.remember_words(&frame, start);
