@@ -8,7 +8,7 @@ generation-pinned source. Only trusted Rust code creates registrations.
 ## Build
 
 From the parent workspace, install Xcode, CMake, Ninja, pkg-config and the
-FFmpeg 8 development packages for the macOS host. Use the checkout's Rust
+FFmpeg development packages for the macOS host. Use the checkout's Rust
 toolchain with the standard libraries for all requested targets.
 
 ```sh
@@ -41,12 +41,20 @@ cleanup errors. No short-lived source URL crosses into a display object.
 
 ## Reproduce the desktop checks
 
-Provide an absolute fixture directory containing two 12-second H.264 episodes
-named `e1.mp4` and `e2.mp4`, with one-second keyframes, audio and matching
-SRT and XML tracks. The desktop probes require an interactive macOS session.
+Set `FIXTURES` to the absolute path of the two-episode catalog. Its 12-second
+H.264 episodes `e1.mp4` and `e2.mp4` use 30 fps, one-second keyframes, audio
+and matching SRT and XML tracks. Set `WEFT_AV_FIXTURES` to the separate
+verified codec and channel fixture directory. The desktop probes require
+an interactive macOS session. The SDK and libclang come from active Xcode.
 
 ```sh
-source weft/apple/Liberika/host-env.sh
+just storage-check
+export WEFT_AUDIO_FIXTURES="$FIXTURES"
+export WEFT_AV_FIXTURES
+export WEFT_SILENT_FIXTURE="$(mktemp -d)/silent.mp4"
+ffmpeg -nostdin -n -i "$FIXTURES/e1.mp4" -i "$FIXTURES/e1.srt" \
+  -map 0:v:0 -map 1:s:0 -c:v copy -c:s mov_text "$WEFT_SILENT_FIXTURE"
+cargo test --locked --manifest-path weft/Cargo.toml -p weft-liberika --lib -- --include-ignored --test-threads=1
 cargo run --locked --manifest-path weft/Cargo.toml -p weft-liberika --features desktop-probes --example session-smoke -- "$FIXTURES"
 bash weft/apple/Liberika/display.sh "$FIXTURES"
 bash weft/apple/Liberika/playback-load.sh "$FIXTURES" 100
