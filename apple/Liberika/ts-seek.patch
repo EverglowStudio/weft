@@ -1,0 +1,65 @@
+--- original/crates/erika/src/ffmpeg.rs
++++ upstream/crates/erika/src/ffmpeg.rs
+@@ -503,13 +503,61 @@
+     }
+
+     pub fn seek(&mut self, position: Duration) -> Result<()> {
++        let target = position.as_micros().min(i64::MAX as u128) as i64;
++        if self.probe.container.format.as_deref() != Some("mpegts") {
++            return self.seek_micros(target);
++        }
++        let Some(video) = self.selected_video_seek_stream() else {
++            return self.seek_micros(target);
++        };
++
++        // The TS demuxer seeks by DTS, not by random-access picture. A
++        // backward seek can already be past the key packet needed for the
++        // target PTS. Playback retains its original video and audio floors.
++        for seconds in [1, 2, 4, 8, 16] {
++            let start = target - seconds * 1_000_000;
++            if start <= 0 {
++                // The first DTS can precede the normalized timeline origin.
++                return self.seek_micros(-1_000_000);
++            }
++            self.seek_micros(start)?;
++            for _ in 0..2048 {
++                let Some(packet) = self.read_packet()? else {
++                    break;
++                };
++                if packet.stream_index() != video {
++                    continue;
++                }
++                if packet.is_key()
++                    && !packet.flags().is_corrupt()
++                    && packet
++                        .pts()
++                        .is_some_and(|pts| pts.seconds() <= position.as_secs_f64())
++                {
++                    // Replay the verified window so probing never consumes
++                    // interleaved audio, subtitles or the key packet itself.
++                    return self.seek_micros(start);
++                }
++                if packet
++                    .dts()
++                    .is_some_and(|dts| dts.seconds() > position.as_secs_f64())
++                {
++                    break;
++                }
++            }
++        }
++        Err(FfmpegError::Source(
++            "no MPEG-TS random access point in seek window".into(),
++        ))
++    }
++
++    fn seek_micros(&mut self, relative_target: i64) -> Result<()> {
+         if let Some(avio) = &mut self.context.avio {
+             // avio_seek clears EOF but can retain a previous callback error.
+             // Start the explicit seek with fresh AVIO state after the worker
+             // has resumed its source, including for seeks within the buffer.
+             avio.clear_terminal_error();
+         }
+-        let relative_target = position.as_micros().min(i64::MAX as u128) as i64;
+         let absolute_target =
+             absolute_seek_target_micros(relative_target, self.timeline_origin_micros);
+         let seek_stream = self
