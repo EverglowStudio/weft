@@ -3034,12 +3034,13 @@ dependencies = [
 [[package]]
 name = "rust-state"
 version = "0.1.0"
-source = "git+https://github.com/EverglowStudio/rust-state.git?rev=316823f92850663eceef61781de0fc0fcf838cc5#316823f92850663eceef61781de0fc0fcf838cc5"
+source = "git+https://github.com/EverglowStudio/rust-state.git?rev=9be0c6f8e225ebbc3a091b9df1af549277ca4acd#9be0c6f8e225ebbc3a091b9df1af549277ca4acd"
 dependencies = [
  "futures-util",
  "rust-runtime",
  "serde",
  "tokio",
+ "tracing",
  "web-time",
 ]
 
@@ -4755,6 +4756,7 @@ name = "weft-host-logging"
 version = "0.1.0"
 dependencies = [
  "futures",
+ "rust-state",
  "sea-orm",
  "serde",
  "serde_json",
