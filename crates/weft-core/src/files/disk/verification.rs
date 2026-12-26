@@ -7,7 +7,7 @@ use crate::files::manifest::{HEADER_SIZE, check_chunk};
 use blake3::hazmat::{
     HasherExt, Mode, left_subtree_len, merge_subtrees_non_root, merge_subtrees_root,
 };
-use std::{os::unix::fs::FileExt, thread};
+use std::{os::unix::fs::FileExt, sync::OnceLock, thread};
 
 struct Cursor<'a>(&'a File, u64);
 
@@ -26,13 +26,21 @@ struct Input<'a> {
 }
 
 impl Input<'_> {
-    fn read(&self, start: u64, end: u64) -> FileResult<blake3::Hasher> {
+    fn read(
+        &self,
+        start: u64,
+        end: u64,
+        failure: &OnceLock<FileError>,
+    ) -> FileResult<blake3::Hasher> {
         let mut object = Cursor(self.object, start);
         let mut table = Cursor(self.table, HEADER_SIZE + start / CHUNK_SIZE as u64 * 32);
         let mut whole = blake3::Hasher::new();
         whole.set_input_offset(start);
         let mut buf = vec![0; CHUNK_SIZE];
         while object.1 < end {
+            if failure.get().is_some() {
+                return Err(FileError::Cancelled);
+            }
             check_cancelled(self.stop)?;
             buf.truncate((end - object.1).min(CHUNK_SIZE as u64) as usize);
             Io::new(&mut object, IoKind::Content).read_exact(&mut buf)?;
@@ -52,31 +60,53 @@ impl Input<'_> {
         let width = left_subtree_len(size) / half as u64;
         debug_assert!(width.is_multiple_of(CHUNK_SIZE as u64));
         let context = file_io::current();
+        // A failing lane stops the other readers at their next chunk. Keep
+        // the original error independent of join order and caller cancellation.
+        let failure = OnceLock::new();
         let read = |i: usize| {
             let start = width * i as u64;
             let end = size.min(start + width);
-            context.scope_sync(|| self.read(start, end).map(|hash| hash.finalize_non_root()))
+            context.scope_sync(|| match self.read(start, end, &failure) {
+                Ok(hash) => Some(hash.finalize_non_root()),
+                Err(error) => {
+                    let _ = failure.set(error);
+                    None
+                }
+            })
         };
-        let parts = thread::scope(|scope| -> FileResult<Vec<_>> {
+        let parts = thread::scope(|scope| {
             let mut workers = Vec::with_capacity(lanes - 1);
             for i in 1..lanes {
                 if width * i as u64 >= size {
                     break;
                 }
-                workers.push(
-                    thread::Builder::new()
-                        .name("file-verify".into())
-                        .spawn_scoped(scope, move || read(i))?,
-                );
+                match thread::Builder::new()
+                    .name("file-verify".into())
+                    .spawn_scoped(scope, move || read(i))
+                {
+                    Ok(worker) => workers.push(worker),
+                    Err(error) => {
+                        let _ = failure.set(FileError::Io(error));
+                        break;
+                    }
+                }
             }
-            let mut parts = vec![read(0)];
+            let mut parts = Vec::with_capacity(lanes);
+            parts.extend(read(0));
             for worker in workers {
-                parts.push(worker.join().unwrap_or_else(|_| {
-                    Err(FileError::Io(io::Error::other("file verifier stopped")))
-                }));
+                match worker.join() {
+                    Ok(part) => parts.extend(part),
+                    Err(_) => {
+                        let _ =
+                            failure.set(FileError::Io(io::Error::other("file verifier stopped")));
+                    }
+                }
             }
-            parts.into_iter().collect()
-        })?;
+            parts
+        });
+        if let Some(error) = failure.into_inner() {
+            return Err(error);
+        }
         Ok(merge_subtrees_root(
             &join(&parts[..half]),
             &join(&parts[half..]),
@@ -117,7 +147,7 @@ pub(super) fn digest(
         };
         return input.parallel(size, lanes);
     }
-    Ok(input.read(0, size)?.finalize())
+    Ok(input.read(0, size, &OnceLock::new())?.finalize())
 }
 
 #[cfg(test)]

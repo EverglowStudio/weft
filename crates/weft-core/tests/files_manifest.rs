@@ -418,3 +418,54 @@ fn generation_rejects_nonregular_fds_without_creating_a_store_or_writing_output(
     assert_eq!(table.metadata().unwrap().len(), 0);
     assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 2);
 }
+
+// This measures actual reads between acquiring and releasing the exclusive
+// CAS gate. Allow scheduling skew while detecting scans of all sibling spans.
+#[test]
+#[ignore = "isolated large-object I/O regression with an exclusive release"]
+fn first_corrupt_chunk_stops_sibling_reads_under_exclusive_release() {
+    use std::io::Write;
+    use weft_core::{
+        diagnostics::{
+            Outcome,
+            file_io::{self, Counter, Task, TaskKind},
+        },
+        files::FileStore,
+    };
+    let root = tempfile::tempdir().unwrap();
+    let store = FileStore::open(root.path().join("cas")).unwrap();
+    let source = root.path().join("source");
+    let len = 256 * CHUNK_SIZE as u64;
+    fs::File::create(&source).unwrap().set_len(len).unwrap();
+    let expected = store.import_file(&source).unwrap();
+    let object = store.ready_path(&expected.hash).unwrap();
+    fs::OpenOptions::new()
+        .write(true)
+        .open(&object)
+        .unwrap()
+        .write_all(&[1])
+        .unwrap();
+    let task = Task::begin(TaskKind::Ingest, None);
+    let run = task.run_id();
+    let error = task
+        .context()
+        .scope_sync(|| store.try_release_exact(&expected));
+    assert!(error.is_err());
+    drop(error);
+    task.finish(Outcome::Failed, true);
+    let done = file_io::snapshot()
+        .completed
+        .into_iter()
+        .find(|s| s.run_id == run)
+        .unwrap();
+    let read = done.count(Counter::ReadBytes);
+    println!(
+        "file_bytes={len} actual_read={read} chunks={} cores={:?}",
+        read / CHUNK_SIZE as u64,
+        std::thread::available_parallelism()
+    );
+    assert_eq!(done.count(Counter::WholeHashCompleted), 0);
+    assert!(object.exists());
+    assert!(store.acquire_use().is_ok());
+    assert!(read >= CHUNK_SIZE as u64 && read < len / 2);
+}
