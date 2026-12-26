@@ -13,7 +13,8 @@ embed the recording are omitted. Local changes include a controlled reader,
 interruptible source registration, anonymous AVIO for controlled byte
 streams to preserve explicit seek windows, controlled subtitle access, timestamp
 correction for transport streams, bounded EOF draining to preserve seek
-targets in reordered video, display headroom and surround layout selection.
+targets in reordered video, generation-scoped seek preview EOF reporting
+to resume tail audio without a picture, display headroom and surround layout selection.
 XML identifiers use format terminology. The build scripts use
 system FFmpeg for macOS and select verified target-specific libraries for
 mobile, TV and Catalyst builds.

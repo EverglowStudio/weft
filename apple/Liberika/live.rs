@@ -598,8 +598,8 @@ impl Renderer {
         // pending Play accepts Pause. A rate change can repeat either intent.
         if desired.intent == PlaybackIntent::Playing {
             // The new decoder can block on remote preroll. Keep the seek
-            // parked until its first picture is actually rendered, so the
-            // clock cannot outrun that picture and drop the target frame.
+            // parked until presentation or confirmed video EOF so the
+            // clock cannot outrun the target picture.
             if self.missing_seek && self.rendered == 0 {
                 self.applied_intent = Some(PlaybackIntent::Paused);
                 return Ok(());
@@ -658,14 +658,17 @@ impl Renderer {
             position_us = position_us.min(end);
         }
         let presented = stats.rendered_video_frames + self.pip_frames;
-        if presented > self.rendered {
+        let preview_eof = self.missing_seek && self.runtime.player().seek_preview_reached_eof();
+        if presented > self.rendered || preview_eof {
             if self.missing_seek && session.snapshot().phase == MediaPhase::Seeking {
                 report(session, req, BackendEvent::Seeked { position_us })?;
                 self.missing_seek = false;
             }
-            report(session, req, BackendEvent::Presented { position_us })?;
-            self.first_report_position_us.get_or_insert(position_us);
-            self.rendered = presented;
+            if presented > self.rendered {
+                report(session, req, BackendEvent::Presented { position_us })?;
+                self.first_report_position_us.get_or_insert(position_us);
+                self.rendered = presented;
+            }
             if req.target.intent == PlaybackIntent::Playing
                 && self.applied_intent == Some(PlaybackIntent::Paused)
             {
@@ -1113,6 +1116,76 @@ mod tests {
         );
         assert_eq!(player.close().await.unwrap(), MediaCloseResult::default());
         assert_eq!(session.snapshot().budget, Default::default());
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[ignore = "requires Metal and WEFT_AUDIO_FIXTURES"]
+    async fn seek_after_last_picture_respects_play_and_pause() {
+        const TARGET: u64 = 11_990_000;
+        let fixtures = std::path::PathBuf::from(std::env::var_os("WEFT_AUDIO_FIXTURES").unwrap());
+        for (name, pause) in [("e1.mp4", false), ("e2.mp4", true)] {
+            let source = LocalFileSource::open(fixtures.join(name)).unwrap();
+            let session = MediaSession::open(Arc::new(source)).unwrap();
+            let player =
+                Player::attach(session.clone(), 640, 360, 1., Sidecars::default()).unwrap();
+            player.set_audio(true, 1.).await.unwrap();
+            session.command(MediaCommand::Play).unwrap();
+            wait(&player, |s| s.position_us > 300_000).await;
+            if pause {
+                session.command(MediaCommand::Pause).unwrap();
+                wait(&player, |_| session.snapshot().phase == MediaPhase::Paused).await;
+            }
+            // The last picture in these 12 s, 30 fps clips precedes TARGET.
+            // Unlike wait(), this loop must never require a presented frame.
+            let seek = session
+                .command(MediaCommand::Seek {
+                    position_us: TARGET,
+                })
+                .unwrap();
+            let start = Instant::now();
+            let mut paused_samples = 0;
+            loop {
+                player.draw(640, 360, 1., 1. / 60.).unwrap();
+                sleep(Duration::from_millis(12)).await;
+                let sample = player.observations();
+                let state = session.snapshot();
+                assert!(
+                    start.elapsed() < Duration::from_secs(8),
+                    "{name} {:?}: {sample:?}",
+                    state.phase
+                );
+                if sample.generation != seek.generation {
+                    continue;
+                }
+                assert_eq!(state.generation, seek.generation);
+                assert_eq!(state.presented_reports, 0);
+                assert_eq!(sample.frames, 0);
+                assert_eq!(sample.first_report_position_us, None);
+                assert_eq!(sample.first_picture_us, None);
+                if pause && paused_samples < 10 {
+                    if state.phase == MediaPhase::Seeking {
+                        continue;
+                    }
+                    assert_eq!(state.phase, MediaPhase::Paused);
+                    assert_eq!(state.observed_position_us, Some(TARGET));
+                    assert_eq!((sample.audio_read, sample.audio_queued), (0, 0));
+                    paused_samples += 1;
+                    if paused_samples == 10 {
+                        session.command(MediaCommand::Play).unwrap();
+                    }
+                } else if state.phase == MediaPhase::Ended {
+                    assert_eq!(state.observed_position_us, Some(12_000_000));
+                    // The remaining PCM is shorter than normal startup buffering.
+                    // Require consumption by the output, not just a queued tail.
+                    if sample.audio_read > 0 {
+                        println!("{name} tail: {sample:?}");
+                        break;
+                    }
+                }
+            }
+            assert_eq!(player.close().await.unwrap(), MediaCloseResult::default());
+            assert_eq!(session.snapshot().budget, Default::default());
+        }
     }
 
     // Run with WEFT_SILENT_FIXTURE pointing to a silent 12s video with one

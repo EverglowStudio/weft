@@ -5545,6 +5545,13 @@ impl VideoPlaybackEngine {
         self.state == PlaybackRunState::Paused && self.paused_seek_frame_pending
     }
 
+    pub(crate) fn video_exhausted(&self) -> bool {
+        !self.session.video_decode_suspended
+            && self.session.is_eof()
+            && self.pending_frame.is_none()
+            && !self.session.has_queued_video_frames()
+    }
+
     pub(crate) fn set_audio_output_active(&mut self, active: bool) {
         if self.audio_output_active == active {
             return;
@@ -5638,7 +5645,8 @@ impl VideoPlaybackEngine {
 
     fn start_playback_at(&mut self, now: Instant) {
         let before = self.clock.media_time_at(now);
-        let waiting_for_first_frame = self.last_presented_pts.is_none();
+        // A seek beyond the final picture can still have audio to schedule.
+        let waiting_for_first_frame = self.last_presented_pts.is_none() && !self.video_exhausted();
         if !waiting_for_first_frame {
             self.clock.play(now);
         }
@@ -8281,6 +8289,7 @@ mod tests {
             thread::yield_now();
         }
         assert!(ticks > 0);
+        assert!(engine.video_exhausted());
         assert_eq!(engine.state(), PlaybackRunState::Paused);
         assert_eq!(
             engine.session.has_queued_audio_frames(),

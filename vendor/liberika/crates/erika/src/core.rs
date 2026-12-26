@@ -1459,6 +1459,7 @@ struct PlayerInner {
     duration: Option<Duration>,
     playback_clock: PlaybackClock,
     playback_generation: u64,
+    seek_preview_eof_generation: Option<u64>,
     playback_command_sequence: u64,
     pending_play_sequence: Option<u64>,
     audio_output_epoch: u64,
@@ -1652,6 +1653,7 @@ impl Player {
                 duration: None,
                 playback_clock: PlaybackClock::paused_at(Duration::ZERO),
                 playback_generation: 1,
+                seek_preview_eof_generation: None,
                 playback_command_sequence: 0,
                 pending_play_sequence: None,
                 audio_output_epoch: 1,
@@ -1700,6 +1702,12 @@ impl Player {
 
     pub fn state(&self) -> PlayerState {
         self.inner.lock().expect("player mutex poisoned").state
+    }
+
+    /// The current seek exhausted video without a preview. Audio may remain.
+    pub fn seek_preview_reached_eof(&self) -> bool {
+        let inner = self.inner.lock().expect("player mutex poisoned");
+        inner.seek_preview_eof_generation == Some(inner.playback_generation)
     }
 
     /// Playback stopped because the media ended, as opposed to `stop()`.
@@ -2716,6 +2724,7 @@ fn run_playback_worker(
 
         let mut produced_video_frame = false;
         if !frame_output_quiesced {
+            let preview_pending = engine.has_pending_paused_seek_frame();
             match engine.tick() {
                 Ok(Some(frame)) => {
                     produced_video_frame = true;
@@ -2749,6 +2758,16 @@ fn run_playback_worker(
                             "video_frame_handoff",
                             error.to_string(),
                         ),
+                    }
+                }
+                Ok(None)
+                    if preview_pending
+                        && !engine.has_pending_paused_seek_frame()
+                        && engine.video_exhausted() =>
+                {
+                    let mut shared = inner.lock().expect("player mutex poisoned");
+                    if shared.playback_generation == playback_generation {
+                        shared.seek_preview_eof_generation = Some(playback_generation);
                     }
                 }
                 Ok(None) => {}
@@ -5789,6 +5808,23 @@ mod tests {
         assert_eq!(player.state(), PlayerState::Playing);
         assert!(!player.is_ended());
         assert!(events.try_recv().is_err());
+    }
+
+    #[test]
+    fn preview_eof_is_scoped_to_the_seek_generation() {
+        let player = Player::new(PlayerConfig::default());
+        {
+            let mut inner = player.inner.lock().expect("player mutex poisoned");
+            inner.seek_preview_eof_generation = Some(inner.playback_generation);
+        }
+        assert!(player.seek_preview_reached_eof());
+        assert!(!player.is_stopped_at_end());
+        player
+            .inner
+            .lock()
+            .expect("player mutex poisoned")
+            .playback_generation += 1;
+        assert!(!player.seek_preview_reached_eof());
     }
 
     #[test]

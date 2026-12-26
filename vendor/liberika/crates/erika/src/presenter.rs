@@ -4164,7 +4164,8 @@ impl PresenterRuntime {
     }
 
     fn ensure_audio_started(&mut self) {
-        if !self.is_playing()
+        if !(self.is_playing()
+            || (self.player.is_stopped_at_end() && self.player.seek_preview_reached_eof()))
             || self.audio_started
             || !self.audio_output_ready_to_start()
             || !self.audio_start_allowed()
@@ -4187,11 +4188,16 @@ impl PresenterRuntime {
         self.audio_output
             .clock_snapshot()
             .and_then(|snapshot| snapshot.queued_duration)
-            .is_some_and(|queued| queued >= AUDIO_START_BUFFER)
+            .is_some_and(|queued| {
+                queued >= AUDIO_START_BUFFER
+                    || (!queued.is_zero() && self.player.seek_preview_reached_eof())
+            })
     }
 
     fn audio_start_allowed(&self) -> bool {
-        self.player.track_selection().video.is_none() || self.stats.rendered_video_frames > 0
+        self.player.track_selection().video.is_none()
+            || self.stats.rendered_video_frames > 0
+            || self.player.seek_preview_reached_eof()
     }
 
     fn reset_audio_output(&mut self) {
