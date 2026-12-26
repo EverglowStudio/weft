@@ -13,11 +13,45 @@ impl MediaSession {
         length: usize,
         priority: WorkPriority,
     ) -> MediaResult<ReadTask> {
+        self.start_read(generation, offset, length, priority, false)
+    }
+
+    /// Native sequential import. Uses a prefetch slot and the same session
+    /// budget, cancellation and close barrier as a presentation read.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn read_for_download(
+        &self,
+        generation: Generation,
+        offset: u64,
+        length: usize,
+    ) -> MediaResult<ReadTask> {
+        self.start_read(
+            generation,
+            offset,
+            length,
+            WorkPriority::AdjacentPrefetch,
+            true,
+        )
+    }
+
+    fn start_read(
+        &self,
+        generation: Generation,
+        offset: u64,
+        length: usize,
+        priority: WorkPriority,
+        download: bool,
+    ) -> MediaResult<ReadTask> {
         let descriptor = self.snapshot().source;
         let end = offset
             .checked_add(length as u64)
             .ok_or(MediaError::InvalidInput)?;
-        if length > MAX_READ_BYTES || end > descriptor.size {
+        let limit = if download {
+            DOWNLOAD_WINDOW_BYTES
+        } else {
+            MAX_READ_BYTES
+        };
+        if length > limit || end > descriptor.size {
             return Err(MediaError::InvalidInput);
         }
         // Destination + one full source block, including an unaligned short slice.
@@ -30,11 +64,12 @@ impl MediaSession {
         let shared = self.shared.clone();
         let (reply, receive) = oneshot::channel();
         drop(weft_core::spawn(async move {
-            let read_result =
-                AssertUnwindSafe(read(source, descriptor, offset, length, &mut lease))
-                    .catch_unwind()
-                    .await
-                    .unwrap_or(Err(MediaError::Worker));
+            let read_result = AssertUnwindSafe(read(
+                source, descriptor, offset, length, download, &mut lease,
+            ))
+            .catch_unwind()
+            .await
+            .unwrap_or(Err(MediaError::Worker));
             let result = match read_result {
                 Ok(bytes) => Ok(ReadBuffer { bytes, lease }),
                 Err(error) => {
@@ -106,9 +141,23 @@ async fn read(
     descriptor: SourceDescriptor,
     offset: u64,
     length: usize,
+    download: bool,
     lease: &mut ResourceLease,
 ) -> MediaResult<bytes::Bytes> {
     lease.ensure_current()?;
+    if download && let Some(read) = source.read_contiguous(offset, length, lease.cancellation()) {
+        let chunk = read.await?;
+        if chunk.source != descriptor {
+            return Err(MediaError::SourceChanged);
+        }
+        if chunk.bytes.len() != length {
+            return Err(MediaError::Integrity);
+        }
+        lease.ensure_current()?;
+        lease.reduce_to(length as u64);
+        lease.finish()?;
+        return Ok(chunk.bytes);
+    }
     let mut output = vec![0; length];
     let mut filled = 0;
     while filled < length {

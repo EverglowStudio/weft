@@ -1,6 +1,6 @@
 use crate::{
-    BoxFuture, CancellationToken, MediaError, MediaResult, MediaSource, READ_BLOCK_BYTES,
-    ReadChannel, SourceDescriptor, SourceIdentity, SourceRead,
+    BoxFuture, CancellationToken, DOWNLOAD_WINDOW_BYTES, MediaError, MediaResult, MediaSource,
+    READ_BLOCK_BYTES, ReadChannel, SourceDescriptor, SourceIdentity, SourceRead,
 };
 use bytes::Bytes;
 use std::sync::{
@@ -112,13 +112,14 @@ impl VersionedRangeSource {
         &self,
         offset: u64,
         length: usize,
+        limit: usize,
         cancel: CancellationToken,
     ) -> MediaResult<Bytes> {
         self.check(&cancel)?;
         let end = offset
             .checked_add(length as u64)
             .ok_or(MediaError::InvalidInput)?;
-        if end > self.descriptor.size || length > READ_BLOCK_BYTES {
+        if end > self.descriptor.size || length > limit {
             return Err(MediaError::InvalidInput);
         }
         if length == 0 {
@@ -178,10 +179,26 @@ impl MediaSource for VersionedRangeSource {
     ) -> BoxFuture<'_, MediaResult<SourceRead>> {
         Box::pin(async move {
             Ok(SourceRead {
-                bytes: self.fetch(offset, length, cancel).await?,
+                bytes: self.fetch(offset, length, READ_BLOCK_BYTES, cancel).await?,
                 source: self.descriptor(),
             })
         })
+    }
+
+    fn read_contiguous(
+        &self,
+        offset: u64,
+        length: usize,
+        cancel: CancellationToken,
+    ) -> Option<BoxFuture<'_, MediaResult<SourceRead>>> {
+        Some(Box::pin(async move {
+            Ok(SourceRead {
+                bytes: self
+                    .fetch(offset, length, DOWNLOAD_WINDOW_BYTES, cancel)
+                    .await?,
+                source: self.descriptor(),
+            })
+        }))
     }
 
     fn renew(&self, cancel: CancellationToken) -> BoxFuture<'_, MediaResult<SourceDescriptor>> {

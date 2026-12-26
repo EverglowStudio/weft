@@ -12,7 +12,7 @@ pub struct SourceRead {
 /// the pinned version before and after I/O and returns exactly `length` bytes.
 ///
 /// Implementations must drain their actual I/O before resolving, including after
-/// cancellation. They may allocate at most one 256 KiB source block per call;
+/// cancellation. A random read may allocate at most one 256 KiB source block;
 /// copying across FFI/WASM and decoder-owned buffers require separate accounting.
 pub trait MediaSource: SendOutsideWasm + SyncOutsideWasm + 'static {
     fn descriptor(&self) -> SourceDescriptor;
@@ -23,6 +23,18 @@ pub trait MediaSource: SendOutsideWasm + SyncOutsideWasm + 'static {
         length: usize,
         cancel: CancellationToken,
     ) -> BoxFuture<'_, MediaResult<SourceRead>>;
+
+    /// Contiguous sources can fill the reserved download window directly.
+    /// Block-oriented sources are assembled by the session through read_at.
+    /// Keep the same identity, cancellation and exact length contract.
+    fn read_contiguous(
+        &self,
+        _offset: u64,
+        _length: usize,
+        _cancel: CancellationToken,
+    ) -> Option<BoxFuture<'_, MediaResult<SourceRead>>> {
+        None
+    }
 
     /// Resolve only once the same stable channel has renewed access to exactly
     /// the pinned source. The session validates the returned descriptor.

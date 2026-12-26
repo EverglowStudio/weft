@@ -19,6 +19,10 @@ the single source close. Waiting callers can disconnect and reattach.
 - `report_backend(BackendReport) -> MediaResult<()>`
 - `read_at(generation, offset, length, WorkPriority) -> MediaResult<ReadTask>`;
   `ReadTask::wait().await -> MediaResult<ReadBuffer>`; `ReadTask::cancel()`
+- Native `read_for_download(generation, offset, length)` charges a prefetch
+  slot and up to 4 MiB plus one source block. Versioned HTTP sources may
+  coalesce that window into one conditional range. Random reads and the
+  playback bridge retain their existing block limits.
 - `reserve_resource(generation, ResourceKind, bytes, WorkPriority) -> MediaResult<ResourceLease>`;
   `ResourceLease::finish() -> MediaResult<()>`; drop only after actual disposal.
 - `renew_source().await -> MediaResult<()>`; `close().await -> MediaResult<MediaCloseResult>`.

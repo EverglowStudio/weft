@@ -49,7 +49,7 @@ impl RangeUpstream for Origin {
     ) -> BoxFuture<'_, MediaResult<RangeResponse>> {
         Box::pin(async move {
             assert!(!cancel.is_cancelled());
-            assert!((1..=READ_BLOCK_BYTES).contains(&length));
+            assert!((1..=DOWNLOAD_WINDOW_BYTES).contains(&length));
             self.reads.lock().unwrap().push((offset, length));
             if let Some(barrier) = &self.expired
                 && self.renewals.load(SeqCst) == 0
@@ -350,4 +350,92 @@ async fn decoder_reads_across_session_limit_and_stops_at_eof() {
     assert_eq!(session.snapshot().budget, BudgetUsage::default());
     assert_eq!(session.close().await.unwrap(), MediaCloseResult::default());
     assert_eq!(origin.closes.load(SeqCst), 1);
+}
+
+#[tokio::test]
+async fn download_ranges_share_renewal_and_resident_budget_without_widening_playback_reads() {
+    let origin = Arc::new(Origin {
+        expired: Some(Barrier::new(1)),
+        ..Default::default()
+    });
+    let session = MediaSession::open(origin.source()).unwrap();
+    let generation = session.snapshot().generation;
+    let count = SIZE as usize;
+    assert!(matches!(
+        session.read_at(generation, 0, count, WorkPriority::Visible),
+        Err(MediaError::InvalidInput)
+    ));
+    let block = session
+        .read_for_download(generation, 0, count)
+        .unwrap()
+        .wait()
+        .await
+        .unwrap();
+    assert_eq!(block.len(), count);
+    assert_eq!(block.bytes().unwrap()[count - 1], ((count - 1) % 251) as u8);
+    assert_eq!(origin.renewals.load(SeqCst), 1);
+    assert_eq!(*origin.reads.lock().unwrap(), [(0, count), (0, count)]);
+    let state = session.snapshot();
+    assert_eq!(state.budget.compressed_bytes, SIZE);
+    assert_eq!(state.budget.in_flight, 0);
+    drop(block);
+    assert_eq!(session.snapshot().budget.resources, 0);
+    session.close().await.unwrap();
+    assert_eq!(origin.closes.load(SeqCst), 1);
+}
+
+#[tokio::test]
+async fn download_rejects_changed_or_truncated_ranges_and_returns_the_budget() {
+    for (alter, error) in [
+        (
+            (|r: &mut RangeResponse| r.revision = None) as fn(&mut RangeResponse),
+            MediaError::SourceChanged,
+        ),
+        (|r| r.content_range = None, MediaError::Integrity),
+        (|r| r.bytes.truncate(1), MediaError::Integrity),
+    ] {
+        let origin = Arc::new(Origin {
+            alter: Some(alter),
+            ..Default::default()
+        });
+        let session = MediaSession::open(origin.source()).unwrap();
+        let generation = session.snapshot().generation;
+        let read = session
+            .read_for_download(generation, 0, SIZE as usize)
+            .unwrap();
+        assert_eq!(read.wait().await.err(), Some(error));
+        assert_eq!(session.snapshot().budget.resources, 0);
+        session.close().await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn cancellation_drains_download_renewal_before_releasing_prefetch() {
+    let origin = Arc::new(Origin {
+        expired: Some(Barrier::new(1)),
+        hold_renewal: Some(Barrier::new(2)),
+        ..Default::default()
+    });
+    let session = MediaSession::open(origin.source()).unwrap();
+    let generation = session.snapshot().generation;
+    let task = session
+        .read_for_download(generation, 0, SIZE as usize)
+        .unwrap();
+    origin.hold_renewal.as_ref().unwrap().wait().await;
+    let state = session.snapshot();
+    assert_eq!(state.budget.prefetch_in_flight, 1);
+    assert_eq!(
+        state.budget.compressed_bytes,
+        SIZE + READ_BLOCK_BYTES as u64
+    );
+    let stop = CancellationToken::new();
+    stop.cancel();
+    assert!(matches!(
+        task.wait_drained(&stop).await,
+        Err(MediaError::Cancelled)
+    ));
+    assert_eq!(session.snapshot().budget.resources, 0);
+    session.close().await.unwrap();
+    assert_eq!(origin.closes.load(SeqCst), 1);
+    assert_eq!(origin.reads.lock().unwrap().len(), 1);
 }

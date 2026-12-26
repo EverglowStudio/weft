@@ -89,6 +89,8 @@ pub(crate) fn validate_label(value: &str) -> MediaResult<()> {
 pub type Generation = u64;
 pub const READ_BLOCK_BYTES: usize = 256 * 1024;
 pub const MAX_READ_BYTES: usize = 1024 * 1024;
+/// A sequential transfer may retain one completed window while fetching the next.
+pub const DOWNLOAD_WINDOW_BYTES: usize = 4 * 1024 * 1024;
 pub const COMPRESSED_BUDGET_BYTES: u64 = 32 * 1024 * 1024;
 pub const DECODED_BUDGET_BYTES: u64 = 128 * 1024 * 1024;
 pub const MAX_IN_FLIGHT: usize = 8;
