@@ -1,0 +1,112 @@
+--- original/crates/erika/src/playback.rs
++++ upstream/crates/erika/src/playback.rs
+@@ -2128,14 +2128,14 @@
+     /// The cues on at [`position`] that began before the stream's seek
+     /// landed on its keyframe: the demuxer starts reading at that keyframe,
+     /// so a cue that began a moment before it would only show from the next
+-    /// one. Read from the file again, the subtitle stream alone; what is on
++    /// one. Read from a second cursor; what is on
+     /// at [`position`] goes in front of what the stream delivers. A cue that
+     /// began long before (a sign, a song's lyrics) is found through the
+     /// track's cue index, see [`SubtitleCueIndex`]; while that is still being
+     /// built only the cues of the last [`SUBTITLE_BACKFILL_WINDOW`] are read
+     /// back, and [`Self::finish_subtitle_backfill`] adds the rest once the
+-    /// index is complete. Local files only: a network source is not read
+-    /// twice for this, and keeps what the stream delivers.
++    /// index is complete. Only local files build this index. Registered
++    /// inputs use a short read through the same owner and generation.
+     fn backfill_embedded_subtitle(&mut self, position: Duration) {
+         self.subtitle_backfilled_until = None;
+         self.subtitle_backfill_catch_up = None;
+@@ -2148,9 +2148,6 @@
+             return;
+         };
+         let stream_index = decoder.stream_index();
+-        if !subtitle_backfill_source_is_local(&self.info.uri) {
+-            return;
+-        }
+         if self
+             .subtitle_backfill
+             .as_ref()
+@@ -3906,9 +3903,9 @@
+     Frames(Vec<DecodedSubtitleFrame>),
+ }
+
+-/// A second reader of the media file with only the selected subtitle
+-/// stream on, to read the cues that are on at a seek's target.
++/// A second reader for the cues that are active at a seek's target.
+ struct SubtitleBackfill {
++    controlled: bool,
+     demuxer: Demuxer,
+     decoder: SubtitleDecoder,
+     stream_index: i32,
+@@ -3926,6 +3923,10 @@
+         stream_index: i32,
+         timeline_origin_micros: Option<i64>,
+     ) -> Option<Self> {
++        let controlled = uri.starts_with("weft-input://");
++        if !controlled && !subtitle_backfill_source_is_local(uri) {
++            return None;
++        }
+         let source = source_from_uri_with_hint(uri, crate::core::MediaSourceHint::Auto).ok()?;
+         let mut demuxer = Demuxer::open_source_for_subtitle_stream(
+             source,
+@@ -3934,10 +3935,16 @@
+         )
+         .ok()?;
+         let decoder = demuxer.open_subtitle_decoder(stream_index).ok()?;
+-        demuxer
+-            .set_stream_selection(StreamSelection::only([stream_index]))
+-            .ok()?;
++        // Keep interleaved packets on controlled inputs. Waiting for the next
++        // subtitle alone can read to EOF when the track is sparse. The cue
++        // index remains local-only: never spawn a full scan of a registration.
++        if !controlled {
++            demuxer
++                .set_stream_selection(StreamSelection::only([stream_index]))
++                .ok()?;
++        }
+         Some(Self {
++            controlled,
+             demuxer,
+             decoder,
+             stream_index,
+@@ -3973,10 +3980,37 @@
+                 });
+             }
+         }
+-        self.demuxer.seek(window_start)?;
++        let start = if self.controlled {
++            position.saturating_sub(Duration::from_secs(3))
++        } else {
++            window_start
++        };
++        self.demuxer.seek(start)?;
+         self.decoder.flush();
+         let mut active = Vec::new();
++        let mut remaining = 2048usize;
++        let mut bytes = 32 * 1024 * 1024usize;
+         while let Some(packet) = self.demuxer.read_packet()? {
++            if self.controlled {
++                // Abort incomplete reads without suppressing main-stream cues.
++                if remaining == 0 || packet.size() > bytes {
++                    let error = source::SourceError::Io("subtitle read budget exceeded".into());
++                    return Err(error.into());
++                }
++                remaining -= 1;
++                bytes -= packet.size();
++                if packet.stream_index() != self.stream_index {
++                    if packet
++                        .dts()
++                        .or_else(|| packet.pts())
++                        .and_then(|ts| ts.as_duration())
++                        .is_some_and(|ts| ts > position.saturating_add(Duration::from_millis(250)))
++                    {
++                        break;
++                    }
++                    continue;
++                }
++            }
+             if packet
+                 .pts()
+                 .and_then(|pts| pts.as_duration())
