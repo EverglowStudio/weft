@@ -239,7 +239,7 @@ async fn direct_only_reopen_rejects_enabled_active_or_candidate_without_replacin
     }
 }
 
-#[cfg(unix)]
+#[cfg(all(unix, not(target_os = "tvos")))]
 #[tokio::test]
 async fn engine_import_preserves_disabled_nodes_and_enables_new_ones() {
     let (_directory, owner, runtime, node) = fixture("normal").await;

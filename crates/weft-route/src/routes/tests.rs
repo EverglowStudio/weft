@@ -1,20 +1,16 @@
 use super::*;
 use crate::fixture_store;
 use crate::storage::RouteStore;
-use std::{
-    net::{Ipv4Addr, SocketAddr},
-    sync::Arc,
-    time::Duration,
-};
+use std::{net::Ipv4Addr, sync::Arc, time::Duration};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use weft_core::service::Owner;
 mod bounds;
 #[cfg(target_os = "linux")]
 mod controller;
 mod import;
-#[cfg(unix)]
+#[cfg(all(unix, not(target_os = "tvos")))]
 mod isolation;
-#[cfg(unix)]
+#[cfg(all(unix, not(target_os = "tvos")))]
 mod lifecycle;
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 mod mihomo;
@@ -482,13 +478,13 @@ async fn untrusted_engine_archive_is_rejected_before_execution() {
     ));
 }
 
-#[cfg(unix)]
+#[cfg(all(unix, not(target_os = "tvos")))]
 async fn fixture(mode: &str) -> (tempfile::TempDir, Arc<Owner>, Arc<RouteRuntime>, String) {
     let (directory, owner, runtime, nodes) = fixture_nodes(mode, 1).await;
     (directory, owner, runtime, nodes[0].clone())
 }
 
-#[cfg(unix)]
+#[cfg(all(unix, not(target_os = "tvos")))]
 async fn fixture_nodes(
     mode: &str,
     count: usize,
@@ -505,7 +501,7 @@ async fn fixture_nodes(
     std::fs::set_permissions(&executable, std::fs::Permissions::from_mode(0o700)).unwrap();
     let controller = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
     let inlet = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
-    let address: SocketAddr = controller.local_addr().unwrap();
+    let address = controller.local_addr().unwrap();
     let mut catalog = parsed(inlet.local_addr().unwrap().port());
     let mut inlets = vec![inlet];
     for index in 1..count {
@@ -546,7 +542,7 @@ async fn fixture_nodes(
     (directory, owner, runtime, nodes)
 }
 
-#[cfg(unix)]
+#[cfg(all(unix, not(target_os = "tvos")))]
 fn generation_directory(directory: &std::path::Path) -> std::path::PathBuf {
     std::fs::read_dir(directory)
         .unwrap()
@@ -555,7 +551,7 @@ fn generation_directory(directory: &std::path::Path) -> std::path::PathBuf {
         .unwrap()
 }
 
-#[cfg(unix)]
+#[cfg(all(unix, not(target_os = "tvos")))]
 #[tokio::test]
 async fn supervised_fixture_stop_closes_connections_and_rejects_new_leases() {
     let (_directory, owner, runtime, node) = fixture("normal").await;
@@ -595,7 +591,7 @@ async fn supervised_fixture_stop_closes_connections_and_rejects_new_leases() {
     owner.close().await.unwrap();
 }
 
-#[cfg(unix)]
+#[cfg(all(unix, not(target_os = "tvos")))]
 #[tokio::test]
 async fn controller_failure_reaps_owned_child_before_stop_returns_error() {
     let (directory, owner, runtime, node) = fixture("normal").await;
@@ -625,7 +621,7 @@ async fn controller_failure_reaps_owned_child_before_stop_returns_error() {
     assert!(owner.close().await.is_err());
 }
 
-#[cfg(unix)]
+#[cfg(all(unix, not(target_os = "tvos")))]
 #[tokio::test]
 async fn child_crash_revokes_lease_and_retains_failure_through_close() {
     let (directory, owner, runtime, node) = fixture("normal").await;
@@ -652,7 +648,7 @@ async fn child_crash_revokes_lease_and_retains_failure_through_close() {
     assert!(owner.close().await.is_err());
 }
 
-#[cfg(unix)]
+#[cfg(all(unix, not(target_os = "tvos")))]
 #[tokio::test]
 async fn close_kills_and_reaps_child_that_ignores_sigterm() {
     let (directory, owner, runtime, node) = fixture("ignore-term").await;
