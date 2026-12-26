@@ -4219,8 +4219,6 @@ dependencies = [
 [[package]]
 name = "soundtouch"
 version = "0.5.4"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f6a9d07f6efdc0d9e76f0a14bea5f0cfd8b90f3ae2d3d63bd1710867864630e3"
 dependencies = [
  "soundtouch-ffi",
 ]
@@ -4228,8 +4226,6 @@ dependencies = [
 [[package]]
 name = "soundtouch-ffi"
 version = "0.4.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "8f6ff07be0b6d38d9244184d1b094dc08c52f5a1d1d23256089c3599faaeb57e"
 dependencies = [
  "bindgen 0.71.1",
  "cc",
