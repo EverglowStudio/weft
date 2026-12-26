@@ -1,0 +1,23 @@
+[package]
+name = "weft-liberika"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[workspace]
+
+[lib]
+path = "session.rs"
+
+[[bin]]
+name = "session-smoke"
+path = "session_smoke.rs"
+
+[dependencies]
+erika = { path = "../../../.artifacts/erika/upstream/crates/erika", default-features = false }
+weft-media = { path = "../../../weft/crates/weft-media" }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "time"] }
+
+[patch.crates-io]
+tracing-core = { path = "../../../weft/vendor/tracing-core" }
+generic-btree = { path = "../../../weft/loro/crates/generic-btree" }
