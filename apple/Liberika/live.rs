@@ -47,6 +47,13 @@ impl Drop for Layer {
 
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Observations {
+    pub dolby_vision_profile: Option<u8>,
+    pub hdr_input_frames: u64,
+    pub sdr_tonemap_frames: u64,
+    pub hardware_frames: u64,
+    pub software_frames: u64,
+    pub extended_linear_frames: u64,
+    pub output_channels: u32,
     pub generation: u64,
     pub frames: u64,
     pub audio_read: u64,
@@ -60,6 +67,7 @@ pub struct Observations {
 
 #[derive(Clone, Copy)]
 struct Display {
+    headroom: f32,
     width: u32,
     height: u32,
     scale: f64,
@@ -147,6 +155,9 @@ fn presenter_config(output_channels: u32) -> MediaResult<PresenterConfig> {
         _ => 8,
     };
     let mut config = PresenterConfig::default();
+    // Uncapped Auto negotiates against the host's actual screen. With no
+    // display measurement even a PQ source stays on the SDR tone-map path.
+    config.renderer.output_mode = erika::renderer::output::OutputMode::auto(1.0);
     config.player.playback.audio_output =
         erika::ffmpeg::PcmFormat::f32_interleaved(48_000, channels);
     Ok(config)
@@ -174,7 +185,9 @@ impl Player {
         mut sidecars: Sidecars,
         output_channels: u32,
     ) -> MediaResult<Self> {
-        let config = presenter_config(output_channels)?;
+        if output_channels == 0 {
+            return Err(MediaError::InvalidInput);
+        }
         if sidecars
             .subtitle
             .as_ref()
@@ -237,6 +250,9 @@ impl Player {
         let surface = layer.clone();
         handle.spawn_blocking(move || {
             let task = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                // On Apple devices the overlay may own thread-local libass
+                // handles. Construct and drop the entire config on this thread.
+                let config = presenter_config(output_channels)?;
                 pump(
                     &owner, surface, changes, frames, stats, sidecars, timelines, commands, output,
                     config,
@@ -350,8 +366,26 @@ impl Player {
         scale: f64,
         seconds_to_target: f64,
     ) -> MediaResult<()> {
+        self.draw_on_display(width, height, scale, seconds_to_target, 0.)
+    }
+
+    /// The window owner supplies its screen's potential EDR headroom, or zero
+    /// for an unattached layer. The renderer alone selects the active mode.
+    pub fn draw_on_display(
+        &self,
+        width: u32,
+        height: u32,
+        scale: f64,
+        seconds_to_target: f64,
+        headroom: f32,
+    ) -> MediaResult<()> {
+        let mut frame = display(width, height, scale, seconds_to_target)?;
+        if !headroom.is_finite() || headroom < 0. {
+            return Err(MediaError::InvalidInput);
+        }
+        frame.headroom = headroom;
         self.display
-            .send(Some(display(width, height, scale, seconds_to_target)?))
+            .send(Some(frame))
             .map_err(|_| MediaError::Closed)
     }
     pub async fn close(&self) -> MediaResult<MediaCloseResult> {
@@ -376,6 +410,7 @@ fn display(width: u32, height: u32, scale: f64, delay: f64) -> MediaResult<Displ
         return Err(MediaError::InvalidInput);
     }
     Ok(Display {
+        headroom: 0.,
         width,
         height,
         scale,
@@ -385,6 +420,7 @@ fn display(width: u32, height: u32, scale: f64, delay: f64) -> MediaResult<Displ
 
 struct Renderer {
     runtime: PresenterRuntime,
+    dolby_vision_profile: Option<u8>,
     generation: u64,
     capabilities: BackendCapabilities,
     size: (u32, u32, f64),
@@ -429,8 +465,12 @@ impl Renderer {
         if update.subtitle_override && update.request.target.subtitle_track.is_none() {
             backend(runtime.select_subtitle_track(None))?;
         }
-        let tracks = runtime
-            .tracks()
+        let available = runtime.tracks();
+        let dolby_vision_profile = available
+            .iter()
+            .find(|t| t.kind == erika::core::TrackKind::Video)
+            .and_then(|t| t.dolby_vision_profile);
+        let tracks = available
             .into_iter()
             .filter_map(|t| {
                 let kind = match t.kind {
@@ -473,6 +513,7 @@ impl Renderer {
             generation: update.request.generation,
             capabilities,
             size: (screen.width, screen.height, screen.scale),
+            dolby_vision_profile,
             rendered: 0,
             pip_size: pip::size(video.params.width, video.params.height),
             pip_frames: 0,
@@ -553,6 +594,8 @@ impl Renderer {
             backend(self.runtime.resize_surface(size.0, size.1, size.2))?;
             self.size = size;
         }
+        self.runtime
+            .set_output_headroom(screen.headroom, screen.headroom > 0.);
         let stats = backend(
             self.runtime
                 .render_tick_at(start.elapsed().as_secs_f64(), screen.target),
@@ -601,6 +644,19 @@ impl Renderer {
             },
         )?;
         Ok(Observations {
+            dolby_vision_profile: self.dolby_vision_profile,
+            hdr_input_frames: state.renderer.hdr_source_frames,
+            sdr_tonemap_frames: state.renderer.sdr_tonemap_frames,
+            hardware_frames: state.renderer.hardware_video_frames,
+            software_frames: state.renderer.software_video_frames,
+            extended_linear_frames: state.output.extended_linear_frames,
+            output_channels: self
+                .runtime
+                .player()
+                .config()
+                .playback
+                .audio_output
+                .channels,
             generation: req.generation,
             frames: self.rendered,
             audio_read: state.audio_output_read_frames,
@@ -738,6 +794,7 @@ fn pump(
         let frame = match (*frames.borrow_and_update(), output.is_some()) {
             (Some(frame), false) => frame,
             (_, true) => Display {
+                headroom: 0.,
                 width: 640,
                 height: 360,
                 scale: 1.,

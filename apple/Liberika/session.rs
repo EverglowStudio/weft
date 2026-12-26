@@ -1,5 +1,7 @@
 //! The owner pins one revision and generation per decoder instance.
 #[cfg(target_vendor = "apple")]
+pub mod display_criteria;
+#[cfg(target_vendor = "apple")]
 pub mod live;
 use erika::source::{SourceError, controlled::Registration};
 use std::sync::Arc;

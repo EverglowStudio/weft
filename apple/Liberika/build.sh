@@ -25,7 +25,7 @@ echo "Build log: $log"
 exec >"$log" 2>&1
 
 # The pinned checkout and the consumer package each have a private target directory.
-patches=("$here"/{liberika,catalyst,ts-seek,controlled-subtitles,surround}.patch)
+patches=("$here"/{liberika,catalyst,ts-seek,controlled-subtitles,surround,headroom}.patch)
 stamp=$(cat "${patches[@]}" "$here"/{catalyst-video.patch,controlled.rs,smoke.rs} | shasum -a 256 | cut -d' ' -f1)
 if [[ ! -f "$src/.prepared-$revision" || $(cat "$src/.prepared-$revision") != "$stamp" ]]; then
     git -C "$repo" archive "$revision" | tar -xf - -C "$src"
