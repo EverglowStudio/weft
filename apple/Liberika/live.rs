@@ -696,6 +696,8 @@ impl Renderer {
                 rate: req.target.rate,
             },
         )?;
+        #[cfg(all(test, target_os = "macos"))]
+        let layout = self.runtime.danmaku_frame_layout(state.media_time);
         Ok(Observations {
             dolby_vision_profile: self.dolby_vision_profile,
             hdr_input_frames: state.renderer.hdr_source_frames,
@@ -723,6 +725,22 @@ impl Renderer {
             subtitle_frames: stats.decoded_subtitle_frames,
             #[cfg(all(test, target_os = "macos"))]
             overlays: tests::Overlays {
+                #[cfg(feature = "desktop-probes")]
+                pictures: state.presented_pictures,
+                #[cfg(feature = "desktop-probes")]
+                received: stats.decoded_video_frames,
+                #[cfg(feature = "desktop-probes")]
+                drift: state
+                    .playing_picture_pts
+                    .zip(state.audio_output_time)
+                    .map(|(v, a)| v.abs_diff(a)),
+                #[cfg(feature = "desktop-probes")]
+                comments: cadence::Visible::measure(
+                    layout.as_ref(),
+                    state.current_danmaku_placed_items,
+                ),
+                #[cfg(feature = "desktop-probes")]
+                starved: state.audio_output_underflow_frames,
                 pip_frames: self.pip_frames,
                 output_channels: self
                     .runtime
@@ -733,10 +751,7 @@ impl Renderer {
                     .channels,
                 gain: tests::gain(&mut self.runtime),
                 open_id: self.open_id,
-                marker: self
-                    .runtime
-                    .danmaku_frame_layout(state.media_time)
-                    .and_then(|layout| layout.items.first()?.text.chars().next()),
+                marker: layout.and_then(|layout| layout.items.first()?.text.chars().next()),
                 tracks: self.runtime.danmaku_tracks().len(),
                 subtitle: !self.runtime.subtitle_text_now().is_empty(),
                 sidecar: self
@@ -995,6 +1010,16 @@ mod tests {
 
     #[derive(Clone, Copy, Debug, Default)]
     pub(super) struct Overlays {
+        #[cfg(feature = "desktop-probes")]
+        pub pictures: u64,
+        #[cfg(feature = "desktop-probes")]
+        pub received: u64,
+        #[cfg(feature = "desktop-probes")]
+        pub drift: Option<Duration>,
+        #[cfg(feature = "desktop-probes")]
+        pub comments: super::cadence::Visible,
+        #[cfg(feature = "desktop-probes")]
+        pub starved: u64,
         pub pip_frames: u64,
         pub output_channels: u32,
         pub gain: f32,
@@ -1650,3 +1675,7 @@ mod tests {
 #[cfg(all(test, target_os = "macos"))]
 #[path = "surround_tests.rs"]
 mod surround_tests;
+
+#[cfg(all(test, target_os = "macos", feature = "desktop-probes"))]
+#[path = "cadence.rs"]
+mod cadence;

@@ -64,3 +64,22 @@ The load test uses a muted 640×360 Metal layer. It checks the media clock
 of the first successful presentation report for each generation and records
 latency until the caller observes a report. This excludes screen scanout
 and does not measure audible output or verify HDR on an external display.
+
+The separate 4K60 probe needs a 3840×2160 HEVC movie with a constant 60 fps,
+an audio track and a matching ASS file with the same stem. Use a time-coded
+12-second clip for diagnostics or a 1,800-second movie for sustained playback.
+Run the probe on its own to avoid competing for the same display and decoder.
+
+```sh
+just storage-check
+source weft/apple/Liberika/host-env.sh
+WEFT_UHD_MOVIE="$FIXTURES/uhd.mp4" WEFT_UHD_SECONDS=12 \
+  cargo test --locked --manifest-path weft/Cargo.toml -p weft-liberika \
+  --features desktop-probes --lib -- timed_uhd_playback --ignored --test-threads=1 --nocapture
+```
+
+Each run measures zero, 50 and 200 concurrent scrolling comments with subtitles.
+Five staggered batches fill the viewport within one second. The short run also
+reports admission for a simultaneous burst under normal collision avoidance.
+Compare decoded frames, new pictures, repeat draws, device reads and the
+visible layout separately. The probe cannot verify pixels on a physical TV.

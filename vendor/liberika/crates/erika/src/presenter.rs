@@ -251,6 +251,10 @@ pub struct PresenterStats {
 #[derive(Debug, Clone, Copy, PartialEq, Default)]
 pub struct PresenterRuntimeSnapshot {
     pub stats: PresenterStats,
+    /// New uploads rendered at least once, excluding repeat draws.
+    pub presented_pictures: u64,
+    pub playing_picture_pts: Option<Duration>,
+    pub audio_output_time: Option<Duration>,
     pub renderer: RendererRuntimeStats,
     pub resources: crate::core::RendererResourceStats,
     pub output: crate::renderer::output::OutputRuntimeStatus,
@@ -2072,7 +2076,7 @@ impl PresenterRuntime {
         self.last_subtitle_pump_duration = subtitle_started.elapsed();
 
         let video_started = Instant::now();
-        self.pump_video();
+        self.pump_video(presentation_time.is_some());
         self.last_video_pump_duration = video_started.elapsed();
 
         let audio_started = Instant::now();
@@ -2367,7 +2371,7 @@ impl PresenterRuntime {
         }
 
         self.pump_subtitles();
-        self.pump_video();
+        self.pump_video(false);
         self.sync_media_time_from_player();
 
         // Capture is a real render target with its own pixel viewport. Reusing
@@ -2701,6 +2705,9 @@ impl PresenterRuntime {
         let audio_snapshot = self.audio_output.clock_snapshot();
         PresenterRuntimeSnapshot {
             stats: self.stats,
+            presented_pictures: self.presentation.new_frames_presented,
+            playing_picture_pts: self.presentation.last_present.map(|(_, pts, _)| pts),
+            audio_output_time: audio_snapshot.and_then(|snapshot| snapshot.media_time),
             renderer,
             resources,
             output,
@@ -2906,7 +2913,7 @@ impl PresenterRuntime {
         })
     }
 
-    fn pump_video(&mut self) {
+    fn pump_video(&mut self, timed: bool) {
         let started = Instant::now();
         let mut pumped = 0usize;
         loop {
@@ -2977,6 +2984,24 @@ impl PresenterRuntime {
                                 plan_items,
                             );
                             pumped += 1;
+                            // A worker wake can straddle a display tick. A
+                            // second on-time frame would replace this upload
+                            // before the renderer has a chance to show it.
+                            // Leave on-time frames on the bounded channel.
+                            // Captures, pause previews and late playback can
+                            // still drain multiple frames in a single tick.
+                            if timed {
+                                if self.video_frames.is_empty() {
+                                    break;
+                                }
+                                let clock = self.player.playback_snapshot();
+                                if clock.is_playing()
+                                    && clock.media_time().saturating_sub(pts)
+                                        <= Duration::from_millis(40)
+                                {
+                                    break;
+                                }
+                            }
                         }
                         Err(PlayerError::RendererBackpressure(reason)) => {
                             self.stats.video_frame_backpressure_drops =

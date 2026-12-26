@@ -1,0 +1,234 @@
+//! Host-side timing probe. Count successful new picture uploads separately
+//! from repeat draws. Neither the physical display nor speaker is observed.
+use super::*;
+use std::{fmt::Write, path::Path};
+use tokio::time::{MissedTickBehavior, interval, timeout};
+
+// One wave fits within a second. A separate all-at-once probe measures
+// rejection by the normal collision policy. Never turn on stacking.
+const INTERVAL: u64 = 14;
+
+#[derive(Clone, Copy, Debug, Default)]
+pub(super) struct Visible {
+    placed: usize,
+    wave: u64,
+    ids: [u64; 4],
+    overlaps: usize,
+}
+
+impl Visible {
+    pub(super) fn measure(
+        frame: Option<&erika::danmaku::DanmakuFrameLayout>,
+        placed: usize,
+    ) -> Self {
+        let mut seen = Self {
+            placed,
+            ..Self::default()
+        };
+        let Some(frame) = frame else { return seen };
+        let mut rows = [None::<(f32, f32)>; 256];
+        for item in &frame.items {
+            if item.opacity <= 0.
+                || item.x >= frame.viewport.width as f32
+                || item.x + item.width <= 0.
+                || item.y >= frame.viewport.height as f32
+                || item.y + item.height <= 0.
+            {
+                continue;
+            }
+            let Some(row) = rows.get_mut(item.track_index) else {
+                continue;
+            };
+            let right = item.x + item.width;
+            if row.is_some_and(|(x, end)| x < right && item.x < end) {
+                seen.overlaps += 1;
+            }
+            *row = Some((item.x, right));
+            // Combining tracks reassigns XML ids. The probe writes a distinct
+            // codepoint per comment in each non-overlapping wave.
+            seen.wave = 1 + frame.media_time.as_secs().saturating_sub(1) / INTERVAL * INTERVAL;
+            if let Some(id) = item
+                .text
+                .chars()
+                .next()
+                .map(|c| c as usize)
+                .and_then(|c| c.checked_sub(0x4e00))
+                .filter(|id| *id < 256)
+            {
+                seen.ids[id / 64] |= 1 << (id % 64);
+            }
+        }
+        seen
+    }
+}
+
+fn delay_ms(id: usize, count: usize, burst: bool) -> u64 {
+    if burst {
+        0
+    } else {
+        (id / (count / 5)) as u64 * 200
+    }
+}
+
+fn overlay(count: usize, seconds: u64, burst: bool) -> Option<String> {
+    if count == 0 {
+        return None;
+    }
+    let mut text = String::from("<i>");
+    for second in (1..seconds - 1).step_by(INTERVAL as usize) {
+        for id in 0..count {
+            write!(
+                text,
+                r#"<d p="{second}.{:03},1,25,16777215,0,0,0,{}">{}</d>"#,
+                delay_ms(id, count, burst),
+                second * 1000 + id as u64,
+                char::from_u32(0x4e00 + id as u32).unwrap()
+            )
+            .unwrap();
+        }
+    }
+    text.push_str("</i>");
+    Some(text)
+}
+
+async fn sample(path: &Path, seconds: u64, count: usize, burst: bool) -> bool {
+    let session = MediaSession::open(Arc::new(LocalFileSource::open(path).unwrap())).unwrap();
+    let sidecars = Sidecars {
+        subtitle: Some(Arc::new(std::fs::read(path.with_extension("ass")).unwrap())),
+        comments_xml: overlay(count, seconds, burst),
+    };
+    let player = Player::attach(session.clone(), 3840, 2160, 1., sidecars).unwrap();
+    player.set_audio(true, 0.).await.unwrap();
+    let start = Instant::now();
+    let play = session.command(MediaCommand::Play).unwrap();
+    let mut audio = None;
+    let mut first = None;
+    let mut drift = Vec::new();
+    let mut pictures = 0;
+    let mut comments = 0;
+    let mut wave = 0;
+    let mut visible = [0u64; 4];
+    let mut seen = 0;
+    let mut max_lag = 0;
+    let mut overlaps = 0;
+    let mut stable = 0;
+    let mut short = 0;
+    let mut stalled = 0;
+    let mut buffering = false;
+    let mut ticks = interval(Duration::from_secs_f64(1. / 60.));
+    ticks.set_missed_tick_behavior(MissedTickBehavior::Skip);
+    let final_sample = loop {
+        ticks.tick().await;
+        player.draw(3840, 2160, 1., 1. / 60.).unwrap();
+        let current = player.observations();
+        let state = session.snapshot();
+        assert!(state.error.is_none(), "{:?}", state.error);
+        assert!(
+            start.elapsed() < Duration::from_secs(seconds + 10),
+            "{current:?}"
+        );
+        if current.generation != play.generation {
+            continue;
+        }
+        if current.audio_read > 0 {
+            audio.get_or_insert_with(|| start.elapsed());
+        }
+        let metrics = current.overlays;
+        if metrics.pictures > pictures {
+            first.get_or_insert_with(|| start.elapsed());
+            pictures = metrics.pictures;
+            if let Some(delta) = metrics.drift {
+                drift.push(delta);
+            }
+        }
+        let frame = metrics.comments;
+        if frame.wave > wave {
+            wave = frame.wave;
+            visible.fill(0);
+        }
+        if frame.wave == wave && wave > 0 {
+            for (i, (old, mask)) in visible.iter_mut().zip(frame.ids).enumerate() {
+                let mut new = mask & !*old;
+                while new != 0 {
+                    let id = i * 64 + new.trailing_zeros() as usize;
+                    let pts = wave * 1_000_000 + delay_ms(id, count, burst) * 1000;
+                    max_lag = max_lag.max(current.position_us.abs_diff(pts));
+                    seen += 1;
+                    new &= new - 1;
+                }
+                *old |= mask;
+            }
+        }
+        let distinct = frame
+            .ids
+            .iter()
+            .map(|v| v.count_ones() as usize)
+            .sum::<usize>();
+        let visible_count = distinct.min(frame.placed);
+        comments = comments.max(visible_count);
+        overlaps = overlaps.max(frame.overlaps);
+        let at = current.position_us % (INTERVAL * 1_000_000);
+        if (2_500_000..10_000_000).contains(&at) {
+            stable += 1;
+            short += usize::from(visible_count != count);
+        }
+        if pictures > 0 && !buffering && state.phase == MediaPhase::Buffering {
+            stalled += 1;
+        }
+        buffering = state.phase == MediaPhase::Buffering;
+        if state.phase == MediaPhase::Ended {
+            break current;
+        }
+    };
+    let close = timeout(Duration::from_secs(5), player.close())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(close, Default::default());
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    assert_eq!(session.snapshot().budget, Default::default());
+    drift.sort_unstable();
+    let expected = seconds * 60;
+    let lost = expected.saturating_sub(pictures);
+    let p95 = drift.get((drift.len() * 95).div_ceil(100).saturating_sub(1));
+    println!(
+        "4k60 seconds={seconds} burst={burst} comments_requested={count} peak={comments} seen={seen} max_lag_us={max_lag} short={short}/{stable} overlaps={overlaps} first={first:?} audio_read={audio:?} frames={pictures}/{expected} missing={lost} received={} pairs={} av_p95={p95:?} buffering={stalled} underflow={} ass={} draws={}",
+        final_sample.overlays.received,
+        drift.len(),
+        final_sample.overlays.starved,
+        final_sample.subtitle_frames,
+        final_sample.frames
+    );
+    if burst {
+        return comments > 0 && comments <= count && overlaps == 0;
+    }
+    pictures <= expected
+        && lost * 100 < expected
+        && stalled == 0
+        && final_sample.subtitle_frames > 0
+        && first.is_some_and(|v| audio.is_some_and(|a| a <= v + Duration::from_millis(300)))
+        && p95.is_some_and(|d| *d <= Duration::from_millis(80))
+        && stable > 0
+        && short == 0
+        && overlaps == 0
+        && comments == count
+        && max_lag <= 200_000
+        && seen == (1..seconds - 1).step_by(INTERVAL as usize).count() * count
+        && (count == 0 || final_sample.danmaku_frames > 0)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires Metal and a time-coded HEVC 4K60 movie with an ASS sidecar"]
+async fn timed_uhd_playback() {
+    let path = std::env::var_os("WEFT_UHD_MOVIE").unwrap();
+    let seconds: u64 = std::env::var("WEFT_UHD_SECONDS").unwrap().parse().unwrap();
+    assert!(matches!(seconds, 12 | 1800));
+    let mut passed = true;
+    for count in [0, 50, 200] {
+        passed &= sample(Path::new(&path), seconds, count, false).await;
+    }
+    if seconds == 12 {
+        passed &= sample(Path::new(&path), seconds, 200, true).await;
+    }
+    assert!(passed, "one or more independent overlay loads failed");
+}
