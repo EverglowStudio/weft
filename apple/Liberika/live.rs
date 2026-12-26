@@ -13,7 +13,10 @@ use std::{
     sync::Arc,
     time::{Duration, Instant},
 };
-use tokio::{runtime::Handle, sync::watch};
+use tokio::{
+    runtime::Handle,
+    sync::{mpsc, oneshot, watch},
+};
 use weft_media::*;
 
 // Own exactly one +1 reference. Private so no caller can supply or replace a pointer.
@@ -67,7 +70,32 @@ struct Update {
     subtitle_override: bool,
 }
 
+#[derive(Clone, Copy)]
+struct Audio {
+    muted: bool,
+    volume: f64,
+}
+
+impl Audio {
+    fn apply(self, runtime: &mut PresenterRuntime) {
+        // Mute before increasing gain, and restore the chosen gain before unmuting.
+        if self.muted {
+            runtime.set_muted(true);
+        }
+        runtime.set_volume(self.volume);
+        if !self.muted {
+            runtime.set_muted(false);
+        }
+    }
+}
+
+struct SetAudio {
+    settings: Audio,
+    applied: oneshot::Sender<()>,
+}
+
 pub struct Player {
+    audio: mpsc::Sender<SetAudio>,
     session: Arc<MediaSession>,
     layer: Arc<Layer>,
     display: watch::Sender<Option<Display>>,
@@ -126,6 +154,7 @@ impl Player {
         display(width, height, scale, 0.)?;
         // The first display-link sample also confirms that UIKit mounted the layer.
         // A request can arrive earlier, including while the old episode is draining.
+        let (audio, commands) = mpsc::channel(1);
         let (display, frames) = watch::channel(None);
         let (comments, timelines) = watch::channel(sidecars.comments_xml.take().map(Arc::new));
         let (stats, observations) = watch::channel(Observations::default());
@@ -171,7 +200,9 @@ impl Player {
         let surface = layer.clone();
         handle.spawn_blocking(move || {
             let task = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                pump(&owner, surface, changes, frames, stats, sidecars, timelines)
+                pump(
+                    &owner, surface, changes, frames, stats, sidecars, timelines, commands,
+                )
             }))
             .unwrap_or(Err(MediaError::Worker));
             let mut result = MediaCloseResult::default();
@@ -190,6 +221,7 @@ impl Player {
         Ok(Self {
             session,
             display,
+            audio,
             comments,
             layer,
             observations,
@@ -202,6 +234,29 @@ impl Player {
     }
     pub fn observations(&self) -> Observations {
         *self.observations.borrow()
+    }
+
+    /// Completes when the presenter has set the output gain target, even before
+    /// the first draw. Already submitted audio buffers drain at their old gain.
+    pub async fn set_audio(&self, muted: bool, volume: f64) -> MediaResult<()> {
+        if !(0.0..=1.0).contains(&volume) {
+            return Err(MediaError::InvalidInput);
+        }
+        if matches!(
+            self.session.snapshot().phase,
+            MediaPhase::Closing | MediaPhase::Closed
+        ) {
+            return Err(MediaError::Closed);
+        }
+        let (applied, ack) = oneshot::channel();
+        self.audio
+            .send(SetAudio {
+                settings: Audio { muted, volume },
+                applied,
+            })
+            .await
+            .map_err(|_| MediaError::Closed)?;
+        ack.await.map_err(|_| MediaError::Closed)
     }
 
     /// Queue the latest timeline for this player only. Parsing and presenter
@@ -286,11 +341,11 @@ impl Renderer {
         screen: Display,
         update: &Update,
         sidecars: &Sidecars,
+        mut runtime: PresenterRuntime,
     ) -> MediaResult<Self> {
         let reg = update.input.clone().ok_or(MediaError::Closed)?;
         let probe = backend(reg.probe())?;
         let video = probe.video.first().ok_or(MediaError::Unsupported)?;
-        let mut runtime = backend(PresenterRuntime::new(PresenterConfig::default()))?;
         let metal =
             MetalSurfaceHandle::new(layer.0 as u64, screen.width, screen.height, screen.scale);
         // The layer owner remains live until after runtime.close and detach_surface.
@@ -488,21 +543,54 @@ fn pump(
     stats: watch::Sender<Observations>,
     sidecars: Sidecars,
     mut comments: watch::Receiver<Option<Arc<String>>>,
+    mut audio: mpsc::Receiver<SetAudio>,
 ) -> MediaResult<()> {
+    enum Wake {
+        Refresh,
+        Comments,
+        Audio(SetAudio),
+    }
     let mut renderer: Option<Renderer> = None;
+    // A pane can configure audio before mounting its layer. Keep that actual
+    // presenter for the first open, without probing media or starting output.
+    let mut pending = None;
+    let mut settings: Option<Audio> = None;
+    let new_runtime = || backend(PresenterRuntime::new(PresenterConfig::default()));
     let start = Instant::now();
     let mut applied = None;
     let result = loop {
         let wake = Handle::current().block_on(async {
             tokio::select! {
                 biased;
-                change = updates.changed() => change.map(|_| false),
-                change = comments.changed(), if renderer.is_some() => change.map(|_| true),
-                frame = frames.changed() => frame.map(|_| false),
+                change = updates.changed() => change.ok().map(|_| Wake::Refresh),
+                command = audio.recv() => command.map(Wake::Audio),
+                change = comments.changed(), if renderer.is_some() => change.ok().map(|_| Wake::Comments),
+                frame = frames.changed() => frame.ok().map(|_| Wake::Refresh),
             }
         });
-        let Ok(comments_changed) = wake else {
-            break Ok(());
+        let comments_changed = match wake {
+            None => break Ok(()),
+            Some(Wake::Audio(command)) => {
+                if matches!(
+                    session.snapshot().phase,
+                    MediaPhase::Closing | MediaPhase::Closed
+                ) {
+                    break Ok(());
+                }
+                let runtime = match renderer.as_mut() {
+                    Some(active) => &mut active.runtime,
+                    None => match &mut pending {
+                        Some(runtime) => runtime,
+                        None => pending.insert(new_runtime()?),
+                    },
+                };
+                command.settings.apply(runtime);
+                settings = Some(command.settings);
+                let _ = command.applied.send(());
+                continue;
+            }
+            Some(Wake::Refresh) => false,
+            Some(Wake::Comments) => true,
         };
         let Some(update) = updates.borrow_and_update().clone() else {
             continue;
@@ -522,7 +610,14 @@ fn pump(
                 if let Some(previous) = renderer.take() {
                     previous.close()?
                 }
-                renderer = Some(Renderer::open(&layer, frame, &update, &sidecars)?);
+                let mut runtime = match pending.take() {
+                    Some(runtime) => runtime,
+                    None => new_runtime()?,
+                };
+                if let Some(settings) = settings {
+                    settings.apply(&mut runtime);
+                }
+                renderer = Some(Renderer::open(&layer, frame, &update, &sidecars, runtime)?);
             }
             let active = renderer.as_mut().ok_or(MediaError::Worker)?;
             if reopen || comments_changed || comments.has_changed().unwrap_or(false) {
