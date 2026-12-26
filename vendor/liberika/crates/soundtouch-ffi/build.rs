@@ -61,6 +61,7 @@ fn build() {
 }
 
 fn main() {
+    apple_sdk::configure_tools();
     let out_dir = PathBuf::from(std::env::var("OUT_DIR").unwrap());
     let out = out_dir.join("bindings.rs");
     let header = PathBuf::from("wrapper.hpp");

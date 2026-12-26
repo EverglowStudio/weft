@@ -6,6 +6,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 fn main() {
+    apple_sdk::configure_tools();
     println!("cargo:rerun-if-env-changed=WEFT_LIBERIKA_NATIVE_DIR");
     println!("cargo:rerun-if-changed=build.rs");
     println!("cargo:rerun-if-changed=wrapper.h");
