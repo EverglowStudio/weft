@@ -56,6 +56,9 @@ pub struct Observations {
     pub output_channels: u32,
     pub generation: u64,
     pub frames: u64,
+    /// Media clock at the first successful presentation report of this generation.
+    /// A watch receiver can skip intermediate renderer updates.
+    pub first_report_position_us: Option<u64>,
     pub audio_read: u64,
     pub audio_queued: u64,
     pub danmaku_frames: u64,
@@ -414,6 +417,7 @@ struct Renderer {
     capabilities: BackendCapabilities,
     size: (u32, u32, f64),
     rendered: u64,
+    first_report_position_us: Option<u64>,
     pip_size: (u32, u32),
     pip_frames: u64,
     detached: bool,
@@ -529,6 +533,7 @@ impl Renderer {
             size: (screen.width, screen.height, screen.scale),
             dolby_vision_profile,
             rendered: 0,
+            first_report_position_us: None,
             pip_size: pip::size(video.params.width, video.params.height),
             pip_frames: 0,
             detached: false,
@@ -621,6 +626,7 @@ impl Renderer {
                 self.missing_seek = false;
             }
             report(session, req, BackendEvent::Presented { position_us })?;
+            self.first_report_position_us.get_or_insert(position_us);
             self.rendered = presented;
         }
         let phase = if state.playing {
@@ -659,6 +665,7 @@ impl Renderer {
                 .channels,
             generation: req.generation,
             frames: self.rendered,
+            first_report_position_us: self.first_report_position_us,
             audio_read: state.audio_output_read_frames,
             audio_queued: state.audio_output_queued_frames as u64,
             danmaku_frames: stats.danmaku_frames,
@@ -1010,7 +1017,8 @@ mod tests {
         let player = Player::attach(session.clone(), 640, 360, 1., Sidecars::default()).unwrap();
         player.set_audio(true, 1.).await.unwrap();
         session.command(MediaCommand::Play).unwrap();
-        wait(&player, |s| s.position_us > 300_000).await;
+        let playing = wait(&player, |s| s.position_us > 300_000).await;
+        assert!(playing.first_report_position_us.unwrap() < 100_000);
         session.command(MediaCommand::Pause).unwrap();
         wait(&player, |_| session.snapshot().phase == MediaPhase::Paused).await;
         session
@@ -1024,19 +1032,25 @@ mod tests {
             })
             .unwrap();
         session.command(MediaCommand::SetRate { rate: 2. }).unwrap();
-        wait(&player, |s| {
+        let paused = wait(&player, |s| {
             s.generation == seek.generation
                 && s.position_us.abs_diff(700_000) < 100_000
                 && session.snapshot().phase == MediaPhase::Paused
         })
         .await;
+        assert!(paused.first_report_position_us.unwrap().abs_diff(700_000) < 100_000);
         session.command(MediaCommand::Play).unwrap();
         wait(&player, |s| s.position_us > 900_000).await;
         session.command(MediaCommand::SetRate { rate: 1. }).unwrap();
-        wait(&player, |s| {
+        let resumed = wait(&player, |s| {
             s.position_us > 1_300_000 && session.snapshot().observed_rate == Some(1.)
         })
         .await;
+        assert_eq!(resumed.generation, seek.generation);
+        assert_eq!(
+            resumed.first_report_position_us,
+            paused.first_report_position_us
+        );
         assert_eq!(player.close().await.unwrap(), MediaCloseResult::default());
         assert_eq!(session.snapshot().budget, Default::default());
     }

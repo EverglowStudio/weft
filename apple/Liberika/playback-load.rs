@@ -98,11 +98,14 @@ fn frame(
         if stats.frames == 0 {
             continue;
         }
-        if state.presented_reports == 0 || stats.position_us.abs_diff(target) > 100_000 {
+        let first = stats
+            .first_report_position_us
+            .ok_or("missing first report")?;
+        if state.presented_reports == 0 || first.abs_diff(target) >= 100_000 {
             return Err(format!("wrong render {stats:?} target={target}").into());
         }
         println!(
-            "generation={generation} frames={} target_us={target} clock_us={}",
+            "generation={generation} frames={} target_us={target} clock_us={first} observed_clock_us={}",
             stats.frames, stats.position_us
         );
         return Ok(now);
