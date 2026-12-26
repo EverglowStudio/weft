@@ -14,7 +14,12 @@ struct Blocks {
 }
 
 impl Blocks {
-    fn demand(&mut self, reader: &Reader, base: u64, len: usize) -> MediaResult<ReadTask> {
+    fn demand(
+        &mut self,
+        reader: &Reader,
+        base: u64,
+        len: usize,
+    ) -> MediaResult<(ReadTask, [u64; 2])> {
         let mut demand = None;
         if let Some(i) = self.pending.iter().position(|(at, _)| *at == base) {
             demand = self.pending.remove(i);
@@ -38,13 +43,20 @@ impl Blocks {
             next_blocks.contains(at)
                 || (sequential && reader.probe_order.binary_search_by_key(at, |v| v.0).is_ok())
         });
+        self.prefetch(reader, base, next_blocks);
+        Ok((task, next_blocks))
+    }
+
+    fn prefetch(&mut self, reader: &Reader, base: u64, next_blocks: [u64; 2]) {
+        let step = READ_BLOCK_BYTES as u64;
         // These are ordinary session reads. Dropping an obsolete prediction
         // cancels the request and the session owns its actual drain.
         for next in next_blocks {
             if next >= reader.size || self.pending.len() >= MAX_PREFETCH_IN_FLIGHT {
                 break;
             }
-            if self.ready.iter().any(|(at, _)| *at == next)
+            if next == base
+                || self.ready.iter().any(|(at, _)| *at == next)
                 || self.pending.iter().any(|(at, _)| *at == next)
             {
                 continue;
@@ -59,7 +71,6 @@ impl Blocks {
                 self.pending.push_back((next, read));
             }
         }
-        Ok(task)
     }
 }
 
@@ -91,7 +102,10 @@ fn header_windows(starts: Vec<u64>, size: u64) -> Vec<(u64, [u64; 2])> {
             .filter(|v| *v > 0 && *v < last),
     );
     order.dedup();
-    order.extend([size; 2]);
+    // After indexing the final fragment the MOV demuxer returns to the
+    // first sample. The initial block is usually still resident. Overlap
+    // its two successors with the final probes under the same two slots.
+    order.extend([step.min(size), (2 * step).min(size)]);
     let mut blocks: Vec<_> = order.windows(3).map(|v| (v[0], [v[1], v[2]])).collect();
     blocks.sort_unstable_by_key(|v| v.0);
     blocks
@@ -178,7 +192,7 @@ impl Reader {
             let len = (self.size - base).min(READ_BLOCK_BYTES as u64) as usize;
             let lo = (start - base) as usize;
             let hi = len.min(lo + length - output.len());
-            let task = {
+            let (task, next_blocks) = {
                 let mut lock = blocks.lock().unwrap();
                 let queue = lock.as_mut().ok_or(MediaError::Cancelled)?;
                 if let Some(i) = queue.ready.iter().position(|(at, _)| *at == base) {
@@ -191,12 +205,15 @@ impl Reader {
             };
             let buffer = task.wait_drained(cancel).await?;
             let mut lock = blocks.lock().unwrap();
-            let queue = &mut lock.as_mut().ok_or(MediaError::Cancelled)?.ready;
+            let queue = lock.as_mut().ok_or(MediaError::Cancelled)?;
             output.extend_from_slice(&buffer.bytes()?[lo..hi]);
-            if queue.len() == BLOCKS {
-                queue.pop_front();
+            if queue.ready.len() == BLOCKS {
+                queue.ready.pop_front();
             }
-            queue.push_back((base, buffer));
+            queue.ready.push_back((base, buffer));
+            // A prefetch promoted to demand holds its original slot until
+            // completion. Refill only after the underlying read has drained.
+            queue.prefetch(self, base, next_blocks);
         }
         Ok(output)
     }
@@ -222,8 +239,8 @@ mod tests {
             header_windows(vec![84, 2 * b, 2 * b + 10, 6 * b + 3, end - 1], end),
             vec![
                 (0, [9 * b, 2 * b]),
-                (2 * b, [6 * b, end]),
-                (6 * b, [end, end]),
+                (2 * b, [6 * b, b]),
+                (6 * b, [b, 2 * b]),
                 (9 * b, [2 * b, 6 * b])
             ]
         );
