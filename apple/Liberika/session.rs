@@ -1,5 +1,6 @@
 #![cfg(target_vendor = "apple")]
 pub use erika;
+mod windows;
 // The owner pins one revision and generation per decoder instance.
 #[cfg(target_vendor = "apple")]
 pub mod display_criteria;
@@ -18,31 +19,25 @@ fn read_error(error: MediaError) -> SourceError {
 }
 
 pub fn register_session(session: Arc<MediaSession>, generation: Generation) -> Registration {
-    Registration::new(
-        Handle::current(),
-        session.snapshot().source.size,
-        move |offset, length, stop| {
-            let session = session.clone();
-            async move {
-                let task = session
-                    .read_at(generation, offset, length, WorkPriority::Visible)
-                    .map_err(read_error)?;
-                let cancel = CancellationToken::new();
-                let read = task.wait_drained(&cancel);
-                tokio::pin!(read);
-                let buffer = tokio::select! {
-                    biased;
-                    _ = stop.cancelled() => {
-                        cancel.cancel();
-                        read.await
-                    }
-                    result = &mut read => result,
+    let size = session.snapshot().source.size;
+    let reader = Arc::new(windows::Reader::new(session, generation));
+    Registration::new(Handle::current(), size, move |offset, length, stop| {
+        let reader = reader.clone();
+        async move {
+            let cancel = CancellationToken::new();
+            let read = reader.read(offset, length, &cancel);
+            tokio::pin!(read);
+            tokio::select! {
+                biased;
+                _ = stop.cancelled() => {
+                    cancel.cancel();
+                    read.await
                 }
-                .map_err(read_error)?;
-                Ok(buffer.bytes().map_err(read_error)?.to_vec())
+                result = &mut read => result,
             }
-        },
-    )
+            .map_err(read_error)
+        }
+    })
 }
 
 use erika::playback::{PlaybackSessionConfig, VideoDecodePreference, VideoPlaybackEngine};

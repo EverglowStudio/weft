@@ -17,6 +17,13 @@ pub struct SourceRead {
 pub trait MediaSource: SendOutsideWasm + SyncOutsideWasm + 'static {
     fn descriptor(&self) -> SourceDescriptor;
 
+    /// Permit a decoder to reuse already validated, budgeted blocks within
+    /// one generation. Local paths and access-controlled readers that must
+    /// recheck each access keep this disabled.
+    fn reuse_decoder_blocks(&self) -> bool {
+        false
+    }
+
     fn read_at(
         &self,
         offset: u64,

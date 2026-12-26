@@ -1,0 +1,213 @@
+//! A short decoder read often follows a probe of the same bytes. Keep up to
+//! four MiB of charged, validated blocks per pinned decoder generation.
+use futures_util::StreamExt;
+use std::collections::VecDeque;
+use std::sync::{Arc, Mutex};
+use weft_media::*;
+
+const BLOCKS: usize = 16;
+type Blocks = VecDeque<(u64, ReadBuffer)>;
+
+pub(super) struct Reader {
+    session: Arc<MediaSession>,
+    generation: Generation,
+    size: u64,
+    blocks: Option<Arc<Mutex<Option<Blocks>>>>,
+    done: CancellationToken,
+}
+
+impl Reader {
+    pub(super) fn new(session: Arc<MediaSession>, generation: Generation) -> Self {
+        let source = session.snapshot().source;
+        let done = CancellationToken::new();
+        let blocks = session.reuse_decoder_blocks().then(|| {
+            let blocks = Arc::new(Mutex::new(Some(VecDeque::new())));
+            let retire = Arc::downgrade(&blocks);
+            let mut states = session.states();
+            let stop = done.clone();
+            // A registration may outlive its session. Release even if FFmpeg
+            // is idle and never calls us again. Never race a refill after close.
+            tokio::spawn(async move {
+                loop {
+                    tokio::select! {
+                        biased;
+                        _ = stop.cancelled() => return,
+                        state = states.next() => {
+                            if state.is_none_or(|s| s.generation != generation || matches!(
+                                s.phase, MediaPhase::Closing | MediaPhase::Closed | MediaPhase::Failed | MediaPhase::Unsupported)) {
+                                break;
+                            }
+                        }
+                    }
+                }
+                if let Some(blocks) = retire.upgrade() {
+                    let released = blocks.lock().unwrap().take();
+                    drop(released);
+                }
+            });
+            blocks
+        });
+        Self {
+            session,
+            generation,
+            size: source.size,
+            blocks,
+            done,
+        }
+    }
+
+    async fn fetch(
+        &self,
+        offset: u64,
+        length: usize,
+        cancel: &CancellationToken,
+    ) -> MediaResult<ReadBuffer> {
+        if cancel.is_cancelled() {
+            return Err(MediaError::Cancelled);
+        }
+        self.session
+            .read_at(self.generation, offset, length, WorkPriority::Visible)?
+            .wait_drained(cancel)
+            .await
+    }
+
+    pub(super) async fn read(
+        &self,
+        offset: u64,
+        length: usize,
+        cancel: &CancellationToken,
+    ) -> MediaResult<Vec<u8>> {
+        let end = offset
+            .checked_add(length as u64)
+            .ok_or(MediaError::InvalidInput)?;
+        if length > READ_BLOCK_BYTES || end > self.size {
+            return Err(MediaError::InvalidInput);
+        }
+        let Some(blocks) = &self.blocks else {
+            return Ok(self.fetch(offset, length, cancel).await?.bytes()?.to_vec());
+        };
+        let mut output = Vec::with_capacity(length);
+        while output.len() < length {
+            if cancel.is_cancelled() {
+                return Err(MediaError::Cancelled);
+            }
+            let start = offset + output.len() as u64;
+            let base = start / READ_BLOCK_BYTES as u64 * READ_BLOCK_BYTES as u64;
+            let len = (self.size - base).min(READ_BLOCK_BYTES as u64) as usize;
+            let lo = (start - base) as usize;
+            let hi = len.min(lo + length - output.len());
+            {
+                let mut lock = blocks.lock().unwrap();
+                let queue = lock.as_mut().ok_or(MediaError::Cancelled)?;
+                if let Some(i) = queue.iter().position(|(at, _)| *at == base) {
+                    let block = queue.remove(i).unwrap();
+                    output.extend_from_slice(&block.1.bytes()?[lo..hi]);
+                    queue.push_back(block);
+                    continue;
+                }
+            }
+            let buffer = self.fetch(base, len, cancel).await?;
+            let mut lock = blocks.lock().unwrap();
+            let queue = lock.as_mut().ok_or(MediaError::Cancelled)?;
+            output.extend_from_slice(&buffer.bytes()?[lo..hi]);
+            if queue.len() == BLOCKS {
+                queue.pop_front();
+            }
+            queue.push_back((base, buffer));
+        }
+        Ok(output)
+    }
+}
+
+impl Drop for Reader {
+    fn drop(&mut self) {
+        self.done.cancel();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[derive(Default)]
+    struct Source {
+        reads: AtomicUsize,
+        closes: AtomicUsize,
+    }
+
+    impl MediaSource for Source {
+        fn reuse_decoder_blocks(&self) -> bool {
+            true
+        }
+
+        fn descriptor(&self) -> SourceDescriptor {
+            SourceDescriptor {
+                identity: SourceIdentity::Versioned {
+                    source_id: "fixture".into(),
+                    version: "1".into(),
+                },
+                representation: Representation::Original,
+                size: READ_BLOCK_BYTES as u64 * 19 + 3,
+                channel: ReadChannel::Pinned,
+            }
+        }
+        fn read_at(
+            &self,
+            offset: u64,
+            len: usize,
+            _: CancellationToken,
+        ) -> BoxFuture<'_, MediaResult<SourceRead>> {
+            self.reads.fetch_add(1, Ordering::SeqCst);
+            assert!(len <= READ_BLOCK_BYTES);
+            Box::pin(async move {
+                Ok(SourceRead {
+                    source: self.descriptor(),
+                    bytes: vec![(offset / READ_BLOCK_BYTES as u64) as u8; len].into(),
+                })
+            })
+        }
+        fn close(&self) -> BoxFuture<'_, MediaResult<()>> {
+            self.closes.fetch_add(1, Ordering::SeqCst);
+            Box::pin(async { Ok(()) })
+        }
+    }
+
+    #[tokio::test]
+    async fn charged_blocks_are_current_bounded_and_retired_even_while_idle() -> MediaResult<()> {
+        let source = Arc::new(Source::default());
+        let session = MediaSession::open(source.clone())?;
+        let generation = session.command(MediaCommand::Play)?.generation;
+        let reader = Reader::new(session.clone(), generation);
+        let cancel = CancellationToken::new();
+        let step = READ_BLOCK_BYTES as u64;
+        assert_eq!(reader.read(step - 1, 3, &cancel).await?, [0, 1, 1]);
+        assert_eq!(reader.read(step, 2, &cancel).await?, [1, 1]);
+        assert_eq!(source.reads.load(Ordering::SeqCst), 2);
+        for i in 2..19 {
+            assert_eq!(reader.read(i * step, 1, &cancel).await?, [i as u8]);
+        }
+        assert_eq!(
+            session.snapshot().budget.compressed_bytes,
+            BLOCKS as u64 * step
+        );
+        assert_eq!(reader.read(19 * step, 3, &cancel).await?, [19; 3]);
+        let next = session.command(MediaCommand::Seek { position_us: 200 })?;
+        assert!(reader.read(19 * step, 1, &cancel).await.is_err());
+        let second = Reader::new(session.clone(), next.generation);
+        assert_eq!(second.read(19 * step, 1, &cancel).await?, [19]);
+        assert_eq!(source.reads.load(Ordering::SeqCst), 21);
+        cancel.cancel();
+        assert_eq!(
+            second.read(19 * step, 1, &cancel).await,
+            Err(MediaError::Cancelled)
+        );
+        let close = tokio::time::timeout(std::time::Duration::from_secs(2), session.close())
+            .await
+            .unwrap()?;
+        assert_eq!(close, MediaCloseResult::default());
+        assert_eq!(session.snapshot().budget, Default::default());
+        assert_eq!(source.closes.load(Ordering::SeqCst), 1);
+        Ok(())
+    }
+}

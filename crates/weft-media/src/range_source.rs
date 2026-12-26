@@ -167,6 +167,10 @@ impl VersionedRangeSource {
 }
 
 impl MediaSource for VersionedRangeSource {
+    fn reuse_decoder_blocks(&self) -> bool {
+        true
+    }
+
     fn descriptor(&self) -> SourceDescriptor {
         self.descriptor.clone()
     }

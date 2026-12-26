@@ -201,6 +201,7 @@ async fn ordinary_local_source_has_a_version_and_replacement_invalidates_it() {
     let path = directory.path().join("local");
     fs::write(&path, b"version one").unwrap();
     let session = MediaSession::open(Arc::new(LocalFileSource::open(&path).unwrap())).unwrap();
+    assert!(!session.reuse_decoder_blocks());
     assert!(matches!(
         session.snapshot().source.identity,
         SourceIdentity::Versioned { .. }

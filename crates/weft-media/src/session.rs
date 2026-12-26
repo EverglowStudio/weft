@@ -61,6 +61,10 @@ impl MediaSession {
         self.shared.states.borrow().as_ref().clone()
     }
 
+    pub fn reuse_decoder_blocks(&self) -> bool {
+        self.shared.source.reuse_decoder_blocks()
+    }
+
     /// Independent coalescing state consumers do not retain the session.
     pub fn states(&self) -> BoxStream<'static, MediaState> {
         let mut receiver = self.shared.states.subscribe();

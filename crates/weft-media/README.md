@@ -119,6 +119,12 @@ A renewable channel may refresh once after 401/403, coalescing successful
 refreshes for concurrent reads. The entire renewed descriptor must match.
 Only explicit `renew_source` calls increment the session renewal counter.
 
+Decoders may reuse validated blocks only when the source opts in via
+`reuse_decoder_blocks`. Keep the original charged `ReadBuffer`, check
+`bytes()` on every hit and release all retained blocks on invalidation
+or close. This is enabled for native versioned ranges. Local files and
+CAS readers keep their original per-access checks.
+
 ```rust,ignore
 let source = VersionedRangeSource::new(descriptor, upstream)?;
 let session = MediaSession::open(Arc::new(source))?;
