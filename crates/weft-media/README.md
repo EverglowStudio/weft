@@ -103,6 +103,35 @@ Browser adapters implement `MediaSource` with an immutable File snapshot or a
 version-checked remote range channel. A path/name/lastModified tuple alone is not
 a reliable content identity. The trait permits local WASM futures and objects.
 
+### Native versioned ranges and synchronous decoders
+
+Implement `RangeUpstream` for one authorized resource. Bind the channel to the
+stable source ID and a reliable revision, keep credentials private and cap
+each identity-encoded response before buffering. Supply the actual response
+revision, Content-Range, Content-Length and bytes in `RangeResponse`. A missing
+revision or weak validator cannot prove continuity. The adapter checks a
+canonical single 206 range and exact length, including the pinned total.
+A renewable channel may refresh once after 401/403, coalescing successful
+refreshes for concurrent reads. The entire renewed descriptor must match.
+Only explicit `renew_source` calls increment the session renewal counter.
+
+```rust,ignore
+let source = VersionedRangeSource::new(descriptor, upstream)?;
+let session = MediaSession::open(Arc::new(source))?;
+let reader = BlockingMediaReader::new(session.clone());
+// On the dedicated native decoder thread, using its opening request:
+let count = reader.read_range(request.generation, offset, output)?;
+```
+
+The reader accepts caller-owned buffers, splits visible reads at 256 KiB
+boundaries and returns a short count at EOF. Discard the whole buffer on error.
+Use a dedicated thread outside Tokio. Calling in an entered Tokio context
+returns InvalidInput. Seek, track changes and close interrupt outstanding waits.
+`reader.cancel()` also interrupts all its clones permanently without closing
+the session. Make a fresh reader for a separately interruptible decoder.
+The session still charges work until actual upstream drain. Release decoder
+resources and report backend closure before awaiting session closure.
+
 ### Native file cache cache source (remote media integration first slice)
 
 `CacheSource::new(reader: weft_file_cache::CacheReader, representation: Representation)
