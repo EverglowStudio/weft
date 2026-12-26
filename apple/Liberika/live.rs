@@ -514,6 +514,7 @@ impl Renderer {
             subtitle_frames: stats.decoded_subtitle_frames,
             #[cfg(all(test, target_os = "macos"))]
             overlays: tests::Overlays {
+                gain: tests::gain(&mut self.runtime),
                 open_id: self.open_id,
                 marker: self
                     .runtime
@@ -586,6 +587,19 @@ fn pump(
                 };
                 command.settings.apply(runtime);
                 settings = Some(command.settings);
+                #[cfg(all(test, target_os = "macos"))]
+                {
+                    assert_eq!(runtime.muted(), command.settings.muted);
+                    assert_eq!(runtime.volume(), command.settings.volume as f32 as f64);
+                    assert_eq!(
+                        tests::gain(runtime),
+                        if runtime.muted() {
+                            0.0
+                        } else {
+                            runtime.volume() as f32
+                        }
+                    );
+                }
                 let _ = command.applied.send(());
                 continue;
             }
@@ -671,6 +685,7 @@ mod tests {
 
     #[derive(Clone, Copy, Debug, Default)]
     pub(super) struct Overlays {
+        pub gain: f32,
         pub open_id: usize,
         pub marker: Option<char>,
         pub tracks: usize,
@@ -791,5 +806,119 @@ mod tests {
         assert_eq!(result, Default::default());
         assert_eq!(session.snapshot().budget, Default::default());
         assert_eq!(player.set_comments(None), Err(MediaError::Closed));
+    }
+
+    pub(super) fn gain(runtime: &mut PresenterRuntime) -> f32 {
+        runtime.diagnostics_snapshot()["audio"]["volume"]
+            .as_f64()
+            .unwrap() as f32
+    }
+
+    // Decode real PCM without attaching an audio device. Exercise the same
+    // per-buffer gain function as CoreAudio using the presenter's output target.
+    fn verify_pcm(name: &str, from: f32, target: f32) {
+        use erika::playback::VideoPlaybackEngine;
+        let path =
+            std::path::PathBuf::from(std::env::var_os("WEFT_AUDIO_FIXTURES").unwrap()).join(name);
+        let request = erika::MediaRequest::new(path.to_str().unwrap());
+        let mut engine = VideoPlaybackEngine::open(&request, Default::default()).unwrap();
+        // Drive both decoders: the demuxer can stop for video backpressure
+        // before the first AAC packet has produced a non-silent frame.
+        engine.play().unwrap();
+        let start = Instant::now();
+        let mut frame = loop {
+            let _ = engine.tick().unwrap();
+            if let Some(audio) = engine.tick_audio().unwrap()
+                && audio.frame.samples.iter().any(|v| v.abs() > 0.0001)
+            {
+                break audio.frame;
+            }
+            assert!(start.elapsed() < Duration::from_secs(5));
+            std::thread::sleep(Duration::from_millis(2));
+        };
+        assert!(frame.frames > 1 && frame.samples.iter().any(|v| v.abs() > 0.0001));
+        let original = frame.samples.clone();
+        let channels = frame.format.channels as usize;
+        let reached = erika::audio::apply_volume_ramp(
+            &mut frame.samples,
+            channels,
+            from,
+            target,
+            frame.frames,
+        );
+        assert_eq!(reached, target);
+        for (i, (&sample, input)) in frame.samples.iter().zip(original).enumerate() {
+            let progress = (i / channels + 1) as f32 / frame.frames as f32;
+            assert!((sample - input * (from + (target - from) * progress)).abs() < 1e-6);
+        }
+        println!(
+            "{name}: {} PCM frames, gain {from} -> {target}",
+            frame.frames
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[ignore = "requires Metal, WEFT_SILENT_FIXTURE and WEFT_AUDIO_FIXTURES"]
+    async fn independent_audio_before_draw_and_after_seek() {
+        let path = std::env::var_os("WEFT_SILENT_FIXTURE").unwrap();
+        assert!(erika::ffmpeg::probe_path(&path).unwrap().audio.is_empty());
+        let pane = || {
+            let session =
+                MediaSession::open(Arc::new(LocalFileSource::open(&path).unwrap())).unwrap();
+            Player::attach(session, 640, 360, 1., Sidecars::default()).unwrap()
+        };
+        let (a, b) = (pane(), pane());
+        for invalid in [-0.01, 1.01, f64::NAN, f64::INFINITY] {
+            assert_eq!(
+                a.set_audio(true, invalid).await,
+                Err(MediaError::InvalidInput)
+            );
+        }
+        timeout(Duration::from_secs(5), async {
+            tokio::try_join!(a.set_audio(true, 1.), b.set_audio(false, 0.25))
+        })
+        .await
+        .unwrap()
+        .unwrap();
+        for player in [&a, &b] {
+            assert_eq!(player.observations().frames, 0);
+            player.session.command(MediaCommand::Play).unwrap();
+        }
+        let first = wait(&a, |_| true).await;
+        let other = wait(&b, |_| true).await;
+        assert_eq!((first.overlays.gain, other.overlays.gain), (0., 0.25));
+        verify_pcm("e1.mp4", 0., first.overlays.gain);
+        verify_pcm("e2.mp4", 0.25, other.overlays.gain);
+        a.set_audio(false, 0.5).await.unwrap();
+        let changed = wait(&a, |s| s.overlays.gain == 0.5).await;
+        assert_eq!(changed.overlays.open_id, first.overlays.open_id);
+        verify_pcm("e1.mp4", 0., changed.overlays.gain);
+        let unchanged = wait(&b, |s| s.frames > other.frames).await;
+        assert_eq!(unchanged.overlays.gain, 0.25);
+        b.set_audio(false, 0.).await.unwrap();
+        wait(&b, |s| s.overlays.gain == 0.).await;
+        b.set_audio(true, 1.).await.unwrap();
+        for (player, expected) in [(&a, 0.5), (&b, 0.)] {
+            let seek = player
+                .session
+                .command(MediaCommand::Seek {
+                    position_us: 6_000_000,
+                })
+                .unwrap();
+            let reopened = wait(player, |s| {
+                s.generation == seek.generation && s.position_us >= 6_000_000
+            })
+            .await;
+            assert_eq!(reopened.overlays.gain, expected);
+            assert_eq!(
+                timeout(Duration::from_secs(5), player.close())
+                    .await
+                    .unwrap()
+                    .unwrap(),
+                Default::default()
+            );
+            assert_eq!(player.session.snapshot().budget, Default::default());
+            assert_eq!(player.set_audio(false, 1.).await, Err(MediaError::Closed));
+        }
     }
 }
