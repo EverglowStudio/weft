@@ -418,7 +418,7 @@ struct Renderer {
     pip_frames: u64,
     detached: bool,
     next_capture: Instant,
-    opened: bool,
+    applied_intent: Option<PlaybackIntent>,
     missing_seek: bool,
     #[cfg(all(test, target_os = "macos"))]
     open_id: usize,
@@ -533,7 +533,7 @@ impl Renderer {
             pip_frames: 0,
             detached: false,
             next_capture: Instant::now(),
-            opened: false,
+            applied_intent: None,
             missing_seek: update.request.target.seek_us.is_some(),
             #[cfg(all(test, target_os = "macos"))]
             open_id: {
@@ -547,7 +547,7 @@ impl Renderer {
     }
 
     fn apply(&mut self, session: &MediaSession, req: &BackendRequest) -> MediaResult<()> {
-        if !self.opened {
+        if self.applied_intent.is_none() {
             report(
                 session,
                 req,
@@ -558,12 +558,16 @@ impl Renderer {
         }
         let desired = &req.target;
         backend(self.runtime.set_playback_rate(desired.rate))?;
+        // A fresh renderer is already parked in Ready. Only a playing or
+        // pending Play accepts Pause. A rate change can repeat either intent.
         if desired.intent == PlaybackIntent::Playing {
-            backend(self.runtime.play())?
-        } else {
-            backend(self.runtime.pause())?
+            if !self.runtime.is_playing() {
+                backend(self.runtime.play())?;
+            }
+        } else if self.applied_intent == Some(PlaybackIntent::Playing) {
+            backend(self.runtime.pause())?;
         }
-        self.opened = true;
+        self.applied_intent = Some(desired.intent);
         Ok(())
     }
 
@@ -994,6 +998,46 @@ mod tests {
             .unwrap();
         assert_eq!(retained.first_error, Some(MediaError::Backend));
         assert_eq!(retained.cleanup_errors, vec![MediaError::Backend]);
+        assert_eq!(session.snapshot().budget, Default::default());
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[ignore = "requires Metal and WEFT_AUDIO_FIXTURES"]
+    async fn paused_seek_preserves_intent_and_speed() {
+        let path = std::path::PathBuf::from(std::env::var_os("WEFT_AUDIO_FIXTURES").unwrap())
+            .join("e1.mp4");
+        let session = MediaSession::open(Arc::new(LocalFileSource::open(path).unwrap())).unwrap();
+        let player = Player::attach(session.clone(), 640, 360, 1., Sidecars::default()).unwrap();
+        player.set_audio(true, 1.).await.unwrap();
+        session.command(MediaCommand::Play).unwrap();
+        wait(&player, |s| s.position_us > 300_000).await;
+        session.command(MediaCommand::Pause).unwrap();
+        wait(&player, |_| session.snapshot().phase == MediaPhase::Paused).await;
+        session
+            .command(MediaCommand::Seek {
+                position_us: 9_000_000,
+            })
+            .unwrap();
+        let seek = session
+            .command(MediaCommand::Seek {
+                position_us: 700_000,
+            })
+            .unwrap();
+        session.command(MediaCommand::SetRate { rate: 2. }).unwrap();
+        wait(&player, |s| {
+            s.generation == seek.generation
+                && s.position_us.abs_diff(700_000) < 100_000
+                && session.snapshot().phase == MediaPhase::Paused
+        })
+        .await;
+        session.command(MediaCommand::Play).unwrap();
+        wait(&player, |s| s.position_us > 900_000).await;
+        session.command(MediaCommand::SetRate { rate: 1. }).unwrap();
+        wait(&player, |s| {
+            s.position_us > 1_300_000 && session.snapshot().observed_rate == Some(1.)
+        })
+        .await;
+        assert_eq!(player.close().await.unwrap(), MediaCloseResult::default());
         assert_eq!(session.snapshot().budget, Default::default());
     }
 
