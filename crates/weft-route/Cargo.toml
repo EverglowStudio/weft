@@ -32,7 +32,10 @@ tokio = { workspace = true, features = ["rt-multi-thread", "time", "net", "proce
 sea-orm = { version = "=2.0.2", default-features = false, features = ["macros", "sqlx-sqlite", "runtime-tokio", "sqlite-use-returning-for-3_35"] }
 
 [target.'cfg(unix)'.dependencies]
-nix = { version = "0.31", default-features = false, features = ["signal", "process", "fs"] }
+nix = { version = "0.31", default-features = false, features = ["fs"] }
+
+[target.'cfg(all(unix, not(target_os = "tvos")))'.dependencies]
+nix = { version = "0.31", default-features = false, features = ["signal"] }
 
 [build-dependencies]
 connectrpc-build.workspace = true

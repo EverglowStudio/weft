@@ -803,9 +803,9 @@ impl Engine {
             let child = command(executable, &directory)
                 .spawn()
                 .map_err(|_| RouteError::Engine)?;
-            #[cfg(unix)]
+            #[cfg(all(unix, not(target_os = "tvos")))]
             let start_id = child.id().and_then(capture_process_start_id);
-            #[cfg(not(unix))]
+            #[cfg(any(not(unix), target_os = "tvos"))]
             let start_id = None;
             (EngineProcess::Local(child), start_id)
         };
@@ -947,7 +947,7 @@ fn command(executable: &Path, directory: &Path) -> Command {
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .kill_on_drop(false);
-    #[cfg(unix)]
+    #[cfg(all(unix, not(target_os = "tvos")))]
     {
         // Isolate the proxy engine in its own process group so stopping the
         // host's process group during rolling handoff never kills a detached engine.
@@ -956,14 +956,14 @@ fn command(executable: &Path, directory: &Path) -> Command {
     command
 }
 
-#[cfg(unix)]
+#[cfg(all(unix, not(target_os = "tvos")))]
 const DETACHED_TERM_WAIT: Duration = Duration::from_secs(2);
-#[cfg(unix)]
+#[cfg(all(unix, not(target_os = "tvos")))]
 const DETACHED_KILL_WAIT: Duration = Duration::from_secs(2);
-#[cfg(unix)]
+#[cfg(all(unix, not(target_os = "tvos")))]
 const DETACHED_POLL_INTERVAL: Duration = Duration::from_millis(10);
 
-#[cfg(unix)]
+#[cfg(all(unix, not(target_os = "tvos")))]
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum ProcessBirthProbe {
     Alive(String),
@@ -985,7 +985,12 @@ fn parse_linux_proc_stat(contents: &str) -> Option<(char, String)> {
     Some((state, format!("linux:{starttime}")))
 }
 
-#[cfg(all(unix, not(target_os = "macos"), not(target_os = "linux")))]
+#[cfg(all(
+    unix,
+    not(target_os = "tvos"),
+    not(target_os = "macos"),
+    not(target_os = "linux")
+))]
 fn query_ps_lstart(pid: nix::libc::pid_t) -> ProcessBirthProbe {
     let output = match std::process::Command::new("ps")
         .args(["-p", &pid.to_string(), "-o", "lstart="])
@@ -1076,12 +1081,17 @@ fn probe_process_birth_id(pid: nix::libc::pid_t) -> ProcessBirthProbe {
     }
 }
 
-#[cfg(all(unix, not(target_os = "macos"), not(target_os = "linux")))]
+#[cfg(all(
+    unix,
+    not(target_os = "tvos"),
+    not(target_os = "macos"),
+    not(target_os = "linux")
+))]
 fn probe_process_birth_id(pid: nix::libc::pid_t) -> ProcessBirthProbe {
     query_ps_lstart(pid)
 }
 
-#[cfg(unix)]
+#[cfg(all(unix, not(target_os = "tvos")))]
 pub(super) fn capture_process_start_id(pid: u32) -> Option<String> {
     let raw_pid = i32::try_from(pid).ok()?;
     if raw_pid <= 1 {
@@ -1168,7 +1178,12 @@ fn probe_process_args(pid: nix::libc::pid_t) -> Option<Vec<Vec<u8>>> {
     Some(args)
 }
 
-#[cfg(all(unix, not(target_os = "macos"), not(target_os = "linux")))]
+#[cfg(all(
+    unix,
+    not(target_os = "tvos"),
+    not(target_os = "macos"),
+    not(target_os = "linux")
+))]
 fn probe_process_args(pid: nix::libc::pid_t) -> Option<Vec<Vec<u8>>> {
     let output = std::process::Command::new("ps")
         .args(["-ww", "-p", &pid.to_string(), "-o", "args="])
@@ -1187,7 +1202,7 @@ fn probe_process_args(pid: nix::libc::pid_t) -> Option<Vec<Vec<u8>>> {
     )
 }
 
-#[cfg(unix)]
+#[cfg(all(unix, not(target_os = "tvos")))]
 fn cmdline_matches_generation_dir(
     pid: nix::libc::pid_t,
     directory: &Path,
@@ -1214,7 +1229,7 @@ fn cmdline_matches_generation_dir(
     })
 }
 
-#[cfg(unix)]
+#[cfg(all(unix, not(target_os = "tvos")))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum ProcessMatch {
     /// Live process verified to match the recorded birth identity and generation directory.
@@ -1225,7 +1240,7 @@ enum ProcessMatch {
     Invalid,
 }
 
-#[cfg(unix)]
+#[cfg(all(unix, not(target_os = "tvos")))]
 fn inspect_detached_process(
     lease: &DetachedRouteLease,
     canonical_dir: Option<&Path>,
@@ -1454,7 +1469,7 @@ pub(super) async fn cleanup_detached(
     }
 }
 
-#[cfg(unix)]
+#[cfg(all(unix, not(target_os = "tvos")))]
 async fn terminate_verified_local_process(
     lease: &DetachedRouteLease,
     canonical_dir: Option<&Path>,
@@ -1505,7 +1520,7 @@ async fn terminate_verified_local_process(
     }
 }
 
-#[cfg(not(unix))]
+#[cfg(any(not(unix), target_os = "tvos"))]
 async fn terminate_verified_local_process(
     lease: &DetachedRouteLease,
     _canonical_dir: Option<&Path>,
@@ -1540,7 +1555,7 @@ pub(super) fn cleanup_detached_blocking(lease: &DetachedRouteLease) {
     }
 }
 
-#[cfg(unix)]
+#[cfg(all(unix, not(target_os = "tvos")))]
 fn terminate_verified_local_process_blocking(
     lease: &DetachedRouteLease,
     canonical_dir: Option<&Path>,
@@ -1591,7 +1606,7 @@ fn terminate_verified_local_process_blocking(
     }
 }
 
-#[cfg(not(unix))]
+#[cfg(any(not(unix), target_os = "tvos"))]
 fn terminate_verified_local_process_blocking(
     lease: &DetachedRouteLease,
     _canonical_dir: Option<&Path>,
@@ -1608,7 +1623,7 @@ pub(super) async fn terminate(child: &mut Child) -> Result<(), RouteError> {
     {
         return Ok(());
     }
-    #[cfg(unix)]
+    #[cfg(all(unix, not(target_os = "tvos")))]
     if let Some(id) = child.id() {
         use nix::{
             errno::Errno,
@@ -1622,7 +1637,7 @@ pub(super) async fn terminate(child: &mut Child) -> Result<(), RouteError> {
             }
         }
     }
-    #[cfg(not(unix))]
+    #[cfg(any(not(unix), target_os = "tvos"))]
     child.start_kill().map_err(|_| RouteError::Shutdown)?;
     match tokio::time::timeout(Duration::from_secs(3), child.wait()).await {
         Ok(result) => {
