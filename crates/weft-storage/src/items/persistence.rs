@@ -279,6 +279,7 @@ pub(super) fn decode_manifest(bytes: Option<&[u8]>, size: i32) -> ItemResult<Ite
 }
 pub(super) enum Allocation {
     Items,
+    Schema(uuid::Uuid),
     Files,
     Entries(u8),
 }
@@ -939,7 +940,9 @@ impl Store {
         append: (&[usize], impl Fn(&loro::LoroMap, usize) -> ItemResult<()>),
     ) -> ItemResult<(String, usize)> {
         let (kind, bucket, limit) = match allocation {
-            Allocation::Items => (ItemShardKind::Items, None, MAX_ITEM_SHARD_RECORDS),
+            Allocation::Items | Allocation::Schema(_) => {
+                (ItemShardKind::Items, None, MAX_ITEM_SHARD_RECORDS)
+            }
             // File entities retain content identities as well as organization fields.
             // Rotate new file allocations while the decoded working set is small.
             Allocation::Files => (ItemShardKind::Items, None, 1024),
@@ -979,7 +982,7 @@ impl Store {
         // A rejected cold candidate has no transaction changes to retain.
         candidates
             .retain(|_, c| !(c.allocation_full || c.doc_budget_full) || c.doc.oplog_vv() != c.base);
-        {
+        if !matches!(allocation, Allocation::Schema(_)) {
             use shard::Column::*;
             let mut query = shards(key)
                 .select_only()
@@ -1014,7 +1017,11 @@ impl Store {
         }
         // Store the Entries allocation bucket in the final rand_b byte (bytes[15])
         // so the RFC 9562 section 5.7 UUIDv7 timestamp, version, and variant bits stay intact.
-        let mut bytes = uuid::Uuid::now_v7().into_bytes();
+        let mut bytes = match allocation {
+            Allocation::Schema(id) => id,
+            _ => uuid::Uuid::now_v7(),
+        }
+        .into_bytes();
         if let Some(bucket) = bucket {
             bytes[15] = bucket;
         }

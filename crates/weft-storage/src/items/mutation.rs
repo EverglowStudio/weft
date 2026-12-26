@@ -176,6 +176,56 @@ fn reject_managed(mutations: &[ItemMutation]) -> ItemResult<()> {
     Ok(())
 }
 
+// SchemaSet declarations create only new definitions and atomically install
+// their values. Never detach an edit of an existing Item from its causal base.
+fn schema_declaration(pair: &[ItemMutation]) -> bool {
+    let [
+        ItemMutation::Create {
+            temp_id,
+            kind: ItemContentKind::Metadata,
+            types,
+            title,
+            properties,
+            file: None,
+        },
+        ItemMutation::EditProperties {
+            item: ItemRef::Temp(target),
+            mutations,
+        },
+    ] = pair
+    else {
+        return false;
+    };
+    let [
+        ItemPropertyMutation::MapSet {
+            path,
+            key,
+            value: ItemPropertyValue::Atomic(value),
+        },
+    ] = mutations.as_slice()
+    else {
+        return false;
+    };
+    let [ty] = types.as_slice() else { return false };
+    matches!(
+        ty.as_str(),
+        TYPE_SCHEMA_TYPE | PROPERTY_SCHEMA_TYPE | RELATION_SCHEMA_TYPE
+    ) && target == temp_id
+        && path.is_empty()
+        && key == SCHEMA_DEFINITION_PROPERTY
+        && properties.len() == 1
+        && properties.get(key) == Some(value)
+        && value.get("name").and_then(serde_json::Value::as_str) == Some(title.as_str())
+}
+
+fn schema_uuid(digest: &[u8], role: &[u8], name: &str) -> uuid::Uuid {
+    let mut hash = blake3::Hasher::new_derive_key("weft.items.schema.v1");
+    hash.update(digest).update(role).update(name.as_bytes());
+    let mut bytes = [0; 16];
+    hash.finalize_xof().fill(&mut bytes);
+    uuid::Builder::from_custom_bytes(bytes).into_uuid()
+}
+
 struct MutationPlan<'a> {
     key: &'a ItemSpaceKey,
     command_id: &'a str,
@@ -380,9 +430,26 @@ impl Store {
         }
         // Every intermediate flush belongs to this one applied operation.
         let next = row.change_head.checked_add(1).ok_or(ItemError::Capacity)?;
-        let base_version = crdt::decode_version(&row.applied_version)?;
-        let peer = row.peer_id.parse().map_err(|_| ItemError::Schema)?;
-        let batch_uuid = uuid::Uuid::now_v7();
+        // Each independent schema installation is a one-operation writer on
+        // its own shards. Nothing in its manifest may depend on local history.
+        let schema = intent.is_none()
+            && expected.is_none()
+            && atomic_keys.is_none()
+            && mutations.chunks(2).all(schema_declaration);
+        let (base_version, peer, batch_uuid) = if schema {
+            let batch = schema_uuid(&digest, b"batch", "");
+            (
+                vec![],
+                u64::from_be_bytes(digest[..8].try_into().expect("fixed digest prefix")),
+                batch,
+            )
+        } else {
+            (
+                crdt::decode_version(&row.applied_version)?,
+                row.peer_id.parse().map_err(|_| ItemError::Schema)?,
+                uuid::Uuid::now_v7(),
+            )
+        };
         let batch_id = batch_uuid.to_string();
         let mut candidates = Candidates::new();
         let mut created_items = BTreeMap::new();
@@ -490,7 +557,11 @@ impl Store {
                             properties,
                             properties_valid: crdt::validate_properties(properties),
                             file: file.as_ref(),
-                            id: uuid::Uuid::now_v7(),
+                            id: if schema {
+                                schema_uuid(&digest, b"item", temp_id)
+                            } else {
+                                uuid::Uuid::now_v7()
+                            },
                         });
                     }
                     // Admission can split a run across shards. Allocate each public ID and
@@ -511,7 +582,13 @@ impl Store {
                                 key,
                                 peer,
                                 &mut candidates,
-                                if last_file.is_some_and(|index| index >= consumed) {
+                                if schema {
+                                    Allocation::Schema(schema_uuid(
+                                        &digest,
+                                        b"shard",
+                                        pending.as_slice()[0].temp_id,
+                                    ))
+                                } else if last_file.is_some_and(|index| index >= consumed) {
                                     Allocation::Files
                                 } else {
                                     Allocation::Items

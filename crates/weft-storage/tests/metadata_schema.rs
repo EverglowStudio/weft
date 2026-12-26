@@ -4,6 +4,8 @@
 mod additive_index;
 #[path = "metadata_schema/endpoint_reconciliation.rs"]
 mod endpoint_reconciliation;
+#[path = "metadata_schema/independent.rs"]
+mod independent;
 mod item_support;
 use serde_json::{Value, json};
 use weft_storage::{Store, items::*};
