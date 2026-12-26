@@ -25,7 +25,6 @@ cargo run --manifest-path "$src/Cargo.toml" --locked -p xtask -- \
 [[ "$mode" != deps ]] || exit 0
 unset SDKROOT
 sysroot=$(xcrun --sdk "$sdk" --show-sdk-path)
-flags=()
 case "$target" in
     aarch64-apple-ios-macabi)
         export IPHONEOS_DEPLOYMENT_TARGET=16.0
@@ -38,16 +37,13 @@ case "$target" in
     aarch64-apple-tvos|aarch64-apple-tvos-sim)
         export TVOS_DEPLOYMENT_TARGET=16.0
         triple=arm64-apple-tvos16.0
-        # Build the missing target std from rust-src into this private target dir.
-        export RUSTC_BOOTSTRAP=1
-        flags=(-Z build-std=std,panic_abort)
         ;;
 esac
 if [[ "$target" == *-sim ]]; then
     triple="$triple-simulator"
 fi
 export BINDGEN_EXTRA_CLANG_ARGS="-target $triple -isysroot $sysroot -isystem $sysroot/usr/include/c++/v1"
-cargo build ${flags[@]+"${flags[@]}"} --manifest-path "$src/Cargo.toml" --locked \
+cargo build --manifest-path "$src/Cargo.toml" --locked \
     --target "$target" -p erika_capi --lib --no-default-features --features embedded-fallback-font,libass
 lib="$CARGO_TARGET_DIR/$target/debug/liberika_capi.a"
 dest="$out/apple/$target"

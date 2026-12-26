@@ -83,18 +83,23 @@ the registration and reopen for each new generation.
 
 ## Apple cross-builds
 
-Run these separately on an Apple Silicon Mac with Xcode, Rust (including
-rust-src and the iOS and Catalyst targets), Python 3 with venv, pkg-config,
+Run these separately on an Apple Silicon Mac with Xcode, Rust, Python 3 with venv, pkg-config,
 Ninja and CMake. The first run downloads Meson into a private venv and uses
 upstream xtask to fetch and build FFmpeg, zlib, dav1d, patched libass,
 FreeType, HarfBuzz and FriBidi. The Catalyst patch selects macosx with an
 explicit macabi target and requests Metal-compatible CoreVideo buffers.
-The tvOS build uses Cargo build-std in the private target directory.
+Install the official Rust standard libraries for the device and simulator
+targets under the toolchain selected by the checkout. The tvOS builds require
+`aarch64-apple-tvos` and `aarch64-apple-tvos-sim`, respectively.
 
 ```sh
+rustup target add aarch64-apple-ios aarch64-apple-ios-sim aarch64-apple-ios-macabi
+rustup target add aarch64-apple-tvos aarch64-apple-tvos-sim
 weft/apple/Liberika/build.sh aarch64-apple-ios-macabi
 weft/apple/Liberika/build.sh aarch64-apple-ios
+weft/apple/Liberika/build.sh aarch64-apple-ios-sim
 weft/apple/Liberika/build.sh aarch64-apple-tvos
+weft/apple/Liberika/build.sh aarch64-apple-tvos-sim
 ```
 
 Each command targets the upstream C API with libass and the embedded font.
