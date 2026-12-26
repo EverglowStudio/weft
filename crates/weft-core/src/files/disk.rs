@@ -670,25 +670,16 @@ pub(super) fn verify_file(
             return Err(FileError::Integrity("whole file length"));
         }
         file.seek(SeekFrom::Start(0))?;
-        let mut whole = blake3::Hasher::new();
         file_io::record(Counter::WholeHashPasses, 1);
         file_io::record(Counter::ChunkHashPasses, 1);
-        let mut buffer = vec![0; CHUNK_SIZE];
-        for index in 0..manifest.summary.chunk_count() {
-            check_cancelled(stop)?;
-            let length = manifest.summary.chunk_len(index)?;
-            Io::new(file, IoKind::Content).read_exact(&mut buffer[..length])?;
-            manifest.verify_chunk(index, &buffer[..length])?;
-            whole.update(&buffer[..length]);
-            file_io::record(Counter::WholeHashBytes, length as u64);
-        }
+        let whole = verify_chunks(file, manifest, stop)?;
         file_io::record(Counter::ChunkHashCompleted, 1);
         check_cancelled(stop)?;
-        if Io::new(file, IoKind::Content).read(&mut buffer[..1])? != 0
+        if Io::new(file, IoKind::Content).read(&mut [0])? != 0
             || file.metadata()?.len() != manifest.summary.size
             || {
                 file_io::record(Counter::WholeHashCompleted, 1);
-                whole.finalize().to_hex().as_str() != manifest.summary.hash
+                whole.to_hex().as_str() != manifest.summary.hash
             }
         {
             return Err(FileError::Integrity("whole file hash or length"));
@@ -697,9 +688,110 @@ pub(super) fn verify_file(
     })
 }
 
+// Verify the exact same bytes against the chunk table and the independent
+// whole-file digest. Large files overlap those two hashes using two recycled
+// blocks. The scoped worker is joined on cancellation, short reads and errors.
+fn verify_chunks(
+    file: &mut File,
+    manifest: &mut ManifestFile<impl std::borrow::BorrowMut<File>>,
+    stop: &CancellationToken,
+) -> FileResult<blake3::Hash> {
+    let count = manifest.summary.chunk_count();
+    let mut read = |index, buffer: &mut Vec<u8>| -> FileResult<()> {
+        check_cancelled(stop)?;
+        buffer.truncate(manifest.summary.chunk_len(index)?);
+        Io::new(file, IoKind::Content).read_exact(buffer)?;
+        manifest.verify_chunk(index, buffer)
+    };
+    let mut buffer = vec![0; CHUNK_SIZE];
+    let mut whole = blake3::Hasher::new();
+    let hash = |whole: &mut blake3::Hasher, bytes: &[u8]| {
+        whole.update(bytes);
+        file_io::record(Counter::WholeHashBytes, bytes.len() as u64);
+    };
+    if count < 32 {
+        for index in 0..count {
+            read(index, &mut buffer)?;
+            hash(&mut whole, &buffer);
+        }
+        return Ok(whole.finalize());
+    }
+    std::thread::scope(|scope| {
+        let (send, work) = std::sync::mpsc::sync_channel::<Vec<u8>>(1);
+        let (recycle, free) = std::sync::mpsc::sync_channel(2);
+        let disconnected = || FileError::Io(io::Error::other("file verifier stopped"));
+        recycle
+            .send(vec![0; CHUNK_SIZE])
+            .map_err(|_| disconnected())?;
+        let context = file_io::current();
+        let worker = std::thread::Builder::new()
+            .name("file-verify".into())
+            .spawn_scoped(scope, move || {
+                context.scope_sync(|| {
+                    for bytes in work {
+                        hash(&mut whole, &bytes);
+                        if recycle.send(bytes).is_err() {
+                            break;
+                        }
+                    }
+                    whole.finalize()
+                })
+            })?;
+        for index in 0..count {
+            read(index, &mut buffer)?;
+            send.send(buffer).map_err(|_| disconnected())?;
+            buffer = free.recv().map_err(|_| disconnected())?;
+        }
+        drop(send);
+        worker.join().map_err(|_| disconnected())
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn large_verification_checks_short_tail_chunk_and_whole_digest_independently() {
+        let mut input = tempfile::tempfile().unwrap();
+        let full = vec![41; CHUNK_SIZE];
+        for _ in 0..32 {
+            input.write_all(&full).unwrap();
+        }
+        input.write_all(b"tail").unwrap();
+        let mut table = tempfile::tempfile().unwrap();
+        let size = input.metadata().unwrap().len();
+        let stop = CancellationToken::new();
+        let mut writer = ManifestWriter::new(&mut table, size).unwrap();
+        for _ in 0..32 {
+            writer.update(&mut table, &full).unwrap();
+        }
+        writer.update(&mut table, b"tail").unwrap();
+        let mut summary = writer.finish().unwrap();
+        write_header(&mut table, &summary).unwrap();
+        let mut verify = |file: &mut File, hash: &str| {
+            let mut manifest = ManifestFile::from_file(file, hash).unwrap();
+            verify_file(&mut input, &mut manifest, &stop)
+        };
+        verify(&mut table, &summary.hash).unwrap();
+        summary.hash = blake3::hash(b"wrong root").to_hex().to_string();
+        write_header(&mut table, &summary).unwrap();
+        assert!(matches!(
+            verify(&mut table, &summary.hash),
+            Err(FileError::Integrity("whole file hash or length"))
+        ));
+        table.seek(SeekFrom::End(-32)).unwrap();
+        table.write_all(&[0; 32]).unwrap();
+        assert!(matches!(
+            verify(&mut table, &summary.hash),
+            Err(FileError::Integrity("chunk hash"))
+        ));
+        stop.cancel();
+        assert!(matches!(
+            verify(&mut table, &summary.hash),
+            Err(FileError::Cancelled)
+        ));
+    }
 
     #[test]
     fn manifest_comparison_checks_the_short_last_page() {
