@@ -1,32 +1,47 @@
 [package]
 name = "weft-liberika"
-version = "0.1.0"
-edition = "2024"
-publish = false
-
-[workspace]
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+publish.workspace = true
 
 [lib]
 path = "session.rs"
 
-[[bin]]
-name = "session-smoke"
-path = "session_smoke.rs"
+[features]
+desktop-probes = []
 
 [[example]]
 name = "display"
 path = "display.rs"
+required-features = ["desktop-probes"]
 
-[dependencies]
-erika = { path = "../../../.artifacts/erika/upstream/crates/erika", default-features = false }
-weft-media = { path = "../../../weft/crates/weft-media" }
-tokio = { version = "1", features = ["rt-multi-thread", "macros", "time", "sync"] }
-futures-util = "0.3"
+[[example]]
+name = "playback-load"
+path = "playback-load.rs"
+required-features = ["desktop-probes"]
+
+[[example]]
+name = "session-smoke"
+path = "session_smoke.rs"
+required-features = ["desktop-probes"]
+
+[[example]]
+name = "decoder-smoke"
+path = "smoke.rs"
+required-features = ["desktop-probes"]
 
 [target.'cfg(target_vendor = "apple")'.dependencies]
+weft-media = { path = "../../crates/weft-media" }
+tokio = { workspace = true, features = ["rt-multi-thread", "time"] }
+futures-util = "0.3"
 objc2 = "0.6"
 objc2-quartz-core = "0.3"
+erika = { path = "../../vendor/liberika/crates/erika", default-features = false }
 
-[patch.crates-io]
-tracing-core = { path = "../../../weft/vendor/tracing-core" }
-generic-btree = { path = "../../../weft/loro/crates/generic-btree" }
+[target.'cfg(any(target_os = "ios", target_os = "tvos"))'.dependencies]
+erika = { path = "../../vendor/liberika/crates/erika", default-features = false, features = ["libass", "embedded-fallback-font"] }
+
+[build-dependencies]
+cc = "1"

@@ -1,4 +1,6 @@
-//! The owner pins one revision and generation per decoder instance.
+#![cfg(target_vendor = "apple")]
+pub use erika;
+// The owner pins one revision and generation per decoder instance.
 #[cfg(target_vendor = "apple")]
 pub mod display_criteria;
 #[cfg(target_vendor = "apple")]

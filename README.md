@@ -4,7 +4,7 @@ Shared Rust platform for persistent content, synchronization, native file servic
 
 Weft supplies the storage and runtime used by [Trove](https://github.com/EverglowStudio/trove) and [Aster](https://github.com/EverglowStudio/aster). Applications compose typed Rust services directly or expose the same services through Connect and generated native bindings.
 
-Apple media builds require a separately supplied, hash-verified dependency bundle. The [preparation guide](apple/WeftMedia/tools/DEPENDENCIES.md) describes the required inputs.
+Apple media builds use the [liberika crate and native dependency tool](apple/Liberika/README.md).
 
 ## Components
 
@@ -20,7 +20,7 @@ Apple media builds require a separately supplied, hash-verified dependency bundl
 | `crates/weft-core` | Typed clients, database ownership, direct calls, Connect dispatch and byte/HTTP transports, subscriptions, cancellation, peer synchronization, and bounded file transfer. |
 | `crates/weft-ui` | Item document editing sessions and typed state streams, plus common connection phases and UI errors. |
 | `crates/weft-media` | Pinned media byte sources, typed desired/observed state, generation invalidation, bounded work/resources, and explicit close; platform decoders and presentation remain host responsibilities. |
-| `apple/WeftMedia` | Native libmpv/ANGLE video adapter with bounded reads from the product's generated Rust media FFI and typed close reports. Fixed dependencies and platform execution evidence are recorded separately. |
+| `apple/Liberika` | The Rust player, controlled byte source, Metal presenter and Apple native dependency tooling. |
 | `crates/weft-archive` | Bounded CBZ/ZIP page sources, optional native libarchive RAR/7z replay, stable entry identities, reading windows and encoded-page caching over media resource leases. |
 | `crates/weft-media-derive` | Explicit native libvips PNG previews/tiles and FFmpeg remux/playback proxies, with immutable CAS lineage and the existing durable ingest pipeline. See its [worker contract](crates/weft-media-derive/README.md). |
 | `crates/weft-plugin-sdk` | Independent plugin protocol, provider trait, bounded Connect/UDS transport and instance-bound call leases; no product storage. |

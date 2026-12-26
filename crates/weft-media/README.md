@@ -227,13 +227,7 @@ pending in media session.
 | Native CAS | Real pinned CAS reader; contract tests prepared | No decoder in media session | Not needed for local pin |
 | Unix ordinary file | Open descriptor + dev/inode/size/mtime/ctime version checks | No decoder in media session | Not needed for local handle |
 | Web/WASM | Byte adapter trait and realm-local compile contract; browser adapter belongs to Web media bridge/Web video backend | Pending real browser samples | Pending Web video backend stable-channel playback test |
-| Catalyst / iOS | Shared Rust native source/control; platform bridge belongs to Apple media FFI/Apple video backend | Pending real AVFoundation/selected backend samples | Pending Apple video backend resource-loader playback test |
-
-This table records the original media session boundary. The current Apple adapter is
-libmpv/ANGLE; its fixed dependency closure, bounded Rust read bridge and actual
-Catalyst/Simulator validation scope are documented in
-[`apple/WeftMedia`](../../apple/WeftMedia/README.md). Those platform results do
-not establish physical-device execution or every format in the original matrix.
+| Catalyst / iOS / tvOS | Generation-pinned Rust session reads | [liberika](../../apple/Liberika/README.md) | Validate device output independently of decoder and presenter tests. |
 
 The Unix version checks detect replacements and ordinary in-place edits; they are
 not a cryptographic content identity or a snapshot against arbitrary concurrent
