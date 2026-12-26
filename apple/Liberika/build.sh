@@ -25,11 +25,13 @@ echo "Build log: $log"
 exec >"$log" 2>&1
 
 # The pinned checkout and the consumer package each have a private target directory.
-stamp=$(cat "$here"/{liberika.patch,catalyst.patch,catalyst-video.patch,controlled.rs,smoke.rs} | shasum -a 256 | cut -d' ' -f1)
+patches=("$here"/{liberika,catalyst,ts-seek,controlled-subtitles,surround}.patch)
+stamp=$(cat "${patches[@]}" "$here"/{catalyst-video.patch,controlled.rs,smoke.rs} | shasum -a 256 | cut -d' ' -f1)
 if [[ ! -f "$src/.prepared-$revision" || $(cat "$src/.prepared-$revision") != "$stamp" ]]; then
     git -C "$repo" archive "$revision" | tar -xf - -C "$src"
-    patch -d "$src" -p1 -F0 -f < "$here/liberika.patch"
-    patch -d "$src" -p1 -F0 -f < "$here/catalyst.patch"
+    for file in "${patches[@]}"; do
+        patch -d "$src" -p1 -F0 -f < "$file"
+    done
     cp "$here/catalyst-video.patch" "$src/xtask/src/"
     cp "$here/controlled.rs" "$src/crates/erika/src/source/"
     mkdir -p "$src/crates/erika/src/bin"
