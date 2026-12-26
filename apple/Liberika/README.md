@@ -103,3 +103,21 @@ The script copies the static C API and header to `.artifacts/erika/apple/<target
 links a small C executable and inspects its Mach-O platform. These are build
 checks for liberika, independent of the Rust session smoke binary. They do
 not create an XCFramework, install an app or verify device playback.
+
+## Interactive display probe
+
+After preparing the pinned source and the two local fixtures, run
+`bash weft/apple/Liberika/display.sh` from an interactive macOS session.
+It opens a small AppKit window with the fixture audio at the current system
+volume. The probe drives the Rust presenter on a dedicated blocking thread,
+sends 20 seek intents per episode, and checks the final generation, rendered
+frames, audio device reads, danmaku and resource drain. The printed counters
+measure the renderer and audio device. They do not establish display timing,
+speaker output quality, HDR signal format, or hardware decoding.
+
+`live::Player` owns a separate CAMetalLayer. Each call to `retained_layer`
+transfers one additional +1 reference to the host. Consume it once with
+`takeRetainedValue`. Send physical dimensions, scale and the delay to the
+next display deadline through `draw`. Use the attached MediaSession for all
+playback commands. Await close before removing the layer. The supplied
+subtitle and comment tracks belong to this clip and are reapplied on seek.

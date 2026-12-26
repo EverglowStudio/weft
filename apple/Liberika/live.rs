@@ -1,0 +1,495 @@
+//! A display link supplies frame deadlines. The presenter, audio device, probe and
+//! decoder live on one blocking thread. Commands and revocation never wait behind AVIO.
+use crate::{register_session, report};
+use erika::{
+    core::{MetalSurfaceHandle, PlatformSurface},
+    presenter::{PresenterConfig, PresenterRuntime},
+    source::controlled::Registration,
+};
+use futures_util::StreamExt;
+use objc2::rc::Retained;
+use objc2_quartz_core::CAMetalLayer;
+use std::{
+    sync::Arc,
+    time::{Duration, Instant},
+};
+use tokio::{runtime::Handle, sync::watch};
+use weft_media::*;
+
+// Own exactly one +1 reference. Private so no caller can supply or replace a pointer.
+// Layer construction, retain and release do not touch UIView or its backing layer.
+struct Layer(usize);
+impl Layer {
+    fn new() -> Self {
+        Self(Retained::into_raw(CAMetalLayer::new()) as usize)
+    }
+
+    fn export(&self) -> u64 {
+        // SAFETY: self holds the original +1 until Drop. Transfer a distinct +1
+        // to the UI for takeRetainedValue. No mutable reference crosses threads.
+        let copy = unsafe { Retained::retain(self.0 as *mut CAMetalLayer) }.expect("owned layer");
+        Retained::into_raw(copy) as u64
+    }
+}
+impl Drop for Layer {
+    fn drop(&mut self) {
+        // SAFETY: balances Layer::new once. Both the worker and the frontend hold an
+        // Arc until they stop accessing this reference. Exported copies are independent.
+        drop(unsafe { Retained::from_raw(self.0 as *mut CAMetalLayer) });
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Observations {
+    pub generation: u64,
+    pub frames: u64,
+    pub audio_read: u64,
+    pub audio_queued: u64,
+    pub danmaku_frames: u64,
+    pub subtitle_frames: u64,
+    pub position_us: u64,
+}
+
+#[derive(Clone, Copy)]
+struct Display {
+    width: u32,
+    height: u32,
+    scale: f64,
+    target: Instant,
+}
+
+#[derive(Clone)]
+struct Update {
+    request: BackendRequest,
+    input: Option<Arc<Registration>>,
+}
+
+pub struct Player {
+    session: Arc<MediaSession>,
+    layer: Arc<Layer>,
+    display: watch::Sender<Display>,
+    observations: watch::Receiver<Observations>,
+}
+
+/// Selected, bounded sidecars for the same cut as the current session.
+#[derive(Default)]
+pub struct Sidecars {
+    pub subtitle: Option<Arc<Vec<u8>>>,
+    pub comments_xml: Option<String>,
+}
+
+fn subtitle_reader(bytes: Arc<Vec<u8>>) -> Registration {
+    Registration::new(
+        Handle::current(),
+        bytes.len() as u64,
+        move |offset, len, stop| {
+            let bytes = bytes.clone();
+            async move {
+                use erika::source::SourceError;
+                if stop.is_cancelled() {
+                    return Err(SourceError::Cancelled);
+                }
+                let start = offset as usize;
+                bytes
+                    .get(start..start.saturating_add(len))
+                    .map(|s| s.to_vec())
+                    .ok_or_else(|| SourceError::Io("invalid subtitle range".into()))
+            }
+        },
+    )
+}
+
+impl Player {
+    pub fn attach(
+        session: Arc<MediaSession>,
+        width: u32,
+        height: u32,
+        scale: f64,
+        sidecars: Sidecars,
+    ) -> MediaResult<Self> {
+        if sidecars
+            .subtitle
+            .as_ref()
+            .is_some_and(|s| s.len() > 8 << 20)
+            || sidecars
+                .comments_xml
+                .as_ref()
+                .is_some_and(|s| s.len() > 8 << 20)
+        {
+            return Err(MediaError::InvalidInput);
+        }
+        let handle = Handle::try_current().map_err(|_| MediaError::Worker)?;
+        let (display, frames) = watch::channel(display(width, height, scale, 0.)?);
+        let (stats, observations) = watch::channel(Observations::default());
+        let (updates, changes) = watch::channel(None);
+        let layer = Arc::new(Layer::new());
+        let mut requests = session.attach_backend()?;
+        let control = session.clone();
+        handle.spawn(async move {
+            let mut latest: Option<Update> = None;
+            while let Some(request) = requests.next().await {
+                let closing = request.target.intent == PlaybackIntent::Closed;
+                let mut input = latest.take().and_then(|old| {
+                    if closing || old.request.generation != request.generation {
+                        if let Some(reg) = old.input {
+                            reg.cancel();
+                        }
+                        None
+                    } else {
+                        old.input
+                    }
+                });
+                if input.is_none() && !closing {
+                    input = Some(Arc::new(register_session(
+                        control.clone(),
+                        request.generation,
+                    )));
+                }
+                latest = Some(Update { request, input });
+                if updates.send(latest.clone()).is_err() || closing {
+                    break;
+                }
+            }
+        });
+        let owner = session.clone();
+        let surface = layer.clone();
+        handle.spawn_blocking(move || {
+            let task = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                pump(&owner, surface, changes, frames, stats, sidecars)
+            }))
+            .unwrap_or(Err(MediaError::Worker));
+            let mut result = MediaCloseResult::default();
+            if let Err(e) = task {
+                if !matches!(
+                    e,
+                    MediaError::Stale | MediaError::Closed | MediaError::Cancelled
+                ) {
+                    result.first_error = Some(e);
+                }
+            }
+            if let Ok(close) = owner.command(MediaCommand::Close) {
+                let _ = report(&owner, &close, BackendEvent::Closed { result });
+            }
+        });
+        Ok(Self {
+            session,
+            display,
+            layer,
+            observations,
+        })
+    }
+
+    /// Returns a distinct +1 native CAMetalLayer reference per call.
+    pub fn retained_layer(&self) -> u64 {
+        self.layer.export()
+    }
+    pub fn observations(&self) -> Observations {
+        *self.observations.borrow()
+    }
+
+    /// A newer deadline replaces an unprocessed one, including during a slow open.
+    pub fn draw(
+        &self,
+        width: u32,
+        height: u32,
+        scale: f64,
+        seconds_to_target: f64,
+    ) -> MediaResult<()> {
+        self.display
+            .send(display(width, height, scale, seconds_to_target)?)
+            .map_err(|_| MediaError::Closed)
+    }
+    pub async fn close(&self) -> MediaResult<MediaCloseResult> {
+        self.session.close().await
+    }
+}
+
+impl Drop for Player {
+    fn drop(&mut self) {
+        let _ = self.session.command(MediaCommand::Close);
+    }
+}
+
+fn display(width: u32, height: u32, scale: f64, delay: f64) -> MediaResult<Display> {
+    if width == 0
+        || height == 0
+        || width > 16384
+        || height > 16384
+        || !(0.1..=10.).contains(&scale)
+        || !(0.0..=1.).contains(&delay)
+    {
+        return Err(MediaError::InvalidInput);
+    }
+    Ok(Display {
+        width,
+        height,
+        scale,
+        target: Instant::now() + Duration::from_secs_f64(delay),
+    })
+}
+
+struct Renderer {
+    runtime: PresenterRuntime,
+    generation: u64,
+    capabilities: BackendCapabilities,
+    size: (u32, u32, f64),
+    rendered: u64,
+    applied: Option<PlaybackTarget>,
+    missing_seek: bool,
+    _registration: Arc<Registration>,
+    _subtitle: Option<Registration>,
+}
+
+fn backend<T, E>(result: Result<T, E>) -> MediaResult<T> {
+    result.map_err(|_| MediaError::Backend)
+}
+
+impl Renderer {
+    fn open(
+        layer: &Layer,
+        screen: Display,
+        update: &Update,
+        sidecars: &Sidecars,
+    ) -> MediaResult<Self> {
+        let reg = update.input.clone().ok_or(MediaError::Closed)?;
+        let probe = backend(reg.probe())?;
+        let video = probe.video.first().ok_or(MediaError::Unsupported)?;
+        let mut runtime = backend(PresenterRuntime::new(PresenterConfig::default()))?;
+        let metal =
+            MetalSurfaceHandle::new(layer.0 as u64, screen.width, screen.height, screen.scale);
+        // The layer owner remains live until after runtime.close and detach_surface.
+        backend(runtime.attach_surface(PlatformSurface::Metal(metal)))?;
+        backend(runtime.open(reg.request()))?;
+        let subtitle = sidecars.subtitle.clone().map(subtitle_reader);
+        if let Some(text) = &subtitle {
+            let track = backend(runtime.add_external_subtitle(text.uri()))?;
+            backend(runtime.select_subtitle_track(Some(track.id)))?;
+        }
+        if let Some(xml) = &sidecars.comments_xml {
+            let timeline = backend(erika::danmaku::DanmakuTimeline::from_bilibili_xml(xml))?;
+            runtime.set_danmaku_timeline(timeline);
+        }
+        let tracks = runtime
+            .tracks()
+            .into_iter()
+            .filter_map(|t| {
+                let kind = match t.kind {
+                    erika::core::TrackKind::Audio => TrackKind::Audio,
+                    erika::core::TrackKind::Subtitle => TrackKind::Subtitle,
+                    _ => return None,
+                };
+                Some(TrackInfo {
+                    id: t.id.to_string(),
+                    kind,
+                    label: t
+                        .title
+                        .or(t.language)
+                        .filter(|s| {
+                            !s.is_empty() && s.len() <= 512 && !s.chars().any(char::is_control)
+                        })
+                        .unwrap_or_else(|| t.id.to_string()),
+                })
+            })
+            .collect();
+        let capabilities = BackendCapabilities {
+            backend: "liberika".into(),
+            platform: std::env::consts::OS.into(),
+            kind: MediaKind::Video,
+            container: probe.container.format.ok_or(MediaError::Unsupported)?,
+            video_codec: video.codec.clone(),
+            audio_codec: probe.audio.first().and_then(|a| a.codec.clone()),
+            profile: video.profile.clone(),
+            output: "Metal".into(),
+            hardware_decode: Evidence::Pending,
+            seamless_renewal: Evidence::Pending,
+            duration_us: probe.duration.map(|t| t.as_micros() as u64),
+            tracks,
+        };
+        if let Some(us) = update.request.target.seek_us {
+            backend(runtime.seek(Duration::from_micros(us)))?;
+        }
+        Ok(Self {
+            runtime,
+            generation: update.request.generation,
+            capabilities,
+            size: (screen.width, screen.height, screen.scale),
+            rendered: 0,
+            applied: None,
+            missing_seek: update.request.target.seek_us.is_some(),
+            _registration: reg,
+            _subtitle: subtitle,
+        })
+    }
+
+    fn apply(&mut self, session: &MediaSession, req: &BackendRequest) -> MediaResult<()> {
+        if self.applied.is_none() || session.snapshot().capabilities.is_none() {
+            report(
+                session,
+                req,
+                BackendEvent::Opened {
+                    capabilities: self.capabilities.clone(),
+                },
+            )?;
+        }
+        let desired = &req.target;
+        let track = |v: &Option<String>| {
+            v.as_ref()
+                .map(|s| s.parse::<i64>().map_err(|_| MediaError::InvalidInput))
+                .transpose()
+        };
+        let old = self.applied.as_ref();
+        if old.and_then(|s| s.audio_track.as_ref()) != desired.audio_track.as_ref() {
+            backend(
+                self.runtime
+                    .select_audio_track(track(&desired.audio_track)?),
+            )?;
+        }
+        if old.and_then(|s| s.subtitle_track.as_ref()) != desired.subtitle_track.as_ref() {
+            backend(
+                self.runtime
+                    .select_subtitle_track(track(&desired.subtitle_track)?),
+            )?;
+        }
+        backend(self.runtime.set_playback_rate(desired.rate))?;
+        if desired.intent == PlaybackIntent::Playing {
+            backend(self.runtime.play())?
+        } else {
+            backend(self.runtime.pause())?
+        }
+        self.applied = Some(desired.clone());
+        Ok(())
+    }
+
+    fn tick(
+        &mut self,
+        session: &MediaSession,
+        req: &BackendRequest,
+        screen: Display,
+        start: Instant,
+    ) -> MediaResult<Observations> {
+        let size = (screen.width, screen.height, screen.scale);
+        if size != self.size {
+            backend(self.runtime.resize_surface(size.0, size.1, size.2))?;
+            self.size = size;
+        }
+        let stats = backend(
+            self.runtime
+                .render_tick_at(start.elapsed().as_secs_f64(), screen.target),
+        )?;
+        let state = self.runtime.runtime_snapshot();
+        let mut position_us = state.media_time.as_micros() as u64;
+        if let Some(end) = self.capabilities.duration_us {
+            position_us = position_us.min(end);
+        }
+        if stats.rendered_video_frames > self.rendered {
+            if self.missing_seek && session.snapshot().phase == MediaPhase::Seeking {
+                report(session, req, BackendEvent::Seeked { position_us })?;
+                self.missing_seek = false;
+            }
+            report(session, req, BackendEvent::Presented { position_us })?;
+            self.rendered = stats.rendered_video_frames;
+        }
+        let phase = if state.playing {
+            MediaPhase::Playing
+        } else if self
+            .capabilities
+            .duration_us
+            .is_some_and(|end| position_us >= end)
+        {
+            MediaPhase::Ended
+        } else {
+            MediaPhase::Paused
+        };
+        report(
+            session,
+            req,
+            BackendEvent::Playback {
+                phase,
+                position_us,
+                rate: req.target.rate,
+            },
+        )?;
+        Ok(Observations {
+            generation: req.generation,
+            frames: self.rendered,
+            audio_read: state.audio_output_read_frames,
+            audio_queued: state.audio_output_queued_frames as u64,
+            danmaku_frames: stats.danmaku_frames,
+            subtitle_frames: stats.decoded_subtitle_frames,
+            position_us,
+        })
+    }
+
+    fn close(mut self) -> MediaResult<()> {
+        self._registration.cancel();
+        let closed = backend(self.runtime.close());
+        let detached = backend(self.runtime.detach_surface());
+        closed.and(detached)
+    }
+}
+
+fn pump(
+    session: &Arc<MediaSession>,
+    layer: Arc<Layer>,
+    mut updates: watch::Receiver<Option<Update>>,
+    mut frames: watch::Receiver<Display>,
+    stats: watch::Sender<Observations>,
+    sidecars: Sidecars,
+) -> MediaResult<()> {
+    let mut renderer: Option<Renderer> = None;
+    let start = Instant::now();
+    let mut applied = None;
+    let result = loop {
+        let wake = Handle::current().block_on(async {
+            tokio::select! {biased; change=updates.changed()=>change,frame=frames.changed()=>frame}
+        });
+        if wake.is_err() {
+            break Ok(());
+        }
+        let Some(update) = updates.borrow_and_update().clone() else {
+            continue;
+        };
+        let req = &update.request;
+        if req.target.intent == PlaybackIntent::Closed {
+            break Ok(());
+        }
+        let frame = *frames.borrow_and_update();
+        let step = (|| {
+            if renderer
+                .as_ref()
+                .is_none_or(|r| r.generation != req.generation)
+            {
+                if let Some(previous) = renderer.take() {
+                    previous.close()?
+                }
+                renderer = Some(Renderer::open(&layer, frame, &update, &sidecars)?);
+            }
+            let active = renderer.as_mut().ok_or(MediaError::Worker)?;
+            if applied != Some(req.sequence) {
+                active.apply(session, req)?;
+                applied = Some(req.sequence);
+            }
+            let snap = session.snapshot();
+            if snap.generation != req.generation || updates.has_changed().unwrap_or(true) {
+                return Err(MediaError::Stale);
+            }
+            stats.send_replace(active.tick(session, req, frame, start)?);
+            Ok(())
+        })();
+        if let Err(error) = step {
+            let now = session.snapshot();
+            if now.phase == MediaPhase::Closing {
+                break Ok(());
+            }
+            if now.generation != req.generation
+                || error == MediaError::Stale
+                || updates.has_changed().unwrap_or(true)
+            {
+                continue;
+            }
+            break Err(error);
+        }
+    };
+    let cleanup = renderer.map_or(Ok(()), Renderer::close);
+    result.and(cleanup)
+}
