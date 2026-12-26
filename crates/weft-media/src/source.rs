@@ -24,6 +24,13 @@ pub trait MediaSource: SendOutsideWasm + SyncOutsideWasm + 'static {
         false
     }
 
+    /// Byte offsets of fragment headers for a seekable, indexed source.
+    /// A decoder may look ahead at these offsets under the normal prefetch
+    /// budget. Offsets carry no media bytes or authorization.
+    fn fragment_starts(&self) -> Vec<u64> {
+        Vec::new()
+    }
+
     fn read_at(
         &self,
         offset: u64,

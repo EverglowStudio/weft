@@ -12,7 +12,7 @@ use tokio::runtime::Handle;
 use tokio_util::sync::CancellationToken;
 
 pub const MAX_READ: usize = 256 * 1024;
-pub(super) const PREFIX: &str = "weft-input://";
+pub(crate) const PREFIX: &str = "weft-input://";
 static INPUTS: Mutex<BTreeMap<String, Weak<Input>>> = Mutex::new(BTreeMap::new());
 
 type Read = Pin<Box<dyn Future<Output = Result<Vec<u8>>> + Send>>;

@@ -4984,7 +4984,16 @@ fn open_format_context(uri: &str) -> Result<FormatContext> {
 
 fn open_source_format_context(source: Box<dyn MediaSource>) -> Result<FormatContext> {
     install_ffmpeg_log_capture();
-    let uri = CString::new(source.uri()).map_err(|_| FfmpegError::InteriorNul)?;
+    // A controlled cursor is an anonymous seekable byte stream. Keep its
+    // registration key in the Rust probe only. MOV treats an unknown URL
+    // scheme as network I/O and can grow both the AVIO buffer and forward
+    // seek threshold to several MiB, defeating our bounded range scheduler.
+    let name = if source.uri().starts_with(crate::source::controlled::PREFIX) {
+        ""
+    } else {
+        source.uri()
+    };
+    let uri = CString::new(name).map_err(|_| FfmpegError::InteriorNul)?;
     let avio = CustomAvio::new(source)?;
     let format_context = unsafe { sys::avformat_alloc_context() };
     if format_context.is_null() {

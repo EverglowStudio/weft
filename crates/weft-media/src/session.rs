@@ -65,6 +65,10 @@ impl MediaSession {
         self.shared.source.reuse_decoder_blocks()
     }
 
+    pub fn fragment_starts(&self) -> Vec<u64> {
+        self.shared.source.fragment_starts()
+    }
+
     /// Independent coalescing state consumers do not retain the session.
     pub fn states(&self) -> BoxStream<'static, MediaState> {
         let mut receiver = self.shared.states.subscribe();

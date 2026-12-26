@@ -27,14 +27,20 @@ impl Blocks {
         };
         let step = READ_BLOCK_BYTES as u64;
         let sequential = base == 0 || self.ready.back().is_some_and(|(at, _)| *at + step == base);
-        if !sequential {
-            self.pending.clear();
-            return Ok(task);
-        }
+        let next_blocks = match reader.probe_order.binary_search_by_key(&base, |v| v.0) {
+            Ok(i) if !sequential || base == 0 => reader.probe_order[i].1,
+            _ if sequential => [base + step, base + 2 * step],
+            _ => [reader.size; 2],
+        };
+        // A short fragment header can straddle the end of a block. Preserve
+        // the next probe while the demuxer reads the rest of this header.
+        self.pending.retain(|(at, _)| {
+            next_blocks.contains(at)
+                || (sequential && reader.probe_order.binary_search_by_key(at, |v| v.0).is_ok())
+        });
         // These are ordinary session reads. Dropping an obsolete prediction
         // cancels the request and the session owns its actual drain.
-        for ahead in 1..=MAX_PREFETCH_IN_FLIGHT {
-            let next = base + step * ahead as u64;
+        for next in next_blocks {
             if next >= reader.size || self.pending.len() >= MAX_PREFETCH_IN_FLIGHT {
                 break;
             }
@@ -61,8 +67,34 @@ pub(super) struct Reader {
     session: Arc<MediaSession>,
     generation: Generation,
     size: u64,
+    probe_order: Vec<(u64, [u64; 2])>,
     blocks: Option<Arc<Mutex<Option<Blocks>>>>,
     done: CancellationToken,
+}
+
+// Fragmented inputs probe the first and last blocks, then walk fragment
+// headers. Predict those sparse reads only during non-sequential access.
+fn header_windows(starts: Vec<u64>, size: u64) -> Vec<(u64, [u64; 2])> {
+    if starts.is_empty() || size == 0 {
+        return Vec::new();
+    }
+    let step = READ_BLOCK_BYTES as u64;
+    let last = (size - 1) / step * step;
+    if last == 0 {
+        return Vec::new();
+    }
+    let mut order = vec![0, last];
+    order.extend(
+        starts
+            .into_iter()
+            .map(|v| v / step * step)
+            .filter(|v| *v > 0 && *v < last),
+    );
+    order.dedup();
+    order.extend([size; 2]);
+    let mut blocks: Vec<_> = order.windows(3).map(|v| (v[0], [v[1], v[2]])).collect();
+    blocks.sort_unstable_by_key(|v| v.0);
+    blocks
 }
 
 impl Reader {
@@ -97,6 +129,7 @@ impl Reader {
             blocks
         });
         Self {
+            probe_order: header_windows(session.fragment_starts(), source.size),
             session,
             generation,
             size: source.size,
@@ -179,6 +212,22 @@ impl Drop for Reader {
 mod tests {
     use super::*;
     use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[test]
+    fn fragment_headers_are_sparse_and_bounded_by_eof() {
+        let b = READ_BLOCK_BYTES as u64;
+        let end = b * 9 + 137;
+        assert!(header_windows(vec![], end).is_empty());
+        assert_eq!(
+            header_windows(vec![84, 2 * b, 2 * b + 10, 6 * b + 3, end - 1], end),
+            vec![
+                (0, [9 * b, 2 * b]),
+                (2 * b, [6 * b, end]),
+                (6 * b, [end, end]),
+                (9 * b, [2 * b, 6 * b])
+            ]
+        );
+    }
 
     #[derive(Default)]
     struct Source {

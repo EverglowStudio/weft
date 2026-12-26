@@ -10,7 +10,8 @@ the embedded [font notice](crates/erika/assets/NOTICE.md) and its
 The workspace includes the three runtime crates and their source assets.
 Upstream applications, example programs, test recordings and tests that
 embed the recording are omitted. Local changes include a controlled reader,
-interruptible source registration, controlled subtitle access, timestamp
+interruptible source registration, anonymous AVIO for controlled byte
+streams to preserve explicit seek windows, controlled subtitle access, timestamp
 correction for transport streams, bounded EOF draining to preserve seek
 targets in reordered video, display headroom and surround layout selection.
 XML identifiers use format terminology. The build scripts use
