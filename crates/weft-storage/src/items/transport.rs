@@ -116,13 +116,6 @@ fn validate_manifest(key: &ItemSpaceKey, m: &ItemManifest) -> ItemResult<Vec<u8>
     {
         return Err(ItemError::InvalidBatch);
     }
-    crdt::encode_version(&m.base_version)?;
-    if m.writer.counter == 0
-        || m.writer.counter > i32::MAX as u32
-        || crdt::prefix(&m.base_version, m.writer.peer_id).checked_add(1) != Some(m.writer.counter)
-    {
-        return Err(ItemError::InvalidVersion);
-    }
     if m.parts.is_empty()
         || m.parts.len() > MAX_ITEM_MANIFEST_PARTS
         || m.command_outcome.len() > MAX_ITEM_INTENT_OUTCOME_BYTES
@@ -131,6 +124,7 @@ fn validate_manifest(key: &ItemSpaceKey, m: &ItemManifest) -> ItemResult<Vec<u8>
     {
         return Err(ItemError::Capacity);
     }
+    m.validate_writer()?;
     let mut seen = BTreeSet::new();
     for dep in &m.dependencies {
         crdt::node_id(dep)?;
@@ -574,7 +568,7 @@ impl Store {
                     .exec_without_returning(tx)
             )?;
         }
-        let version = crdt::decode_version(&row.applied_version)?;
+        let version = crdt::decode_space_version(&row.applied_version)?;
         if crdt::prefix(&version, m.writer.peer_id).checked_add(1) != Some(m.writer.counter)
             || !crdt::dominates(&version, &m.base_version)
             || !missing_dependencies(tx, key, &m).await?.is_empty()
@@ -976,7 +970,7 @@ impl Store {
                 .limit(limit as u64 + 1)
                 .into_tuple::<String>()
                 .all(&tx))?;
-            let version = crdt::decode_version(&row.applied_version)?;
+            let version = crdt::decode_space_version(&row.applied_version)?;
             let mut entries = Vec::new();
             let mut through = after.to_owned();
             let mut bytes = bounded_json(

@@ -15,6 +15,9 @@ pub const MAX_ITEM_PROPERTIES_BYTES: usize = 16 * 1024;
 /// This is a representation bound, not a product quota or a tested filesystem capacity.
 pub const MAX_ITEM_FILE_BYTES: u64 = i64::MAX as u64;
 pub const MAX_SPACE_PEERS: usize = 1024;
+// One independent installation per definition, retained in the causal history.
+const MAX_SCHEMA_WRITERS: usize = 1024;
+pub(super) const SCHEMA_WRITER_BIT: u64 = 1 << 63;
 pub const MAX_ITEM_CACHE_DOCS: usize = 40;
 pub const MAX_ITEM_CACHE_BYTES: usize = 64 * 1024 * 1024;
 /// Recovery discovery fails with Capacity rather than silently omitting selected scopes.
@@ -56,6 +59,28 @@ pub struct ItemPeerVersion {
     pub counter: u32,
 }
 pub type ItemVersion = Vec<ItemPeerVersion>;
+
+/// Organization prefixes are sorted by peer, with single-use declarations last.
+/// A reference alone never advances a prefix. Admission checks the writer's manifest.
+pub fn valid_space_version(version: &[ItemPeerVersion]) -> bool {
+    if version.len() > MAX_SPACE_PEERS + MAX_SCHEMA_WRITERS {
+        return false;
+    }
+    let ordinary = version.partition_point(|v| v.peer_id < SCHEMA_WRITER_BIT);
+    ordinary <= MAX_SPACE_PEERS
+        && version.len() - ordinary <= MAX_SCHEMA_WRITERS
+        && version[ordinary..]
+            .iter()
+            .all(|v| v.counter == 1 && v.peer_id != u64::MAX)
+        && valid_prefixes(version)
+}
+
+pub(super) fn valid_prefixes(version: &[ItemPeerVersion]) -> bool {
+    version
+        .iter()
+        .all(|v| (1..=i32::MAX as u32).contains(&v.counter))
+        && version.windows(2).all(|v| v[0].peer_id < v[1].peer_id)
+}
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ItemSpaceState {

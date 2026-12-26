@@ -213,7 +213,9 @@ The response is the existing `ItemList`: the anchor is first, `has_more` uses on
 
 ### Organization transactions, versions and transport
 
-A logical writer is the persistent `ItemSpaceState.peer_id` for this database/space. Organization `ItemVersion` counters are contiguous applied **operation prefixes** starting at one, not native Loro counters and not a union of VVs from different documents. A manifest's writer counter is its own base prefix plus one. Application requires that exact preceding local writer prefix, dominance of the entire base version, every explicit manifest dependency, every verified fragment, and no native Loro pending imports. Body `ItemVersion` keeps its existing single-document native VV semantics.
+Ordinary commands use the persistent `ItemSpaceState.peer_id` for this database/space (high bit clear). Independent schema installations use deterministic one-operation writers (high bit set, excluding Loro's reserved `u64::MAX`). Their manifests have no base or dependencies and bind the writer, batch, created Item IDs and owned Item shards to the command digest. Repeated installations with the same command and payload share a single prefix. Ordinary commands retain the complete causal base, including declarations. The writer partition is part of the stored and replicated format. Recreate spaces that used unpartitioned writer IDs before synchronizing.
+
+Organization `ItemVersion` counters are contiguous applied **operation prefixes** starting at one, not native Loro counters and not a union of VVs from different documents. A manifest's writer counter is its own base prefix plus one. Application requires that exact preceding local writer prefix, dominance of the entire base version, every explicit manifest dependency, every verified fragment, and no native Loro pending imports. Body `ItemVersion` keeps its existing single-document native VV semantics.
 
 Each space persists a random UUID journal `epoch` even when first read while empty. Reopen preserves it; a different database or space gets another epoch. This is a local cursor incarnation, never replicated business identity. `head` numbers first durable manifests; orphan chunks do not allocate a manifest position. `change_head` numbers actual application, so a pending batch received at an old journal sequence still publishes a new change when it finally applies. `item_changes` returns bounded shard invalidation hints. `item_page` and `item_changes` require the matching epoch once `after > 0`; a mismatched epoch or cursor beyond the head returns `InvalidPage`.
 
@@ -235,7 +237,7 @@ Reordering a visible Entry before or after itself is a successful no-op. Command
 | Transaction candidates / fragment assembly | 256 MiB candidate checkpoints / 64 MiB assembled Updates / 128 wire parts |
 | One fragment or checkpoint | 8 MiB; no shallow pruning, automatic rebalancing or history GC |
 | One command / manifest | 4 MiB command JSON / 1 MiB manifest JSON; at most 1024 mutations and created identities |
-| Dependencies / heads | 512 explicit dependency hints per manifest. Shard heads track concurrent writers, up to 1024 logical writers per space. |
+| Dependencies / heads | 512 explicit dependency hints per manifest. Shard heads track concurrent writers. Each space allows 1024 database writers and 1024 independent schema installation writers. Both limits apply to retained history. |
 | Manifest page | 128 entries and 4 MiB cumulative actual manifest JSON; at most 129 small headers fetched before selecting payloads |
 | Pending page | 128 entries and 4 MiB serialized full pending-page JSON, including cursor/framing overhead |
 | Position / equal-key repair | 256 bytes / 128 neighboring entries, within the transaction budget |

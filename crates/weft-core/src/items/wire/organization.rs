@@ -40,13 +40,7 @@ pub(super) fn valid_epoch(value: &str) -> bool {
     uuid::Uuid::parse_str(value).is_ok_and(|id| id.to_string() == value)
 }
 
-pub(super) fn valid_versions(value: &ItemVersion) -> bool {
-    value.len() <= MAX_SPACE_PEERS
-        && value
-            .iter()
-            .all(|v| v.counter > 0 && v.counter <= i32::MAX as u32)
-        && value.windows(2).all(|v| v[0].peer_id < v[1].peer_id)
-}
+pub(super) use weft_storage::items::valid_space_version as valid_versions;
 
 fn valid_hash(value: &str) -> bool {
     value.len() == 64
@@ -58,16 +52,8 @@ fn valid_hash(value: &str) -> bool {
 fn validate_manifest(value: &ItemManifest) -> Result<(), ConnectError> {
     let mut docs = BTreeSet::new();
     let mut deps = BTreeSet::new();
-    let previous = value
-        .base_version
-        .iter()
-        .find(|v| v.peer_id == value.writer.peer_id)
-        .map_or(0, |v| v.counter);
     if value.schema_version != ITEM_ORGANIZATION_SCHEMA_VERSION
         || !valid_epoch(&value.batch_id)
-        || !valid_versions(&value.base_version)
-        || value.writer.counter != previous.saturating_add(1)
-        || value.writer.counter > i32::MAX as u32
         || value.command_digest.len() != 32
         || value.command_outcome.len() > MAX_ITEM_INTENT_OUTCOME_BYTES
         || value.parts.is_empty()
@@ -89,7 +75,7 @@ fn validate_manifest(value: &ItemManifest) -> Result<(), ConnectError> {
     {
         return Err(error(ItemError::InvalidBatch));
     }
-    Ok(())
+    value.validate_writer().map_err(error)
 }
 
 fn validate_chunk(value: &ItemFragmentChunk) -> Result<(), ConnectError> {

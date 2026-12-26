@@ -512,3 +512,110 @@ async fn recovery_prefetch_later_error_rolls_back_the_entire_transaction() {
     );
     target.close().await.unwrap();
 }
+
+#[test]
+fn organization_writer_budgets_are_independent() {
+    let writers = |start, count| {
+        (0..count).map(move |n| ItemPeerVersion {
+            peer_id: start + n,
+            counter: 1,
+        })
+    };
+    let version: Vec<_> = writers(0, 1024)
+        .chain(writers(SCHEMA_WRITER_BIT, 1024))
+        .collect();
+    let encoded = crdt::encode_space_version(&version).unwrap();
+    assert_eq!(crdt::decode_space_version(&encoded).unwrap(), version);
+    for start in [0, SCHEMA_WRITER_BIT] {
+        let overflow: Vec<_> = writers(start, 1025).collect();
+        assert_eq!(
+            crdt::encode_space_version(&overflow),
+            Err(ItemError::InvalidVersion)
+        );
+    }
+    let mut invalid = version;
+    invalid.last_mut().unwrap().counter = 2;
+    assert_eq!(
+        crdt::encode_space_version(&invalid),
+        Err(ItemError::InvalidVersion)
+    );
+    // A body peer uses the entire native ID range and can advance past one.
+    assert!(crdt::encode_version(&invalid[2047..]).is_ok());
+}
+
+#[tokio::test]
+async fn ordinary_manifests_cannot_claim_the_declaration_budget() {
+    let store = Store::open("sqlite::memory:").await.unwrap();
+    let key = key();
+    let mut m = manifest(&store, &key).await;
+    m.writer.peer_id |= SCHEMA_WRITER_BIT;
+    m.parts[0].allocation_owner = m.writer.peer_id;
+    let remote = Store::open("sqlite::memory:").await.unwrap();
+    assert_eq!(
+        remote.item_receive_manifest(&key, &m).await,
+        Err(ItemError::Conflict)
+    );
+    assert_eq!(remote.item_state(&key).await.unwrap().head, 0);
+}
+
+#[tokio::test]
+async fn independent_declarations_leave_room_for_both_database_writers() {
+    let a = Store::open("sqlite::memory:").await.unwrap();
+    let b = Store::open("sqlite::memory:").await.unwrap();
+    let key = key();
+    for index in 0..1023 {
+        let name = format!("type-{index}");
+        let definition = serde_json::json!({"name": name});
+        let plan = [
+            ItemMutation::Create {
+                temp_id: "schema-0".into(),
+                kind: ItemContentKind::Metadata,
+                types: vec![TYPE_SCHEMA_TYPE.into()],
+                title: name.clone(),
+                properties: [(SCHEMA_DEFINITION_PROPERTY.into(), definition.clone())].into(),
+                file: None,
+            },
+            ItemMutation::EditProperties {
+                item: ItemRef::Temp("schema-0".into()),
+                mutations: vec![ItemPropertyMutation::MapSet {
+                    path: vec![],
+                    key: SCHEMA_DEFINITION_PROPERTY.into(),
+                    value: ItemPropertyValue::Atomic(definition),
+                }],
+            },
+        ];
+        let left = a.item_mutate(&key, &name, None, &plan).await.unwrap();
+        let right = b.item_mutate(&key, &name, None, &plan).await.unwrap();
+        assert_eq!(left.receipt.batch_id, right.receipt.batch_id);
+    }
+    let left = a
+        .item_mutate(&key, "left", None, &[create("left")])
+        .await
+        .unwrap();
+    let right = b
+        .item_mutate(&key, "right", None, &[create("right")])
+        .await
+        .unwrap();
+    for (source, target, batch) in [
+        (&a, &b, left.receipt.batch_id),
+        (&b, &a, right.receipt.batch_id),
+    ] {
+        let m = source.item_manifest(&key, &batch).await.unwrap().unwrap();
+        assert_eq!(m.base_version.len(), 1023);
+        target.item_receive_manifest(&key, &m).await.unwrap();
+        for part in m.parts {
+            let chunk = source
+                .item_fragment(&key, &batch, &part.doc_id, 0)
+                .await
+                .unwrap()
+                .unwrap();
+            target.item_receive_fragment(&key, &chunk).await.unwrap();
+        }
+    }
+    let version = a.item_state(&key).await.unwrap().applied_version;
+    assert_eq!(version.len(), 1025);
+    assert_eq!(version, b.item_state(&key).await.unwrap().applied_version);
+    a.item_mutate(&key, "next", Some(&version), &[create("next")])
+        .await
+        .unwrap();
+}

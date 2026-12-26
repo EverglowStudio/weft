@@ -172,18 +172,23 @@ pub(super) fn version(vv: &VersionVector) -> ItemResult<ItemVersion> {
     Ok(result)
 }
 pub(super) fn encode_version(version: &[ItemPeerVersion]) -> ItemResult<Vec<u8>> {
-    if version.len() > MAX_SPACE_PEERS {
+    if version.len() > MAX_SPACE_PEERS || !valid_prefixes(version) {
         return Err(ItemError::InvalidVersion);
     }
-    let mut previous = None;
-    for v in version {
-        if v.counter == 0 || v.counter > i32::MAX as u32 || previous.is_some_and(|p| p >= v.peer_id)
-        {
-            return Err(ItemError::InvalidVersion);
-        }
-        previous = Some(v.peer_id);
+    serde_json::to_vec(version).map_err(|_| ItemError::InvalidVersion)
+}
+pub(super) fn encode_space_version(version: &[ItemPeerVersion]) -> ItemResult<Vec<u8>> {
+    if !valid_space_version(version) {
+        return Err(ItemError::InvalidVersion);
     }
     serde_json::to_vec(version).map_err(|_| ItemError::InvalidVersion)
+}
+pub(super) fn decode_space_version(bytes: &[u8]) -> ItemResult<ItemVersion> {
+    let version: ItemVersion = serde_json::from_slice(bytes).map_err(|_| ItemError::Schema)?;
+    if !valid_space_version(&version) {
+        return Err(ItemError::Schema);
+    }
+    Ok(version)
 }
 pub(super) fn decode_version(bytes: &[u8]) -> ItemResult<ItemVersion> {
     let version: ItemVersion = serde_json::from_slice(bytes).map_err(|_| ItemError::Schema)?;

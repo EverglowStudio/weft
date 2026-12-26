@@ -226,6 +226,60 @@ fn schema_uuid(digest: &[u8], role: &[u8], name: &str) -> uuid::Uuid {
     uuid::Builder::from_custom_bytes(bytes).into_uuid()
 }
 
+fn schema_peer(digest: &[u8]) -> u64 {
+    // Loro reserves u64::MAX. Keep the high bit set and exclude that sentinel.
+    let prefix = u64::from_be_bytes(digest[..8].try_into().expect("fixed digest prefix"));
+    SCHEMA_WRITER_BIT | (prefix % (SCHEMA_WRITER_BIT - 1))
+}
+
+impl ItemManifest {
+    /// Only a deterministic, self-contained installation can claim a declaration prefix.
+    pub fn validate_writer(&self) -> ItemResult<()> {
+        let peer = self.writer.peer_id;
+        if !valid_space_version(&self.base_version)
+            || self.writer.counter > i32::MAX as u32
+            || crdt::prefix(&self.base_version, peer) + 1 != self.writer.counter
+        {
+            return Err(ItemError::InvalidVersion);
+        }
+        if peer < SCHEMA_WRITER_BIT {
+            return Ok(());
+        }
+        if !self.base_version.is_empty()
+            || !self.dependencies.is_empty()
+            || !self.command_outcome.is_empty()
+            || self.created_items.is_empty()
+            || !self.created_edges.is_empty()
+            || self.command_digest.len() != 32
+        {
+            return Err(ItemError::InvalidBatch);
+        }
+        let digest = &self.command_digest;
+        if schema_peer(digest) != peer
+            || schema_uuid(digest, b"batch", "").to_string() != self.batch_id
+            || self
+                .created_items
+                .iter()
+                .any(|(temp, id)| schema_uuid(digest, b"item", temp).to_string() != *id)
+        {
+            return Err(ItemError::Conflict);
+        }
+        let shards: BTreeSet<_> = self
+            .created_items
+            .keys()
+            .map(|temp| schema_uuid(digest, b"shard", temp).to_string())
+            .collect();
+        if self.parts.iter().any(|part| {
+            part.kind != ItemShardKind::Items
+                || part.allocation_owner != peer
+                || !shards.contains(&part.doc_id)
+        }) {
+            return Err(ItemError::InvalidBatch);
+        }
+        Ok(())
+    }
+}
+
 struct MutationPlan<'a> {
     key: &'a ItemSpaceKey,
     command_id: &'a str,
@@ -262,7 +316,9 @@ impl<'a> MutationPlan<'a> {
         if records.len() > MAX_ITEM_MUTATIONS {
             return Err(ItemError::Capacity);
         }
-        let expected = expected_version.map(crdt::encode_version).transpose()?;
+        let expected = expected_version
+            .map(crdt::encode_space_version)
+            .transpose()?;
         // All submitted plans retain the ordinary serialized command budget.
         let plan_digest = transport::bounded_json_blake3(
             &(key, command_id, expected_version, mutations),
@@ -438,14 +494,10 @@ impl Store {
             && mutations.chunks(2).all(schema_declaration);
         let (base_version, peer, batch_uuid) = if schema {
             let batch = schema_uuid(&digest, b"batch", "");
-            (
-                vec![],
-                u64::from_be_bytes(digest[..8].try_into().expect("fixed digest prefix")),
-                batch,
-            )
+            (vec![], schema_peer(&digest), batch)
         } else {
             (
-                crdt::decode_version(&row.applied_version)?,
+                crdt::decode_space_version(&row.applied_version)?,
                 row.peer_id.parse().map_err(|_| ItemError::Schema)?,
                 uuid::Uuid::now_v7(),
             )

@@ -96,15 +96,7 @@ fn validate_state(key: &ItemSpaceKey, value: &ItemSpaceState) -> Result<(), Conn
     if &value.key != key
         || uuid::Uuid::parse_str(&value.epoch).is_err()
         || value.change_head > value.head
-        || value.applied_version.len() > MAX_SPACE_PEERS
-        || value
-            .applied_version
-            .iter()
-            .any(|v| v.counter == 0 || v.counter > i32::MAX as u32)
-        || value
-            .applied_version
-            .windows(2)
-            .any(|v| v[0].peer_id >= v[1].peer_id)
+        || !valid_space_version(&value.applied_version)
     {
         return Err(invalid("organization state context mismatch"));
     }
@@ -971,6 +963,33 @@ mod tests {
             item_count: 0,
             edge_count: 0,
         }
+    }
+
+    #[test]
+    fn organization_state_preserves_both_writer_budgets_over_the_wire() {
+        let mut value = state();
+        value.applied_version = [0, 1u64 << 63]
+            .into_iter()
+            .flat_map(|base| {
+                (0..1024).map(move |n| ItemPeerVersion {
+                    peer_id: base + n,
+                    counter: 1,
+                })
+            })
+            .collect();
+        value.head = 2048;
+        value.change_head = 2048;
+        value.pending = 0;
+        assert!(validate_state(&value.key, &value).is_ok());
+        let wire = crate::proto::weft::items::v1::SpaceState::try_from(value.clone()).unwrap();
+        let json = serde_json::to_vec(&wire).unwrap();
+        let decoded: crate::proto::weft::items::v1::SpaceState =
+            serde_json::from_slice(&json).unwrap();
+        assert_eq!(ItemSpaceState::try_from(decoded).unwrap(), value);
+        value.applied_version[1024].peer_id = 1024;
+        assert!(validate_state(&value.key, &value).is_err());
+        let wire = crate::proto::weft::items::v1::SpaceState::try_from(value).unwrap();
+        assert!(ItemSpaceState::try_from(wire).is_err());
     }
 
     #[test]

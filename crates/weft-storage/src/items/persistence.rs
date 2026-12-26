@@ -112,10 +112,10 @@ async fn lock_space_inner(
         workspace_id: Set(key.workspace_id.clone()),
         schema_version: Set(super::schema::SCHEMA_VERSION),
         epoch: Set(uuid::Uuid::now_v7().to_string()),
-        peer_id: Set(loro::LoroDoc::new().peer_id().to_string()),
+        peer_id: Set((loro::LoroDoc::new().peer_id() & !SCHEMA_WRITER_BIT).to_string()),
         head: Set(0),
         change_head: Set(0),
-        applied_version: Set(crdt::encode_version(&[])?),
+        applied_version: Set(crdt::encode_space_version(&[])?),
         pending: Set(0),
         recover_after: Set(String::new()),
         raw_bytes: Set(0),
@@ -178,7 +178,9 @@ pub(super) async fn lock_space_for_rebuild(
     lock_space_inner(tx, key, true).await
 }
 pub(super) fn state_for_rebuild(row: &space::Model) -> ItemResult<ItemSpaceState> {
-    if row.schema_version != super::schema::SCHEMA_VERSION
+    let peer_id = row.peer_id.parse().map_err(|_| ItemError::Schema)?;
+    if peer_id >= SCHEMA_WRITER_BIT
+        || row.schema_version != super::schema::SCHEMA_VERSION
         || crdt::node_id(&row.epoch).is_err()
         || row.head < 0
         || row.change_head < 0
@@ -198,10 +200,10 @@ pub(super) fn state_for_rebuild(row: &space::Model) -> ItemResult<ItemSpaceState
     Ok(ItemSpaceState {
         key: key_of(row),
         epoch: row.epoch.clone(),
-        peer_id: row.peer_id.parse().map_err(|_| ItemError::Schema)?,
+        peer_id,
         head: row.head as u64,
         change_head: row.change_head as u64,
-        applied_version: crdt::decode_version(&row.applied_version)?,
+        applied_version: crdt::decode_space_version(&row.applied_version)?,
         pending: row.pending as u32,
         item_count: row.item_count as u64,
         edge_count: row.edge_count as u64,
@@ -578,7 +580,7 @@ pub(super) async fn applied(
     batch: &mut operation::Model,
     m: &ItemManifest,
 ) -> ItemResult<()> {
-    let mut version = crdt::decode_version(&row.applied_version)?;
+    let mut version = crdt::decode_space_version(&row.applied_version)?;
     if crdt::prefix(&version, m.writer.peer_id).checked_add(1) != Some(m.writer.counter)
         || !crdt::dominates(&version, &m.base_version)
     {
@@ -591,7 +593,7 @@ pub(super) async fn applied(
             version.sort_by_key(|v| v.peer_id);
         }
     }
-    row.applied_version = crdt::encode_version(&version)?;
+    row.applied_version = crdt::encode_space_version(&version)?;
     row.change_head = row.change_head.checked_add(1).ok_or(ItemError::Capacity)?;
     row.pending = row.pending.checked_sub(1).ok_or(ItemError::Schema)?;
     batch.durable = true;
