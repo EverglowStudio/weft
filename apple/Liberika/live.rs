@@ -68,6 +68,7 @@ pub struct Player {
     session: Arc<MediaSession>,
     layer: Arc<Layer>,
     display: watch::Sender<Option<Display>>,
+    comments: watch::Sender<Option<Arc<String>>>,
     observations: watch::Receiver<Observations>,
 }
 
@@ -105,7 +106,7 @@ impl Player {
         width: u32,
         height: u32,
         scale: f64,
-        sidecars: Sidecars,
+        mut sidecars: Sidecars,
     ) -> MediaResult<Self> {
         if sidecars
             .subtitle
@@ -123,6 +124,7 @@ impl Player {
         // The first display-link sample also confirms that UIKit mounted the layer.
         // A request can arrive earlier, including while the old episode is draining.
         let (display, frames) = watch::channel(None);
+        let (comments, timelines) = watch::channel(sidecars.comments_xml.take().map(Arc::new));
         let (stats, observations) = watch::channel(Observations::default());
         let (updates, changes) = watch::channel(None);
         let layer = Arc::new(Layer::new());
@@ -158,7 +160,7 @@ impl Player {
         let surface = layer.clone();
         handle.spawn_blocking(move || {
             let task = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                pump(&owner, surface, changes, frames, stats, sidecars)
+                pump(&owner, surface, changes, frames, stats, sidecars, timelines)
             }))
             .unwrap_or(Err(MediaError::Worker));
             let mut result = MediaCloseResult::default();
@@ -177,6 +179,7 @@ impl Player {
         Ok(Self {
             session,
             display,
+            comments,
             layer,
             observations,
         })
@@ -188,6 +191,23 @@ impl Player {
     }
     pub fn observations(&self) -> Observations {
         *self.observations.borrow()
+    }
+
+    /// Queue the latest timeline for this player only. Parsing and presenter
+    /// mutation happen on the render worker, including while a seek is opening.
+    pub fn set_comments(&self, xml: Option<String>) -> MediaResult<()> {
+        if xml.as_ref().is_some_and(|s| s.len() > 8 << 20) {
+            return Err(MediaError::InvalidInput);
+        }
+        if matches!(
+            self.session.snapshot().phase,
+            MediaPhase::Closing | MediaPhase::Closed
+        ) {
+            return Err(MediaError::Closed);
+        }
+        self.comments
+            .send(xml.map(Arc::new))
+            .map_err(|_| MediaError::Closed)
     }
 
     /// A newer deadline replaces an unprocessed one, including during a slow open.
@@ -267,10 +287,6 @@ impl Renderer {
         if let Some(text) = &subtitle {
             let track = backend(runtime.add_external_subtitle(text.uri()))?;
             backend(runtime.select_subtitle_track(Some(track.id)))?;
-        }
-        if let Some(xml) = &sidecars.comments_xml {
-            let timeline = backend(erika::danmaku::DanmakuTimeline::parse_auto(xml))?;
-            runtime.set_danmaku_timeline(timeline);
         }
         let tracks = runtime
             .tracks()
@@ -438,17 +454,23 @@ fn pump(
     mut frames: watch::Receiver<Option<Display>>,
     stats: watch::Sender<Observations>,
     sidecars: Sidecars,
+    mut comments: watch::Receiver<Option<Arc<String>>>,
 ) -> MediaResult<()> {
     let mut renderer: Option<Renderer> = None;
     let start = Instant::now();
     let mut applied = None;
     let result = loop {
         let wake = Handle::current().block_on(async {
-            tokio::select! {biased; change=updates.changed()=>change,frame=frames.changed()=>frame}
+            tokio::select! {
+                biased;
+                change = updates.changed() => change.map(|_| false),
+                change = comments.changed(), if renderer.is_some() => change.map(|_| true),
+                frame = frames.changed() => frame.map(|_| false),
+            }
         });
-        if wake.is_err() {
+        let Ok(comments_changed) = wake else {
             break Ok(());
-        }
+        };
         let Some(update) = updates.borrow_and_update().clone() else {
             continue;
         };
@@ -460,16 +482,31 @@ fn pump(
             continue;
         };
         let step = (|| {
-            if renderer
+            let reopen = renderer
                 .as_ref()
-                .is_none_or(|r| r.generation != req.generation)
-            {
+                .is_none_or(|r| r.generation != req.generation);
+            if reopen {
                 if let Some(previous) = renderer.take() {
                     previous.close()?
                 }
                 renderer = Some(Renderer::open(&layer, frame, &update, &sidecars)?);
             }
             let active = renderer.as_mut().ok_or(MediaError::Worker)?;
+            if reopen || comments_changed || comments.has_changed().unwrap_or(false) {
+                // Never hold a watch borrow across parsing or renderer work.
+                let xml = comments.borrow_and_update().clone();
+                let timeline = xml
+                    .as_ref()
+                    .and_then(|s| erika::danmaku::DanmakuTimeline::parse_auto(s).ok());
+                if comments.has_changed().unwrap_or(true) {
+                    return Ok(());
+                }
+                // Malformed optional input must not take down playback.
+                match timeline {
+                    Some(timeline) => active.runtime.set_danmaku_timeline(timeline),
+                    None => active.runtime.clear_danmaku(),
+                }
+            }
             if applied != Some(req.sequence) {
                 active.apply(session, req)?;
                 applied = Some(req.sequence);
