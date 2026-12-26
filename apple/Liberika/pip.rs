@@ -147,7 +147,12 @@ fn sample(rgba: &[u8], width: usize, height: usize, pts: Duration) -> MediaResul
             // just the active pixels of each row, never the alignment padding.
             for (y, row) in rgba.chunks_exact(width * 4).enumerate() {
                 let dst = std::slice::from_raw_parts_mut(base.add(y * stride), width * 4);
-                for (out, pixel) in dst.chunks_exact_mut(4).zip(row.chunks_exact(4)) {
+                for (out, pixel) in dst
+                    .as_chunks_mut::<4>()
+                    .0
+                    .iter_mut()
+                    .zip(row.as_chunks::<4>().0)
+                {
                     out.copy_from_slice(&[pixel[2], pixel[1], pixel[0], pixel[3]]);
                 }
             }

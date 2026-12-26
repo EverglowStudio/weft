@@ -129,34 +129,35 @@ fn sample(engine: &mut VideoPlaybackEngine, target: Duration, episode: &str) -> 
     let mut audio = None;
     let mut subtitle = false;
     while started.elapsed() < TIMEOUT {
-        if let Some(frame) = engine.tick()? {
-            if video.is_none() {
-                let pts = frame.pts.ok_or("missing video PTS")?;
-                assert!(pts.abs_diff(target) < Duration::from_millis(200));
-                let luma = frame.frame.luma_plane_view().ok_or("missing luma")?;
-                let sum: u64 = (0..luma.height())
-                    .map(|y| {
-                        luma.row(y as usize)
-                            .unwrap()
-                            .iter()
-                            .map(|&v| u64::from(v))
-                            .sum::<u64>()
-                    })
-                    .sum();
-                assert!(sum > 0);
-                println!(
-                    "{episode} video={pts:?} {}x{} {:?} luma={sum}",
-                    luma.width(),
-                    luma.height(),
-                    frame.decode_backend
-                );
-                video = Some(sum);
-            }
+        if let Some(frame) = engine.tick()?
+            && video.is_none()
+        {
+            let pts = frame.pts.ok_or("missing video PTS")?;
+            assert!(pts.abs_diff(target) < Duration::from_millis(200));
+            let luma = frame.frame.luma_plane_view().ok_or("missing luma")?;
+            let sum: u64 = (0..luma.height())
+                .map(|y| {
+                    luma.row(y as usize)
+                        .unwrap()
+                        .iter()
+                        .map(|&v| u64::from(v))
+                        .sum::<u64>()
+                })
+                .sum();
+            assert!(sum > 0);
+            println!(
+                "{episode} video={pts:?} {}x{} {:?} luma={sum}",
+                luma.width(),
+                luma.height(),
+                frame.decode_backend
+            );
+            video = Some(sum);
         }
-        if let Some(frame) = engine.tick_audio()? {
-            if audio.is_none() && frame.frame.samples.iter().any(|v| v.abs() > 0.0001) {
-                audio = frame.pts;
-            }
+        if let Some(frame) = engine.tick_audio()?
+            && audio.is_none()
+            && frame.frame.samples.iter().any(|v| v.abs() > 0.0001)
+        {
+            audio = frame.pts;
         }
         if let Some(frame) = engine.tick_subtitle()? {
             subtitle |= frame.frame.text.iter().any(|s| s.text.contains(episode));

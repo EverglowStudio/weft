@@ -253,10 +253,15 @@ impl Player {
                 // On Apple devices the overlay may own thread-local libass
                 // handles. Construct and drop the entire config on this thread.
                 let config = presenter_config(output_channels)?;
-                pump(
-                    &owner, surface, changes, frames, stats, sidecars, timelines, commands, output,
-                    config,
-                )
+                let inputs = PumpInputs {
+                    updates: changes,
+                    frames,
+                    stats,
+                    comments: timelines,
+                    audio: commands,
+                    pip: output,
+                };
+                pump(&owner, surface, inputs, sidecars, config)
             }))
             .unwrap_or(Err(MediaError::Worker));
             let result = task.unwrap_or_else(|error| renderer_result(Err(error), [Ok(()), Ok(())]));
@@ -731,18 +736,30 @@ fn renderer_result(playback: MediaResult<()>, cleanup: [MediaResult<()>; 2]) -> 
     }
 }
 
+struct PumpInputs {
+    updates: watch::Receiver<Option<Update>>,
+    frames: watch::Receiver<Option<Display>>,
+    stats: watch::Sender<Observations>,
+    comments: watch::Receiver<Option<Arc<String>>>,
+    audio: mpsc::Receiver<SetAudio>,
+    pip: watch::Receiver<Option<Arc<pip::Sink>>>,
+}
+
 fn pump(
     session: &Arc<MediaSession>,
     layer: Arc<Layer>,
-    mut updates: watch::Receiver<Option<Update>>,
-    mut frames: watch::Receiver<Option<Display>>,
-    stats: watch::Sender<Observations>,
+    inputs: PumpInputs,
     sidecars: Sidecars,
-    mut comments: watch::Receiver<Option<Arc<String>>>,
-    mut audio: mpsc::Receiver<SetAudio>,
-    mut pip: watch::Receiver<Option<Arc<pip::Sink>>>,
     config: PresenterConfig,
 ) -> MediaResult<MediaCloseResult> {
+    let PumpInputs {
+        mut updates,
+        mut frames,
+        stats,
+        mut comments,
+        mut audio,
+        mut pip,
+    } = inputs;
     enum Wake {
         Refresh,
         Comments,

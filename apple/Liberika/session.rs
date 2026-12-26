@@ -137,49 +137,47 @@ fn sample(session: &Arc<MediaSession>, request: BackendRequest) -> MediaResult<F
         if start.elapsed() > Duration::from_secs(10) {
             return Err(MediaError::Backend);
         }
-        if let Some(frame) = engine.tick().map_err(|_| MediaError::Backend)? {
-            if picture.is_none() {
-                let pts = frame.pts.ok_or(MediaError::Unsupported)?;
-                let plane = frame
-                    .frame
-                    .luma_plane_view()
-                    .ok_or(MediaError::Unsupported)?;
-                let mut sum = 0;
-                for row in 0..plane.height() {
-                    let bytes = plane.row(row as usize).ok_or(MediaError::Backend)?;
-                    sum += bytes.iter().map(|&v| u64::from(v)).sum::<u64>();
-                }
-                picture = Some((pts.as_micros() as u64, plane.width(), plane.height(), sum));
+        if let Some(frame) = engine.tick().map_err(|_| MediaError::Backend)?
+            && picture.is_none()
+        {
+            let pts = frame.pts.ok_or(MediaError::Unsupported)?;
+            let plane = frame
+                .frame
+                .luma_plane_view()
+                .ok_or(MediaError::Unsupported)?;
+            let mut sum = 0;
+            for row in 0..plane.height() {
+                let bytes = plane.row(row as usize).ok_or(MediaError::Backend)?;
+                sum += bytes.iter().map(|&v| u64::from(v)).sum::<u64>();
             }
+            picture = Some((pts.as_micros() as u64, plane.width(), plane.height(), sum));
         }
-        if has_audio {
-            if let Some(audio) = engine.tick_audio().map_err(|_| MediaError::Backend)? {
-                pcm_frames += audio.frame.frames;
-            }
+        if has_audio && let Some(audio) = engine.tick_audio().map_err(|_| MediaError::Backend)? {
+            pcm_frames += audio.frame.frames;
         }
-        if let Some((position_us, width, height, luma_sum)) = picture {
-            if !has_audio || pcm_frames > 0 {
-                if request.target.seek_us.is_some() {
-                    report(session, &request, BackendEvent::Seeked { position_us })?;
-                }
-                report(
-                    session,
-                    &request,
-                    BackendEvent::Playback {
-                        phase: MediaPhase::Playing,
-                        position_us,
-                        rate: 1.0,
-                    },
-                )?;
-                return Ok(FrameSample {
-                    generation: request.generation,
-                    pts_us: position_us,
-                    width,
-                    height,
-                    luma_sum,
-                    pcm_frames,
-                });
+        if let Some((position_us, width, height, luma_sum)) = picture
+            && (!has_audio || pcm_frames > 0)
+        {
+            if request.target.seek_us.is_some() {
+                report(session, &request, BackendEvent::Seeked { position_us })?;
             }
+            report(
+                session,
+                &request,
+                BackendEvent::Playback {
+                    phase: MediaPhase::Playing,
+                    position_us,
+                    rate: 1.0,
+                },
+            )?;
+            return Ok(FrameSample {
+                generation: request.generation,
+                pts_us: position_us,
+                width,
+                height,
+                luma_sum,
+                pcm_frames,
+            });
         }
         std::thread::sleep(Duration::from_millis(2));
     }
@@ -220,15 +218,14 @@ pub async fn decode_session(session: Arc<MediaSession>, seek_us: u64) -> MediaRe
         };
         let close = owner.command(MediaCommand::Close)?;
         let mut result = MediaCloseResult::default();
-        if let Err(error) = &samples {
-            if owner.snapshot().error.is_none()
-                && !matches!(
-                    error,
-                    MediaError::Cancelled | MediaError::Closed | MediaError::Stale
-                )
-            {
-                result.first_error = Some(error.clone());
-            }
+        if let Err(error) = &samples
+            && owner.snapshot().error.is_none()
+            && !matches!(
+                error,
+                MediaError::Cancelled | MediaError::Closed | MediaError::Stale
+            )
+        {
+            result.first_error = Some(error.clone());
         }
         report(&owner, &close, BackendEvent::Closed { result })?;
         samples
