@@ -1,5 +1,8 @@
-//! A display link supplies frame deadlines. The presenter, audio device, probe and
-//! decoder live on one blocking thread. Commands and revocation never wait behind AVIO.
+//! A display link or the PiP timer supplies frame deadlines. One blocking
+//! thread owns the presenter, output devices, probe and decoder. Session
+//! revocation runs separately, so it can interrupt blocked AVIO.
+#[path = "pip.rs"]
+mod pip;
 use crate::{register_session, report};
 use erika::{
     core::{MetalSurfaceHandle, PlatformSurface},
@@ -95,6 +98,8 @@ struct SetAudio {
 }
 
 pub struct Player {
+    pip_layer: std::sync::OnceLock<MediaResult<Arc<pip::Sink>>>,
+    pip: watch::Sender<Option<Arc<pip::Sink>>>,
     audio: mpsc::Sender<SetAudio>,
     session: Arc<MediaSession>,
     layer: Arc<Layer>,
@@ -154,6 +159,7 @@ impl Player {
         display(width, height, scale, 0.)?;
         // The first display-link sample also confirms that UIKit mounted the layer.
         // A request can arrive earlier, including while the old episode is draining.
+        let (pip, output) = watch::channel(None);
         let (audio, commands) = mpsc::channel(1);
         let (display, frames) = watch::channel(None);
         let (comments, timelines) = watch::channel(sidecars.comments_xml.take().map(Arc::new));
@@ -201,7 +207,7 @@ impl Player {
         handle.spawn_blocking(move || {
             let task = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 pump(
-                    &owner, surface, changes, frames, stats, sidecars, timelines, commands,
+                    &owner, surface, changes, frames, stats, sidecars, timelines, commands, output,
                 )
             }))
             .unwrap_or(Err(MediaError::Worker));
@@ -222,6 +228,8 @@ impl Player {
             session,
             display,
             audio,
+            pip_layer: Default::default(),
+            pip,
             comments,
             layer,
             observations,
@@ -232,6 +240,32 @@ impl Player {
     pub fn retained_layer(&self) -> u64 {
         self.layer.export()
     }
+
+    fn pip_sink(&self) -> MediaResult<Arc<pip::Sink>> {
+        if self.pip.is_closed() {
+            return Err(MediaError::Closed);
+        }
+        self.pip_layer
+            .get_or_init(|| pip::Sink::new().map(Arc::new))
+            .clone()
+    }
+
+    /// Transfer a distinct +1 AVSampleBufferDisplayLayer reference. The UI
+    /// mounts it and owns PiP controls but never enqueues or flushes samples.
+    pub fn retained_pip_layer(&self) -> MediaResult<u64> {
+        Ok(self.pip_sink()?.export())
+    }
+
+    /// Switch the same presenter between display-link and self-timed output.
+    pub fn set_pip_enabled(&self, enabled: bool) -> MediaResult<()> {
+        let sink = if enabled {
+            Some(self.pip_sink()?)
+        } else {
+            None
+        };
+        self.pip.send(sink).map_err(|_| MediaError::Closed)
+    }
+
     pub fn observations(&self) -> Observations {
         *self.observations.borrow()
     }
@@ -323,6 +357,10 @@ struct Renderer {
     capabilities: BackendCapabilities,
     size: (u32, u32, f64),
     rendered: u64,
+    pip_size: (u32, u32),
+    pip_frames: u64,
+    detached: bool,
+    next_capture: Instant,
     applied: Option<PlaybackTarget>,
     missing_seek: bool,
     #[cfg(all(test, target_os = "macos"))]
@@ -404,6 +442,10 @@ impl Renderer {
             capabilities,
             size: (screen.width, screen.height, screen.scale),
             rendered: 0,
+            pip_size: pip::size(video.params.width, video.params.height),
+            pip_frames: 0,
+            detached: false,
+            next_capture: Instant::now(),
             applied: None,
             missing_seek: update.request.target.seek_us.is_some(),
             #[cfg(all(test, target_os = "macos"))]
@@ -462,9 +504,20 @@ impl Renderer {
         req: &BackendRequest,
         screen: Display,
         start: Instant,
+        layer: &Layer,
+        output: Option<&pip::Sink>,
     ) -> MediaResult<Observations> {
         let size = (screen.width, screen.height, screen.scale);
-        if size != self.size {
+        if output.is_some() && !self.detached {
+            // Never wait on nextDrawable for an offscreen/background layer.
+            backend(self.runtime.detach_surface())?;
+            self.detached = true;
+        } else if output.is_none() && self.detached {
+            let metal = MetalSurfaceHandle::new(layer.0 as u64, size.0, size.1, size.2);
+            backend(self.runtime.attach_surface(PlatformSurface::Metal(metal)))?;
+            self.detached = false;
+            self.size = size;
+        } else if !self.detached && size != self.size {
             backend(self.runtime.resize_surface(size.0, size.1, size.2))?;
             self.size = size;
         }
@@ -472,18 +525,28 @@ impl Renderer {
             self.runtime
                 .render_tick_at(start.elapsed().as_secs_f64(), screen.target),
         )?;
+        if let Some(sink) = output {
+            let now = Instant::now();
+            if now >= self.next_capture {
+                self.next_capture = now + Duration::from_millis(66);
+                if objc2::rc::autoreleasepool(|_| sink.push(&mut self.runtime, self.pip_size))? {
+                    self.pip_frames += 1;
+                }
+            }
+        }
         let state = self.runtime.runtime_snapshot();
         let mut position_us = state.media_time.as_micros() as u64;
         if let Some(end) = self.capabilities.duration_us {
             position_us = position_us.min(end);
         }
-        if stats.rendered_video_frames > self.rendered {
+        let presented = stats.rendered_video_frames + self.pip_frames;
+        if presented > self.rendered {
             if self.missing_seek && session.snapshot().phase == MediaPhase::Seeking {
                 report(session, req, BackendEvent::Seeked { position_us })?;
                 self.missing_seek = false;
             }
             report(session, req, BackendEvent::Presented { position_us })?;
-            self.rendered = stats.rendered_video_frames;
+            self.rendered = presented;
         }
         let phase = if state.playing {
             MediaPhase::Playing
@@ -514,6 +577,7 @@ impl Renderer {
             subtitle_frames: stats.decoded_subtitle_frames,
             #[cfg(all(test, target_os = "macos"))]
             overlays: tests::Overlays {
+                pip_frames: self.pip_frames,
                 gain: tests::gain(&mut self.runtime),
                 open_id: self.open_id,
                 marker: self
@@ -531,7 +595,11 @@ impl Renderer {
     fn close(mut self) -> MediaResult<()> {
         self._registration.cancel();
         let closed = backend(self.runtime.close());
-        let detached = backend(self.runtime.detach_surface());
+        let detached = if self.detached {
+            Ok(())
+        } else {
+            backend(self.runtime.detach_surface())
+        };
         closed.and(detached)
     }
 }
@@ -545,6 +613,7 @@ fn pump(
     sidecars: Sidecars,
     mut comments: watch::Receiver<Option<Arc<String>>>,
     mut audio: mpsc::Receiver<SetAudio>,
+    mut pip: watch::Receiver<Option<Arc<pip::Sink>>>,
 ) -> MediaResult<()> {
     enum Wake {
         Refresh,
@@ -559,6 +628,8 @@ fn pump(
     let new_runtime = || backend(PresenterRuntime::new(PresenterConfig::default()));
     let start = Instant::now();
     let mut applied = None;
+    let mut output: Option<Arc<pip::Sink>> = None;
+    let mut deadline = start;
     let result = loop {
         let wake = Handle::current().block_on(async {
             tokio::select! {
@@ -566,7 +637,9 @@ fn pump(
                 change = updates.changed() => change.ok().map(|_| Wake::Refresh),
                 command = audio.recv() => command.map(Wake::Audio),
                 change = comments.changed(), if renderer.is_some() => change.ok().map(|_| Wake::Comments),
-                frame = frames.changed() => frame.ok().map(|_| Wake::Refresh),
+                change = pip.changed() => change.ok().map(|_| Wake::Refresh),
+                frame = frames.changed(), if output.is_none() => frame.ok().map(|_| Wake::Refresh),
+                _ = tokio::time::sleep_until(deadline.into()), if output.is_some() => Some(Wake::Refresh),
             }
         });
         let comments_changed = match wake {
@@ -606,6 +679,15 @@ fn pump(
             Some(Wake::Refresh) => false,
             Some(Wake::Comments) => true,
         };
+        let enabled = pip.borrow_and_update().clone();
+        if enabled.is_none()
+            && let Some(sink) = output.take()
+        {
+            sink.flush();
+        }
+        output = enabled;
+        // Advance from now, never run a backlog of missed background ticks.
+        deadline = Instant::now() + Duration::from_millis(33);
         let Some(update) = updates.borrow_and_update().clone() else {
             continue;
         };
@@ -613,8 +695,15 @@ fn pump(
         if req.target.intent == PlaybackIntent::Closed {
             break Ok(());
         }
-        let Some(frame) = *frames.borrow_and_update() else {
-            continue;
+        let frame = match (*frames.borrow_and_update(), output.is_some()) {
+            (Some(frame), false) => frame,
+            (_, true) => Display {
+                width: 640,
+                height: 360,
+                scale: 1.,
+                target: Instant::now(),
+            },
+            (None, false) => continue,
         };
         let step = (|| {
             let reopen = renderer
@@ -622,6 +711,9 @@ fn pump(
                 .is_none_or(|r| r.generation != req.generation);
             if reopen {
                 if let Some(previous) = renderer.take() {
+                    if let Some(sink) = &output {
+                        sink.flush();
+                    }
                     previous.close()?
                 }
                 let mut runtime = match pending.take() {
@@ -657,7 +749,14 @@ fn pump(
             if snap.generation != req.generation || updates.has_changed().unwrap_or(true) {
                 return Err(MediaError::Stale);
             }
-            stats.send_replace(active.tick(session, req, frame, start)?);
+            stats.send_replace(active.tick(
+                session,
+                req,
+                frame,
+                start,
+                &layer,
+                output.as_deref(),
+            )?);
             Ok(())
         })();
         if let Err(error) = step {
@@ -674,6 +773,9 @@ fn pump(
             break Err(error);
         }
     };
+    if let Some(sink) = output {
+        sink.flush();
+    }
     let cleanup = renderer.map_or(Ok(()), Renderer::close);
     result.and(cleanup)
 }
@@ -685,6 +787,7 @@ mod tests {
 
     #[derive(Clone, Copy, Debug, Default)]
     pub(super) struct Overlays {
+        pub pip_frames: u64,
         pub gain: f32,
         pub open_id: usize,
         pub marker: Option<char>,
@@ -920,5 +1023,111 @@ mod tests {
             assert_eq!(player.session.snapshot().budget, Default::default());
             assert_eq!(player.set_audio(false, 1.).await, Err(MediaError::Closed));
         }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[ignore = "requires macOS 14.4+, Metal and WEFT_SILENT_FIXTURE"]
+    async fn pip_layer_without_display_link() {
+        use objc2::{msg_send, runtime::AnyObject};
+        use std::sync::atomic::Ordering;
+        let path = std::env::var_os("WEFT_SILENT_FIXTURE").unwrap();
+        assert!(erika::ffmpeg::probe_path(&path).unwrap().audio.is_empty());
+        let session = MediaSession::open(Arc::new(LocalFileSource::open(path).unwrap())).unwrap();
+        let player = Player::attach(session.clone(), 640, 360, 1., Sidecars::default()).unwrap();
+        let raw = player.retained_pip_layer().unwrap();
+        // SAFETY: consume precisely the +1 returned to the host.
+        let layer = unsafe { Retained::from_raw(raw as *mut AnyObject) }.unwrap();
+        let sink = player.pip_sink().unwrap();
+        player.set_audio(true, 0.5).await.unwrap();
+        session.command(MediaCommand::Play).unwrap();
+        let initial = wait(&player, |s| s.overlays.subtitle).await;
+        player.set_pip_enabled(true).unwrap();
+        let started = Instant::now();
+        let until = async |generation: u64, count: u64| {
+            loop {
+                let sample = player.observations();
+                if sample.generation == generation && sample.overlays.pip_frames >= count {
+                    println!("{sample:?}");
+                    break sample;
+                }
+                assert!(
+                    started.elapsed() < Duration::from_secs(10),
+                    "timeout {sample:?} {:?}",
+                    session.snapshot().phase
+                );
+                sleep(Duration::from_millis(12)).await;
+            }
+        };
+        let active = until(initial.generation, 4).await;
+        assert_eq!(initial.overlays.open_id, active.overlays.open_id);
+        assert!(active.position_us > initial.position_us && active.overlays.subtitle);
+        assert_eq!(active.overlays.gain, 0.);
+        assert!(started.elapsed() >= Duration::from_millis(190));
+        // SAFETY: AVSampleBufferDisplayLayer on macOS 14.4 or newer.
+        let ready: bool = unsafe { msg_send![&*layer, isReadyForDisplay] };
+        assert!(ready);
+        session.command(MediaCommand::Pause).unwrap();
+        until(initial.generation, 7).await;
+        let before = sink.checksum.load(Ordering::Relaxed);
+        player.set_comments(xml('W')).unwrap();
+        until(initial.generation, 10).await;
+        let with_comments = sink.checksum.load(Ordering::Relaxed);
+        player.set_comments(None).unwrap();
+        until(initial.generation, 13).await;
+        let cleared = sink.checksum.load(Ordering::Relaxed);
+        println!("ready={ready} paused pixel sums {before} -> {with_comments} -> {cleared}");
+        assert_ne!(before, with_comments);
+        assert_eq!(before, cleared);
+        session.command(MediaCommand::Play).unwrap();
+        player.set_pip_enabled(false).unwrap();
+        let normal = wait(&player, |s| {
+            s.frames > initial.frames + s.overlays.pip_frames
+        })
+        .await;
+        assert_eq!(normal.overlays.open_id, initial.overlays.open_id);
+
+        // Re-enter PiP, then change the subtitle selection and seek without
+        // any further display-link samples. Keep the same exported layer.
+        player.set_pip_enabled(true).unwrap();
+        until(initial.generation, normal.overlays.pip_frames + 2).await;
+        let select = |id| {
+            session
+                .command(MediaCommand::SelectTrack {
+                    kind: TrackKind::Subtitle,
+                    id,
+                })
+                .unwrap()
+                .generation
+        };
+        let id = initial.overlays.selected.unwrap().to_string();
+        let selected = select(Some(id));
+        let visible = until(selected, 10).await;
+        assert!(visible.overlays.subtitle);
+        let disabled = select(None);
+        let hidden = until(disabled, 10).await;
+        assert!(!hidden.overlays.subtitle && hidden.overlays.selected.is_none());
+        player.set_comments(xml('Z')).unwrap();
+        let seek = session
+            .command(MediaCommand::Seek {
+                position_us: 6_000_000,
+            })
+            .unwrap();
+        let after = until(seek.generation, 5).await;
+        assert!(after.position_us >= 6_000_000);
+        assert_eq!(after.overlays.marker, Some('Z'));
+        assert_eq!(after.overlays.selected, None);
+        assert_eq!(after.overlays.gain, 0.);
+        // SAFETY: same retained AVSampleBufferDisplayLayer as before the seek.
+        let ready: bool = unsafe { msg_send![&*layer, isReadyForDisplay] };
+        assert!(ready);
+        assert_eq!(
+            timeout(Duration::from_secs(5), player.close())
+                .await
+                .unwrap()
+                .unwrap(),
+            Default::default()
+        );
+        assert_eq!(session.snapshot().budget, Default::default());
+        assert_eq!(player.set_pip_enabled(true), Err(MediaError::Closed));
     }
 }
