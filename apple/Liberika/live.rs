@@ -48,6 +48,8 @@ pub struct Observations {
     pub danmaku_frames: u64,
     pub subtitle_frames: u64,
     pub position_us: u64,
+    #[cfg(all(test, target_os = "macos"))]
+    overlays: tests::Overlays,
 }
 
 #[derive(Clone, Copy)]
@@ -62,6 +64,7 @@ struct Display {
 struct Update {
     request: BackendRequest,
     input: Option<Arc<Registration>>,
+    subtitle_override: bool,
 }
 
 pub struct Player {
@@ -132,6 +135,9 @@ impl Player {
         let control = session.clone();
         handle.spawn(async move {
             let mut latest: Option<Update> = None;
+            // Before the first explicit selection, preserve the initial subtitle
+            // (including a supplied sidecar). Afterwards None means disabled.
+            let mut subtitle_override = false;
             while let Some(request) = requests.next().await {
                 let closing = request.target.intent == PlaybackIntent::Closed;
                 let mut input = latest.take().and_then(|old| {
@@ -150,7 +156,12 @@ impl Player {
                         request.generation,
                     )));
                 }
-                latest = Some(Update { request, input });
+                subtitle_override |= request.target.subtitle_track.is_some();
+                latest = Some(Update {
+                    request,
+                    input,
+                    subtitle_override,
+                });
                 if updates.send(latest.clone()).is_err() || closing {
                     break;
                 }
@@ -259,6 +270,8 @@ struct Renderer {
     rendered: u64,
     applied: Option<PlaybackTarget>,
     missing_seek: bool,
+    #[cfg(all(test, target_os = "macos"))]
+    open_id: usize,
     _registration: Arc<Registration>,
     _subtitle: Option<Registration>,
 }
@@ -287,6 +300,9 @@ impl Renderer {
         if let Some(text) = &subtitle {
             let track = backend(runtime.add_external_subtitle(text.uri()))?;
             backend(runtime.select_subtitle_track(Some(track.id)))?;
+        }
+        if update.subtitle_override && update.request.target.subtitle_track.is_none() {
+            backend(runtime.select_subtitle_track(None))?;
         }
         let tracks = runtime
             .tracks()
@@ -335,6 +351,12 @@ impl Renderer {
             rendered: 0,
             applied: None,
             missing_seek: update.request.target.seek_us.is_some(),
+            #[cfg(all(test, target_os = "macos"))]
+            open_id: {
+                use std::sync::atomic::{AtomicUsize, Ordering};
+                static NEXT: AtomicUsize = AtomicUsize::new(1);
+                NEXT.fetch_add(1, Ordering::Relaxed)
+            },
             _registration: reg,
             _subtitle: subtitle,
         })
@@ -435,6 +457,17 @@ impl Renderer {
             audio_queued: state.audio_output_queued_frames as u64,
             danmaku_frames: stats.danmaku_frames,
             subtitle_frames: stats.decoded_subtitle_frames,
+            #[cfg(all(test, target_os = "macos"))]
+            overlays: tests::Overlays {
+                open_id: self.open_id,
+                marker: self
+                    .runtime
+                    .danmaku_frame_layout(state.media_time)
+                    .and_then(|layout| layout.items.first()?.text.chars().next()),
+                tracks: self.runtime.danmaku_tracks().len(),
+                subtitle: !self.runtime.subtitle_text_now().is_empty(),
+                selected: self.runtime.track_selection().subtitle,
+            },
             position_us,
         })
     }
@@ -534,4 +567,134 @@ fn pump(
     };
     let cleanup = renderer.map_or(Ok(()), Renderer::close);
     result.and(cleanup)
+}
+
+#[cfg(all(test, target_os = "macos"))]
+mod tests {
+    use super::*;
+    use tokio::time::{sleep, timeout};
+
+    #[derive(Clone, Copy, Debug, Default)]
+    pub(super) struct Overlays {
+        pub open_id: usize,
+        pub marker: Option<char>,
+        pub tracks: usize,
+        pub subtitle: bool,
+        pub selected: Option<i64>,
+    }
+
+    fn xml(marker: char) -> Option<String> {
+        Some(format!(
+            r#"<i><d p="0.1,1,25,16777215,0,0,0,101">{marker}</d><d p="6.1,1,25,16777215,0,0,0,102">{marker}</d></i>"#
+        ))
+    }
+
+    async fn wait(player: &Player, ready: impl Fn(Observations) -> bool) -> Observations {
+        let start = Instant::now();
+        loop {
+            let sample = player.observations();
+            if sample.frames > 0 && ready(sample) {
+                println!("{sample:?}");
+                return sample;
+            }
+            assert!(
+                start.elapsed() < Duration::from_secs(8),
+                "timeout: {sample:?}"
+            );
+            player.draw(640, 360, 1., 1. / 60.).unwrap();
+            sleep(Duration::from_millis(12)).await;
+        }
+    }
+
+    // Run with WEFT_SILENT_FIXTURE pointing to a silent 12s video with one
+    // optional text subtitle spanning 0.5s to 11.5s. The layer stays offscreen.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[ignore = "requires Metal and WEFT_SILENT_FIXTURE"]
+    async fn switch_overlays_and_drain() {
+        let path = std::env::var_os("WEFT_SILENT_FIXTURE").unwrap();
+        assert!(erika::ffmpeg::probe_path(&path).unwrap().audio.is_empty());
+        let session = MediaSession::open(Arc::new(LocalFileSource::open(path).unwrap())).unwrap();
+        let player = Player::attach(
+            session.clone(),
+            640,
+            360,
+            1.,
+            Sidecars {
+                comments_xml: xml('A'),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        session.command(MediaCommand::Play).unwrap();
+        let first = wait(&player, |s| s.overlays.marker == Some('A')).await;
+        assert_eq!(
+            player.set_comments(Some("x".repeat((8 << 20) + 1))),
+            Err(MediaError::InvalidInput)
+        );
+        player.set_comments(xml('B')).unwrap();
+        let second = wait(&player, |s| s.overlays.marker == Some('B')).await;
+        player.set_comments(None).unwrap();
+        let cleared = wait(&player, |s| {
+            s.overlays.tracks == 0 && s.overlays.marker.is_none()
+        })
+        .await;
+        for sample in [second, cleared] {
+            assert_eq!(sample.generation, first.generation);
+            assert_eq!(sample.overlays.open_id, first.overlays.open_id);
+        }
+        let id = session
+            .snapshot()
+            .capabilities
+            .unwrap()
+            .tracks
+            .into_iter()
+            .find(|t| t.kind == TrackKind::Subtitle)
+            .unwrap()
+            .id;
+        let select = |id| {
+            session
+                .command(MediaCommand::SelectTrack {
+                    kind: TrackKind::Subtitle,
+                    id,
+                })
+                .unwrap()
+                .generation
+        };
+        let on = select(Some(id));
+        wait(&player, |s| s.generation == on && s.overlays.subtitle).await;
+        player.set_comments(xml('C')).unwrap();
+        wait(&player, |s| {
+            s.overlays.marker == Some('C') && s.overlays.subtitle
+        })
+        .await;
+        let seek = session
+            .command(MediaCommand::Seek {
+                position_us: 6_000_000,
+            })
+            .unwrap();
+        player.set_comments(xml('D')).unwrap();
+        player.set_comments(xml('E')).unwrap();
+        wait(&player, |s| {
+            s.generation == seek.generation
+                && s.position_us >= 6_000_000
+                && s.overlays.marker == Some('E')
+        })
+        .await;
+        let off = select(None);
+        wait(&player, |s| {
+            s.generation == off
+                && s.position_us > 600_000
+                && s.overlays.selected.is_none()
+                && !s.overlays.subtitle
+                && s.overlays.marker == Some('E')
+        })
+        .await;
+        let result = timeout(Duration::from_secs(5), player.close())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(result, Default::default());
+        assert_eq!(session.snapshot().budget, Default::default());
+        assert_eq!(player.set_comments(None), Err(MediaError::Closed));
+    }
 }
