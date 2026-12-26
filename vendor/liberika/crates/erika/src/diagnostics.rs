@@ -652,6 +652,7 @@ impl PlaybackTimingCounters {
 /// display's actual vsync.
 #[derive(Debug, Clone, Default)]
 pub(crate) struct PresentationStats {
+    pub(crate) first_presented_pts: Option<Duration>,
     last_tick: Option<Instant>,
     ticks: u64,
     tick_window: Window,
@@ -703,6 +704,7 @@ impl PresentationStats {
         let Some((pts, generation)) = self.pending_upload.take() else {
             return;
         };
+        self.first_presented_pts.get_or_insert(pts);
         self.new_frames_presented = self.new_frames_presented.saturating_add(1);
         self.last_present_at = Some(now);
         if playing

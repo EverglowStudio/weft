@@ -64,6 +64,7 @@ pub struct Observations {
     /// Media clock at the first successful presentation report of this generation.
     /// A watch receiver can skip intermediate renderer updates.
     pub first_report_position_us: Option<u64>,
+    pub first_picture_us: Option<u64>,
     pub audio_read: u64,
     pub audio_queued: u64,
     pub danmaku_frames: u64,
@@ -596,6 +597,13 @@ impl Renderer {
         // A fresh renderer is already parked in Ready. Only a playing or
         // pending Play accepts Pause. A rate change can repeat either intent.
         if desired.intent == PlaybackIntent::Playing {
+            // The new decoder can block on remote preroll. Keep the seek
+            // parked until its first picture is actually rendered, so the
+            // clock cannot outrun that picture and drop the target frame.
+            if self.missing_seek && self.rendered == 0 {
+                self.applied_intent = Some(PlaybackIntent::Paused);
+                return Ok(());
+            }
             if !self.runtime.is_playing() {
                 backend(self.runtime.play())?;
             }
@@ -658,8 +666,14 @@ impl Renderer {
             report(session, req, BackendEvent::Presented { position_us })?;
             self.first_report_position_us.get_or_insert(position_us);
             self.rendered = presented;
+            if req.target.intent == PlaybackIntent::Playing
+                && self.applied_intent == Some(PlaybackIntent::Paused)
+            {
+                backend(self.runtime.play())?;
+                self.applied_intent = Some(PlaybackIntent::Playing);
+            }
         }
-        let phase = if state.playing {
+        let phase = if self.runtime.is_playing() {
             MediaPhase::Playing
         } else if self
             .capabilities
@@ -696,6 +710,10 @@ impl Renderer {
             generation: req.generation,
             frames: self.rendered,
             first_report_position_us: self.first_report_position_us,
+            first_picture_us: self
+                .runtime
+                .first_presented_pts()
+                .map(|t| t.as_micros() as u64),
             audio_read: state.audio_output_read_frames,
             audio_queued: state.audio_output_queued_frames as u64,
             danmaku_frames: stats.danmaku_frames,

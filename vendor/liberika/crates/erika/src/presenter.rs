@@ -2671,6 +2671,12 @@ impl PresenterRuntime {
         capture_overlay
     }
 
+    /// Timestamp of the first uploaded picture accepted by a successful render.
+    /// The running playback clock can advance while the render thread is busy.
+    pub fn first_presented_pts(&self) -> Option<Duration> {
+        self.presentation.first_presented_pts
+    }
+
     pub fn stats(&self) -> PresenterStats {
         self.stats
     }
