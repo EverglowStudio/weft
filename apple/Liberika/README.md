@@ -101,3 +101,15 @@ movie larger than decoder read-ahead. This blocks source reads after the first
 picture and audio consumption, waits for a decoder buffering event, then
 requires more pictures and audio in the same generation. The steady playback
 gate uses the decoder's cumulative event count after the first picture.
+
+The `uninterrupted_audio_during_display_gap` filter uses the short fixture.
+It withholds display notifications for 360 ms after PCM consumption starts.
+The device must continue without underflow or extra pictures, and a paused
+seek must stay silent. The long tests log the first ten discontinuities,
+the preceding queue depth and the largest observed display and render gaps.
+
+On macOS, the first Play prepares CoreAudio before the video clock runs.
+The device callback cannot consume queued PCM until the first picture and
+the audio reserve are ready. The `priming_preserves_pcm_until_the_presenter_starts`
+test checks the real device before and after Pause, verifies a deliberate
+underflow is counted and closes a prepared output without starting it.

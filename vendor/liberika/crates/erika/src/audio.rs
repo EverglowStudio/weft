@@ -923,6 +923,12 @@ impl AudioRingBuffer {
 }
 
 pub trait AudioOutputBackend {
+    /// Prepare a blocking device before starting the playback clock. Returns
+    /// true only if the requested PCM format is configured. Until start(),
+    /// even an already running device must leave queued media untouched.
+    fn prepare_start(&mut self, _format: PcmFormat) -> Result<bool> {
+        Ok(false)
+    }
     fn configure(&mut self, format: PcmFormat) -> Result<()>;
     fn start(&mut self) -> Result<()>;
     fn pause(&mut self) -> Result<()>;

@@ -4,6 +4,8 @@ use super::*;
 use std::{fmt::Write, path::Path};
 use tokio::time::{MissedTickBehavior, interval, timeout};
 
+#[path = "audio_probe.rs"]
+mod audio_probe;
 #[path = "soak.rs"]
 mod soak;
 
@@ -124,10 +126,13 @@ async fn sample(path: &Path, seconds: u64, count: usize, burst: bool) -> bool {
     player.set_audio(true, 0.).await.unwrap();
     let start = Instant::now();
     let play = session.command(MediaCommand::Play).unwrap();
+    let mut probe = audio_probe::AudioProbe::default();
     let mut audio = None;
     let mut first = None;
     let mut drift = Vec::new();
     let mut pictures = 0;
+    let mut last_stamp = 0;
+    let mut jumps = 0;
     let mut gpu = Vec::new();
     let mut comments = 0;
     let mut wave = 0;
@@ -152,6 +157,7 @@ async fn sample(path: &Path, seconds: u64, count: usize, burst: bool) -> bool {
         if current.generation != play.generation {
             continue;
         }
+        probe.observe(start.elapsed(), current);
         if current.audio_read > 0 {
             audio.get_or_insert_with(|| start.elapsed());
         }
@@ -160,6 +166,28 @@ async fn sample(path: &Path, seconds: u64, count: usize, burst: bool) -> bool {
             first.get_or_insert_with(|| start.elapsed());
             if !metrics.gpu.is_zero() {
                 gpu.push(metrics.gpu);
+            }
+            if let Some(pts) = metrics.picture_pts {
+                // Account for coalesced watch notifications before reporting
+                // missing timestamps in this constant 60 Hz fixture.
+                let stamp = (pts.as_secs_f64() * 60.).round() as u64;
+                let expected = if pictures == 0 {
+                    metrics.pictures - 1
+                } else {
+                    last_stamp + metrics.pictures - pictures
+                };
+                if stamp > expected && jumps < 10 {
+                    jumps += 1;
+                    println!(
+                        "pts gap at={:?} expected={expected} got={stamp} presented={} decoded={} media_us={} read={}",
+                        start.elapsed(),
+                        metrics.pictures,
+                        metrics.received,
+                        current.position_us,
+                        current.audio_read
+                    );
+                }
+                last_stamp = stamp;
             }
             pictures = metrics.pictures;
             if let Some(delta) = metrics.drift {
@@ -208,6 +236,7 @@ async fn sample(path: &Path, seconds: u64, count: usize, burst: bool) -> bool {
     assert_eq!(close, Default::default());
     tokio::time::sleep(Duration::from_millis(150)).await;
     assert_eq!(session.snapshot().budget, Default::default());
+    probe.finish();
     drift.sort_unstable();
     let expected = seconds * 60;
     let stalled = final_sample.timing.stalls;

@@ -82,6 +82,7 @@ pub struct Observations {
 #[derive(Clone, Copy, Debug, Default)]
 pub struct PlaybackTiming {
     pub pictures: u64,
+    pub picture_pts: Option<Duration>,
     /// Last completed Metal buffer duration, which can span multiple samples.
     pub gpu: Duration,
     pub received: u64,
@@ -764,6 +765,7 @@ impl Renderer {
             #[cfg(all(target_os = "macos", feature = "desktop-probes"))]
             timing: PlaybackTiming {
                 pictures: state.presented_pictures,
+                picture_pts: state.playing_picture_pts,
                 gpu: state.renderer.last_gpu_duration,
                 received: stats.decoded_video_frames,
                 drift: state
@@ -861,7 +863,11 @@ fn pump(
         mut audio,
         mut pip,
     } = inputs;
+    // The PCM queue normally holds 250 ms. Service it before it drains
+    // even when a display notification is late. Never replay missed ticks.
+    const AUDIO_INTERVAL: Duration = Duration::from_millis(80);
     enum Wake {
+        ServiceAudio,
         Refresh,
         Comments,
         Audio(SetAudio),
@@ -877,6 +883,9 @@ fn pump(
     let mut output: Option<Arc<pip::Sink>> = None;
     let mut deadline = start;
     let result = loop {
+        let foreground_audio = renderer
+            .as_ref()
+            .is_some_and(|active| active.runtime.foreground_audio_running());
         let wake = Handle::current().block_on(async {
             tokio::select! {
                 biased;
@@ -885,11 +894,29 @@ fn pump(
                 change = comments.changed(), if renderer.is_some() => change.ok().map(|_| Wake::Comments),
                 change = pip.changed() => change.ok().map(|_| Wake::Refresh),
                 frame = frames.changed(), if output.is_none() => frame.ok().map(|_| Wake::Refresh),
-                _ = tokio::time::sleep_until(deadline.into()), if output.is_some() => Some(Wake::Refresh),
+                _ = tokio::time::sleep_until(deadline.into()), if output.is_some() || foreground_audio =>
+                    Some(if output.is_some() {Wake::Refresh} else {Wake::ServiceAudio}),
             }
         });
         let comments_changed = match wake {
             None => break Ok(()),
+            Some(Wake::ServiceAudio) => {
+                let state = session.snapshot();
+                // A source read advances the state sequence, but not the last
+                // backend request. Never hold a watch borrow while pumping.
+                let request = updates.borrow().as_ref().map(|u| u.request.sequence);
+                if let Some(active) = renderer.as_mut()
+                    && active.generation == state.generation
+                    && applied == request
+                    && state.phase == MediaPhase::Playing
+                    && state.desired.intent == PlaybackIntent::Playing
+                    && !updates.has_changed().unwrap_or(true)
+                {
+                    autoreleasepool(|_| active.runtime.service_foreground_audio());
+                }
+                deadline = Instant::now() + AUDIO_INTERVAL;
+                continue;
+            }
             Some(Wake::Audio(command)) => {
                 if matches!(
                     session.snapshot().phase,
@@ -933,7 +960,12 @@ fn pump(
         }
         output = enabled;
         // Advance from now, never run a backlog of missed background ticks.
-        deadline = Instant::now() + Duration::from_millis(33);
+        deadline = Instant::now()
+            + if output.is_some() {
+                Duration::from_millis(33)
+            } else {
+                AUDIO_INTERVAL
+            };
         let Some(update) = updates.borrow_and_update().clone() else {
             continue;
         };

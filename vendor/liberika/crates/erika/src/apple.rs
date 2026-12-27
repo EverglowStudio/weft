@@ -600,7 +600,7 @@ pub mod iosaudio {
 pub mod coreaudio {
     use std::sync::{
         Arc, Mutex,
-        atomic::{AtomicU32, Ordering},
+        atomic::{AtomicBool, AtomicU32, Ordering},
     };
 
     use coreaudio::audio_unit::audio_format::LinearPcmFlags;
@@ -648,6 +648,8 @@ pub mod coreaudio {
     pub struct CoreAudioOutput {
         state: AudioOutputState,
         audio_unit: Option<AudioUnit>,
+        running: bool,
+        consuming: Arc<AtomicBool>,
         buffer: Arc<Mutex<AudioRingBuffer>>,
         tempo: AudioTempoStage,
         volume: Arc<AtomicU32>,
@@ -658,6 +660,8 @@ pub mod coreaudio {
             Self {
                 state: AudioOutputState::Stopped,
                 audio_unit: None,
+                running: false,
+                consuming: Arc::new(AtomicBool::new(false)),
                 buffer: Arc::new(Mutex::new(AudioRingBuffer::new(config.ring_buffer))),
                 tempo: AudioTempoStage::new(),
                 volume: Arc::new(AtomicU32::new(1.0f32.to_bits())),
@@ -665,6 +669,8 @@ pub mod coreaudio {
         }
 
         pub fn configure(&mut self, format: PcmFormat) -> Result<()> {
+            self.stop_device()?;
+            self.audio_unit = None;
             self.tempo.reset();
             configure_buffer(&self.buffer, format)?;
             let mut audio_unit = AudioUnit::new_uninitialized(IOType::DefaultOutput)?;
@@ -681,6 +687,7 @@ pub mod coreaudio {
                 &mut audio_unit,
                 Arc::clone(&self.buffer),
                 Arc::clone(&self.volume),
+                Arc::clone(&self.consuming),
                 format.channels.max(1) as usize,
             )?;
             audio_unit.initialize()?;
@@ -697,27 +704,58 @@ pub mod coreaudio {
             f32::from_bits(self.volume.load(Ordering::Relaxed))
         }
 
+        fn start_device(&mut self) -> Result<()> {
+            if !self.running {
+                let unit = self
+                    .audio_unit
+                    .as_mut()
+                    .ok_or(CoreAudioOutputError::NotConfigured)?;
+                unit.start()?;
+                self.running = true;
+            }
+            Ok(())
+        }
+
+        fn stop_device(&mut self) -> Result<()> {
+            self.consuming.store(false, Ordering::Release);
+            if self.running {
+                let unit = self
+                    .audio_unit
+                    .as_mut()
+                    .ok_or(CoreAudioOutputError::NotConfigured)?;
+                unit.stop()?;
+                self.running = false;
+            }
+            Ok(())
+        }
+
+        fn prepare(&mut self, format: PcmFormat) -> Result<()> {
+            let configured = self
+                .buffer
+                .lock()
+                .map_err(|_| CoreAudioOutputError::LockPoisoned)?
+                .format();
+            if self.audio_unit.is_none() || configured != Some(format) {
+                self.configure(format)?;
+            }
+            self.start_device()
+        }
+
         pub fn start(&mut self) -> Result<()> {
-            let Some(audio_unit) = &mut self.audio_unit else {
-                return Err(CoreAudioOutputError::NotConfigured);
-            };
-            audio_unit.start()?;
+            self.start_device()?;
+            self.consuming.store(true, Ordering::Release);
             self.state = AudioOutputState::Playing;
             Ok(())
         }
 
         pub fn pause(&mut self) -> Result<()> {
-            if let Some(audio_unit) = &mut self.audio_unit {
-                audio_unit.stop()?;
-            }
+            self.stop_device()?;
             self.state = AudioOutputState::Paused;
             Ok(())
         }
 
         pub fn stop(&mut self) -> Result<()> {
-            if let Some(audio_unit) = &mut self.audio_unit {
-                audio_unit.stop()?;
-            }
+            self.stop_device()?;
             self.tempo.reset();
             clear_buffer(&self.buffer)?;
             self.state = AudioOutputState::Stopped;
@@ -784,6 +822,12 @@ pub mod coreaudio {
     }
 
     impl AudioOutputBackend for CoreAudioOutput {
+        fn prepare_start(&mut self, format: PcmFormat) -> crate::audio::Result<bool> {
+            self.prepare(format)
+                .map(|()| true)
+                .map_err(|error| crate::audio::AudioError::Backend(error.to_string()))
+        }
+
         fn configure(&mut self, format: PcmFormat) -> crate::audio::Result<()> {
             CoreAudioOutput::configure(self, format)
                 .map_err(|error| crate::audio::AudioError::Backend(error.to_string()))
@@ -853,6 +897,7 @@ pub mod coreaudio {
         audio_unit: &mut AudioUnit,
         buffer: Arc<Mutex<AudioRingBuffer>>,
         volume: Arc<AtomicU32>,
+        consuming: Arc<AtomicBool>,
         channels: usize,
     ) -> Result<()> {
         type Args = render_callback::Args<data::Interleaved<f32>>;
@@ -860,6 +905,14 @@ pub mod coreaudio {
         // the gain the previous callback ended on needs no synchronization.
         let mut last_applied_volume = f32::from_bits(volume.load(Ordering::Relaxed));
         audio_unit.set_render_callback(move |mut args: Args| {
+            if !consuming.load(Ordering::Acquire) {
+                // The hardware has started but the presenter has not released
+                // the first picture and PCM reserve. Do not run the media clock.
+                args.data.buffer.fill(0.);
+                args.flags
+                    .insert(render_callback::ActionFlags::OUTPUT_IS_SILENCE);
+                return Ok(());
+            }
             let flags = render_output_buffer(
                 &buffer,
                 args.data.buffer,

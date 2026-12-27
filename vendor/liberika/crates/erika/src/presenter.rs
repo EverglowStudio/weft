@@ -1080,7 +1080,23 @@ impl PresenterRuntime {
             self.bump_danmaku_generation();
             self.clear_playback_visual_state(Duration::ZERO, TransitionFramePolicy::Clear);
         }
-        self.player.play()
+        let prepare = !self.audio_started && self.player.track_selection().audio.is_some();
+        if prepare {
+            let format = self.player.config().playback.audio_output;
+            match self.audio_output.prepare_start(format) {
+                Ok(configured) => self.audio_configured |= configured,
+                Err(error) => {
+                    self.stats.audio_failures += 1;
+                    self.reset_audio_output();
+                    return Err(PlayerError::Playback(error.to_string()));
+                }
+            }
+        }
+        let result = self.player.play();
+        if prepare && result.is_err() {
+            self.reset_audio_output();
+        }
+        result
     }
 
     pub fn pause(&mut self) -> Result<()> {
@@ -2098,6 +2114,22 @@ impl PresenterRuntime {
         };
         self.apply_playback_snapshot(&sample.snapshot, Some(sample.sampled_at));
         self.last_clock_sync_duration = sync_started.elapsed();
+    }
+
+    /// The device consumes PCM independently of the display link. This is
+    /// only for an already started foreground stream between display ticks.
+    pub fn foreground_audio_running(&self) -> bool {
+        self.audio_started && !self.audio_only_tick_active && self.is_playing()
+    }
+
+    /// Keep the real audio clock fed without presenting a synthetic picture,
+    /// starting a paused device or changing the decoder's video suspension.
+    pub fn service_foreground_audio(&mut self) {
+        if self.foreground_audio_running() {
+            self.report_audio_output_runtime_stats();
+            self.pump_audio();
+            self.report_audio_output_runtime_stats();
+        }
     }
 
     pub fn audio_only_tick(&mut self) -> Result<PresenterStats> {
