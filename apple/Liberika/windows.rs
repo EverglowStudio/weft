@@ -1,12 +1,14 @@
 //! A short decoder read often follows a probe of the same bytes. Keep up to
-//! four MiB of charged, validated blocks per pinned decoder generation,
-//! plus at most two adjacent reads under the session prefetch budget.
+//! four MiB per pinned decoder generation, or eight for fragmented input
+//! where probing visits both the index and the initial samples twice.
+//! Every block stays charged. Prefetch uses at most two adjacent reads.
 use futures_util::StreamExt;
 use std::collections::VecDeque;
 use std::sync::{Arc, Mutex};
 use weft_media::*;
 
 const BLOCKS: usize = 16;
+const INDEXED_BLOCKS: usize = 32;
 #[derive(Default)]
 struct Blocks {
     ready: VecDeque<(u64, ReadBuffer)>,
@@ -207,7 +209,12 @@ impl Reader {
             let mut lock = blocks.lock().unwrap();
             let queue = lock.as_mut().ok_or(MediaError::Cancelled)?;
             output.extend_from_slice(&buffer.bytes()?[lo..hi]);
-            if queue.ready.len() == BLOCKS {
+            let limit = if self.probe_order.is_empty() {
+                BLOCKS
+            } else {
+                INDEXED_BLOCKS
+            };
+            if queue.ready.len() == limit {
                 queue.ready.pop_front();
             }
             queue.ready.push_back((base, buffer));
@@ -250,11 +257,20 @@ mod tests {
     struct Source {
         reads: AtomicUsize,
         closes: AtomicUsize,
+        indexed: bool,
     }
 
     impl MediaSource for Source {
         fn reuse_decoder_blocks(&self) -> bool {
             true
+        }
+
+        fn fragment_starts(&self) -> Vec<u64> {
+            if self.indexed {
+                vec![1024, 8 * READ_BLOCK_BYTES as u64]
+            } else {
+                vec![]
+            }
         }
 
         fn descriptor(&self) -> SourceDescriptor {
@@ -287,6 +303,31 @@ mod tests {
             self.closes.fetch_add(1, Ordering::SeqCst);
             Box::pin(async { Ok(()) })
         }
+    }
+
+    #[tokio::test]
+    async fn indexed_probe_and_first_decode_share_the_header_walk() -> MediaResult<()> {
+        let source = Arc::new(Source {
+            indexed: true,
+            ..Default::default()
+        });
+        let session = MediaSession::open(source.clone())?;
+        let generation = session.command(MediaCommand::Play)?.generation;
+        let reader = Reader::new(session.clone(), generation);
+        let stop = CancellationToken::new();
+        let step = READ_BLOCK_BYTES as u64;
+        for i in 0..=19 {
+            assert_eq!(reader.read(i * step, 1, &stop).await?, [i as u8]);
+        }
+        let before = source.reads.load(Ordering::SeqCst);
+        for i in [0, 19, 8, 1, 2] {
+            assert_eq!(reader.read(i * step, 1, &stop).await?, [i as u8]);
+        }
+        assert_eq!(source.reads.load(Ordering::SeqCst), before);
+        assert_eq!(session.snapshot().budget.compressed_bytes, 19 * step + 3);
+        assert_eq!(session.close().await?, Default::default());
+        assert_eq!(session.snapshot().budget, Default::default());
+        Ok(())
     }
 
     #[tokio::test]
