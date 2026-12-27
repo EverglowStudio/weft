@@ -55,10 +55,14 @@ export WEFT_SILENT_FIXTURE="$(mktemp -d)/silent.mp4"
 ffmpeg -nostdin -n -i "$FIXTURES/e1.mp4" -i "$FIXTURES/e1.srt" \
   -map 0:v:0 -map 1:s:0 -c:v copy -c:s mov_text "$WEFT_SILENT_FIXTURE"
 cargo test --locked --manifest-path weft/Cargo.toml -p weft-liberika --lib -- --include-ignored --test-threads=1
-cargo run --locked --manifest-path weft/Cargo.toml -p weft-liberika --features desktop-probes --example session-smoke -- "$FIXTURES"
+cargo run --locked --manifest-path weft/Cargo.toml -p weft-liberika --features desktop-probes --example session-smoke -- "$FIXTURES" --metal
 bash weft/apple/Liberika/display.sh "$FIXTURES"
 bash weft/apple/Liberika/playback-load.sh "$FIXTURES" 100
 ```
+
+With `--metal`, the session probe also checks a muted render, audio consumption
+and complete drain on both episodes. It links the Apple presenter without
+requiring an AppKit window. Building the probe alone does not exercise a device.
 
 The load test uses a muted 640×360 Metal layer. It checks the media clock
 of the first successful presentation report for each generation and records
