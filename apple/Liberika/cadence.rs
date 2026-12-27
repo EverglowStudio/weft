@@ -95,7 +95,7 @@ fn overlay(count: usize, seconds: u64, burst: bool) -> Option<String> {
 }
 
 fn final_observation(current: Observations) -> Option<Observations> {
-    current.overlays.ended.then_some(current)
+    current.timing.ended.then_some(current)
 }
 
 #[test]
@@ -104,14 +104,14 @@ fn terminal_audio_underflow_is_not_lost_between_watches() {
     let prior = *stats.borrow();
     // Ended is published to the session before the terminal counters reach stats.
     let mut terminal = prior;
-    terminal.overlays.ended = true;
-    terminal.overlays.starved = 1;
+    terminal.timing.ended = true;
+    terminal.timing.starved = 1;
     updates.send_replace(terminal);
     let last = [prior, *stats.borrow()]
         .into_iter()
         .find_map(final_observation)
         .unwrap();
-    assert_eq!(last.overlays.starved, 1);
+    assert_eq!(last.timing.starved, 1);
 }
 
 async fn sample(path: &Path, seconds: u64, count: usize, burst: bool) -> bool {
@@ -128,6 +128,7 @@ async fn sample(path: &Path, seconds: u64, count: usize, burst: bool) -> bool {
     let mut first = None;
     let mut drift = Vec::new();
     let mut pictures = 0;
+    let mut gpu = Vec::new();
     let mut comments = 0;
     let mut wave = 0;
     let mut visible = [0u64; 4];
@@ -154,15 +155,18 @@ async fn sample(path: &Path, seconds: u64, count: usize, burst: bool) -> bool {
         if current.audio_read > 0 {
             audio.get_or_insert_with(|| start.elapsed());
         }
-        let metrics = current.overlays;
+        let metrics = current.timing;
         if metrics.pictures > pictures {
             first.get_or_insert_with(|| start.elapsed());
+            if !metrics.gpu.is_zero() {
+                gpu.push(metrics.gpu);
+            }
             pictures = metrics.pictures;
             if let Some(delta) = metrics.drift {
                 drift.push(delta);
             }
         }
-        let frame = metrics.comments;
+        let frame = current.overlays.comments;
         if frame.wave > wave {
             wave = frame.wave;
             visible.fill(0);
@@ -206,14 +210,21 @@ async fn sample(path: &Path, seconds: u64, count: usize, burst: bool) -> bool {
     assert_eq!(session.snapshot().budget, Default::default());
     drift.sort_unstable();
     let expected = seconds * 60;
-    let stalled = final_sample.overlays.stalls;
+    let stalled = final_sample.timing.stalls;
     let lost = expected.saturating_sub(pictures);
     let p95 = drift.get((drift.len() * 95).div_ceil(100).saturating_sub(1));
+    gpu.sort_unstable();
+    let gpu_p95 = gpu.get((gpu.len() * 95).div_ceil(100).saturating_sub(1));
+    println!(
+        "metal samples={} gpu_p95={gpu_p95:?} gpu_max={:?}",
+        gpu.len(),
+        gpu.last()
+    );
     println!(
         "4k60 seconds={seconds} burst={burst} comments_requested={count} peak={comments} seen={seen} max_lag_us={max_lag} short={short}/{stable} overlaps={overlaps} first={first:?} audio_read={audio:?} frames={pictures}/{expected} missing={lost} received={} pairs={} av_p95={p95:?} buffering={stalled} underflow={} ass={} draws={}",
-        final_sample.overlays.received,
+        final_sample.timing.received,
         drift.len(),
-        final_sample.overlays.starved,
+        final_sample.timing.starved,
         final_sample.subtitle_frames,
         final_sample.frames
     );
@@ -223,7 +234,7 @@ async fn sample(path: &Path, seconds: u64, count: usize, burst: bool) -> bool {
     pictures <= expected
         && lost * 100 < expected
         && stalled == 0
-        && final_sample.overlays.starved == 0
+        && final_sample.timing.starved == 0
         && final_sample.subtitle_frames > 0
         && first.is_some_and(|v| audio.is_some_and(|a| a <= v + Duration::from_millis(300)))
         && p95.is_some_and(|d| *d <= Duration::from_millis(80))
@@ -310,15 +321,15 @@ async fn count_rebuffering_after_the_first_picture() {
         if start.elapsed() >= Duration::from_secs(16) || state.phase == MediaPhase::Ended {
             break sample;
         }
-        if sample.generation != play.generation || sample.overlays.pictures == 0 {
+        if sample.generation != play.generation || sample.timing.pictures == 0 {
             continue;
         }
         if let Some((pictures, audio)) = resumed {
-            if sample.overlays.pictures >= pictures + 6 && sample.audio_read > audio {
+            if sample.timing.pictures >= pictures + 6 && sample.audio_read > audio {
                 break sample;
             }
-        } else if held.is_some() && sample.overlays.stalls > 0 {
-            resumed = Some((sample.overlays.pictures, sample.audio_read));
+        } else if held.is_some() && sample.timing.stalls > 0 {
+            resumed = Some((sample.timing.pictures, sample.audio_read));
             drop(held.take());
         } else if held.is_none() && sample.audio_read > 0 {
             held = Some(source.reads.acquire().await.unwrap());
@@ -334,6 +345,6 @@ async fn count_rebuffering_after_the_first_picture() {
     println!("rebuffer observation {result:?}");
     assert_eq!(result.generation, play.generation);
     let (pictures, audio) = resumed.expect("the input stall must reach the decoder");
-    assert!(result.overlays.pictures >= pictures + 6 && result.audio_read > audio);
-    assert_eq!(result.overlays.stalls, 1);
+    assert!(result.timing.pictures >= pictures + 6 && result.audio_read > audio);
+    assert_eq!(result.timing.stalls, 1);
 }

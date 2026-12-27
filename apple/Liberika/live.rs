@@ -70,8 +70,25 @@ pub struct Observations {
     pub danmaku_frames: u64,
     pub subtitle_frames: u64,
     pub position_us: u64,
+    #[cfg(all(target_os = "macos", feature = "desktop-probes"))]
+    pub timing: PlaybackTiming,
     #[cfg(all(test, target_os = "macos"))]
     overlays: tests::Overlays,
+}
+
+/// Cumulative counters from a single renderer tick, also available to host
+/// integration tests consuming the library across a crate boundary.
+#[cfg(all(target_os = "macos", feature = "desktop-probes"))]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct PlaybackTiming {
+    pub pictures: u64,
+    /// Last completed Metal buffer duration, which can span multiple samples.
+    pub gpu: Duration,
+    pub received: u64,
+    pub drift: Option<Duration>,
+    pub starved: u64,
+    pub ended: bool,
+    pub stalls: u64,
 }
 
 #[derive(Clone, Copy)]
@@ -164,6 +181,9 @@ fn presenter_config(output_channels: u32) -> MediaResult<PresenterConfig> {
         _ => 8,
     };
     let mut config = PresenterConfig::default();
+    // Keep the full 60 ms presentation window bounded at four 60 Hz frames.
+    // A three-slot channel drops the next decode before the display can catch up.
+    config.player.video_frame_queue_capacity = 4;
     // Uncapped Auto negotiates against the host's actual screen. With no
     // display measurement even a PQ source stays on the SDR tone-map path.
     config.renderer.output_mode = erika::renderer::output::OutputMode::auto(1.0);
@@ -442,7 +462,7 @@ struct Renderer {
     size: (u32, u32, f64),
     rendered: u64,
     first_report_position_us: Option<u64>,
-    #[cfg(all(test, target_os = "macos", feature = "desktop-probes"))]
+    #[cfg(all(target_os = "macos", feature = "desktop-probes"))]
     initial_buffering_events: Option<u64>,
     pip_size: (u32, u32),
     pip_frames: u64,
@@ -556,7 +576,7 @@ impl Renderer {
             dolby_vision_profile,
             rendered: 0,
             first_report_position_us: None,
-            #[cfg(all(test, target_os = "macos", feature = "desktop-probes"))]
+            #[cfg(all(target_os = "macos", feature = "desktop-probes"))]
             initial_buffering_events: None,
             pip_size: pip::size(video.params.width, video.params.height),
             pip_frames: 0,
@@ -706,7 +726,7 @@ impl Renderer {
         let layout = self.runtime.danmaku_frame_layout(state.media_time);
         // Snapshot on the renderer thread. A watch receiver can skip the first
         // picture or an entire stall, so polling the latest phase loses events.
-        #[cfg(all(test, target_os = "macos", feature = "desktop-probes"))]
+        #[cfg(all(target_os = "macos", feature = "desktop-probes"))]
         let stalls = if state.presented_pictures == 0 {
             0
         } else {
@@ -741,28 +761,26 @@ impl Renderer {
             audio_queued: state.audio_output_queued_frames as u64,
             danmaku_frames: stats.danmaku_frames,
             subtitle_frames: stats.decoded_subtitle_frames,
-            #[cfg(all(test, target_os = "macos"))]
-            overlays: tests::Overlays {
-                #[cfg(feature = "desktop-probes")]
+            #[cfg(all(target_os = "macos", feature = "desktop-probes"))]
+            timing: PlaybackTiming {
                 pictures: state.presented_pictures,
-                #[cfg(feature = "desktop-probes")]
+                gpu: state.renderer.last_gpu_duration,
                 received: stats.decoded_video_frames,
-                #[cfg(feature = "desktop-probes")]
                 drift: state
                     .playing_picture_pts
                     .zip(state.audio_output_time)
                     .map(|(v, a)| v.abs_diff(a)),
+                starved: state.audio_output_underflow_frames,
+                ended: phase == MediaPhase::Ended,
+                stalls,
+            },
+            #[cfg(all(test, target_os = "macos"))]
+            overlays: tests::Overlays {
                 #[cfg(feature = "desktop-probes")]
                 comments: cadence::Visible::measure(
                     layout.as_ref(),
                     state.current_danmaku_placed_items,
                 ),
-                #[cfg(feature = "desktop-probes")]
-                starved: state.audio_output_underflow_frames,
-                #[cfg(feature = "desktop-probes")]
-                ended: phase == MediaPhase::Ended,
-                #[cfg(feature = "desktop-probes")]
-                stalls,
                 pip_frames: self.pip_frames,
                 output_channels: self
                     .runtime
@@ -1047,19 +1065,7 @@ mod tests {
     #[derive(Clone, Copy, Debug, Default)]
     pub(super) struct Overlays {
         #[cfg(feature = "desktop-probes")]
-        pub pictures: u64,
-        #[cfg(feature = "desktop-probes")]
-        pub received: u64,
-        #[cfg(feature = "desktop-probes")]
-        pub drift: Option<Duration>,
-        #[cfg(feature = "desktop-probes")]
         pub comments: super::cadence::Visible,
-        #[cfg(feature = "desktop-probes")]
-        pub starved: u64,
-        #[cfg(feature = "desktop-probes")]
-        pub ended: bool,
-        #[cfg(feature = "desktop-probes")]
-        pub stalls: u64,
         pub pip_frames: u64,
         pub output_channels: u32,
         pub gain: f32,

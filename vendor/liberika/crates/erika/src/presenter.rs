@@ -2987,7 +2987,8 @@ impl PresenterRuntime {
                             // A worker wake can straddle a display tick. A
                             // second on-time frame would replace this upload
                             // before the renderer has a chance to show it.
-                            // Leave on-time frames on the bounded channel.
+                            // Allow the bounded handoff three 60 Hz intervals
+                            // plus 10 ms of clock jitter before catching up.
                             // Captures, pause previews and late playback can
                             // still drain multiple frames in a single tick.
                             if timed {
@@ -2997,7 +2998,7 @@ impl PresenterRuntime {
                                 let clock = self.player.playback_snapshot();
                                 if clock.is_playing()
                                     && clock.media_time().saturating_sub(pts)
-                                        <= Duration::from_millis(40)
+                                        <= Duration::from_millis(60)
                                 {
                                     break;
                                 }
