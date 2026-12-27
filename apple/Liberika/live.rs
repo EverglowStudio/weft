@@ -760,6 +760,8 @@ impl Renderer {
                 #[cfg(feature = "desktop-probes")]
                 starved: state.audio_output_underflow_frames,
                 #[cfg(feature = "desktop-probes")]
+                ended: phase == MediaPhase::Ended,
+                #[cfg(feature = "desktop-probes")]
                 stalls,
                 pip_frames: self.pip_frames,
                 output_channels: self
@@ -1054,6 +1056,8 @@ mod tests {
         pub comments: super::cadence::Visible,
         #[cfg(feature = "desktop-probes")]
         pub starved: u64,
+        #[cfg(feature = "desktop-probes")]
+        pub ended: bool,
         #[cfg(feature = "desktop-probes")]
         pub stalls: u64,
         pub pip_frames: u64,

@@ -94,6 +94,26 @@ fn overlay(count: usize, seconds: u64, burst: bool) -> Option<String> {
     Some(text)
 }
 
+fn final_observation(current: Observations) -> Option<Observations> {
+    current.overlays.ended.then_some(current)
+}
+
+#[test]
+fn terminal_audio_underflow_is_not_lost_between_watches() {
+    let (updates, stats) = tokio::sync::watch::channel(Observations::default());
+    let prior = *stats.borrow();
+    // Ended is published to the session before the terminal counters reach stats.
+    let mut terminal = prior;
+    terminal.overlays.ended = true;
+    terminal.overlays.starved = 1;
+    updates.send_replace(terminal);
+    let last = [prior, *stats.borrow()]
+        .into_iter()
+        .find_map(final_observation)
+        .unwrap();
+    assert_eq!(last.overlays.starved, 1);
+}
+
 async fn sample(path: &Path, seconds: u64, count: usize, burst: bool) -> bool {
     let session = MediaSession::open(Arc::new(LocalFileSource::open(path).unwrap())).unwrap();
     let sidecars = Sidecars {
@@ -173,8 +193,8 @@ async fn sample(path: &Path, seconds: u64, count: usize, burst: bool) -> bool {
             stable += 1;
             short += usize::from(visible_count != count);
         }
-        if state.phase == MediaPhase::Ended {
-            break current;
+        if let Some(last) = final_observation(current) {
+            break last;
         }
     };
     let close = timeout(Duration::from_secs(5), player.close())
