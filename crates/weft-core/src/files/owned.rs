@@ -118,6 +118,20 @@ impl OwnedFileWriter {
             self.hashes
                 .update_with_chunks(&mut self.table.file, chunk, &mut completed)?;
             self.written += chunk.len() as u64;
+            // On Mac, flush a large prefix while the next checkpoint is in
+            // flight. A short tail cannot hide a device flush. Keep the final
+            // journal, manifest, data and directory syncs unconditional.
+            #[cfg(any(target_os = "macos", target_abi = "macabi"))]
+            {
+                use super::CHECKPOINT_BYTES;
+                if self.size >= 2 * CHECKPOINT_BYTES
+                    && self.written.is_multiple_of(CHECKPOINT_BYTES)
+                    && (CHECKPOINT_BYTES / 2..=CHECKPOINT_BYTES)
+                        .contains(&(self.size - self.written))
+                {
+                    self.blob.file.sync_all()?;
+                }
+            }
         }
         self.failed = false;
         Ok(())
@@ -380,6 +394,32 @@ fn unflushable_checkpoint_fails_before_publication_and_leaves_recovery_data() {
     assert!(writer.finish_with_journal(&stop, Some(&invalid)).is_err());
     assert_eq!(fs::read(&path).unwrap(), b"file");
     assert!(store.ready_path(&blake3::hash(b"file").to_hex()).is_err());
+    store.discard_owned_file(&path).unwrap();
+}
+
+#[cfg(all(test, target_os = "macos"))]
+#[test]
+fn failed_prefix_flush_stops_before_the_last_window_and_poisons_the_writer() {
+    use crate::files::CHECKPOINT_BYTES;
+    use std::os::{fd::OwnedFd, unix::net::UnixStream};
+
+    let root = tempfile::tempdir().unwrap();
+    let store = FileStore::open(root.path().join("cas")).unwrap();
+    let path = root.path().join("partial");
+    let stop = CancellationToken::new();
+    let mut writer = store
+        .create_owned_file(&path, CHECKPOINT_BYTES * 2)
+        .unwrap();
+    let prefix = vec![1; CHECKPOINT_BYTES as usize - 1];
+    writer.write(&prefix, &stop).unwrap();
+    // A socket accepts the boundary byte but cannot acknowledge durable storage.
+    let (socket, _peer) = UnixStream::pair().unwrap();
+    let file = std::mem::replace(&mut writer.blob.file, File::from(OwnedFd::from(socket)));
+    assert!(matches!(writer.write(&[1], &stop), Err(FileError::Io(_))));
+    writer.blob.file = file;
+    assert!(writer.write(&[2], &stop).is_err());
+    assert!(writer.finish(&stop).is_err());
+    assert_eq!(fs::read(&path).unwrap(), prefix);
     store.discard_owned_file(&path).unwrap();
 }
 
