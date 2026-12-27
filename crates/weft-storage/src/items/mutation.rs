@@ -338,7 +338,7 @@ impl ApplyItems {
             }
             crdt::validate_text(title, MAX_ITEM_TITLE_BYTES)?;
             crdt::validate_properties(properties)?;
-            graph_schema::registration(*kind, types, properties)?;
+            graph_schema::validate_declaration(*kind, types, properties)?;
             items.insert(
                 temp_id.clone(),
                 schema_uuid(&digest, b"item", temp_id).to_string(),

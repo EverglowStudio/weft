@@ -181,6 +181,30 @@ pub(super) fn registration(
     types: &[String],
     properties: &ItemProperties,
 ) -> ItemResult<Option<String>> {
+    declaration(kind, types, properties)?
+        .map(|(registration, _)| serde_json::to_string(&registration))
+        .transpose()
+        .map_err(|_| ItemError::Schema)
+}
+
+pub(super) fn validate_declaration(
+    kind: ItemContentKind,
+    types: &[String],
+    properties: &ItemProperties,
+) -> ItemResult<()> {
+    let (registration, value) =
+        declaration(kind, types, properties)?.ok_or(ItemError::SchemaViolation)?;
+    let definition = serde_json::to_string(value).map_err(|_| ItemError::Schema)?;
+    parse_rule(&registration.kind, &registration.name, &definition)
+        .ok_or(ItemError::SchemaViolation)?;
+    Ok(())
+}
+
+fn declaration<'a>(
+    kind: ItemContentKind,
+    types: &[String],
+    properties: &'a ItemProperties,
+) -> ItemResult<Option<(Registration, &'a serde_json::Value)>> {
     let Some(schema_kind) = schema_kind(types)? else {
         return Ok(None);
     };
@@ -203,9 +227,7 @@ pub(super) fn registration(
         kind: schema_kind.into(),
         name: name.into(),
     };
-    Ok(Some(
-        serde_json::to_string(&registration).map_err(|_| ItemError::Schema)?,
-    ))
+    Ok(Some((registration, value)))
 }
 
 pub(super) struct DecodedDefinition {
@@ -392,25 +414,25 @@ struct RegisteredDefinition {
     active: bool,
     definition: String,
 }
-fn parse_rule(row: &RegisteredDefinition) -> Option<Rule> {
-    if row.kind == "type" {
-        let rule: ItemTypeDefinition = serde_json::from_str(&row.definition).ok()?;
-        if rule.name != row.name {
+fn parse_rule(kind: &str, name: &str, definition: &str) -> Option<Rule> {
+    if kind == "type" {
+        let rule: ItemTypeDefinition = serde_json::from_str(definition).ok()?;
+        if rule.name != name {
             return None;
         }
         Some(Rule::Type)
-    } else if row.kind == "property" {
-        let mut rule: ItemPropertyDefinition = serde_json::from_str(&row.definition).ok()?;
-        if rule.name != row.name
+    } else if kind == "property" {
+        let mut rule: ItemPropertyDefinition = serde_json::from_str(definition).ok()?;
+        if rule.name != name
             || (rule.value_type != ItemSchemaValueType::Ref && !rule.ref_types.is_empty())
         {
             return None;
         }
         rule.ref_types = crdt::normalize_types(&rule.ref_types).ok()?;
         Some(Rule::Property(rule))
-    } else if row.kind == "relation" {
-        let mut rule: ItemRelationDefinition = serde_json::from_str(&row.definition).ok()?;
-        if rule.name != row.name {
+    } else if kind == "relation" {
+        let mut rule: ItemRelationDefinition = serde_json::from_str(definition).ok()?;
+        if rule.name != name {
             return None;
         }
         rule.source_types = crdt::normalize_types(&rule.source_types).ok()?;
@@ -535,7 +557,7 @@ fn registry_rows(rows: Vec<RegisteredDefinition>) -> ItemResult<Registry> {
                     ItemSchemaIssueCode::DuplicateDefinition,
                 ));
             }
-            if parse_rule(row).is_none() {
+            if parse_rule(&kind, &name, &row.definition).is_none() {
                 issues.insert((row.item_id.clone(), ItemSchemaIssueCode::InvalidDefinition));
             }
         }
@@ -543,7 +565,7 @@ fn registry_rows(rows: Vec<RegisteredDefinition>) -> ItemResult<Registry> {
         let selected = Selected {
             id: winner.item_id.clone(),
             active: !active.is_empty(),
-            rule: parse_rule(winner),
+            rule: parse_rule(&kind, &name, &winner.definition),
         };
         if kind == "type" {
             result.types.insert(name, selected);

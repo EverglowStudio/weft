@@ -2,14 +2,14 @@ use super::*;
 
 // Match SchemaSet's create followed by an atomic definition write.
 fn declarations(name: &str) -> Vec<ItemMutation> {
+    declarations_with_property(name, property("score", "unsigned", true))
+}
+
+fn declarations_with_property(name: &str, definition: Value) -> Vec<ItemMutation> {
     let mut plan = vec![];
     for (temp, kind, definition) in [
         ("schema-0", TYPE_SCHEMA_TYPE, json!({"name": name})),
-        (
-            "schema-2",
-            PROPERTY_SCHEMA_TYPE,
-            property("score", "unsigned", true),
-        ),
+        ("schema-2", PROPERTY_SCHEMA_TYPE, definition),
         ("schema-4", RELATION_SCHEMA_TYPE, relation("authors", "one")),
     ] {
         plan.push(ItemMutation::Create {
@@ -30,6 +30,83 @@ fn declarations(name: &str) -> Vec<ItemMutation> {
         });
     }
     plan
+}
+
+#[tokio::test]
+async fn schema_prediction_matches_reference_rule_validation() {
+    let store = Store::open("sqlite::memory:").await.unwrap();
+    let mut rejected = vec![];
+    for (kind, target) in [("ref", "person"), ("string", "person"), ("ref", "")] {
+        let mut definition = property("owner", kind, false);
+        definition["ref_types"] = json!([target]);
+        let command = ApplyItems {
+            space: space(),
+            command_id: "schema".into(),
+            expected_version: None,
+            mutations: declarations_with_property("person", definition),
+        };
+        let predicted = command.schema_items();
+        let installed = store
+            .item_mutate(
+                &command.space,
+                &command.command_id,
+                None,
+                &command.mutations,
+            )
+            .await;
+        if kind == "ref" && target == "person" {
+            assert_eq!(predicted.unwrap(), installed.unwrap().created_items);
+        } else {
+            assert_eq!(installed, Err(ItemError::SchemaViolation));
+            rejected.push(predicted);
+        }
+    }
+    assert_eq!(
+        rejected,
+        [
+            Err(ItemError::SchemaViolation),
+            Err(ItemError::SchemaViolation)
+        ]
+    );
+}
+
+#[tokio::test]
+async fn pending_schema_retry_does_not_advance_projection() {
+    let key = space();
+    let source = Store::open("sqlite::memory:").await.unwrap();
+    let definitions = declarations("person");
+    let installed = mutate(&source, &key, "schema", &definitions).await;
+    let original = source
+        .item_manifest(&key, &installed.receipt.batch_id)
+        .await
+        .unwrap()
+        .unwrap();
+    let mut altered = original.clone();
+    altered.parts[0].hash = "a".repeat(64);
+    assert_eq!(
+        source.item_receive_manifest(&key, &altered).await,
+        Err(ItemError::Conflict)
+    );
+    for manifest in [&altered, &original] {
+        let replica = Store::open("sqlite::memory:").await.unwrap();
+        replica.item_receive_manifest(&key, manifest).await.unwrap();
+        let pending = replica.item_state(&key).await.unwrap();
+        assert_eq!(pending.pending, 1);
+        assert_eq!(pending.item_count, 0);
+        let retry = mutate(&replica, &key, "schema", &definitions).await;
+        assert!(retry.receipt.duplicate && !retry.receipt.durable && !retry.receipt.applied);
+        assert_eq!(retry.state, pending);
+        assert_eq!(replica.item_state(&key).await.unwrap(), pending);
+        if manifest == &original {
+            item_support::forward(&source, &replica, &key).await;
+            let complete = mutate(&replica, &key, "schema", &definitions).await;
+            assert!(
+                complete.receipt.duplicate && complete.receipt.durable && complete.receipt.applied
+            );
+            assert_eq!(complete.state.pending, 0);
+            assert_eq!(complete.state.item_count, installed.state.item_count);
+        }
+    }
 }
 
 #[tokio::test]
