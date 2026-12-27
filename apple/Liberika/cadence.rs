@@ -113,8 +113,6 @@ async fn sample(path: &Path, seconds: u64, count: usize, burst: bool) -> bool {
     let mut overlaps = 0;
     let mut stable = 0;
     let mut short = 0;
-    let mut stalled = 0;
-    let mut buffering = false;
     let mut ticks = interval(Duration::from_secs_f64(1. / 60.));
     ticks.set_missed_tick_behavior(MissedTickBehavior::Skip);
     let final_sample = loop {
@@ -172,10 +170,6 @@ async fn sample(path: &Path, seconds: u64, count: usize, burst: bool) -> bool {
             stable += 1;
             short += usize::from(visible_count != count);
         }
-        if pictures > 0 && !buffering && state.phase == MediaPhase::Buffering {
-            stalled += 1;
-        }
-        buffering = state.phase == MediaPhase::Buffering;
         if state.phase == MediaPhase::Ended {
             break current;
         }
@@ -189,6 +183,7 @@ async fn sample(path: &Path, seconds: u64, count: usize, burst: bool) -> bool {
     assert_eq!(session.snapshot().budget, Default::default());
     drift.sort_unstable();
     let expected = seconds * 60;
+    let stalled = final_sample.overlays.stalls;
     let lost = expected.saturating_sub(pictures);
     let p95 = drift.get((drift.len() * 95).div_ceil(100).saturating_sub(1));
     println!(
@@ -231,4 +226,90 @@ async fn timed_uhd_playback() {
         passed &= sample(Path::new(&path), seconds, 200, true).await;
     }
     assert!(passed, "one or more independent overlay loads failed");
+}
+
+// The fixture exceeds the decoder's read-ahead. Hold the next range after
+// playback starts, then allow the very same source and generation to resume.
+struct Interrupted {
+    media: LocalFileSource,
+    reads: tokio::sync::Semaphore,
+}
+
+impl MediaSource for Interrupted {
+    fn descriptor(&self) -> SourceDescriptor {
+        self.media.descriptor()
+    }
+
+    fn read_at(
+        &self,
+        offset: u64,
+        length: usize,
+        stop: CancellationToken,
+    ) -> BoxFuture<'_, MediaResult<SourceRead>> {
+        Box::pin(async move {
+            tokio::select! {
+                _ = stop.cancelled() => return Err(MediaError::Cancelled),
+                permit = self.reads.acquire() => drop(permit.unwrap()),
+            }
+            self.media.read_at(offset, length, stop).await
+        })
+    }
+
+    fn close(&self) -> BoxFuture<'_, MediaResult<()>> {
+        self.media.close()
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires Metal and the HEVC 4K60 fixture"]
+async fn count_rebuffering_after_the_first_picture() {
+    let media = LocalFileSource::open(std::env::var_os("WEFT_UHD_MOVIE").unwrap()).unwrap();
+    let source = Arc::new(Interrupted {
+        media,
+        reads: tokio::sync::Semaphore::new(1),
+    });
+    let session = MediaSession::open(source.clone()).unwrap();
+    let player = Player::attach(session.clone(), 640, 360, 1., Sidecars::default()).unwrap();
+    player.set_audio(true, 0.).await.unwrap();
+    let play = session.command(MediaCommand::Play).unwrap();
+    let mut held = None;
+    let mut resumed = None;
+    let start = Instant::now();
+    let mut ticks = interval(Duration::from_secs_f64(1. / 60.));
+    ticks.set_missed_tick_behavior(MissedTickBehavior::Skip);
+    let result = loop {
+        ticks.tick().await;
+        player.draw(640, 360, 1., 1. / 60.).unwrap();
+        let sample = player.observations();
+        let state = session.snapshot();
+        assert!(state.error.is_none(), "{:?}", state.error);
+        if start.elapsed() >= Duration::from_secs(16) || state.phase == MediaPhase::Ended {
+            break sample;
+        }
+        if sample.generation != play.generation || sample.overlays.pictures == 0 {
+            continue;
+        }
+        if let Some((pictures, audio)) = resumed {
+            if sample.overlays.pictures >= pictures + 6 && sample.audio_read > audio {
+                break sample;
+            }
+        } else if held.is_some() && sample.overlays.stalls > 0 {
+            resumed = Some((sample.overlays.pictures, sample.audio_read));
+            drop(held.take());
+        } else if held.is_none() && sample.audio_read > 0 {
+            held = Some(source.reads.acquire().await.unwrap());
+        }
+    };
+    drop(held);
+    let close = timeout(Duration::from_secs(5), player.close())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(close, Default::default());
+    assert_eq!(session.snapshot().budget, Default::default());
+    println!("rebuffer observation {result:?}");
+    assert_eq!(result.generation, play.generation);
+    let (pictures, audio) = resumed.expect("the input stall must reach the decoder");
+    assert!(result.overlays.pictures >= pictures + 6 && result.audio_read > audio);
+    assert_eq!(result.overlays.stalls, 1);
 }

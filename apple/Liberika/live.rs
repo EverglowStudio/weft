@@ -440,6 +440,8 @@ struct Renderer {
     size: (u32, u32, f64),
     rendered: u64,
     first_report_position_us: Option<u64>,
+    #[cfg(all(test, target_os = "macos", feature = "desktop-probes"))]
+    initial_buffering_events: Option<u64>,
     pip_size: (u32, u32),
     pip_frames: u64,
     detached: bool,
@@ -552,6 +554,8 @@ impl Renderer {
             dolby_vision_profile,
             rendered: 0,
             first_report_position_us: None,
+            #[cfg(all(test, target_os = "macos", feature = "desktop-probes"))]
+            initial_buffering_events: None,
             pip_size: pip::size(video.params.width, video.params.height),
             pip_frames: 0,
             detached: false,
@@ -698,6 +702,18 @@ impl Renderer {
         )?;
         #[cfg(all(test, target_os = "macos"))]
         let layout = self.runtime.danmaku_frame_layout(state.media_time);
+        // Snapshot on the renderer thread. A watch receiver can skip the first
+        // picture or an entire stall, so polling the latest phase loses events.
+        #[cfg(all(test, target_os = "macos", feature = "desktop-probes"))]
+        let stalls = if state.presented_pictures == 0 {
+            0
+        } else {
+            let n = self.runtime.player().timing_counters().buffering_json()["events"]
+                .as_u64()
+                .expect("decoder buffering counter");
+            n.checked_sub(*self.initial_buffering_events.get_or_insert(n))
+                .expect("same playback generation")
+        };
         Ok(Observations {
             dolby_vision_profile: self.dolby_vision_profile,
             hdr_input_frames: state.renderer.hdr_source_frames,
@@ -741,6 +757,8 @@ impl Renderer {
                 ),
                 #[cfg(feature = "desktop-probes")]
                 starved: state.audio_output_underflow_frames,
+                #[cfg(feature = "desktop-probes")]
+                stalls,
                 pip_frames: self.pip_frames,
                 output_channels: self
                     .runtime
@@ -1020,6 +1038,8 @@ mod tests {
         pub comments: super::cadence::Visible,
         #[cfg(feature = "desktop-probes")]
         pub starved: u64,
+        #[cfg(feature = "desktop-probes")]
+        pub stalls: u64,
         pub pip_frames: u64,
         pub output_channels: u32,
         pub gain: f32,

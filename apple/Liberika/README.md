@@ -83,3 +83,10 @@ Five staggered batches fill the viewport within one second. The short run also
 reports admission for a simultaneous burst under normal collision avoidance.
 Compare decoded frames, new pictures, repeat draws, device reads and the
 visible layout separately. The probe cannot verify pixels on a physical TV.
+
+Run the same short command with the test filter
+`count_rebuffering_after_the_first_picture` to check stall detection. Use a
+movie larger than decoder read-ahead. This blocks source reads after the first
+picture and audio consumption, waits for a decoder buffering event, then
+requires more pictures and audio in the same generation. The steady playback
+gate uses the decoder's cumulative event count after the first picture.
