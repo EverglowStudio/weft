@@ -82,7 +82,20 @@ WEFT_UHD_MOVIE="$FIXTURES/uhd.mp4" WEFT_UHD_SECONDS=12 \
   --features desktop-probes --lib -- timed_uhd_playback --ignored --test-threads=1 --nocapture
 ```
 
-Each run measures zero, 50 and 200 concurrent scrolling comments with subtitles.
+To check an interruption inside one video packet, use the 12-second MP4
+with a sample larger than 64 KiB after byte 2,000,000. The two tests revoke
+a blocked read and inject a transport failure at the same AVIO boundary.
+They require a cancelled read or the original failure, and compare 32 packets
+after seeking against a separate read of the original file.
+
+```sh
+just storage-check
+source weft/apple/Liberika/host-env.sh
+WEFT_UHD_MOVIE="$FIXTURES/uhd.mp4" cargo test --locked --manifest-path weft/Cargo.toml \
+  -p weft-liberika --features desktop-probes --test packet_boundary -- --ignored --test-threads=1
+```
+
+The timed playback run measures zero, 50 and 200 concurrent scrolling comments with subtitles.
 Five staggered batches fill the viewport within one second. The short run also
 reports admission for a simultaneous burst under normal collision avoidance.
 Compare decoded frames, new pictures, repeat draws, device reads and the

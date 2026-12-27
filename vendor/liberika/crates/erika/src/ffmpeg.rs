@@ -460,26 +460,19 @@ impl Demuxer {
     }
 
     pub fn read_packet(&mut self) -> Result<Option<Packet>> {
+        self.check_source_result()?;
         loop {
             let mut packet = Packet::alloc()?;
             let code =
                 unsafe { sys::av_read_frame(self.context.as_mut_ptr(), packet.as_mut_ptr()) };
-            // A demuxer may return a buffered packet or EOF after the AVIO
-            // callback was interrupted. Neither belongs to a completed read.
-            self.check_source_cancelled()?;
+            // A demuxer can return a successful, truncated packet or EOF
+            // after losing an AVIO read in the middle of a sample.
+            self.check_source_result()?;
             if code == AVERROR_EOF {
                 return Ok(None);
             }
             if let Err(error) = check(code, "av_read_frame") {
-                // A read that failed because the media source could not deliver
-                // the bytes keeps its real reason on the AVIO (HTTP status,
-                // timeout, ...). Carry it into the terminal error: without it the
-                // error reads only "Input/output error (-5)" and the cause lives
-                // on stderr alone, which is why a report such as issue #1 needs a
-                // reproduction instead of a log line. When the failure surfaced
-                // only after further successful reads cleared `last_error`, the
-                // sticky read record still names the offset and the source's
-                // reason (issue #163).
+                // Preserve non-read errors such as a source length query.
                 return Err(
                     match self
                         .context
@@ -605,7 +598,7 @@ impl Demuxer {
                 sys::AVSEEK_FLAG_BACKWARD as i32,
             )
         };
-        self.check_source_cancelled()?;
+        self.check_source_result()?;
         if backward < 0 {
             // Queue-backed subtitle demuxers reject a backward seek before the
             // first cue (for example target 0 with the first SRT cue at 500 ms).
@@ -622,7 +615,7 @@ impl Demuxer {
                     0,
                 )
             };
-            self.check_source_cancelled()?;
+            self.check_source_result()?;
             if fallback < 0 {
                 check(backward, "av_seek_frame")?;
             }
@@ -647,17 +640,18 @@ impl Demuxer {
         Ok(())
     }
 
-    fn check_source_cancelled(&self) -> Result<()> {
-        if self
-            .context
-            .avio
-            .as_ref()
-            .is_some_and(|avio| avio.read_cancelled)
-        {
-            Err(FfmpegError::SourceCancelled)
-        } else {
-            Ok(())
+    fn check_source_result(&self) -> Result<()> {
+        if let Some(avio) = self.context.avio.as_ref() {
+            if avio.read_cancelled {
+                return Err(FfmpegError::SourceCancelled);
+            }
+            if let Some((offset, reason)) = &avio.last_read_failure {
+                return Err(FfmpegError::Source(format!(
+                    "custom AVIO read at offset {offset} failed: {reason}"
+                )));
+            }
         }
+        Ok(())
     }
 
     /// Media time of the last keyframe at or before `position` on the
@@ -4756,7 +4750,7 @@ struct CustomAvio {
     offset: u64,
     last_error: Option<String>,
     read_cancelled: bool,
-    /// The most recent read that returned an I/O error, with its offset.
+    /// First failed byte range since opening or the last explicit seek.
     /// `last_error` is cleared by the next successful read or seek, yet a
     /// demuxer can surface an earlier read failure only after those, so the
     /// terminal `av_read_frame` error falls back to this record to keep the
@@ -4822,7 +4816,7 @@ impl CustomAvio {
     /// when the last source interaction failed, otherwise -- because
     /// `last_error` is cleared by successful reads and seeks, while FFmpeg
     /// can surface an earlier read failure only after those (issue #163) --
-    /// the most recent read that returned an I/O error, with its offset.
+    /// the first failed read since the last explicit seek, with its offset.
     ///
     /// The fallback is offered only when FFmpeg itself reports an I/O error:
     /// only that failure can trace back to the source, and appending a stale
@@ -4871,7 +4865,8 @@ impl CustomAvio {
             }
             Err(error) => {
                 self.last_error = Some(error.to_string());
-                self.last_read_failure = Some((self.offset, error.to_string()));
+                self.last_read_failure
+                    .get_or_insert_with(|| (self.offset, error.to_string()));
                 crate::trace::log(format!(
                     "Erika custom AVIO read failed at offset {} for {} bytes: {error}",
                     self.offset, length
