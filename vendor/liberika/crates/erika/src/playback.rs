@@ -6118,6 +6118,10 @@ impl VideoPlaybackEngine {
         self.pending_audio = Some(frame);
     }
 
+    pub(crate) fn last_audio_output_end(&self) -> Option<Duration> {
+        self.last_audio_output_end
+    }
+
     /// Records PCM only after a successful handoff to the audio consumer.
     pub(crate) fn record_audio_output_end(&mut self, end: Option<Duration>) {
         self.last_audio_output_end = end;

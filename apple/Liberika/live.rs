@@ -29,10 +29,12 @@ impl Layer {
     fn new() -> Self {
         // CAMetalLayer.init changes its contents. A UniFFI polling thread may
         // exit without running a run loop, so commit before exporting the layer.
-        CATransaction::begin();
-        let layer = CAMetalLayer::new();
-        CATransaction::commit();
-        Self(Retained::into_raw(layer) as usize)
+        autoreleasepool(|_| {
+            CATransaction::begin();
+            let layer = CAMetalLayer::new();
+            CATransaction::commit();
+            Self(Retained::into_raw(layer) as usize)
+        })
     }
 
     fn export(&self) -> u64 {
@@ -81,6 +83,11 @@ pub struct Observations {
 #[cfg(all(target_os = "macos", feature = "desktop-probes"))]
 #[derive(Clone, Copy, Debug, Default)]
 pub struct PlaybackTiming {
+    /// Metal passes committed with comment glyphs, cumulative for this renderer.
+    pub danmaku_passes: u64,
+    /// Glyph instances encoded for the last draw, independent of layout counts.
+    pub danmaku_vertices: usize,
+    pub placed_comments: usize,
     pub pictures: u64,
     pub picture_pts: Option<Duration>,
     /// Last completed Metal buffer duration, which can span multiple samples.
@@ -185,6 +192,10 @@ fn presenter_config(output_channels: u32) -> MediaResult<PresenterConfig> {
     // Keep the full 60 ms presentation window bounded at four 60 Hz frames.
     // A three-slot channel drops the next decode before the display can catch up.
     config.player.video_frame_queue_capacity = 4;
+    // Keep about 160 ms of decoded PCM behind the 250 ms device ring.
+    // A slow render can coincide with a decoder stall. Leave the start
+    // threshold and the callback's gain and rate-change budgets unchanged.
+    config.player.playback.timing.audio_lead_time = Duration::from_millis(420);
     // Uncapped Auto negotiates against the host's actual screen. With no
     // display measurement even a PQ source stays on the SDR tone-map path.
     config.renderer.output_mode = erika::renderer::output::OutputMode::auto(1.0);
@@ -293,6 +304,10 @@ impl Player {
                 autoreleasepool(|_| pump(&owner, surface, inputs, sidecars, config))
             }))
             .unwrap_or(Err(MediaError::Worker));
+            // The blocking presenter worker has no run loop. Flush any
+            // implicit work left by presentation or teardown before reporting
+            // close, never on the caller that created or exported the layer.
+            autoreleasepool(|_| CATransaction::flush());
             let result = task.unwrap_or_else(|error| renderer_result(Err(error), [Ok(()), Ok(())]));
             if let Ok(close) = owner.command(MediaCommand::Close) {
                 let _ = report(&owner, &close, BackendEvent::Closed { result });
@@ -764,6 +779,9 @@ impl Renderer {
             subtitle_frames: stats.decoded_subtitle_frames,
             #[cfg(all(target_os = "macos", feature = "desktop-probes"))]
             timing: PlaybackTiming {
+                danmaku_passes: state.renderer.danmaku_passes,
+                danmaku_vertices: state.renderer.last_danmaku_vertex_count,
+                placed_comments: state.current_danmaku_placed_items,
                 pictures: state.presented_pictures,
                 picture_pts: state.playing_picture_pts,
                 gpu: state.renderer.last_gpu_duration,

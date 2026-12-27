@@ -4380,6 +4380,136 @@ mod tests {
     }
 
     #[test]
+    fn saturated_scroll_keeps_two_waves_visible_until_their_physical_exit() {
+        let mut entries = Vec::new();
+        for second in [1, 15] {
+            for n in 0..200 {
+                let ch = char::from_u32(0x4e00 + n).unwrap();
+                let mut entry = item(second as f64, &ch.to_string(), DanmakuMode::Scroll);
+                entry.id = entries.len() as u64 + 1;
+                entry.font_size = 25.0;
+                entries.push(entry);
+            }
+        }
+        let timeline = DanmakuTimeline::new(entries).unwrap();
+        let viewport = DanmakuViewport::new(3840, 2160);
+        let mut engine = DfmLayoutEngine::new(timeline.clone(), Default::default());
+        let layout = engine.prepare(viewport, 1);
+        assert_eq!(layout.items().len(), 400);
+        let nominal = scroll_duration_for_viewport(&Default::default(), viewport);
+        let width = viewport.width as f32;
+
+        for (wave, batch) in layout.items().chunks_exact(200).enumerate() {
+            let start = Duration::from_secs(1 + wave as u64 * 14);
+            let first = layout.frame_layout(start, 1);
+            assert_eq!(first.items.len(), batch.len());
+            for (placed, prepared) in first.items.iter().zip(batch) {
+                assert_eq!(placed.item_id, prepared.id);
+                assert_eq!(prepared.time, start);
+                assert_eq!(placed.font_size, 30.0);
+                assert!(placed.x >= 0.0 && placed.x + placed.width <= width + 0.001);
+                assert!(prepared.duration >= nominal.mul_f64(0.95));
+                assert!(prepared.duration <= nominal);
+                assert_eq!(prepared.scroll_speed, batch[0].scroll_speed);
+                let distance = prepared.scroll_speed * prepared.duration.as_secs_f32();
+                assert!((placed.x + placed.width - distance).abs() < 0.002);
+            }
+
+            for elapsed in [Duration::ZERO, nominal / 2, nominal.mul_f64(0.95)] {
+                let frame = layout.frame_layout(start + elapsed, 1);
+                assert_eq!(frame.items.len(), batch.len());
+                for (i, a) in frame.items.iter().enumerate() {
+                    assert!(a.x < width && a.x + a.width > 0.0);
+                    for b in &frame.items[..i] {
+                        assert!(
+                            a.y >= b.y + b.height
+                                || b.y >= a.y + a.height
+                                || a.x >= b.x + b.width
+                                || b.x >= a.x + a.width
+                        );
+                    }
+                }
+            }
+
+            let tick = Duration::from_millis(1);
+            for prepared in [batch.first().unwrap(), batch.last().unwrap()] {
+                let exit = start + prepared.duration;
+                let before = layout.frame_layout(exit - tick, 1);
+                let last = before
+                    .items
+                    .iter()
+                    .find(|a| a.item_id == prepared.id)
+                    .unwrap();
+                assert!(last.x + last.width > 0.0);
+                let after = layout.frame_layout(exit + tick, 1);
+                assert!(after.items.iter().all(|a| a.item_id != prepared.id));
+            }
+        }
+
+        let at = Duration::from_secs(21);
+        let expected = layout.frame_layout(at, 1).items;
+        let window = timeline.window(Duration::from_secs(14), Duration::from_secs(30));
+        engine.sync_timeline(&window);
+        assert_eq!(
+            engine.prepare(viewport, 2).frame_layout(at, 2).items,
+            expected
+        );
+        engine.invalidate_placement_history();
+        assert_eq!(
+            engine.prepare(viewport, 3).frame_layout(at, 3).items,
+            expected
+        );
+    }
+
+    #[test]
+    fn saturated_row_keeps_source_order_and_reserves_space_for_followers() {
+        let entries = ["i", "W", "i", "WWWWWWWWWWWW", "i", "W"]
+            .iter()
+            .enumerate()
+            .map(|(n, text)| {
+                let mut entry = item(if n == 5 { 2.0 } else { 1.0 }, text, DanmakuMode::Scroll);
+                entry.id = n as u64 + 1;
+                entry
+            })
+            .collect();
+        let timeline = DanmakuTimeline::new(entries).unwrap();
+        let viewport = DanmakuViewport::new(1920, 32);
+        let mut engine = DfmLayoutEngine::new(timeline, Default::default());
+        let layout = engine.prepare(viewport, 1);
+        let ids = layout.items().iter().map(|a| a.id).collect::<Vec<_>>();
+        assert_eq!(ids, [1, 2, 3, 6]);
+        let at = Duration::from_secs(3);
+        let frame = layout.frame_layout(at, 1);
+        assert_eq!(frame.items.len(), 4);
+        let items = &frame.items;
+        assert!(items[2].x + items[2].width < items[1].x);
+        assert!(items[1].x + items[1].width < items[0].x);
+        assert!(items[0].x + items[0].width < items[3].x);
+        let speed = (viewport.width as f32 + items[3].width) / 13.0;
+        assert_close(items[3].x, viewport.width as f32 - speed);
+        let replay = engine.prepare(viewport, 2).frame_layout(at, 2);
+        assert_eq!(replay.items, frame.items);
+    }
+
+    #[test]
+    fn saturated_row_does_not_move_into_older_traffic() {
+        let entries = [0.0, 1.0, 1.0, 1.0]
+            .into_iter()
+            .map(|time| item(time, "a", DanmakuMode::Scroll))
+            .collect();
+        let timeline = DanmakuTimeline::new(entries).unwrap();
+        let viewport = DanmakuViewport::new(1920, 32);
+        let mut engine = DfmLayoutEngine::new(timeline, Default::default());
+        let layout = engine.prepare(viewport, 1);
+        assert_eq!(layout.items().len(), 2);
+        let at = Duration::from_secs(1);
+        let frame = layout.frame_layout(at, 1);
+        assert_eq!(frame.items.len(), 2);
+        assert_eq!(frame.items[1].x, viewport.width as f32);
+        assert!(frame.items[0].x + frame.items[0].width < frame.items[1].x);
+    }
+
+    #[test]
     fn dfm_layout_avoids_same_time_scroll_collision() {
         let timeline = DanmakuTimeline::new(vec![
             item(1.0, "wide comment", DanmakuMode::Scroll),

@@ -96,6 +96,53 @@ fn overlay(count: usize, seconds: u64, burst: bool) -> Option<String> {
     Some(text)
 }
 
+#[test]
+fn simultaneous_scroll_preserves_visible_lifetime_and_speed_after_seek() {
+    use erika::danmaku::{DanmakuTimeline, DanmakuViewport, DfmLayoutEngine};
+
+    let mut xml = String::from("<i>");
+    for id in 0..16 {
+        let text = if id % 2 == 0 { "i" } else { "Wide 世界" };
+        write!(
+            xml,
+            r#"<d p="1.000,1,25,16777215,0,0,0,{id}">{text}{id}</d>"#
+        )
+        .unwrap();
+    }
+    xml.push_str("</i>");
+    let timeline = DanmakuTimeline::parse_auto(&xml).unwrap();
+    let mut engine = DfmLayoutEngine::new(timeline, Default::default());
+    for scale in [1, 2] {
+        let viewport = DanmakuViewport::with_scale(1280 * scale, 240 * scale, scale as f32);
+        let layout = engine.prepare(viewport, 1);
+        let admitted = layout.items();
+        assert!(admitted.len() >= 2);
+        assert!(admitted.iter().any(|item| item.width != admitted[0].width));
+
+        // At 1280 logical pixels the default traverse takes ten seconds.
+        // Check real bounds just before expiry, even if metadata still says
+        // the item is active. A 12-second probe alone cannot do this at 4K.
+        let first = Duration::from_millis(1100);
+        let last = Duration::from_millis(10999);
+        let start = layout.frame_layout(first, 1);
+        let end = layout.frame_layout(last, 1);
+        assert_eq!(start.items.len(), admitted.len());
+        assert_eq!(end.items.len(), admitted.len());
+        for ((item, a), b) in admitted.iter().zip(&start.items).zip(&end.items) {
+            assert_eq!(item.time, Duration::from_secs(1));
+            assert_eq!(item.duration, Duration::from_secs(10));
+            assert_eq!((a.item_id, b.item_id), (item.id, item.id));
+            assert!(a.x < viewport.width as f32 && b.x + b.width > 0.0);
+            let speed = (viewport.width as f32 + item.width) / 10.0;
+            assert!((a.x - b.x - speed * (last - first).as_secs_f32()).abs() < 0.01);
+        }
+        engine.invalidate_placement_history();
+        let replay = engine.prepare(viewport, 2);
+        assert_eq!(replay.frame_layout(first, 2).items, start.items);
+        assert_eq!(replay.frame_layout(last, 2).items, end.items);
+    }
+}
+
 fn final_observation(current: Observations) -> Option<Observations> {
     current.timing.ended.then_some(current)
 }
@@ -123,6 +170,13 @@ async fn sample(path: &Path, seconds: u64, count: usize, burst: bool) -> bool {
         comments_xml: overlay(count, seconds, burst),
     };
     let player = Player::attach(session.clone(), 3840, 2160, 1., sidecars).unwrap();
+    let layer = {
+        // SAFETY: retained_layer transfers one +1 reference to the caller.
+        // Keep only a zeroing weak reference during playback.
+        let exported =
+            unsafe { Retained::from_raw(player.retained_layer() as *mut CAMetalLayer) }.unwrap();
+        objc2::rc::Weak::from_retained(&exported)
+    };
     player.set_audio(true, 0.).await.unwrap();
     let start = Instant::now();
     let play = session.command(MediaCommand::Play).unwrap();
@@ -234,7 +288,10 @@ async fn sample(path: &Path, seconds: u64, count: usize, burst: bool) -> bool {
         .unwrap()
         .unwrap();
     assert_eq!(close, Default::default());
+    drop(player);
     tokio::time::sleep(Duration::from_millis(150)).await;
+    let released = layer.load().is_none();
+    println!("metal_layer_released={released}");
     assert_eq!(session.snapshot().budget, Default::default());
     probe.finish();
     drift.sort_unstable();
@@ -257,10 +314,10 @@ async fn sample(path: &Path, seconds: u64, count: usize, burst: bool) -> bool {
         final_sample.subtitle_frames,
         final_sample.frames
     );
-    if burst {
-        return comments > 0 && comments <= count && overlaps == 0;
-    }
-    pictures <= expected
+    // Require the same visibility and timing for simultaneous arrivals.
+    // A dropped or hidden comment fails this sample.
+    released
+        && pictures <= expected
         && lost * 100 < expected
         && stalled == 0
         && final_sample.timing.starved == 0

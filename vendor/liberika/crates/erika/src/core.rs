@@ -3224,9 +3224,36 @@ fn should_prefill_audio_from_worker(
     if snapshot_at.is_none_or(|observed| observed.elapsed() >= AUDIO_CLOCK_SNAPSHOT_STALE_AFTER) {
         return true;
     }
-    snapshot
-        .and_then(|snapshot| snapshot.queued_duration)
-        .is_none_or(|queued| queued < AUDIO_PREFILL_LOW_WATER)
+    let Some(snapshot) = snapshot else {
+        return true;
+    };
+    if snapshot
+        .queued_duration
+        .is_none_or(|q| q < AUDIO_PREFILL_LOW_WATER)
+    {
+        return true;
+    }
+    // A host requesting extra lead can keep raw PCM in the existing bounded
+    // channel even when the device ring is full. Count only successful sends
+    // and stop at the observed clock's horizon, even if rendering stalls.
+    audio_reserve_needed(
+        snapshot.media_time,
+        engine.last_audio_output_end(),
+        engine.timing_config().audio_lead_time,
+        engine.effective_audio_lead_time(),
+    )
+}
+
+fn audio_reserve_needed(
+    media_time: Option<Duration>,
+    sent_end: Option<Duration>,
+    configured: Duration,
+    effective: Duration,
+) -> bool {
+    configured > crate::playback::PlaybackTimingConfig::default().audio_lead_time
+        && media_time
+            .zip(sent_end)
+            .is_some_and(|(now, end)| end < now.saturating_add(effective))
 }
 
 fn observe_audio_pump_command(
@@ -6456,6 +6483,72 @@ mod tests {
             }
         }
         player.close().unwrap();
+    }
+
+    #[test]
+    fn decoded_reserve_covers_a_render_gap_after_decoder_backpressure() {
+        use crate::audio::{
+            AudioRingBuffer, AudioRingBufferConfig, audio_output_queue_has_capacity,
+        };
+        use crate::ffmpeg::PcmFormat;
+
+        let default = PlayerConfig::default().playback.timing.audio_lead_time;
+        for (lead, expected) in [(default, 0), (Duration::from_millis(420), 8)] {
+            let format = PcmFormat::f32_interleaved(48_000, 2);
+            let mut ring =
+                AudioRingBuffer::with_format(AudioRingBufferConfig::default(), format).unwrap();
+            let packet = |n: usize| PcmAudioFrame {
+                format,
+                pts: Some(Duration::from_secs_f64((n * 1024) as f64 / 48_000.0)),
+                frames: 1024,
+                samples: vec![0.25; 2048],
+            };
+            for n in 0..12 {
+                ring.push_frame(packet(n)).unwrap();
+            }
+            let full = ring.clock_snapshot();
+            assert!(!audio_output_queue_has_capacity(full.queued_frames, 48_000));
+            assert!(!audio_reserve_needed(full.media_time, None, lead, lead));
+            let (tx, rx) = bounded(PlayerConfig::default().audio_frame_queue_capacity);
+            let mut sent_end = full.queued_duration;
+            for n in 12..32 {
+                if !audio_reserve_needed(full.media_time, sent_end, lead, lead) {
+                    break;
+                }
+                let frame = packet(n);
+                sent_end = frame.pts.map(|pts| pts + pcm_audio_frame_duration(&frame));
+                tx.try_send(frame).unwrap();
+            }
+            assert_eq!(rx.len(), expected);
+            assert!(!audio_reserve_needed(full.media_time, sent_end, lead, lead));
+
+            // No further decode. Nine callback periods leave just 64 ms without
+            // the reserve. Refill at the last presenter tick before a 117 ms gap.
+            let mut output = [0.; 2048];
+            for _ in 0..9 {
+                ring.read_interleaved(&mut output).unwrap();
+            }
+            assert_eq!(ring.queued_frames(), 3072);
+            for frame in rx.try_iter() {
+                assert!(audio_output_queue_has_capacity(
+                    ring.queued_frames(),
+                    48_000
+                ));
+                ring.push_frame(frame).unwrap();
+            }
+            for _ in 0..4 {
+                ring.read_interleaved(&mut output).unwrap();
+            }
+            if lead == default {
+                assert_eq!(ring.stats().underflow_frames, 1024);
+                continue;
+            }
+            for _ in 0..2 {
+                assert_eq!(ring.read_interleaved(&mut output).unwrap().frames, 1024);
+            }
+            assert_eq!(ring.stats().underflow_frames, 0);
+            assert_eq!(ring.stats().dropped_frames, 0);
+        }
     }
 
     #[test]

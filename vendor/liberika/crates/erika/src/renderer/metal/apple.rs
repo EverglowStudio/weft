@@ -53,7 +53,7 @@ use objc2_metal::{
     MTLRenderPipelineState,
 };
 use objc2_metal::{MTLSamplerDescriptor, MTLSamplerMinMagFilter, MTLSamplerState};
-use objc2_quartz_core::{CAMetalDrawable, CAMetalLayer};
+use objc2_quartz_core::{CAMetalDrawable, CAMetalLayer, CATransaction};
 #[cfg(any(target_os = "ios", target_os = "tvos"))]
 use objc2_quartz_core::{kCAContentsFormatRGBA8Uint, kCAContentsFormatRGBA16Float};
 
@@ -314,6 +314,30 @@ pub fn probe_default_upscalers() -> UpscalerCapabilities {
     capabilities_for_device(&device)
 }
 
+// Layer setters can run on a worker without a run loop. Balance only our
+// own transaction, including on unwind, and leave any host transaction intact.
+struct LayerTransaction;
+
+impl LayerTransaction {
+    fn begin() -> Self {
+        CATransaction::begin();
+        Self
+    }
+}
+
+impl Drop for LayerTransaction {
+    fn drop(&mut self) {
+        CATransaction::commit();
+    }
+}
+
+impl Drop for MetalRendererImpl {
+    fn drop(&mut self) {
+        // Opening or detaching the presenter can fail before explicit detach.
+        self.drain_submissions();
+    }
+}
+
 impl MetalRendererImpl {
     pub fn new(config: MetalRendererConfig) -> Result<Self> {
         let device = MTLCreateSystemDefaultDevice().ok_or_else(|| {
@@ -376,6 +400,8 @@ impl MetalRendererImpl {
         }
         let layer: Retained<CAMetalLayer> = unsafe { Retained::retain(layer.cast()) }
             .ok_or_else(|| PlayerError::Renderer("failed to retain CAMetalLayer".to_string()))?;
+        self.detach_surface();
+        let _transaction = LayerTransaction::begin();
         // CAMetalLayer defaults to true. Restore a finite wait if a host-owned
         // layer disabled it: nextDrawable can wait up to one second, then return
         // nil, instead of waiting indefinitely. This is not a nonblocking call;
@@ -384,16 +410,13 @@ impl MetalRendererImpl {
         layer.setDevice(Some(&*self.device));
         self.configure_layer_output(&layer);
         self.layer = Some(layer);
-        self.flutter_texture_attached = false;
-        self.flutter_texture = None;
         self.resize_surface(metrics);
         Ok(())
     }
 
     pub fn attach_flutter_texture(&mut self, metrics: SurfaceMetrics) {
-        self.layer = None;
+        self.detach_surface();
         self.flutter_texture_attached = true;
-        self.flutter_texture = None;
         self.output_mode = MetalOutputMode::Sdr;
         self.drawable_pixel_format = MetalDrawablePixelFormat::Bgra8Unorm;
         self.resize_surface(metrics);
@@ -439,6 +462,7 @@ impl MetalRendererImpl {
     }
 
     pub fn detach_surface(&mut self) {
+        self.drain_submissions();
         self.clear_video_cache();
         self.layer = None;
         self.flutter_texture_attached = false;
@@ -453,6 +477,7 @@ impl MetalRendererImpl {
         self.stats.drawable_height = drawable_height.round() as u32;
         if let Some(layer) = &self.layer {
             let size = CGSize::new(drawable_width, drawable_height);
+            let _transaction = LayerTransaction::begin();
             layer.setDrawableSize(size);
         }
         if self.flutter_texture_attached {
@@ -606,29 +631,27 @@ impl MetalRendererImpl {
         }
     }
 
+    fn drain_submissions(&mut self) {
+        // Clear and overlay passes can follow the timed video pass. The last
+        // submission on our single FIFO queue covers all of them.
+        if let Some(submitted) = self.last_submitted_command_buffer.take() {
+            submitted.waitUntilCompleted();
+        }
+        self.collect_gpu_timing();
+    }
+
     fn set_output_mode(&mut self, output_mode: MetalOutputMode) {
         if self.output_mode == output_mode {
             return;
         }
-        // CAMetalLayer requires all drawables using the old pixel format to be
-        // released before its format changes. Waiting for the most recently
-        // submitted buffer is sufficient because this renderer uses one FIFO
-        // Metal command queue.
-        if let Some(submitted) = self.last_submitted_command_buffer.take() {
-            submitted.waitUntilCompleted();
-        }
-        if let Some(pending) = self.pending_gpu_timing.take() {
-            pending.waitUntilCompleted();
-            if pending.status() == MTLCommandBufferStatus::Completed {
-                let seconds = (pending.GPUEndTime() - pending.GPUStartTime()).max(0.0);
-                self.stats.last_gpu_duration = Duration::from_secs_f64(seconds);
-            }
-        }
+        // Finish drawables that still use the previous pixel format.
+        self.drain_submissions();
         let previous = self.output_mode;
         self.output_mode = output_mode;
         self.stats.output_mode_switches = self.stats.output_mode_switches.saturating_add(1);
         self.logged_first_video_frame = false;
         if let Some(layer) = self.layer.as_ref().cloned() {
+            let _transaction = LayerTransaction::begin();
             self.configure_layer_output(&layer);
         }
         if hdr_debug_enabled() {
@@ -690,6 +713,7 @@ impl MetalRendererImpl {
                 return;
             }
             if let Some(color_space) = CGColorSpace::with_name(color_space_name) {
+                let _transaction = LayerTransaction::begin();
                 layer.setColorspace(Some(&color_space));
                 self.layer_color_space_label = color_space_label;
                 if hdr_debug_enabled() {

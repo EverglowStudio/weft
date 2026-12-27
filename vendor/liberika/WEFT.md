@@ -16,7 +16,10 @@ correction for transport streams, bounded EOF draining to preserve seek
 targets in reordered video, generation-scoped seek preview EOF reporting
 to resume tail audio without a picture, foreground PCM replenishment during
 display link gaps, CoreAudio device preparation before the playback clock
-starts, display headroom and surround layout selection.
+starts, bounded decoded PCM headroom, balanced worker transactions on
+layer changes, GPU submission draining on detach, collision-free packing
+for simultaneous scrolling comments, display headroom and surround layout
+selection.
 XML identifiers use format terminology. The build scripts use
 system FFmpeg for macOS and select verified target-specific libraries for
 mobile, TV and Catalyst builds.

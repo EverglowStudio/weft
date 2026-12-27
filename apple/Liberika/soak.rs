@@ -92,3 +92,19 @@ async fn two_hour_playback() {
     );
     assert!(passed, "one or more 30-minute playback checks failed");
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires the 12-second HEVC 4K60 movie with ASS and Metal"]
+async fn releases_surfaces_across_repeated_opens() {
+    let path = std::env::var_os("WEFT_UHD_MOVIE").unwrap();
+    assert_eq!(std::env::var("WEFT_UHD_SECONDS").unwrap(), "12");
+    let mut passed = true;
+    for lap in 1..=8 {
+        passed &= sample(Path::new(&path), 12, 200, false).await;
+        println!("reopen lap={lap} closed_bytes={}", footprint());
+    }
+    assert!(
+        passed,
+        "one or more surface lifetimes or playback checks failed"
+    );
+}

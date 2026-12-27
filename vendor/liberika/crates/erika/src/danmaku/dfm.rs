@@ -98,6 +98,7 @@ pub struct PreparedItem {
     pub y_position: f64,
     pub width: f64,
     pub height: f64,
+    pub scroll_start_x: f64,
     pub scroll_speed: f64,
     pub is_filtered: bool,
     pub duration_seconds: f64,
@@ -150,6 +151,9 @@ pub fn prepare_layout(request: PrepareRequest) -> Result<PreparedLayout, String>
                 danmaku_type,
                 dur_ms,
             );
+            if danmaku_type == DanmakuType::ScrollRL {
+                item.x = width;
+            }
             item.index = i as u32;
             item.alpha = (raw.opacity.clamp(0.0, 1.0) * 255.0).round() as u8;
             // A bare Special type without its JSON payload has nothing to draw
@@ -293,6 +297,13 @@ pub fn prepare_layout(request: PrepareRequest) -> Result<PreparedLayout, String>
         }
     }
 
+    if !request.allow_stacking
+        && !request.allow_scroll_overwrite
+        && request.max_lines_per_type.is_none()
+    {
+        pack_saturated_rows(&mut items, &type_indices[0], width);
+    }
+
     let mut prepared_items = Vec::with_capacity(items.len());
     for (source_id, is_me, raw_font_size, duplicate_count, item, special) in &mut items {
         if item.is_filtered {
@@ -304,6 +315,18 @@ pub fn prepare_layout(request: PrepareRequest) -> Result<PreparedLayout, String>
             0.0
         } else {
             (width as f64 - item.paint_width as f64) / 2.0
+        };
+        let (scroll_speed, duration_seconds) = if item.danmaku_type == DanmakuType::ScrollRL
+            && item.x < width
+        {
+            let speed = f64::from(width) * 1000.0 / item.duration_ms as f64;
+            let distance = (f64::from(item.x) + f64::from(item.paint_width)).min(f64::from(width));
+            (speed, distance / speed)
+        } else {
+            (
+                item.step_x as f64 * 1000.0,
+                item.duration_ms as f64 / 1000.0,
+            )
         };
         prepared_items.push(PreparedItem {
             source_id: *source_id,
@@ -321,9 +344,10 @@ pub fn prepare_layout(request: PrepareRequest) -> Result<PreparedLayout, String>
             y_position: item.y as f64,
             width: item.paint_width as f64,
             height: item.paint_height as f64,
-            scroll_speed: item.step_x as f64 * 1000.0,
+            scroll_start_x: f64::from(item.x),
+            scroll_speed,
             is_filtered: item.is_filtered,
-            duration_seconds: item.duration_ms as f64 / 1000.0,
+            duration_seconds,
             is_scroll,
             centered_x,
             special: special.take(),
@@ -352,6 +376,77 @@ pub fn prepare_layout(request: PrepareRequest) -> Result<PreparedLayout, String>
         item_times,
         track_count: ((height * display_area) / (font_size * 1.2 * 1.25)).max(1.0) as i32,
     })
+}
+
+/// Reuse the rows already reserved by the retainer. Only expand a simultaneous
+/// arrival with no older traffic ahead of it: moving the front of a row left
+/// could otherwise make it catch an earlier comment.
+fn pack_saturated_rows(items: &mut [PrepareEntry], mut indices: &[usize], width: f32) {
+    let mut busy_until = i64::MIN;
+    while let Some(&first) = indices.first() {
+        let start = items[first].4.time_ms;
+        let count = indices
+            .iter()
+            .take_while(|&&i| items[i].4.time_ms == start)
+            .count();
+        let (group, rest) = indices.split_at(count);
+        indices = rest;
+        let busy = start < busy_until;
+        busy_until = start.saturating_add(items[first].4.duration_ms);
+        if busy || count == 1 {
+            continue;
+        }
+
+        // A regular full column followed by collision rejects only. Never
+        // reinstate a displaced row or change the viewer's priority policy.
+        let rows = group
+            .iter()
+            .take_while(|&&i| !items[i].4.is_filtered)
+            .count();
+        if rows == 0 || rows == count {
+            continue;
+        }
+        let height = items[first].4.paint_height;
+        if group.iter().enumerate().any(|(n, &i)| {
+            let item = &items[i].4;
+            items[i].1
+                || item.paint_height != height
+                || (n >= rows && (!item.is_filtered || item.is_shown))
+        }) {
+            continue;
+        }
+
+        // Grow a source-order prefix, round-robin across rows. A rejected
+        // outlier must not change the pitch when the sliding window omits it.
+        // Right edges move W pixels in T seconds, so a lead of d pixels costs
+        // exactly d/W of the visible lifetime. Leave a rounding margin at 5%.
+        let mut pitch = 0.0_f32;
+        let mut admitted = 0;
+        for (n, &i) in group.iter().enumerate() {
+            let next = pitch.max(items[i].4.paint_width.ceil() + 2.0);
+            if (n / rows) as f32 * next > width * 0.049 {
+                break;
+            }
+            pitch = next;
+            admitted += 1;
+        }
+        if admitted <= rows {
+            continue;
+        }
+
+        // The original reservation's trailing edge is (W + w) * (1 - t/T).
+        // The new tail W * (1 - t/T) never sticks out behind it, so following
+        // comments can keep their existing tracks and entry times.
+        for (n, &i) in group[..admitted].iter().enumerate() {
+            let y = items[group[n % rows]].4.y;
+            let item = &mut items[i].4;
+            item.y = y;
+            item.x = width - (n / rows) as f32 * pitch - item.paint_width;
+            item.is_filtered = false;
+            item.filter_param = 0;
+            item.is_shown = true;
+        }
+    }
 }
 
 fn track_index_from_y(y: f32, height: f32, track_gap_ratio: f32) -> i32 {
@@ -409,7 +504,7 @@ pub fn for_each_frame_item(
                 )
             } else {
                 (
-                    width - speed * elapsed,
+                    item.scroll_start_x - speed * elapsed,
                     item.y_position,
                     1.0,
                     width + item.width,
