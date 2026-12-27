@@ -600,7 +600,7 @@ pub mod iosaudio {
 pub mod coreaudio {
     use std::sync::{
         Arc, Mutex,
-        atomic::{AtomicBool, AtomicU32, Ordering},
+        atomic::{AtomicU8, AtomicU32, Ordering},
     };
 
     use coreaudio::audio_unit::audio_format::LinearPcmFlags;
@@ -645,11 +645,17 @@ pub mod coreaudio {
         }
     }
 
+    // Only the control thread can arm the device. The first callback after
+    // each arm takes the current gain, even on a pause without an idle callback.
+    const IDLE: u8 = 0;
+    const ARMED: u8 = 1;
+    const CONSUMING: u8 = 2;
+
     pub struct CoreAudioOutput {
         state: AudioOutputState,
         audio_unit: Option<AudioUnit>,
         running: bool,
-        consuming: Arc<AtomicBool>,
+        callback_state: Arc<AtomicU8>,
         buffer: Arc<Mutex<AudioRingBuffer>>,
         tempo: AudioTempoStage,
         volume: Arc<AtomicU32>,
@@ -661,7 +667,7 @@ pub mod coreaudio {
                 state: AudioOutputState::Stopped,
                 audio_unit: None,
                 running: false,
-                consuming: Arc::new(AtomicBool::new(false)),
+                callback_state: Arc::new(AtomicU8::new(IDLE)),
                 buffer: Arc::new(Mutex::new(AudioRingBuffer::new(config.ring_buffer))),
                 tempo: AudioTempoStage::new(),
                 volume: Arc::new(AtomicU32::new(1.0f32.to_bits())),
@@ -687,7 +693,7 @@ pub mod coreaudio {
                 &mut audio_unit,
                 Arc::clone(&self.buffer),
                 Arc::clone(&self.volume),
-                Arc::clone(&self.consuming),
+                Arc::clone(&self.callback_state),
                 format.channels.max(1) as usize,
             )?;
             audio_unit.initialize()?;
@@ -717,7 +723,7 @@ pub mod coreaudio {
         }
 
         fn stop_device(&mut self) -> Result<()> {
-            self.consuming.store(false, Ordering::Release);
+            self.callback_state.store(IDLE, Ordering::Release);
             if self.running {
                 let unit = self
                     .audio_unit
@@ -743,7 +749,7 @@ pub mod coreaudio {
 
         pub fn start(&mut self) -> Result<()> {
             self.start_device()?;
-            self.consuming.store(true, Ordering::Release);
+            self.callback_state.store(ARMED, Ordering::Release);
             self.state = AudioOutputState::Playing;
             Ok(())
         }
@@ -897,27 +903,20 @@ pub mod coreaudio {
         audio_unit: &mut AudioUnit,
         buffer: Arc<Mutex<AudioRingBuffer>>,
         volume: Arc<AtomicU32>,
-        consuming: Arc<AtomicBool>,
+        callback_state: Arc<AtomicU8>,
         channels: usize,
     ) -> Result<()> {
         type Args = render_callback::Args<data::Interleaved<f32>>;
         // Owned by the render callback closure; CoreAudio serializes calls, so
         // the gain the previous callback ended on needs no synchronization.
-        let mut last_applied_volume = f32::from_bits(volume.load(Ordering::Relaxed));
+        let mut last_applied_volume = 0.;
         audio_unit.set_render_callback(move |mut args: Args| {
-            if !consuming.load(Ordering::Acquire) {
-                // The hardware has started but the presenter has not released
-                // the first picture and PCM reserve. Do not run the media clock.
-                args.data.buffer.fill(0.);
-                args.flags
-                    .insert(render_callback::ActionFlags::OUTPUT_IS_SILENCE);
-                return Ok(());
-            }
-            let flags = render_output_buffer(
+            let flags = render_device_buffer(
                 &buffer,
                 args.data.buffer,
                 channels,
-                f32::from_bits(volume.load(Ordering::Relaxed)),
+                &volume,
+                &callback_state,
                 &mut last_applied_volume,
             )?;
             args.flags
@@ -926,6 +925,33 @@ pub mod coreaudio {
             Ok(())
         })?;
         Ok(())
+    }
+
+    fn render_device_buffer(
+        buffer: &Mutex<AudioRingBuffer>,
+        output: &mut [f32],
+        channels: usize,
+        volume: &AtomicU32,
+        callback_state: &AtomicU8,
+        last_applied_volume: &mut f32,
+    ) -> std::result::Result<render_callback::ActionFlags, ()> {
+        let state = callback_state.load(Ordering::Acquire);
+        if state == IDLE
+            || (state == ARMED
+                && callback_state
+                    .compare_exchange(ARMED, CONSUMING, Ordering::AcqRel, Ordering::Acquire)
+                    .is_err())
+        {
+            // Do not advance PCM or the media clock during device preparation.
+            output.fill(0.);
+            return Ok(render_callback::ActionFlags::OUTPUT_IS_SILENCE);
+        }
+        let target = f32::from_bits(volume.load(Ordering::Relaxed));
+        if state == ARMED {
+            // A focus change may have muted the device since installation.
+            *last_applied_volume = target;
+        }
+        render_output_buffer(buffer, output, channels, target, last_applied_volume)
     }
 
     fn render_output_buffer(
@@ -978,6 +1004,57 @@ pub mod coreaudio {
     mod tests {
         use super::*;
         use crate::audio::apply_volume;
+
+        #[test]
+        fn mute_during_priming_applies_before_the_first_sample() {
+            let mut device = CoreAudioOutput::default();
+            let format = PcmFormat::f32_interleaved(48_000, 2);
+            device.configure(format).unwrap();
+            let mut gain = device.volume();
+            let mut output = [9.; 8];
+            device.set_volume(0.);
+            device
+                .push(PcmAudioFrame {
+                    format,
+                    pts: Some(std::time::Duration::ZERO),
+                    frames: 12,
+                    samples: vec![0.25; 24],
+                })
+                .unwrap();
+            let render = |device: &CoreAudioOutput, out: &mut [f32], gain: &mut f32| {
+                render_device_buffer(
+                    &device.buffer,
+                    out,
+                    2,
+                    &device.volume,
+                    &device.callback_state,
+                    gain,
+                )
+                .unwrap()
+            };
+            assert!(
+                render(&device, &mut output, &mut gain)
+                    .contains(render_callback::ActionFlags::OUTPUT_IS_SILENCE)
+            );
+            assert_eq!(device.stats().unwrap().read_frames, 0);
+            device.callback_state.store(ARMED, Ordering::Release);
+            render(&device, &mut output, &mut gain);
+            assert_eq!(output, [0.; 8]);
+            assert_eq!(device.stats().unwrap().read_frames, 4);
+            device.set_volume(1.);
+            render(&device, &mut output, &mut gain);
+            assert_eq!(
+                output,
+                [0.0625, 0.0625, 0.125, 0.125, 0.1875, 0.1875, 0.25, 0.25]
+            );
+            // Preparing again may complete before CoreAudio asks for silence.
+            device.callback_state.store(IDLE, Ordering::Release);
+            device.set_volume(0.);
+            device.callback_state.store(ARMED, Ordering::Release);
+            render(&device, &mut output, &mut gain);
+            assert_eq!(output, [0.; 8]);
+            assert_eq!(device.stats().unwrap().read_frames, 12);
+        }
 
         #[test]
         fn callback_preserves_partial_audio_and_recovers_after_underflow() {
