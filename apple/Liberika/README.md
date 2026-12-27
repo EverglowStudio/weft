@@ -84,6 +84,13 @@ reports admission for a simultaneous burst under normal collision avoidance.
 Compare decoded frames, new pictures, repeat draws, device reads and the
 visible layout separately. The probe cannot verify pixels on a physical TV.
 
+Use the same command with a 1,800-second movie, `WEFT_UHD_SECONDS=1800`
+and the filter `two_hour_playback` for a separate process memory gate. It
+reopens the movie four times with ASS and 200 comments. Each pass must meet
+the frame, audio and timing checks. The last ten minutes' median physical
+footprint must be at most 110% of the median in minutes 21–30. The test
+records its own process once per second. Run it alone in its test process.
+
 Run the same short command with the test filter
 `count_rebuffering_after_the_first_picture` to check stall detection. Use a
 movie larger than decoder read-ahead. This blocks source reads after the first

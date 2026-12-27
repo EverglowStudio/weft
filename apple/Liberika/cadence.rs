@@ -4,6 +4,9 @@ use super::*;
 use std::{fmt::Write, path::Path};
 use tokio::time::{MissedTickBehavior, interval, timeout};
 
+#[path = "soak.rs"]
+mod soak;
+
 // One wave fits within a second. A separate all-at-once probe measures
 // rejection by the normal collision policy. Never turn on stacking.
 const INTERVAL: u64 = 14;
@@ -200,6 +203,7 @@ async fn sample(path: &Path, seconds: u64, count: usize, burst: bool) -> bool {
     pictures <= expected
         && lost * 100 < expected
         && stalled == 0
+        && final_sample.overlays.starved == 0
         && final_sample.subtitle_frames > 0
         && first.is_some_and(|v| audio.is_some_and(|a| a <= v + Duration::from_millis(300)))
         && p95.is_some_and(|d| *d <= Duration::from_millis(80))

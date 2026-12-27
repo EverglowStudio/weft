@@ -1,6 +1,17 @@
 #import <AppKit/AppKit.h>
 #import <QuartzCore/CAMetalLayer.h>
 #import <QuartzCore/CATransaction.h>
+#include <libproc.h>
+#include <sys/resource.h>
+#include <unistd.h>
+
+// The macOS playback probes measure only their own process.
+uint64_t weft_test_footprint(void) {
+    rusage_info_current info = {};
+    if (proc_pid_rusage(getpid(), RUSAGE_INFO_CURRENT, (rusage_info_t *)&info) != 0)
+        return 0;
+    return info.ri_phys_footprint;
+}
 
 // Test-only AppKit host. All calls are on the application's original main thread.
 static NSWindow *window;

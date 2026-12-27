@@ -10,7 +10,7 @@ use erika::{
     source::controlled::Registration,
 };
 use futures_util::StreamExt;
-use objc2::rc::Retained;
+use objc2::rc::{Retained, autoreleasepool};
 use objc2_quartz_core::{CAMetalLayer, CATransaction};
 use std::{
     sync::Arc,
@@ -267,7 +267,9 @@ impl Player {
                     audio: commands,
                     pip: output,
                 };
-                pump(&owner, surface, inputs, sidecars, config)
+                // Tokio reuses this worker. Drain setup and teardown objects
+                // before acknowledging close, even when no frame was drawn.
+                autoreleasepool(|_| pump(&owner, surface, inputs, sidecars, config))
             }))
             .unwrap_or(Err(MediaError::Worker));
             let result = task.unwrap_or_else(|error| renderer_result(Err(error), [Ok(()), Ok(())]));
@@ -651,7 +653,7 @@ impl Renderer {
             let now = Instant::now();
             if now >= self.next_capture {
                 self.next_capture = now + Duration::from_millis(66);
-                if objc2::rc::autoreleasepool(|_| sink.push(&mut self.runtime, self.pip_size))? {
+                if sink.push(&mut self.runtime, self.pip_size)? {
                     self.pip_frames += 1;
                 }
             }
@@ -944,7 +946,11 @@ fn pump(
                 return Ok(result);
             }
         }
-        let step = (|| {
+        #[cfg(all(test, target_os = "macos"))]
+        let mut frame_object = None;
+        // The blocking worker has no AppKit/UIKit event loop. Release
+        // temporary Metal and PiP objects before waiting for another frame.
+        let step = autoreleasepool(|_| {
             if reopen {
                 let mut runtime = match pending.take() {
                     Some(runtime) => runtime,
@@ -990,6 +996,12 @@ fn pump(
             if snap.generation != req.generation || updates.has_changed().unwrap_or(true) {
                 return Err(MediaError::Stale);
             }
+            #[cfg(all(test, target_os = "macos"))]
+            if reopen {
+                let object = objc2::runtime::NSObject::new();
+                frame_object = Some(objc2::rc::Weak::from_retained(&object));
+                let _ = Retained::autorelease_ptr(object);
+            }
             stats.send_replace(active.tick(
                 session,
                 req,
@@ -999,7 +1011,11 @@ fn pump(
                 output.as_deref(),
             )?);
             Ok(())
-        })();
+        });
+        #[cfg(all(test, target_os = "macos"))]
+        if let Some(object) = frame_object {
+            assert!(object.load().is_none(), "frame object escaped its tick");
+        }
         if let Err(error) = step {
             let now = session.snapshot();
             if now.phase == MediaPhase::Closing {
