@@ -128,8 +128,89 @@ def verify_cargo_target_tree(target_dir: Path, cache_base: Path) -> Path:
     return resolved_target
 
 
+_BUILD_ROOT_ENV = "WEFT_BUILD_ROOT_BASE"
+_BUILD_ROOT_SCHEMA = "weft-build-root-v1"
+_CACHEDIR_SIG = b"Signature: 8a477f597d28d172789f06886806bc55"
+
+
+def verified_build_root(path: Path, workspace_root: Path, *, env=None) -> Path | None:
+    """Return the owning external L0 build root if path is verified for workspace_root."""
+    source = os.environ if env is None else env
+    raw_base = (source.get(_BUILD_ROOT_ENV) or "").strip()
+    base_raw = Path(raw_base).expanduser() if raw_base else (Path.home() / "Developer/.weft-build")
+    try:
+        base_st = base_raw.lstat()
+        ws_resolved = workspace_root.resolve()
+        ws_st = ws_resolved.stat()
+    except OSError:
+        return None
+    if (not stat.S_ISDIR(base_st.st_mode) or stat.S_ISLNK(base_st.st_mode)
+            or base_st.st_uid != os.getuid() or (base_st.st_mode & 0o022)
+            or base_st.st_dev != ws_st.st_dev):
+        return None
+    base = base_raw.resolve()
+    if base == ws_resolved or base.is_relative_to(ws_resolved) or ws_resolved.is_relative_to(base):
+        return None
+    raw_path = Path(path).expanduser()
+    if not raw_path.is_absolute():
+        return None
+    rel_raw = None
+    for anchor in (base, base_raw):
+        try:
+            rel_raw = raw_path.relative_to(anchor)
+            break
+        except ValueError:
+            pass
+    if (rel_raw is None or len(rel_raw.parts) < 2 or rel_raw.parts[0] == ".discarded"
+            or any(part in ("", ".", "..") for part in rel_raw.parts)):
+        return None
+    cur = base
+    for part in rel_raw.parts:
+        cur = cur / part
+        if os.path.lexists(cur):
+            info = cur.lstat()
+            if (stat.S_ISLNK(info.st_mode) or info.st_dev != base_st.st_dev
+                    or info.st_uid != os.getuid() or (info.st_mode & 0o022)
+                    or (cur / ".git").exists()):
+                return None
+    candidate = base / rel_raw
+    if candidate.resolve() != candidate:
+        return None
+    owner_dir = base / rel_raw.parts[0] / rel_raw.parts[1]
+    try:
+        owner_st = owner_dir.lstat()
+        if (not stat.S_ISDIR(owner_st.st_mode) or stat.S_ISLNK(owner_st.st_mode)
+                or owner_st.st_uid != os.getuid() or (owner_st.st_mode & 0o022)
+                or owner_st.st_dev != base_st.st_dev):
+            return None
+        for name in ("CACHEDIR.TAG", "owner.json", ".build-root.lock"):
+            st = (owner_dir / name).lstat()
+            if (not stat.S_ISREG(st.st_mode) or stat.S_ISLNK(st.st_mode) or st.st_nlink != 1
+                    or st.st_uid != os.getuid() or (st.st_mode & 0o022) or st.st_dev != base_st.st_dev):
+                return None
+        if not (owner_dir / "CACHEDIR.TAG").read_bytes().startswith(_CACHEDIR_SIG):
+            return None
+        data = json.loads((owner_dir / "owner.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError, UnicodeDecodeError):
+        return None
+    task_id = (source.get("WEFT_TASK_ID") or "").strip() or None
+    if (not isinstance(data, dict) or data.get("schema") != _BUILD_ROOT_SCHEMA
+            or data.get("task_dir", data.get("task")) != rel_raw.parts[0]
+            or (task_id is not None and data.get("task") != task_id)
+            or data.get("workspace_root") != str(ws_resolved)):
+        return None
+    for parent in (candidate, *candidate.parents):
+        if parent == owner_dir:
+            break
+        if (parent / "Cargo.toml").is_file():
+            return None
+    return owner_dir
+
+
 def is_workspace_owned(path: Path, workspace_root: Path, *, env=None) -> bool:
-    """Mirror cached_cargo confinement: writable output must live inside its manifest workspace."""
+    """Mirror cached_cargo confinement: writable output lives in-workspace or in a verified build root."""
+    if verified_build_root(path, workspace_root, env=env) is not None:
+        return True
     ws = workspace_root.resolve()
     resolved = path.resolve()
     if resolved == ws or not resolved.is_relative_to(ws) or nearest_git(resolved) != nearest_git(ws):
@@ -148,13 +229,39 @@ def is_workspace_owned(path: Path, workspace_root: Path, *, env=None) -> bool:
     return True
 
 
+def _task_assigned_build_root(workspace_root: Path, *, env=None) -> Path | None:
+    source = os.environ if env is None else env
+    raw_map = (source.get("WEFT_TASK_BUILD_ROOTS") or "").strip()
+    if not raw_map:
+        return None
+    try:
+        mapping = json.loads(raw_map)
+    except ValueError as exc:
+        raise RuntimeError("WEFT_TASK_BUILD_ROOTS is not valid JSON") from exc
+    require(isinstance(mapping, dict), "WEFT_TASK_BUILD_ROOTS must be a JSON object")
+    ws_key = str(workspace_root.resolve())
+    if ws_key not in mapping:
+        return None
+    assigned = mapping[ws_key]
+    require(isinstance(assigned, str) and verified_build_root(Path(assigned), workspace_root, env=source) is not None,
+            f"Task build root failed verification: {assigned}")
+    return Path(assigned).resolve()
+
+
 def isolated_target_dir(workspace_root: Path, requested_target: Path, role: str, *, env=None) -> Path:
     """Allocate an isolated Cargo target directory confined under the selected cache base."""
     ws = workspace_root.resolve()
     _check_mutable_workspace(ws, env=env)
     requested = requested_target.expanduser().resolve()
-    if is_workspace_owned(requested, ws, env=env):
+    assigned = _task_assigned_build_root(ws, env=env)
+    if verified_build_root(requested, ws, env=env) is not None:
         cache_base = requested
+    elif assigned is not None and requested == ws / "target":
+        cache_base = assigned
+    elif is_workspace_owned(requested, ws, env=env):
+        cache_base = requested
+    elif assigned is not None:
+        cache_base = assigned
     else:
         fallback_base = ws / "target"
         if os.path.lexists(fallback_base):
@@ -324,7 +431,8 @@ def _parse_cargo_artifacts(raw_output: str, manifest: Path, target_name: str, ta
 
 def _prepare_cargo_target(target_dir: Path, workspace_root: Path, base_env: dict[str, str]) -> Path:
     _check_mutable_workspace(workspace_root, env=base_env)
-    _verify_confined_dir(target_dir, workspace_root, label="isolated Cargo target")
+    owner_root = verified_build_root(target_dir, workspace_root, env=base_env) or workspace_root
+    _verify_confined_dir(target_dir, owner_root, label="isolated Cargo target")
     verified = verify_cargo_target_tree(target_dir, target_dir.parent)
     _check_writable_anchor(verified)
     verified.mkdir(parents=True, exist_ok=True)
@@ -333,7 +441,8 @@ def _prepare_cargo_target(target_dir: Path, workspace_root: Path, base_env: dict
 
 def _prepare_module_cache(bridge_target: Path, base_env: dict[str, str]) -> Path:
     _check_mutable_workspace(ROOT, env=base_env)
-    _verify_confined_dir(bridge_target, ROOT, label="isolated Cargo bridge target")
+    owner_root = verified_build_root(bridge_target, ROOT, env=base_env) or ROOT
+    _verify_confined_dir(bridge_target, owner_root, label="isolated Cargo bridge target")
     verified_bridge = verify_cargo_target_tree(bridge_target, bridge_target.parent)
     module_cache = _verify_confined_dir(verified_bridge / "fskit-module-cache", verified_bridge,
                                         label="FSKit Swift module cache")

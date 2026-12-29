@@ -72,6 +72,39 @@ class IsolatedTargetTests(unittest.TestCase):
                 with self.assertRaisesRegex(RuntimeError, "must not be a symlink"):
                     build.isolated_target_dir(gen_ws, in_root, "generator")
 
+    def test_accepts_verified_external_build_root_per_cargo_workspace(self):
+        with tempfile.TemporaryDirectory(prefix="weft-fskit-ext-") as tmp:
+            base = Path(tmp).resolve()
+            repo = base / "weft"
+            bridge_ws, gen_ws = self._make_fake_repo(repo)
+            build_base = base / "weft-build"
+            build_base.mkdir(mode=0o700)
+            bridge_root = build_base / "task-w" / "weft"
+            bridge_root.mkdir(parents=True, mode=0o700)
+            (bridge_root / "CACHEDIR.TAG").write_text("Signature: 8a477f597d28d172789f06886806bc55\n")
+            (bridge_root / ".build-root.lock").touch(mode=0o600)
+            (bridge_root / "owner.json").write_text(json.dumps({
+                "schema": "weft-build-root-v1",
+                "task": "task-w",
+                "task_dir": "task-w",
+                "workspace_root": str(bridge_ws),
+            }))
+            env = {"WEFT_BUILD_ROOT_BASE": str(build_base), "WEFT_TASK_ID": "task-w"}
+            with patch.object(build, "command", side_effect=self._fake_locate_project):
+                b_target = build.isolated_target_dir(bridge_ws, bridge_root, "bridge", env=env)
+                g_target = build.isolated_target_dir(gen_ws, bridge_root, "generator", env=env)
+                self.assertEqual(b_target, bridge_root / "fskit-bridge")
+                # Generator is a distinct Cargo workspace so it must NOT share bridge's external build root.
+                self.assertEqual(g_target, gen_ws / "target/fskit-generator")
+                prepared = build._prepare_cargo_target(b_target, bridge_ws, env)
+                self.assertEqual(prepared, b_target)
+                with patch.object(build, "ROOT", bridge_ws):
+                    mod_cache = build._prepare_module_cache(b_target, env)
+                    self.assertEqual(mod_cache, b_target / "fskit-module-cache")
+                # Removing CACHEDIR.TAG invalidates the external build root immediately.
+                (bridge_root / "CACHEDIR.TAG").unlink()
+                self.assertFalse(build.is_workspace_owned(bridge_root, bridge_ws, env=env))
+
     def test_manifest_env_scrubs_cross_workspace_and_consumer_overrides(self):
         with tempfile.TemporaryDirectory(prefix="weft-fskit-env-") as tmp:
             target = (Path(tmp) / "isolated").resolve()
