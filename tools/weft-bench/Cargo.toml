@@ -63,13 +63,13 @@ futures = "0.3"
 http = "1"
 http-body-util = "0.1"
 blake3 = "1"
-libsqlite3-sys = { version = "=0.36.0", default-features = false }
+libsqlite3-sys = { version = "=0.39.1", default-features = false }
 loro = { path = "../../loro/crates/loro", default-features = false }
-sea-orm = { version = "=2.0.2", default-features = false, features = ["sqlx-sqlite", "runtime-tokio"] }
+sea-orm = { version = "=2.0.4", default-features = false, features = ["sqlx-sqlite", "runtime-tokio"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["float_roundtrip"] }
 sha2 = "0.10"
-sqlx = { version = "=0.9.0", default-features = false, features = ["sqlite", "runtime-tokio"] }
+sqlx = { version = "=0.9.1", default-features = false, features = ["sqlite", "runtime-tokio"] }
 tempfile = "3"
 tokio = { version = "1", features = ["sync", "macros", "rt", "rt-multi-thread", "time", "io-util", "fs", "process"] }
 tracing = { version = "0.1.44", default-features = false, features = ["std"] }
@@ -101,3 +101,4 @@ incremental = false
 [patch.crates-io]
 tracing-core = { path = "../../vendor/tracing-core" }
 generic-btree = { path = "../../loro/crates/generic-btree" }
+sea-query-rusqlite = { path = "../../vendor/sea-query-rusqlite" }

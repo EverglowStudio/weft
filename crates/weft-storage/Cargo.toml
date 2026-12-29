@@ -27,17 +27,17 @@ unicode-normalization = "0.1"
 serde.workspace = true
 serde_json = { version = "1", features = ["float_roundtrip"] }
 # The derive API must match both native and sync runtimes in consumer workspaces.
-sea-orm-macros = { version = "=2.0.2", default-features = false }
+sea-orm-macros = { version = "=2.0.4", default-features = false }
 uuid = { version = "1", features = ["v7", "js"] }
 getrandom = { version = "0.2", features = ["js"] }
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
-sqlx = { version = "=0.9.0", default-features = false, features = ["sqlite", "runtime-tokio"] }
-sea-orm = { version = "=2.0.2", default-features = false, features = ["macros", "sqlx-sqlite", "runtime-tokio", "sqlite-use-returning-for-3_35"] }
+sqlx = { version = "=0.9.1", default-features = false, features = ["sqlite", "runtime-tokio"] }
+sea-orm = { version = "=2.0.4", default-features = false, features = ["macros", "sqlx-sqlite", "runtime-tokio", "sqlite-use-returning-for-3_35"] }
 tokio = { workspace = true }
 
 [target.'cfg(target_arch = "wasm32")'.dependencies]
-sea-orm-sync = { version = "=2.0.2", default-features = false, features = ["sync", "macros", "rusqlite", "sqlite-use-returning-for-3_35"] }
+sea-orm-sync = { version = "=2.0.4", default-features = false, features = ["sync", "macros", "rusqlite", "sqlite-use-returning-for-3_35"] }
 sqlite-wasm-rs = "0.5.5"
 sqlite-wasm-vfs = { path = "../../vendor/sqlite-wasm-vfs", version = "0.2.0" }
 rust-runtime.workspace = true
@@ -52,4 +52,4 @@ tokio = { workspace = true, features = ["rt-multi-thread", "time"] }
 tempfile = "3"
 
 [target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]
-libsqlite3-sys = { version = "=0.36.0", default-features = false }
+libsqlite3-sys = { version = "=0.39.1", default-features = false }

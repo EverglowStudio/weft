@@ -20,7 +20,7 @@ serde.workspace = true
 serde_json = "1"
 thiserror.workspace = true
 uuid = { version = "1", features = ["v7", "js"] }
-sea-orm-macros = { version = "=2.0.2", default-features = false }
+sea-orm-macros = { version = "=2.0.4", default-features = false }
 weft-route-client = { path = "../weft-route-client" }
 reqwest = { version = "=0.13.4", default-features = false, features = ["rustls", "json", "stream"] }
 serde-saphyr = { version = "=0.0.29", default-features = false, features = ["deserialize"] }
@@ -29,7 +29,7 @@ blake3 = "1"
 sha2 = "0.10"
 async-stream = "0.3"
 tokio = { workspace = true, features = ["rt-multi-thread", "time", "net", "process", "io-util", "fs"] }
-sea-orm = { version = "=2.0.2", default-features = false, features = ["macros", "sqlx-sqlite", "runtime-tokio", "sqlite-use-returning-for-3_35"] }
+sea-orm = { version = "=2.0.4", default-features = false, features = ["macros", "sqlx-sqlite", "runtime-tokio", "sqlite-use-returning-for-3_35"] }
 
 [target.'cfg(unix)'.dependencies]
 nix = { version = "0.31", default-features = false, features = ["fs"] }
