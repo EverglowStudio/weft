@@ -1,5 +1,6 @@
 //! Exact group keys and same-source witnesses; grouping stays inside SQL.
 use super::*;
+use sea_orm::sea_query::{OverStatement, WindowStatement};
 
 use query_dsl::{BoundPath, Graph, Witness};
 fn source(selector: &ItemGroupSelector) -> ItemResult<(&[DateRelationStep], DateSourceOwner)> {
@@ -463,24 +464,54 @@ fn build_select(
             },
         )?));
     }
+    let columns = [
+        "group_kind",
+        "group_data",
+        "anchor_kind",
+        "anchor_owner",
+        "anchor_entry",
+    ];
     let missing = Query::select()
         .expr_as(Expr::val("missing"), "group_kind")
         .expr_as(Expr::val(Vec::<u8>::new()), "group_data")
+        .expr_as(Expr::val(Option::<String>::None), "anchor_kind")
+        .expr_as(Expr::val(Option::<Vec<u8>>::None), "anchor_owner")
+        .expr_as(Expr::val(Option::<Vec<u8>>::None), "anchor_entry")
         .and_where(Expr::exists(missing_unit))
         .to_owned();
-    let all = Query::select()
-        .columns(["group_kind", "group_data"])
-        .from("selection_group_values")
-        .distinct()
-        .union(UnionType::Distinct, missing)
-        .to_owned();
+    let mut all = Query::select();
+    all.columns(columns);
+    match selector {
+        ItemGroupSelector::Target { .. } => {
+            // The target determines all three anchor columns.
+            all.from("selection_group_values").distinct();
+        }
+        ItemGroupSelector::Property { .. } => {
+            // Pick the complete witness once. Separate scalar lookups per column
+            // expand the dated CTE repeatedly and can exhaust SQLite's cursor limit.
+            let mut window = WindowStatement::new();
+            window
+                .partition_by_columns(["group_kind", "group_data"])
+                .order_by("anchor_kind", Order::Asc)
+                .order_by("anchor_owner", Order::Asc)
+                .order_by("anchor_entry", Order::Asc);
+            let ranked = Query::select()
+                .columns(columns)
+                .expr_window_as(Func::cust("ROW_NUMBER"), window, "witness_rank")
+                .from("selection_group_values")
+                .take();
+            all.from_subquery(ranked, "witness")
+                .and_where(col("witness", "witness_rank").eq(1));
+        }
+    }
+    all.union(UnionType::All, missing);
     with.define("selection_groups", all);
     let rank: Expr = Expr::case(col("g", "group_kind").eq("missing"), 1_i32)
         .finally(0_i32)
         .into();
     let mut select = Query::select();
     select
-        .columns(["group_kind", "group_data"].map(|column| ("g", column)))
+        .columns(columns.map(|column| ("g", column)))
         .from_as("selection_groups", "g")
         .order_by_expr(rank.clone(), Order::Asc)
         .order_by(("g", "group_kind"), direction.sql_order())
@@ -490,44 +521,6 @@ fn build_select(
         )
         .order_by(("g", "group_data"), direction.sql_order())
         .limit(u64::from(limit) + 1);
-    // Target groups already carry their exact anchor witness in `group_data`;
-    // property groups pick one deterministic witness without hydrating labels.
-    match selector {
-        ItemGroupSelector::Target { .. } => {
-            let missing_group = col("g", "group_kind").eq("missing");
-            select
-                .expr_as(
-                    Expr::case(missing_group.clone(), Expr::val(Option::<String>::None))
-                        .finally(Expr::val("target")),
-                    "anchor_kind",
-                )
-                .expr_as(
-                    Expr::case(missing_group.clone(), Expr::val(Option::<Vec<u8>>::None))
-                        .finally(col("g", "group_data")),
-                    "anchor_owner",
-                )
-                .expr_as(
-                    Expr::case(missing_group, Expr::val(Option::<Vec<u8>>::None))
-                        .finally(Expr::val(Vec::<u8>::new())),
-                    "anchor_entry",
-                );
-        }
-        ItemGroupSelector::Property { .. } => {
-            for column in ["anchor_kind", "anchor_owner", "anchor_entry"] {
-                let witness = Query::select()
-                    .expr(col("witness", column))
-                    .from_as("selection_group_values", "witness")
-                    .and_where(col("witness", "group_kind").eq(col("g", "group_kind")))
-                    .and_where(col("witness", "group_data").eq(col("g", "group_data")))
-                    .order_by(("witness", "anchor_kind"), Order::Asc)
-                    .order_by(("witness", "anchor_owner"), Order::Asc)
-                    .order_by(("witness", "anchor_entry"), Order::Asc)
-                    .limit(1)
-                    .to_owned();
-                select.expr_as(Expr::from(witness), Alias::new(column));
-            }
-        }
-    }
     if let Some(after) = after {
         let (value, saved) = if after.kind == "float" {
             (

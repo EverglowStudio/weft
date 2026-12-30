@@ -202,6 +202,7 @@ struct Relations<'a> {
     unit_key: &'a UnitKey,
     groups: &'a [ItemGroupConstraint],
     correlation: Option<&'a GroupCorrelation>,
+    constrained: bool,
 }
 
 impl Selection {
@@ -215,6 +216,7 @@ impl Selection {
             key: &self.key,
             unit_key: &self.unit_key,
             groups: &self.source_groups,
+            constrained: !self.value.constraints.is_empty(),
             correlation,
         }
     }
@@ -328,6 +330,7 @@ impl Selection {
             key,
             unit_key: &unit_key,
             groups: &source_groups,
+            constrained: !value.constraints.is_empty(),
             correlation: None,
         };
         let probe_admitted = units
@@ -997,19 +1000,51 @@ impl Relations<'_> {
                 owners.distinct();
             }
             with.define(&name, owners);
+            // SQLite expands each CTE reference before materialization. For
+            // constrained sources share the owner traversal across paths, keeping
+            // the complete owner/path primary-key lookup for each fact.
+            let shared = !local
+                && (self.correlation.is_some() || self.constrained)
+                && source.paths.len() > 1;
+            let mut paths = None;
+            let mut facts = Vec::new();
             for fact in source.paths {
+                if shared {
+                    let row = Query::select()
+                        .expr_as(ordinal(fact.priority), "priority")
+                        .expr_as(ordinal(fact.family), "family")
+                        .expr_as(fact.id, "path_id")
+                        .take();
+                    sql::union(&mut paths, row);
+                } else {
+                    facts.push((ordinal(fact.priority), ordinal(fact.family), fact.id));
+                }
+            }
+            let path_name = format!("{name}_paths");
+            if let Some(paths) = paths {
+                with.define(&path_name, paths);
+                facts.push((
+                    col(&path_name, "priority"),
+                    col(&path_name, "family"),
+                    col(&path_name, "path_id"),
+                ));
+            }
+            for (priority, family, path) in facts {
                 let mut dates = Query::select();
                 unit_key.project_date(&mut dates, "do", false);
                 dates
                     .from_as(Alias::new(&name), "do")
-                    .expr_as(ordinal(fact.priority), "priority")
-                    .expr_as(ordinal(fact.family), "family")
+                    .expr_as(priority, "priority")
+                    .expr_as(family, "family")
                     .expr_as(col("dt", "time_key"), "time_key");
+                if shared {
+                    dates.cross_join(Alias::new(&path_name));
+                }
                 let matching = Cond::all()
                     .add(col("dt", "space_id").eq(space.clone()))
                     .add(col("dt", "owner_kind").eq(col("do", "owner_kind")))
                     .add(col("dt", "owner_key").eq(col("do", "owner_key")))
-                    .add(col("dt", "path_id").eq(fact.id));
+                    .add(col("dt", "path_id").eq(path));
                 // Drive the existing owner/path primary key from each field's owners.
                 // Time ahead of owners can scan the space once per field/family.
                 dates
