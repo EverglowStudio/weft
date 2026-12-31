@@ -4,6 +4,9 @@ The workspace crate `weft-liberika` connects a Rust MediaSession to the
 [vendored player](../../vendor/liberika/WEFT.md). The host supplies an owned
 Metal surface and display deadlines. Each open, seek and reopen attaches a new
 generation-pinned source. Only trusted Rust code creates registrations.
+The renderer keeps immutable container and codec metadata for the lifetime
+of a single version-pinned session. Each seek still opens its own input,
+reads through current authorization and selects tracks on the new runtime.
 
 ## Build
 

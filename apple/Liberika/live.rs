@@ -469,6 +469,38 @@ fn public_track_id(kind: TrackKind, id: i64, external: Option<i64>) -> String {
     }
 }
 
+// One pump owns one version-pinned media session. Keep only its immutable
+// format information across seeks, never a source cursor, sample or track ID.
+struct SourceFormat {
+    capabilities: BackendCapabilities,
+    pip_size: (u32, u32),
+}
+
+impl SourceFormat {
+    fn inspect(reg: &Registration) -> MediaResult<Self> {
+        let probe = backend(reg.probe())?;
+        let video = probe.video.first().ok_or(MediaError::Unsupported)?;
+        let capabilities = BackendCapabilities {
+            backend: "liberika".into(),
+            platform: std::env::consts::OS.into(),
+            kind: MediaKind::Video,
+            container: probe.container.format.ok_or(MediaError::Unsupported)?,
+            video_codec: video.codec.clone(),
+            audio_codec: probe.audio.first().and_then(|a| a.codec.clone()),
+            profile: video.profile.clone(),
+            output: "Metal".into(),
+            hardware_decode: Evidence::Pending,
+            seamless_renewal: Evidence::Pending,
+            duration_us: probe.duration.map(|t| t.as_micros() as u64),
+            tracks: Vec::new(),
+        };
+        Ok(Self {
+            capabilities,
+            pip_size: pip::size(video.params.width, video.params.height),
+        })
+    }
+}
+
 struct Renderer {
     runtime: PresenterRuntime,
     external_subtitle: Option<i64>,
@@ -508,10 +540,13 @@ impl Renderer {
         observed: Option<u64>,
         sidecars: &Sidecars,
         mut runtime: PresenterRuntime,
+        source: &mut Option<SourceFormat>,
     ) -> MediaResult<Self> {
         let reg = update.input.clone().ok_or(MediaError::Closed)?;
-        let probe = backend(reg.probe())?;
-        let video = probe.video.first().ok_or(MediaError::Unsupported)?;
+        let source = match source {
+            Some(format) => format,
+            None => source.insert(SourceFormat::inspect(&reg)?),
+        };
         let metal =
             MetalSurfaceHandle::new(layer.0 as u64, screen.width, screen.height, screen.scale);
         // The layer owner remains live until after runtime.close and detach_surface.
@@ -567,18 +602,8 @@ impl Renderer {
             })
             .collect();
         let capabilities = BackendCapabilities {
-            backend: "liberika".into(),
-            platform: std::env::consts::OS.into(),
-            kind: MediaKind::Video,
-            container: probe.container.format.ok_or(MediaError::Unsupported)?,
-            video_codec: video.codec.clone(),
-            audio_codec: probe.audio.first().and_then(|a| a.codec.clone()),
-            profile: video.profile.clone(),
-            output: "Metal".into(),
-            hardware_decode: Evidence::Pending,
-            seamless_renewal: Evidence::Pending,
-            duration_us: probe.duration.map(|t| t.as_micros() as u64),
             tracks,
+            ..source.capabilities.clone()
         };
         if let Some(us) = resume_position(&update.request.target, observed) {
             backend(runtime.seek(Duration::from_micros(us)))?;
@@ -594,7 +619,7 @@ impl Renderer {
             first_report_position_us: None,
             #[cfg(all(target_os = "macos", feature = "desktop-probes"))]
             initial_buffering_events: None,
-            pip_size: pip::size(video.params.width, video.params.height),
+            pip_size: source.pip_size,
             pip_frames: 0,
             detached: false,
             next_capture: Instant::now(),
@@ -891,6 +916,7 @@ fn pump(
         Audio(SetAudio),
     }
     let mut renderer: Option<Renderer> = None;
+    let mut source_format = None;
     // A pane can configure audio before mounting its layer. Keep that actual
     // presenter for the first open, without probing media or starting output.
     let mut pending = None;
@@ -1040,6 +1066,7 @@ fn pump(
                     snapshot.observed_position_us,
                     &sidecars,
                     runtime,
+                    &mut source_format,
                 )?);
             }
             let active = renderer.as_mut().ok_or(MediaError::Worker)?;
@@ -1189,6 +1216,43 @@ mod tests {
             .unwrap();
         assert_eq!(retained.first_error, Some(MediaError::Backend));
         assert_eq!(retained.cleanup_errors, vec![MediaError::Backend]);
+        assert_eq!(session.snapshot().budget, Default::default());
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[ignore = "requires Metal and WEFT_AUDIO_FIXTURES"]
+    async fn repeated_five_second_seeks_keep_the_last_picture_and_audio_intent() {
+        let path = std::path::PathBuf::from(std::env::var_os("WEFT_AUDIO_FIXTURES").unwrap())
+            .join("e1.mp4");
+        let session = MediaSession::open(Arc::new(LocalFileSource::open(path).unwrap())).unwrap();
+        let player = Player::attach(session.clone(), 640, 360, 1., Sidecars::default()).unwrap();
+        player.set_audio(true, 1.).await.unwrap();
+        session.command(MediaCommand::Play).unwrap();
+        wait(&player, |s| s.frames > 0).await;
+        let format = session.snapshot().capabilities.unwrap();
+        for pair in [[5, 10], [5, 0], [5, 10]] {
+            let mut last = 0;
+            for position in pair {
+                last = session
+                    .command(MediaCommand::Seek {
+                        position_us: position * 1_000_000,
+                    })
+                    .unwrap()
+                    .generation;
+                player.draw(640, 360, 1., 1. / 60.).unwrap();
+                tokio::time::sleep(Duration::from_millis(35)).await;
+            }
+            let target = pair[1] * 1_000_000;
+            let observed = wait(&player, |s| {
+                s.generation == last
+                    && s.frames > 0
+                    && session.snapshot().phase == MediaPhase::Playing
+            })
+            .await;
+            assert!(observed.first_report_position_us.unwrap().abs_diff(target) < 100_000);
+            assert_eq!(session.snapshot().capabilities.as_ref(), Some(&format));
+        }
+        assert_eq!(player.close().await.unwrap(), MediaCloseResult::default());
         assert_eq!(session.snapshot().budget, Default::default());
     }
 
