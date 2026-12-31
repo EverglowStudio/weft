@@ -8,6 +8,11 @@ enum Driver<'a> {
     Day(SelectStatement),
 }
 
+pub(in crate::items) enum GroupDriver {
+    Targets(SelectStatement),
+    StringRange(SelectStatement),
+}
+
 pub(in crate::items) struct Plan {
     pub input: QuerySource,
     pub key: ItemSpaceKey,
@@ -17,7 +22,7 @@ pub(in crate::items) struct Plan {
     pub dynamic_groups: bool,
     pub unit_key: date_queries::UnitKey,
     pub assertion_identity: Option<String>,
-    pub reverse_group_driver: Option<SelectStatement>,
+    pub reverse_group_driver: Option<GroupDriver>,
     pub used_step_driver: bool,
     pub undriven_item_stream: bool,
     date_binding: Option<String>,
@@ -59,7 +64,7 @@ impl Plan {
         key: &ItemSpaceKey,
         scope: &ItemSelectionScope,
         selector: &ItemGroupSelector,
-        reverse_group_driver: SelectStatement,
+        reverse_group_driver: GroupDriver,
     ) -> ItemResult<Self> {
         // Leave `selection_units` unmaterialized when reverse-driving groups so
         // the `missing` EXISTS (... LIMIT 1) probe exits on the first unit row.
@@ -605,22 +610,68 @@ fn target_driver_select(
                 .to_owned())
         }
         TargetDriver::Range { path, bounds } => {
-            let first = eav::Value::from_scalar(&bounds[0].value)?;
-            let mut q = Query::select();
-            q.expr_as(col("dt", "owner_key"), "local_id")
-                .from(input.table_as(first.table(), "dt"))
-                .and_where(col("dt", "space_id").eq(space.clone()))
-                .and_where(col("dt", "owner_kind").eq(Expr::Constant(
-                    physical_keys::OwnerKind::Item.as_i64().into(),
-                )))
-                .and_where(col("dt", "path_id").eq(physical_keys::path_expr(space, path)?));
-            for prop in bounds {
-                let value = eav::Value::from_scalar(&prop.value)?;
-                q.cond_where(value.condition("dt", prop.operator)?);
-            }
+            let mut q = range_targets(input, space, path, bounds)?;
             Ok(q.distinct().to_owned())
         }
     }
+}
+
+fn range_targets(
+    input: &QuerySource,
+    space: Expr,
+    path: &[String],
+    bounds: &[&ItemPropertyFilter],
+) -> ItemResult<SelectStatement> {
+    let first = eav::Value::from_scalar(&bounds[0].value)?;
+    let mut q = Query::select();
+    q.expr_as(col("dt", "owner_key"), "local_id")
+        .from(input.table_as(first.table(), "dt"))
+        .and_where(col("dt", "space_id").eq(space.clone()))
+        .and_where(col("dt", "owner_kind").eq(Expr::Constant(
+            physical_keys::OwnerKind::Item.as_i64().into(),
+        )))
+        .and_where(col("dt", "path_id").eq(physical_keys::path_expr(space, path)?));
+    for prop in bounds {
+        let value = eav::Value::from_scalar(&prop.value)?;
+        q.cond_where(value.condition("dt", prop.operator)?);
+    }
+    Ok(q)
+}
+
+pub(super) async fn resolve_group_driver(
+    tx: &DatabaseTransaction,
+    input: &QuerySource,
+    key: &ItemSpaceKey,
+    steps: &[DateRelationStep],
+    path: &[String],
+) -> ItemResult<Option<GroupDriver>> {
+    // A scalar range on the grouped target itself gives SQLite an ordered
+    // stream of candidate values, including ranges with just one bound.
+    if input.backend() == DbBackend::Sqlite
+        && path.len() == 1
+        && let Some(last) = steps.last()
+    {
+        let mut ids = None;
+        let mut filters = Vec::new();
+        collect_conjunctive_predicates(&last.target_predicate, &mut ids, &mut filters);
+        // Prefer a point lookup if one is available.
+        let has_point = ids.is_some()
+            || filters
+                .iter()
+                .any(|p| p.operator == ItemPropertyOperator::Eq);
+        filters.retain(|p| p.path == path && matches!(p.value, ItemScalar::String(_)));
+        if !has_point
+            && !filters.is_empty()
+            && graph_schema::is_clean_single_scalar_property(tx, key, input, &path[0]).await?
+        {
+            let mut targets = range_targets(input, input.dictionary_space(key), path, &filters)?;
+            targets.columns([("dt", "value_key"), ("dt", "value_rest"), ("dt", "slot")]);
+            return Ok(Some(GroupDriver::StringRange(targets)));
+        }
+    }
+    Ok(resolve_step_driver(tx, input, key, steps)
+        .await?
+        .map(GroupDriver::Targets))
 }
 
 pub(super) async fn resolve_step_driver(

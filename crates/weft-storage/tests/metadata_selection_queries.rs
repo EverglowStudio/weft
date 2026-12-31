@@ -116,3 +116,102 @@ async fn sqlite_selection_reopen_admission_and_raw_limits() {
     ));
     store.close().await.unwrap();
 }
+
+#[tokio::test]
+async fn sqlite_related_string_groups_bound_only_proven_prefixes() {
+    use selection_support::*;
+    use serde_json::json;
+    let store = Store::open("sqlite::memory:").await.unwrap();
+    let key = space("ordered-target");
+    let mut data = vec![
+        create(
+            "index-path",
+            PROPERTY_SCHEMA_TYPE,
+            json!({"definition": ItemPropertyDefinition {
+                name: "path".into(), value_index: true, value_type: ItemSchemaValueType::String,
+                cardinality: ItemSchemaCardinality::One, ref_types: vec![],
+            }}),
+        ),
+        create("eligible", "work", json!({})),
+        create("other", "other", json!({})),
+        create("missing", "work", json!({})),
+    ];
+    // Two values share the first 64 bytes (inside a UTF-8 character).
+    let first = format!("{}花", "b".repeat(63));
+    let second = format!("{}草", "b".repeat(63));
+    for (i, value) in ["", "aa", "ab", "ac", &second, &first, &first, "c", "d", "z"]
+        .iter()
+        .enumerate()
+    {
+        let id = format!("t{i}");
+        data.push(create(&id, "target", json!({"path": value})));
+        let unit = if (1..=3).contains(&i) {
+            "other"
+        } else {
+            "eligible"
+        };
+        data.push(link(&format!("link{i}"), unit, &id, "located", json!({})));
+    }
+    store.item_mutate(&key, "seed", None, &data).await.unwrap();
+    let mut hop = step("located");
+    hop.target_predicate = ItemFilter {
+        types: vec![],
+        properties: vec![ItemPropertyFilter {
+            path: vec!["path".into()],
+            operator: ItemPropertyOperator::Gt,
+            value: ItemScalar::String(String::new()),
+        }],
+    }
+    .into();
+    let selector = property(
+        DateSourceSelector::Related {
+            steps: vec![hop],
+            owner: DateSourceOwner::Target,
+        },
+        "path",
+    );
+    let mut req = groups(scope("work"), selector, 1);
+    let explain = store
+        .item_selection_explain(
+            &key,
+            &ItemSelectionExplainRequest::Groups {
+                request: req.clone(),
+            },
+        )
+        .await
+        .unwrap();
+    // The range walk finds prefixes. The second index seek reads just
+    // those prefixes, including every suffix sharing the boundary.
+    for access in ["value_key>?", "value_key=?"] {
+        assert!(
+            explain
+                .iter()
+                .any(|line| line.contains("SEARCH dt ") && line.contains(access)),
+            "{explain:?}"
+        );
+    }
+    assert!(
+        explain
+            .iter()
+            .all(|line| !line.contains("MATERIALIZE selection_units")),
+        "{explain:?}"
+    );
+    let mut expected = vec![
+        scalar(&first),
+        scalar(&second),
+        scalar("c"),
+        scalar("d"),
+        scalar("z"),
+    ];
+    for direction in [ItemSortDirection::Asc, ItemSortDirection::Desc] {
+        req.direction = direction;
+        for limit in [1, 2, 4, 5, 8] {
+            req.limit = limit;
+            let mut keys = expected.clone();
+            keys.push(ItemGroupKey::Missing);
+            assert_eq!(group_pages(&store, &key, req.clone()).await, keys);
+        }
+        expected.reverse();
+    }
+    store.close().await.unwrap();
+}

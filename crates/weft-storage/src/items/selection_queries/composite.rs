@@ -127,10 +127,10 @@ impl<'a> Scope<'a> {
                                     steps,
                                     owner: DateSourceOwner::Target,
                                 },
-                            ..
+                            path,
                         } = selector
                     {
-                        plan::resolve_step_driver(tx, input, key, steps).await?
+                        plan::resolve_group_driver(tx, input, key, steps, path).await?
                     } else {
                         None
                     };

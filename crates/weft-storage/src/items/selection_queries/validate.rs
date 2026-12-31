@@ -229,14 +229,21 @@ pub(in crate::items) async fn indexed(
     queries: &[ItemQuery],
     required: &std::collections::BTreeSet<String>,
 ) -> ItemResult<()> {
-    for q in queries {
-        graph_schema::require_value_indexes(tx, key, q, input).await?;
-    }
-    if !required.is_empty() {
+    // All predicates and the selector belong to this snapshot. Read the
+    // registry once, preserving the admission order for missing indexes.
+    let requested: Vec<_> = queries
+        .iter()
+        .flat_map(graph_schema::requested_value_indexes)
+        .chain(required.iter().map(String::as_str))
+        .collect();
+    if !requested.is_empty() {
         let available = graph_schema::value_indexes(tx, key, input).await?;
-        if let Some(name) = required.iter().find(|name| !available.contains(*name)) {
+        if let Some(name) = requested
+            .into_iter()
+            .find(|name| !available.contains(*name))
+        {
             return Err(ItemError::PropertyNotIndexed {
-                property: name.clone(),
+                property: name.into(),
             });
         }
     }

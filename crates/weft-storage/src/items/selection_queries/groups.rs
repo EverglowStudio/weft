@@ -145,6 +145,7 @@ pub(super) fn path_constraints(
 fn reverse_property_candidates(
     plan: &plan::Plan,
     selector: &ItemGroupSelector,
+    first_page: Option<(ItemSortDirection, u32)>,
 ) -> ItemResult<Option<(SelectStatement, SelectStatement)>> {
     let (input, key, unit_key) = (&plan.input, &plan.key, &plan.unit_key);
     let Some(target_driver) = &plan.reverse_group_driver else {
@@ -179,7 +180,11 @@ fn reverse_property_candidates(
         return Ok(None);
     }
     let mut owners = Query::select();
-    owners.from_subquery(target_driver.clone(), "step_target");
+    let (targets, window) = match target_driver {
+        plan::GroupDriver::Targets(query) => (query, None),
+        plan::GroupDriver::StringRange(query) => (query, first_page),
+    };
+    owners.from_subquery(targets.clone(), "step_target");
     let graph = Graph::new(input, key, input.backend() == DbBackend::Sqlite);
     let unit_key_expr = graph.reverse_key(
         &mut owners,
@@ -195,6 +200,38 @@ fn reverse_property_candidates(
     let witness =
         BoundPath::new("w_start", "w", steps.len()).owner(steps.len(), DateSourceOwner::Target)?;
     let owner_ref = witness.owner();
+    if let Some((direction, limit)) = window {
+        // Each qualifying prefix proves at least one distinct group. Keep
+        // whole prefixes (including all suffixes and competing witnesses).
+        // If truncated, the extra group also puts Missing beyond this page.
+        // A cursor needs its previous witness, so only bound a fresh range.
+        let mut prefixes = owners.clone();
+        prefixes
+            .column(("step_target", "value_key"))
+            .distinct()
+            .order_by(("step_target", "value_key"), direction.sql_order())
+            .limit(u64::from(limit) + 1);
+        // The range is on the single-valued group property itself. Use its
+        // row directly, without re-reading every EAV table for these owners.
+        let (kind, data, anchor) =
+            query_dsl::tuple_data(input.backend(), QueryTable::String, "step_target");
+        owners
+            .and_where(
+                col("step_target", "value_key").in_subquery(
+                    Query::select()
+                        .column("value_key")
+                        .from("selection_group_owners")
+                        .take(),
+                ),
+            )
+            .expr_as(col("w_start", "item_id"), "unit_id")
+            .expr_as(kind, "group_kind")
+            .expr_as(data, "group_data")
+            .expr_as(Expr::Constant(witness.name().into()), "anchor_kind")
+            .expr_as(owner_ref.uuid(), "anchor_owner")
+            .expr_as(anchor, "anchor_entry");
+        return Ok(Some((prefixes, owners)));
+    }
     owners
         .expr_as(col("w_start", "item_id"), "unit_id")
         .expr_as(owner_ref.space(), "owner_space")
@@ -410,7 +447,11 @@ pub(super) fn select(
     after: Option<&Position>,
     limit: u32,
 ) -> ItemResult<SelectStatement> {
-    if let Some(reverse) = reverse_property_candidates(plan, selector)? {
+    if let Some(reverse) = reverse_property_candidates(
+        plan,
+        selector,
+        after.is_none().then_some((direction, limit)),
+    )? {
         let statement = build_select(plan, selector, direction, after, limit, Some(reverse))?;
         // Budget the complete composed query (including `selection_units` read by
         // the missing-group probe and any cursor witness) before selecting reverse.
@@ -688,8 +729,14 @@ mod tests {
                 .from(input.table_as(QueryTable::Integer, "dt"))
                 .and_where(col("dt", "space_id").eq(input.dictionary_space(&key)))
                 .to_owned();
-            let plan = plan::Plan::for_groups_with_driver(&input, &key, &scope, &selector, driver)
-                .unwrap();
+            let plan = plan::Plan::for_groups_with_driver(
+                &input,
+                &key,
+                &scope,
+                &selector,
+                plan::GroupDriver::Targets(driver),
+            )
+            .unwrap();
             let query = select(&plan, &selector, ItemSortDirection::Asc, None, 16).unwrap();
             graph_queries::require_bindings(backend, &query).unwrap();
             let sql = match backend {

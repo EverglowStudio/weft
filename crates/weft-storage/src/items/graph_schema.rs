@@ -623,7 +623,7 @@ fn require_ref_definition(reg: &Registry, property: &str) -> ItemResult<()> {
     }
 }
 
-fn requested_value_indexes(query: &ItemQuery) -> BTreeSet<&str> {
+pub(super) fn requested_value_indexes(query: &ItemQuery) -> BTreeSet<&str> {
     let mut requested = BTreeSet::new();
     super::graph_queries::predicates::indexes(&query.predicate, &mut requested);
     requested.extend(query.order.iter().filter_map(|order| match order {
