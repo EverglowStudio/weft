@@ -471,9 +471,17 @@ mod tests {
     #[tokio::test]
     async fn rollback_failure_preserves_the_operation_and_private_driver_error() {
         let conn = sea_orm::Database::connect("sqlite::memory:").await.unwrap();
-        let tx = begin(&conn).await.unwrap();
-        // End the physical transaction first so the real rollback fails.
-        tx.execute_unprepared("ROLLBACK").await.unwrap();
+        // SQLx treats a rollback after the transaction ended as success.
+        // Remove only its nested savepoint so SQLite rejects the rollback.
+        let outer = begin(&conn).await.unwrap();
+        outer
+            .execute_unprepared("SAVEPOINT before_nested")
+            .await
+            .unwrap();
+        let tx = outer.begin().await.unwrap();
+        tx.execute_unprepared("ROLLBACK TO before_nested")
+            .await
+            .unwrap();
         let failure = finish::<(), _>(
             tx,
             Err(LedgerError::Conflict),
@@ -482,6 +490,8 @@ mod tests {
         )
         .await
         .unwrap_err();
+        outer.execute_unprepared("ROLLBACK").await.unwrap();
+        outer.rollback().await.unwrap();
         let LedgerError::Rollback(failure) = failure else {
             panic!("expected both failures")
         };

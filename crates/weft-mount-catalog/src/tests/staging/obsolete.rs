@@ -1,5 +1,5 @@
 use super::*;
-use sea_orm::{ActiveModelTrait, Set};
+use sea_orm::{ActiveModelTrait, Set, TransactionTrait};
 
 async fn alias(f: &Fixture) -> (PublicationIntent, StagedPublication) {
     // A real existing alias owns the canonical file before a second, still
@@ -435,13 +435,20 @@ async fn real_rollback_failure_wraps_original_obsolete_cause_and_is_never_top_le
         let primary = rejected(&f, &plan, &create_operand(&stage.temporary)).await;
         reason(primary.clone(), CallbackObsoleteReason::DesiredFileChanged);
         let primary_text = primary.to_string();
-        let tx = f.catalog.begin().await.unwrap();
-        // Authorized, isolated transaction-control fault injection only.
-        // SeaQuery has no transaction-control builder and rollback(self)
-        // consumes the handle. End SQLite's transaction behind that handle so
-        // finish's real second ROLLBACK fails. No production hook or domain SQL.
-        tx.execute_unprepared("ROLLBACK").await.unwrap();
+        // SQLx treats a rollback after the transaction ended as success.
+        // Remove only its nested savepoint so SQLite rejects the rollback.
+        let outer = f.catalog.begin().await.unwrap();
+        outer
+            .execute_unprepared("SAVEPOINT before_nested")
+            .await
+            .unwrap();
+        let tx = outer.begin().await.unwrap();
+        tx.execute_unprepared("ROLLBACK TO before_nested")
+            .await
+            .unwrap();
         let error = sql::finish::<()>(tx, Err(primary)).await.unwrap_err();
+        outer.execute_unprepared("ROLLBACK").await.unwrap();
+        outer.rollback().await.unwrap();
         match &error {
             CatalogError::Rollback { primary, rollback } => {
                 assert!(matches!(

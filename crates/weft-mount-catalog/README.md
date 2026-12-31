@@ -139,13 +139,14 @@ as a completed recoverable step.
 reasons, repeat/reopen, same-byte content revision, metadata semantics, exact
 operand and mixed-conflict precedence, true local-disk reverse, terminal replay,
 final SQL CHECK failure, retained close causes and cursor/receipt preservation.
-Only the isolated rollback-failure test uses the explicitly authorized fixed
-`tx.execute_unprepared("ROLLBACK")` control statement: SeaQuery lacks a transaction
-control builder and SeaORM rollback consumes its handle. Ending that test
-transaction behind the handle makes `sql::finish` issue a real second rollback
-and preserves both its failure and the original typed cause. This is not domain
-SQL, a production fault hook, or access to the mounted library. These contracts
-are source-only and are not FSKit, reply-completion or mounted acceptance evidence.
+The isolated rollback test uses fixed SQLite transaction-control statements.
+SQLx accepts rollback after the transaction ends. The test creates a savepoint
+before the nested SeaORM transaction and rolls back to it, discarding the
+nested savepoint while the outer transaction remains active. SQLite then
+rejects the nested rollback in `sql::finish`. The test verifies both the
+driver failure and the original typed cause and closes the outer transaction.
+The fixture uses an isolated database. FSKit and mounted acceptance are
+verified separately.
 
 ## Lazy realization while an edge awaits a move
 
