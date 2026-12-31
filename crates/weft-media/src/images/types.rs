@@ -14,6 +14,8 @@ pub enum ImageFormat {
     Jpeg,
     Gif,
     Tiff,
+    Webp,
+    Avif,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]

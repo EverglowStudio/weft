@@ -46,6 +46,85 @@ impl MediaSource for HeaderSource {
     }
 }
 
+fn header_source(bytes: &[u8]) -> Arc<MediaSession> {
+    MediaSession::open(Arc::new(HeaderSource {
+        bytes: bytes.to_vec(),
+        size: bytes.len() as u64,
+    }))
+    .unwrap()
+}
+
+// Container headers only. The AVIF property chain is meta/iprp/ipco/ispe.
+const AVIF: &[u8] = b"\0\0\0\x18ftypavif\0\0\0\0avifmif1\
+    \0\0\0\x30meta\0\0\0\0\0\0\0\x24iprp\0\0\0\x1cipco\
+    \0\0\0\x14ispe\0\0\0\0\0\0\x03\x20\0\0\x02\x58";
+
+#[tokio::test]
+async fn still_webp_and_avif_dispatch_and_probe_dimensions() {
+    let mut compatible = AVIF.to_vec();
+    compatible[8..12].copy_from_slice(b"mif1");
+    let vp8 = b"RIFF\x16\0\0\0WEBPVP8 \x0a\0\0\0\x10\0\0\x9d\x01\x2a\x20\x03\x58\x02";
+    let vp8l = b"RIFF\x12\0\0\0WEBPVP8L\x05\0\0\0\x2f\x1f\xc3\x95\0\0";
+    let vp8x = b"RIFF\x16\0\0\0WEBPVP8X\x0a\0\0\0\x10\0\0\0\x1f\x03\0\x57\x02\0";
+    for (bytes, format) in [
+        (AVIF, ImageFormat::Avif),
+        (compatible.as_slice(), ImageFormat::Avif),
+        (vp8.as_slice(), ImageFormat::Webp),
+        (vp8l.as_slice(), ImageFormat::Webp),
+        (vp8x.as_slice(), ImageFormat::Webp),
+    ] {
+        let media = header_source(bytes);
+        assert!(is_image_source(&media).await.unwrap());
+        let image = ImageSession::open(media).unwrap();
+        let state = image.probe().await.unwrap();
+        assert_eq!(state.phase, ImagePhase::AwaitingMetadata);
+        assert_eq!(
+            state.header.unwrap(),
+            ImageHeader {
+                format,
+                stored_width: 800,
+                stored_height: 600,
+                layout: ImageLayout::WholeImage,
+            }
+        );
+        image.close().await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn unrelated_ftyp_and_animated_containers_stay_unsupported() {
+    for bytes in [
+        b"\0\0\0\x18ftypisom\0\0\0\0isommp42".as_slice(),
+        b"\0\0\0\x18ftypheic\0\0\0\0heicmif1",
+        b"\0\0\0\x18ftypavis\0\0\0\0avismsf1",
+        b"RIFF\x16\0\0\0WEBPVP8X\x0a\0\0\0\x02\0\0\0\x1f\x03\0\x57\x02\0",
+    ] {
+        let media = header_source(bytes);
+        assert!(!is_image_source(&media).await.unwrap());
+        let image = ImageSession::open(media).unwrap();
+        assert!(matches!(image.probe().await, Err(MediaError::Unsupported)));
+        image.close().await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn avif_box_walk_stops_at_metadata_budget() {
+    let mut bytes = AVIF[..24].to_vec();
+    for _ in 0..4 {
+        bytes.extend_from_slice(b"\0\x01\0\0free");
+        bytes.resize(bytes.len() + 65536 - 8, 0);
+    }
+    bytes.extend_from_slice(&AVIF[24..]);
+    let image = ImageSession::open(header_source(&bytes)).unwrap();
+    let state = image.probe().await.unwrap();
+    assert_eq!(
+        state.derivative.unwrap().reason,
+        ImageDerivativeReason::MetadataOutsideProbe
+    );
+    assert!(state.header.is_none());
+    image.close().await.unwrap();
+}
+
 fn png(width: u32, height: u32, size: u64) -> Arc<MediaSession> {
     // Dimension-only fixture; deliberately not asserted to be a decodable PNG.
     let mut bytes = vec![0; 32];

@@ -7,6 +7,45 @@ use tiff::{
 };
 
 const PROBE_BLOCK: usize = 64 * 1024;
+// imagesize checks up to two compatible brands after the HEIF major brand.
+pub(super) const SIGNATURE_BYTES: u64 = 24;
+
+pub(super) fn classify(bytes: &[u8]) -> Option<(imagesize::ImageType, ImageFormat)> {
+    use imagesize::{Compression, ImageType};
+    let kind = imagesize::image_type(bytes).ok()?;
+    let format = match kind {
+        ImageType::Png => ImageFormat::Png,
+        ImageType::Jpeg => ImageFormat::Jpeg,
+        ImageType::Gif => ImageFormat::Gif,
+        ImageType::Tiff => ImageFormat::Tiff,
+        ImageType::Webp => match bytes.get(12..16)? {
+            b"VP8 " | b"VP8L" => ImageFormat::Webp,
+            b"VP8X" if bytes.get(20)? & 0x02 == 0 => ImageFormat::Webp,
+            _ => return None,
+        },
+        // Other ftyp containers (including MP4) also match imagesize's HEIF detector.
+        ImageType::Heif(Compression::Av1) => {
+            let end = u32::from_be_bytes(bytes[..4].try_into().ok()?) as usize;
+            let compatible = bytes.get(16..end.min(SIGNATURE_BYTES as usize))?;
+            let mut still = false;
+            let major = bytes.get(8..)?.first_chunk::<4>()?;
+            for brand in std::iter::once(major).chain(compatible.as_chunks::<4>().0) {
+                match brand {
+                    b"avis" => return None,
+                    b"avif" => still = true,
+                    _ => {}
+                }
+            }
+            if !still {
+                return None;
+            }
+            ImageFormat::Avif
+        }
+        _ => return None,
+    };
+    Some((kind, format))
+}
+
 struct Chunk {
     offset: u64,
     buffer: ReadBuffer,
@@ -80,15 +119,14 @@ pub(super) async fn header(
             .await?;
         used += length;
         chunks.push(Chunk { offset, buffer });
-        let kind = imagesize::image_type(chunks[0].buffer.bytes()?)
-            .map_err(|_| MediaError::Unsupported)?;
+        let (kind, format) = classify(chunks[0].buffer.bytes()?).ok_or(MediaError::Unsupported)?;
         let mut reader = ProbeReader {
             chunks: &chunks,
             size,
             position: 0,
             missing: None,
         };
-        let result = parse(kind, &mut reader);
+        let result = parse(kind, format, &mut reader);
         if let Some(missing) = reader.missing {
             offset = missing;
         } else {
@@ -97,17 +135,20 @@ pub(super) async fn header(
     }
 }
 
-fn parse(kind: imagesize::ImageType, reader: &mut ProbeReader<'_>) -> MediaResult<ImageHeader> {
-    let format = match kind {
-        imagesize::ImageType::Png => ImageFormat::Png,
-        imagesize::ImageType::Jpeg => ImageFormat::Jpeg,
-        imagesize::ImageType::Gif => ImageFormat::Gif,
-        imagesize::ImageType::Tiff => ImageFormat::Tiff,
-        _ => return Err(MediaError::Unsupported),
-    };
+fn parse(
+    kind: imagesize::ImageType,
+    format: ImageFormat,
+    reader: &mut ProbeReader<'_>,
+) -> MediaResult<ImageHeader> {
     let (stored_width, stored_height, layout) = if format == ImageFormat::Tiff {
         tiff_header(reader)?
     } else {
+        // imagesize's WebP parser expects the cursor just after RIFF/WEBP.
+        if format == ImageFormat::Webp {
+            reader
+                .seek(SeekFrom::Start(12))
+                .map_err(|_| MediaError::Integrity)?;
+        }
         let dimensions = kind
             .reader_size(&mut BufReader::new(reader))
             .map_err(|_| MediaError::Integrity)?;

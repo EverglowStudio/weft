@@ -22,7 +22,7 @@ use tokio::sync::watch;
 /// backend. Uses source bytes, never a filename/extension or browser MIME hint.
 pub async fn is_image_source(media: &MediaSession) -> MediaResult<bool> {
     let state = media.snapshot();
-    let length = state.source.size.min(16) as usize;
+    let length = state.source.size.min(probe::SIGNATURE_BYTES) as usize;
     if length < 12 {
         return Ok(false);
     }
@@ -30,7 +30,7 @@ pub async fn is_image_source(media: &MediaSession) -> MediaResult<bool> {
         .read_at(state.generation, 0, length, WorkPriority::Visible)?
         .wait()
         .await?;
-    Ok(imagesize::image_type(buffer.bytes()?).is_ok())
+    Ok(probe::classify(buffer.bytes()?).is_some())
 }
 
 pub struct ImageSession {
