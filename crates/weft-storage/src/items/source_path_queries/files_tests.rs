@@ -59,36 +59,28 @@ struct Fixture {
 }
 
 fn hydration_seeks(plan: &[String]) {
-    let edge_probes: Vec<_> = plan
-        .iter()
-        .filter(|line| line.starts_with("SEARCH hydration_edge "))
-        .collect();
-    assert_eq!(edge_probes.len(), 1, "{plan:#?}");
-    for probe in edge_probes {
-        assert!(probe.contains("space_id=? AND edge_id=?"), "{plan:#?}");
-    }
-    // Use the bounded page's local keys as the outer loop.
-    let start = plan
-        .iter()
-        .position(|line| line == "SCAN page_keys")
-        .unwrap();
-    let probes = &plan[start + 1..];
-    let current = "hydration_item";
+    // One bounded page drives both point lookups, even for dated selections.
+    let once = |prefix: &str| {
+        let mut matching = plan
+            .iter()
+            .enumerate()
+            .filter(|(_, line)| line.starts_with(prefix));
+        let first = matching
+            .next()
+            .unwrap_or_else(|| panic!("missing {prefix}: {plan:#?}"));
+        assert!(matching.next().is_none(), "{plan:#?}");
+        first
+    };
+    let (materialize, _) = once("MATERIALIZE source_child_page");
+    let (page, _) = once("SCAN page_keys");
+    let (edge, edge_probe) = once("SEARCH hydration_edge ");
+    let (item, item_probe) = once("SEARCH hydration_item ");
     assert!(
-        probes[0].starts_with(&format!("SEARCH {current} ")) && probes[0].contains("rowid=?"),
+        materialize < page && page < edge && edge < item,
         "{plan:#?}"
     );
-    for relation in [
-        "source_child_page",
-        "source_page_edges",
-        "source_page_items",
-    ] {
-        assert!(
-            plan.iter()
-                .any(|line| line == &format!("MATERIALIZE {relation}")),
-            "{plan:#?}"
-        );
-    }
+    assert!(edge_probe.contains("space_id=? AND edge_id=?"), "{plan:#?}");
+    assert!(item_probe.contains("rowid=?"), "{plan:#?}");
 }
 
 fn indexed_string(name: &str) -> ItemMutation {

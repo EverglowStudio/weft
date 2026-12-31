@@ -135,48 +135,6 @@ fn order(query: &mut SelectStatement, alias: &str) {
     }
 }
 
-/// Hydrate only the already-qualified page. These UUID constraints belong
-/// inside both native current/history arms: an outer LEFT JOIN cannot prevent
-/// SQLite from scanning unrelated rows first.
-fn hydration(input: &QuerySource, key: &ItemSpaceKey, with: &mut WithClause) {
-    let edge_ids = field("source_child_page", "edge_id")
-        .and_where(Expr::col("child_kind").eq(2_i32))
-        .to_owned();
-    let mut edges = Query::select();
-    edges
-        .columns(
-            query_dsl::EDGE_SUMMARY
-                .into_iter()
-                .chain(["relation_id", "child_key"])
-                .map(|name| ("hydration_edge", name)),
-        )
-        .cond_where(Graph::new(input, key, true).live("hydration_edge"))
-        .and_where(col("hydration_edge", "edge_id").in_subquery(edge_ids));
-    with.materialize(
-        "source_page_edges",
-        input.indexed_select(QueryTable::Edge, "hydration_edge", edges),
-    );
-
-    let mut item_keys = Query::select();
-    item_keys
-        .expr_as(Expr::col("namespace_key"), "local_id")
-        .from("source_child_page")
-        .and_where(Expr::col("child_kind").eq(0_i32))
-        .union(UnionType::Distinct, field("source_page_edges", "child_key"));
-    let mut items = Query::select();
-    query_dsl::item_summary(&mut items, "hydration_item");
-    items
-        .column(("hydration_item", "local_id"))
-        .from_subquery(item_keys, "page_keys");
-    Graph::new(input, key, true).item(
-        &mut items,
-        "hydration_item",
-        "local_id",
-        col("page_keys", "local_id"),
-    );
-    with.materialize("source_page_items", items);
-}
-
 pub(super) fn select(
     plan: &plan::Plan,
     request: &ItemSourceChildrenRequest,
@@ -256,29 +214,38 @@ pub(super) fn select(
     }
     order(&mut page, "c");
     with.materialize("source_child_page", page);
-    hydration(input, key, &mut with);
+    // SQLite expands every reference to a CTE during preparation, even
+    // when materialized. Refer to the qualified page once and probe each
+    // live row by its indexed key so dated witnesses are not duplicated.
+    let graph = Graph::new(input, key, true);
     let mut result = Query::select();
     result
-        .from_as("source_child_page", "c")
-        .columns(KEYS.map(|column| ("c", column)))
-        .column(("c", "anchor_source"))
-        .join_as(
+        .from_as("source_child_page", "page_keys")
+        .columns(KEYS.map(|column| ("page_keys", column)))
+        .column(("page_keys", "anchor_source"))
+        .join(
             JoinType::LeftJoin,
-            "source_page_edges",
-            "page_edge",
-            col("page_edge", "edge_id").eq(col("c", "edge_id")),
+            input.table_as(QueryTable::Edge, "hydration_edge"),
+            graph
+                .live("hydration_edge")
+                .add(col("page_keys", "child_kind").eq(2_i32))
+                .add(col("hydration_edge", "edge_id").eq(col("page_keys", "edge_id"))),
         );
-    let key: Expr =
-        Func::coalesce([col("c", "namespace_key"), col("page_edge", "child_key")]).into();
-    result.join_as(
+    let item_key: Expr = Func::coalesce([
+        col("page_keys", "namespace_key"),
+        col("hydration_edge", "child_key"),
+    ])
+    .into();
+    result.join(
         JoinType::LeftJoin,
-        "source_page_items",
-        "page_item",
-        col("page_item", "local_id").eq(key),
+        input.table_as(QueryTable::Item, "hydration_item"),
+        graph
+            .live("hydration_item")
+            .add(col("hydration_item", "local_id").eq(item_key)),
     );
-    query_dsl::item_summary(&mut result, "page_item");
-    query_dsl::edge_summary(&mut result, "page_edge");
-    order(&mut result, "c");
+    query_dsl::item_summary(&mut result, "hydration_item");
+    query_dsl::edge_summary(&mut result, "hydration_edge");
+    order(&mut result, "page_keys");
     Ok(result.with_cte(with).to_owned())
 }
 
