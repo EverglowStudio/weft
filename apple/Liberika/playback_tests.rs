@@ -279,6 +279,7 @@ mod mov {
         use std::sync::Mutex;
 
         const INITIAL: usize = 64 * 1024;
+        const MEDIUM: usize = 128 * 1024;
         let data = long_gop("continuous.mp4");
         let ranges = Arc::new(Mutex::new(Vec::new()));
         let log = ranges.clone();
@@ -312,20 +313,38 @@ mod mov {
             drop(engine);
             let ranges = ranges.lock().unwrap();
             assert_eq!(ranges[0], (0, INITIAL));
-            for &(at, len) in ranges.iter() {
-                assert!((1..=MAX_READ).contains(&len));
-                assert!(at % READ_BLOCK_BYTES + len <= READ_BLOCK_BYTES);
-            }
             // Compare calls for the same contiguous bytes, not total reads
             // across both seeks, which include asynchronous queue refill.
             let runs = ranges.chunk_by(|&(at, len), &(next, _)| at + len == next);
             let mut longest = (0, 0);
             let mut rewound = false;
             for run in runs {
-                let (at, len) = run[0];
-                assert!(len <= INITIAL, "first read at {at}: {len}");
-                rewound |= at < READ_BLOCK_BYTES && longest.0 >= 1024 * 1024;
-                let bytes = run.iter().map(|&(_, len)| len).sum::<usize>();
+                rewound |= run[0].0 < READ_BLOCK_BYTES && longest.0 >= 1024 * 1024;
+                let mut bytes = 0;
+                let mut saw_medium = false;
+                let mut saw_full = false;
+                for &(at, len) in run {
+                    // Count only bytes actually delivered since the last jump,
+                    // including a short read at the end of a source block.
+                    let limit = if bytes < 384 * 1024 {
+                        INITIAL
+                    } else if bytes < 1024 * 1024 {
+                        MEDIUM
+                    } else {
+                        MAX_READ
+                    };
+                    assert!(
+                        (1..=limit).contains(&len),
+                        "at {at} after {bytes}: {len} > {limit}"
+                    );
+                    assert!(at % READ_BLOCK_BYTES + len <= READ_BLOCK_BYTES);
+                    saw_medium |= limit == MEDIUM && len == MEDIUM;
+                    saw_full |= limit == MAX_READ && len == MAX_READ;
+                    bytes += len;
+                }
+                if bytes >= 1536 * 1024 {
+                    assert!(saw_medium && saw_full, "{run:?}");
+                }
                 longest = longest.max((bytes, run.len()));
             }
             let (bytes, calls) = longest;
