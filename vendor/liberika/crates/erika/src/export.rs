@@ -326,6 +326,7 @@ pub struct ExportedFrame {
     pub data: Vec<u8>,
     /// Presentation time of the picture: the last frame at or before the
     /// requested position (the first frame when the position precedes it).
+    /// A poster reports the first decoded picture's time, or zero without PTS.
     pub timestamp: Duration,
     /// The video's decoded size.
     pub source_width: u32,
@@ -353,6 +354,85 @@ pub fn export_frame(options: &FrameExportOptions) -> Result<ExportedFrame> {
         max_height: options.max_height,
         format: options.format,
     })
+}
+
+/// Returns the first picture after a backward keyframe seek. Unlike exact
+/// frame export, a poster accepts pictures without presentation timestamps.
+/// The controlled reader owns the byte budget, deadline and cancellation.
+pub fn export_controlled_poster(
+    input: &crate::source::controlled::Registration,
+    container: crate::ffmpeg::PosterContainer,
+    max_edge: u32,
+) -> Result<ExportedFrame> {
+    if !(1..=640).contains(&max_edge) {
+        return Err(ExportError::InvalidFrameOptions(
+            "poster edge must be in 1..=640".into(),
+        ));
+    }
+    let mut demuxer = Demuxer::open_poster(input, container).map_err(ffmpeg_error)?;
+    let duration = demuxer.probe().duration.filter(|value| !value.is_zero());
+    let video = demuxer
+        .probe()
+        .video
+        .first()
+        .ok_or(ExportError::NoVideoTrack)?;
+    validate_poster_size(video.params.width, video.params.height)?;
+    let stream_index = i32::try_from(video.track_id)
+        .map_err(|_| ExportError::Ffmpeg("video stream index exceeds i32".into()))?;
+    demuxer
+        .set_stream_selection(StreamSelection::only([stream_index]))
+        .map_err(ffmpeg_error)?;
+    let position = poster_position(duration);
+    if !position.is_zero() {
+        demuxer.seek(position).map_err(ffmpeg_error)?;
+    }
+    let mut decoder = Decoder::open_poster(
+        demuxer
+            .codec_parameters(stream_index)
+            .map_err(ffmpeg_error)?,
+    )
+    .map_err(ffmpeg_error)?;
+
+    // Drain delayed pictures at either physical EOF or the packet limit.
+    const MAX_VIDEO_PACKETS: usize = 64;
+    for index in 0..=MAX_VIDEO_PACKETS {
+        if index < MAX_VIDEO_PACKETS
+            && let Some(packet) = demuxer.read_packet().map_err(ffmpeg_error)?
+        {
+            decoder.send_packet(&packet).map_err(ffmpeg_error)?;
+        } else {
+            decoder.send_eof().map_err(ffmpeg_error)?;
+        }
+        match decoder.receive_frame().map_err(ffmpeg_error)? {
+            DecoderOutputFrame::Frame(picture) => {
+                validate_poster_size(picture.width(), picture.height())?;
+                let request = FrameRequest {
+                    position,
+                    max_width: max_edge.min(picture.width()),
+                    max_height: max_edge.min(picture.height()),
+                    format: FrameExportFormat::Rgba,
+                };
+                return render_picture(&picture, &request, duration);
+            }
+            DecoderOutputFrame::NeedMoreInput if !decoder.eof_sent() => continue,
+            DecoderOutputFrame::NeedMoreInput | DecoderOutputFrame::EndOfStream => break,
+        }
+    }
+    Err(ExportError::NoPicture)
+}
+
+fn poster_position(duration: Option<Duration>) -> Duration {
+    (duration.unwrap_or_default() / 10).min(Duration::from_secs(15))
+}
+
+fn validate_poster_size(width: u32, height: u32) -> Result<()> {
+    if !(1..=8192).contains(&width) || !(1..=8192).contains(&height) || width * height > 16_777_216
+    {
+        return Err(ExportError::Ffmpeg(format!(
+            "invalid poster source dimensions {width}x{height}"
+        )));
+    }
+    Ok(())
 }
 
 /// One picture asked of a [`FrameExportSession`].
@@ -1393,6 +1473,50 @@ mod tests {
             .join("testdata/playback/playback-fixture.mkv")
             .to_string_lossy()
             .into_owned()
+    }
+
+    #[test]
+    fn poster_position_uses_a_tenth_of_the_duration_up_to_fifteen_seconds() {
+        assert_eq!(poster_position(None), Duration::ZERO);
+        assert_eq!(poster_position(Some(Duration::ZERO)), Duration::ZERO);
+        assert_eq!(
+            poster_position(Some(Duration::from_secs(8))),
+            Duration::from_millis(800)
+        );
+        assert_eq!(
+            poster_position(Some(Duration::MAX)),
+            Duration::from_secs(15)
+        );
+    }
+
+    #[test]
+    fn poster_rejects_invalid_edges_before_opening_the_input() {
+        use crate::ffmpeg::PosterContainer;
+        use crate::source::controlled::Registration;
+
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        let input = Registration::new(runtime.handle().clone(), 1, |_, _, _| async {
+            panic!("invalid poster bounds should never read the input")
+        });
+        for edge in [0, 641, u32::MAX] {
+            assert!(matches!(
+                export_controlled_poster(&input, PosterContainer::Avi, edge),
+                Err(ExportError::InvalidFrameOptions(_))
+            ));
+        }
+    }
+
+    #[test]
+    fn poster_checks_each_source_dimension_and_total_pixels() {
+        for (width, height) in [(1, 1), (8192, 2048), (4096, 4096)] {
+            validate_poster_size(width, height).unwrap();
+        }
+        for (width, height) in [(0, 1), (8193, 1), (4096, 4097), (u32::MAX, u32::MAX)] {
+            assert!(validate_poster_size(width, height).is_err());
+            assert!(validate_poster_size(height, width).is_err());
+        }
     }
 
     #[test]

@@ -20,6 +20,15 @@ starts, bounded decoded PCM headroom, balanced worker transactions on
 layer changes, GPU submission draining on detach, collision-free packing
 for simultaneous scrolling comments, display headroom and surround layout
 selection.
+
+Controlled Matroska and AVI poster export uses a dedicated software decoder
+and reads at most 64 selected video packets. It seeks backward from 10% of
+the duration (up to 15 seconds) or starts at the beginning for unknown
+durations. It renders the first decoded picture even without PTS, leaving
+exact frame export and playback timing unchanged. Both stream and frame
+dimensions must be positive, at most 8192 per side and 16,777,216 pixels
+in total. RGBA output is limited to 640 per side without upscaling.
+
 XML identifiers use format terminology. The build scripts use
 system FFmpeg for macOS and select verified target-specific libraries for
 mobile, TV and Catalyst builds.
