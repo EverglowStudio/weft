@@ -250,6 +250,149 @@ mod mov {
         counts
     }
 
+    fn long_gop(name: &str) -> Arc<Vec<u8>> {
+        // Reuse the small fixture. A single keyframe forces real preroll
+        // through the interleaved samples, independent of packet queue depth.
+        Arc::new(movie(
+            name,
+            &["-movflags", "+faststart", "-g", "480", "-sc_threshold", "0"],
+        ))
+    }
+
+    fn software_engine(input: &Registration) -> VideoPlaybackEngine {
+        let mut engine = VideoPlaybackEngine::open(
+            &input.request(),
+            PlaybackSessionConfig {
+                video_decode: VideoDecodePreference::Software,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        // A paused preview has no PCM consumer to drain a long preroll.
+        engine.select_audio_track(None).unwrap();
+        engine
+    }
+
+    #[tokio::test]
+    async fn continuous_playback_batches_preroll_and_resets_on_seek() {
+        use erika::source::controlled::MAX_READ;
+        use std::sync::Mutex;
+
+        const INITIAL: usize = 64 * 1024;
+        let data = long_gop("continuous.mp4");
+        let ranges = Arc::new(Mutex::new(Vec::new()));
+        let log = ranges.clone();
+        let input = Registration::new(Handle::current(), data.len() as u64, move |at, len, _| {
+            let at = at as usize;
+            log.lock().unwrap().push((at, len));
+            let bytes = data[at..at + len].to_vec();
+            async move { Ok(bytes) }
+        });
+        tokio::task::spawn_blocking(move || {
+            let probe = input.probe().unwrap();
+            assert_eq!((probe.video.len(), probe.audio.len()), (1, 2));
+            assert_eq!(*ranges.lock().unwrap(), [(0, INITIAL)]);
+            ranges.lock().unwrap().clear();
+
+            let mut engine = software_engine(&input);
+            for target in [Duration::from_secs(17), Duration::ZERO] {
+                engine.seek_with_playback_intent(target, false).unwrap();
+                let start = Instant::now();
+                loop {
+                    if let Some(frame) = engine.tick().unwrap() {
+                        assert_eq!(frame.pts, Some(target));
+                        let plane = frame.frame.luma_plane_view().unwrap();
+                        assert_eq!(plane.row(0).unwrap()[0] > 128, !target.is_zero());
+                        break;
+                    }
+                    assert!(start.elapsed() < Duration::from_secs(10));
+                    std::thread::sleep(Duration::from_millis(2));
+                }
+            }
+            drop(engine);
+            let ranges = ranges.lock().unwrap();
+            assert_eq!(ranges[0], (0, INITIAL));
+            for &(at, len) in ranges.iter() {
+                assert!((1..=MAX_READ).contains(&len));
+                assert!(at % READ_BLOCK_BYTES + len <= READ_BLOCK_BYTES);
+            }
+            // Compare calls for the same contiguous bytes, not total reads
+            // across both seeks, which include asynchronous queue refill.
+            let runs = ranges.chunk_by(|&(at, len), &(next, _)| at + len == next);
+            let mut longest = (0, 0);
+            let mut rewound = false;
+            for run in runs {
+                let (at, len) = run[0];
+                assert!(len <= INITIAL, "first read at {at}: {len}");
+                rewound |= at < READ_BLOCK_BYTES && longest.0 >= 1024 * 1024;
+                let bytes = run.iter().map(|&(_, len)| len).sum::<usize>();
+                longest = longest.max((bytes, run.len()));
+            }
+            let (bytes, calls) = longest;
+            println!("continuous preroll: {bytes} bytes in {calls} calls");
+            assert!(rewound && bytes >= 1536 * 1024, "{ranges:?}");
+            assert!(calls * 4 <= bytes.div_ceil(INITIAL) * 3, "{ranges:?}");
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn continuous_playback_drains_inflight_read_on_drop() {
+        use tokio::sync::Notify;
+
+        #[derive(Default)]
+        struct Gate {
+            held: AtomicUsize,
+            cancelled: Notify,
+            release: Notify,
+        }
+        let data = long_gop("drain.mp4");
+        let gate = Arc::new(Gate::default());
+        let reader = gate.clone();
+        let input = Registration::new(
+            Handle::current(),
+            data.len() as u64,
+            move |at, len, stop| {
+                let data = data.clone();
+                let gate = reader.clone();
+                async move {
+                    let at = at as usize;
+                    if at >= 1024 * 1024 {
+                        gate.held.store(len, Ordering::Release);
+                        stop.cancelled().await;
+                        gate.cancelled.notify_one();
+                        gate.release.notified().await;
+                        return Err(SourceError::Cancelled);
+                    }
+                    Ok(data[at..at + len].to_vec())
+                }
+            },
+        );
+        let worker = gate.clone();
+        let job = tokio::task::spawn_blocking(move || {
+            let mut engine = software_engine(&input);
+            engine
+                .seek_with_playback_intent(Duration::from_secs(17), false)
+                .unwrap();
+            let start = Instant::now();
+            while worker.held.load(Ordering::Acquire) == 0 {
+                engine.tick().unwrap();
+                assert!(start.elapsed() < Duration::from_secs(5));
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            drop(engine);
+        });
+        let cancelled =
+            tokio::time::timeout(Duration::from_secs(10), gate.cancelled.notified()).await;
+        let pending = !job.is_finished();
+        gate.release.notify_one();
+        cancelled.unwrap();
+        assert!(pending);
+        job.await.unwrap();
+        assert!(gate.held.load(Ordering::Acquire) >= 128 * 1024);
+    }
+
     #[tokio::test]
     async fn indexed_playback_skips_unneeded_media_boxes() {
         let movie = movie("indexed.mp4", &["-movflags", "+faststart"]);
