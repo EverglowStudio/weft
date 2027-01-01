@@ -112,32 +112,39 @@ async fn bmp_rejects_unknown_dib_invalid_geometry_and_truncated_rows() {
     for dib in [12, 16, 64, 125] {
         let media = header_source(&bmp(1, 1, dib));
         assert!(!is_image_source(&media).await.unwrap());
-        let image = ImageSession::open(media).unwrap();
-        assert!(matches!(image.probe().await, Err(MediaError::Unsupported)));
-        image.close().await.unwrap();
+        assert_bmp_rejected(media, MediaError::Unsupported).await;
     }
-    for (width, height, field, value) in [
-        (0, 1, 26, 1),
-        (-1, 1, 26, 1),
-        (1, 0, 26, 1),
-        (1, i32::MIN, 26, 1),
-        (1, 1, 26, 2),
-        (1, 1, 10, 53),
-        (1, 1, 28, 0),
-        (1, -1, 30, 1),
+    for (width, height, field, value, expected) in [
+        (0, 1, 26, 1, MediaError::Integrity),
+        (-1, 1, 26, 1, MediaError::Integrity),
+        (1, 0, 26, 1, MediaError::Integrity),
+        (1, i32::MIN, 26, 1, MediaError::Integrity),
+        (1, 1, 26, 2, MediaError::Integrity),
+        (1, 1, 10, 53, MediaError::Integrity),
+        (1, 1, 28, 0, MediaError::Unsupported),
+        (1, -1, 30, 1, MediaError::Unsupported),
     ] {
         let mut bytes = bmp(width, height, 40);
         bytes.resize(58, 0);
         bytes[field] = value;
-        let image = ImageSession::open(header_source(&bytes)).unwrap();
-        assert!(image.probe().await.is_err());
-        image.close().await.unwrap();
+        assert_bmp_rejected(header_source(&bytes), expected).await;
     }
     let mut bytes = bmp(1, 1, 40);
     bytes.resize(57, 0); // Missing the fourth byte of the padded scanline.
-    let image = ImageSession::open(header_source(&bytes)).unwrap();
-    assert!(matches!(image.probe().await, Err(MediaError::Integrity)));
-    image.close().await.unwrap();
+    assert_bmp_rejected(header_source(&bytes), MediaError::Integrity).await;
+}
+
+async fn assert_bmp_rejected(media: Arc<MediaSession>, expected: MediaError) {
+    let image = ImageSession::open(media.clone()).unwrap();
+    assert_eq!(image.probe().await.err(), Some(expected.clone()));
+    let close = match expected {
+        MediaError::Unsupported => Ok(()),
+        error => Err(error),
+    };
+    assert_eq!(image.close().await, close);
+    assert!(image.snapshot().close_complete);
+    assert_eq!(media.snapshot().budget.compressed_bytes, 0);
+    assert_eq!(media.snapshot().budget.decoded_bytes, 0);
 }
 
 // Container headers only. The AVIF property chain is meta/iprp/ipco/ispe.

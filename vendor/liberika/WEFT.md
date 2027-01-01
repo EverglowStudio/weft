@@ -19,7 +19,8 @@ display link gaps, CoreAudio device preparation before the playback clock
 starts, bounded decoded PCM headroom, balanced worker transactions on
 layer changes, GPU submission draining on detach, collision-free packing
 for simultaneous scrolling comments, display headroom and surround layout
-selection.
+selection. During seek preroll, the player polls commands without an idle
+wait while it continues to discard frames before the target.
 
 Controlled Matroska, AVI and MPEG-TS poster export uses a dedicated software decoder
 and reads at most 64 selected video packets. It seeks backward from 10% of
