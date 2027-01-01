@@ -83,3 +83,25 @@ pub async fn space_exists_in(
 ) -> ItemResult<Option<i64>> {
     physical_keys::find_space(db, key).await
 }
+
+/// Resolve single-segment paths in request order in the caller's snapshot.
+/// Returns None unless every property has an active value index. A missing
+/// path inside the result means the index has no values for that property.
+pub async fn indexed_property_paths_in(
+    tx: &sea_orm::DatabaseTransaction,
+    key: &ItemSpaceKey,
+    properties: &[&str],
+) -> ItemResult<Option<Vec<Option<i64>>>> {
+    let Some(space_id) = space_exists_in(tx, key).await? else {
+        return Ok(None);
+    };
+    let indexes = graph_schema::indexed_properties(&graph_schema::load_registry(tx, key).await?);
+    if !properties.iter().all(|name| indexes.contains(*name)) {
+        return Ok(None);
+    }
+    let mut paths = Vec::with_capacity(properties.len());
+    for name in properties {
+        paths.push(physical_keys::find_path(tx, space_id, &[(*name).to_owned()]).await?);
+    }
+    Ok(Some(paths))
+}
