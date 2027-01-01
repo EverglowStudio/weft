@@ -25,6 +25,28 @@ fn routing_uses_file_signatures_only() {
     assert!(matches!(route(b"RIFF"), Err(MediaError::InvalidInput)));
 }
 
+#[test]
+fn transport_stream_requires_five_aligned_headers() {
+    let mut bytes = [0; PROBE_BYTES];
+    for p in bytes.chunks_exact_mut(TS_PACKET) {
+        p[0] = 0x47;
+        p[3] = 0x10;
+    }
+    assert!(matches!(
+        route(&bytes),
+        Ok(Route::Controlled(PosterContainer::MpegTs))
+    ));
+    assert!(matches!(
+        route(&bytes[..PROBE_BYTES - 1]),
+        Err(MediaError::Unsupported)
+    ));
+    bytes[3 * TS_PACKET + 3] = 0;
+    assert!(matches!(route(&bytes), Err(MediaError::Unsupported)));
+    bytes[3 * TS_PACKET + 3] = 0x30;
+    bytes[TS_PACKET] = 0x46;
+    assert!(matches!(route(&bytes), Err(MediaError::Unsupported)));
+}
+
 #[derive(Default)]
 struct HeldRead {
     started: Notify,
@@ -53,9 +75,11 @@ impl MediaSource for HeldRead {
     ) -> BoxFuture<'_, MediaResult<SourceRead>> {
         Box::pin(async move {
             if offset == 0 && len == PROBE_BYTES {
+                let mut bytes = vec![0; len];
+                bytes[..12].copy_from_slice(b"RIFFxxxxAVI ");
                 return Ok(SourceRead {
                     source: self.descriptor(),
-                    bytes: b"RIFFxxxxAVI ".to_vec().into(),
+                    bytes: bytes.into(),
                 });
             }
             self.started.notify_one();

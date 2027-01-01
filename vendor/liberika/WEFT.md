@@ -21,7 +21,7 @@ layer changes, GPU submission draining on detach, collision-free packing
 for simultaneous scrolling comments, display headroom and surround layout
 selection.
 
-Controlled Matroska and AVI poster export uses a dedicated software decoder
+Controlled Matroska, AVI and MPEG-TS poster export uses a dedicated software decoder
 and reads at most 64 selected video packets. It seeks backward from 10% of
 the duration (up to 15 seconds) or starts at the beginning for unknown
 durations. It renders the first decoded picture even without PTS, leaving

@@ -15,8 +15,11 @@ use weft_media::{
     ResourceKind, ResourceLease, WorkPriority,
 };
 
-const PROBE_BYTES: usize = 12;
+const TS_PACKET: usize = 188;
+const PROBE_BYTES: usize = 5 * TS_PACKET;
 const READ_LIMIT: usize = 16 * 1024 * 1024;
+/// Upper bound on additional input after container detection.
+pub const APPLE_READ_BUDGET: u32 = (READ_LIMIT - PROBE_BYTES) as u32;
 const DEADLINE: Duration = Duration::from_secs(8);
 
 #[cfg(test)]
@@ -54,17 +57,25 @@ enum Route {
 }
 
 fn route(header: &[u8]) -> MediaResult<Route> {
-    if header.len() != PROBE_BYTES {
+    if header.len() < 12 {
         return Err(MediaError::InvalidInput);
     }
     if header.starts_with(&[0x1a, 0x45, 0xdf, 0xa3]) {
         return Ok(Route::Controlled(PosterContainer::Matroska));
     }
-    if header.starts_with(b"RIFF") && &header[8..] == b"AVI " {
+    if header.starts_with(b"RIFF") && &header[8..12] == b"AVI " {
         return Ok(Route::Controlled(PosterContainer::Avi));
     }
+    // Require recurring packet sync and a valid adaptation-field control.
+    if header.len() == PROBE_BYTES
+        && header
+            .chunks_exact(TS_PACKET)
+            .all(|packet| packet[0] == 0x47 && packet[3] & 0x30 != 0)
+    {
+        return Ok(Route::Controlled(PosterContainer::MpegTs));
+    }
     match &header[4..8] {
-        b"ftyp" if &header[8..] != b"qt  " => Ok(Route::Apple(Poster::Mp4)),
+        b"ftyp" if &header[8..12] != b"qt  " => Ok(Route::Apple(Poster::Mp4)),
         b"ftyp" | b"moov" | b"mdat" | b"wide" | b"free" | b"skip" => {
             Ok(Route::Apple(Poster::QuickTime))
         }
@@ -88,14 +99,15 @@ pub async fn prepare(
     max_edge: u32,
     stop: &CancellationToken,
 ) -> MediaResult<Poster> {
-    if !(1..=640).contains(&max_edge) || session.snapshot().source.size < PROBE_BYTES as u64 {
+    let probe = session.snapshot().source.size.min(PROBE_BYTES as u64) as usize;
+    if !(1..=640).contains(&max_edge) || probe < 12 {
         return Err(MediaError::InvalidInput);
     }
     if stop.is_cancelled() {
         return Err(MediaError::Cancelled);
     }
     let deadline = tokio::time::Instant::now() + DEADLINE;
-    let header = session.read_at(generation, 0, PROBE_BYTES, WorkPriority::Visible)?;
+    let header = session.read_at(generation, 0, probe, WorkPriority::Visible)?;
     let cancel = CancellationToken::new();
     let read = header.wait_drained(&cancel);
     tokio::pin!(read);

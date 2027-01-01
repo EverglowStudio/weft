@@ -279,11 +279,12 @@ impl StreamSelection {
     }
 }
 
-/// The two single-file demuxers permitted for a controlled poster request.
+/// The single-file demuxers permitted for a controlled poster request.
 #[derive(Clone, Copy, Debug)]
 pub enum PosterContainer {
     Matroska,
     Avi,
+    MpegTs,
 }
 
 pub struct Demuxer {
@@ -5047,6 +5048,7 @@ fn open_source_format_context(
             let name = match kind {
                 PosterContainer::Matroska => c"matroska",
                 PosterContainer::Avi => c"avi",
+                PosterContainer::MpegTs => c"mpegts",
             };
             let format = unsafe { sys::av_find_input_format(name.as_ptr()) };
             if format.is_null() {
