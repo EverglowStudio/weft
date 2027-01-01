@@ -236,6 +236,7 @@ async fn check_interrupted_read(interrupt: Interrupt, error: Option<MediaError>)
 struct Synthetic {
     data: Vec<u8>,
     furthest: AtomicUsize,
+    reads: AtomicUsize,
 }
 
 impl Synthetic {
@@ -243,6 +244,7 @@ impl Synthetic {
         Arc::new(Self {
             data,
             furthest: AtomicUsize::new(0),
+            reads: AtomicUsize::new(0),
         })
     }
 }
@@ -263,6 +265,7 @@ impl MediaSource for Synthetic {
     ) -> BoxFuture<'_, MediaResult<SourceRead>> {
         Box::pin(async move {
             let start = offset as usize;
+            self.reads.fetch_add(1, Ordering::Relaxed);
             self.furthest.fetch_max(start + len, Ordering::Relaxed);
             Ok(SourceRead {
                 source: self.descriptor(),
@@ -548,6 +551,26 @@ async fn poster_skips_unneeded_media_boxes_after_the_movie_index() {
     assert!(lead_pixels(data.clone()).await[0] > 200);
     let end = data.furthest.load(Ordering::Relaxed);
     assert!(end <= READ_BLOCK_BYTES, "read through byte {end}");
+    // The signature and one AVIO buffer suffice, including the index check.
+    assert_eq!(data.reads.load(Ordering::Relaxed), 2);
+}
+
+#[cfg(target_os = "macos")]
+#[tokio::test]
+async fn poster_can_seek_to_samples_in_a_later_media_box() {
+    let mut bytes = encode_lead(
+        "later.mp4",
+        "color=red:s=128x72:r=30:d=160,drawbox=t=fill:c=black:enable='lt(t,10)'",
+        &["-moov_size", "196608"],
+    );
+    // Reinterpret the reserved padding as the first mdat. Sample offsets
+    // still reference the second mdat, past the initial AVIO buffer.
+    let movie = u32::from_be_bytes(bytes[..4].try_into().unwrap()) as usize;
+    assert_eq!(&bytes[movie + 4..movie + 8], b"moov");
+    let padding = movie + u32::from_be_bytes(bytes[movie..movie + 4].try_into().unwrap()) as usize;
+    assert_eq!(&bytes[padding + 4..padding + 8], b"free");
+    bytes[padding + 4..padding + 8].copy_from_slice(b"mdat");
+    assert!(lead_pixels(Synthetic::new(bytes)).await[0] > 200);
 }
 
 #[cfg(target_os = "macos")]

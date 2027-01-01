@@ -5056,6 +5056,61 @@ unsafe extern "C" fn deny_poster_io(
     av_error(libc::EACCES)
 }
 
+// MOV normally scans every top-level mdat, even when the complete sample
+// tables precede them. A fragmented movie needs that scan for its timeline.
+// Only recognize a plain fast-start movie. Other layouts stay with libavformat.
+fn indexed_mov_poster(source: &mut dyn MediaSource, prefix: &[u8]) -> crate::source::Result<bool> {
+    let Some(size) = source.len()? else {
+        return Ok(false);
+    };
+    let mut pos = 0;
+    let mut end = size;
+    let mut movie = false;
+    let mut track = false;
+    // Only walk direct children, skipping the entire body of each track.
+    // Every read uses the same cancellation and byte budget as the demuxer.
+    for _ in 0..16 {
+        if end - pos < 8 {
+            return Ok(false);
+        }
+        let extra;
+        let header = if pos + 8 <= prefix.len() as u64 {
+            &prefix[pos as usize..pos as usize + 8]
+        } else {
+            extra = source.read_range(ByteRange {
+                start: pos,
+                length: Some(8),
+            })?;
+            if extra.len() != 8 {
+                return Ok(false);
+            }
+            &extra
+        };
+        let len = u64::from(u32::from_be_bytes(header[..4].try_into().unwrap()));
+        if !(8..=end - pos).contains(&len) {
+            return Ok(false);
+        }
+        match (&header[4..], movie) {
+            (b"ftyp", false) if pos == 0 => {}
+            (b"moov", false) => {
+                movie = true;
+                end = pos + len;
+                pos += 8;
+                continue;
+            }
+            (b"trak", true) => track = true,
+            (b"mvhd" | b"udta" | b"meta", true) => {}
+            (b"free" | b"skip", _) => {}
+            _ => return Ok(false),
+        }
+        pos += len;
+        if pos == end {
+            return Ok(movie && track);
+        }
+    }
+    Ok(false)
+}
+
 fn open_source_format_context(
     source: Box<dyn MediaSource>,
     poster: Option<PosterContainer>,
@@ -5087,7 +5142,30 @@ fn open_source_format_context(
         source.uri()
     };
     let uri = CString::new(name).map_err(|_| FfmpegError::InteriorNul)?;
-    let avio = CustomAvio::new(source)?;
+    let mut avio = CustomAvio::new(source)?;
+    let indexed = if matches!(poster, Some(PosterContainer::Mov)) {
+        // Share the first AVIO buffer with the demuxer instead of issuing a
+        // second range request for every movie in the grid.
+        let mut prefix = vec![0; CustomAvio::BUFFER_SIZE];
+        let context = avio.context();
+        // SAFETY: The unopened, read-only AVIO context belongs to this thread.
+        // The buffer is writable for exactly the requested number of bytes.
+        let read =
+            unsafe { sys::avio_read_partial(context, prefix.as_mut_ptr(), prefix.len() as c_int) };
+        check(read, "avio_read_partial(poster)")?;
+        // SAFETY: The same context is live. Rewind within its initial buffer.
+        if unsafe { sys::avio_seek(context, 0, SEEK_SET) } != 0 {
+            return Err(FfmpegError::Source("cannot rewind poster input".into()));
+        }
+        indexed_mov_poster(avio.source.as_mut(), &prefix[..read as usize]).map_err(|error| {
+            match error {
+                SourceError::Cancelled => FfmpegError::SourceCancelled,
+                error => FfmpegError::Source(error.to_string()),
+            }
+        })?
+    } else {
+        false
+    };
     let format_context = unsafe { sys::avformat_alloc_context() };
     if format_context.is_null() {
         return Err(FfmpegError::NullPointer("avformat_alloc_context"));
@@ -5098,6 +5176,9 @@ fn open_source_format_context(
         if poster.is_some() {
             // A poster has exactly one authorized byte source.
             (*format_context).io_open = Some(deny_poster_io);
+            if indexed {
+                (*format_context).flags |= sys::AVFMT_FLAG_IGNIDX as c_int;
+            }
         }
     }
 

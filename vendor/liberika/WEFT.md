@@ -33,6 +33,12 @@ a nonzero timeline origin or less than one second of video start at the
 beginning to preserve empty edits and short clips. MPEG-TS always starts
 at the beginning to avoid playback's seek scan. Unknown durations never seek.
 
+For a front-loaded MOV/MP4 index, the poster demuxer reuses its first AVIO
+buffer and checks at most 16 box headers. Plain movie tracks let it skip
+the top-level scan of later media boxes. Fragmented movies and unrecognized
+layouts keep the full timeline scan. All reads share the same source,
+cancellation and byte limit. Playback and exact export do not use this hint.
+
 Within that single pass, the decoder samples the native luma plane until
 peak luma reaches 40% or mean luma reaches 16% of the expanded range.
 During a fade-in it retains one candidate, ranked by the larger fraction
