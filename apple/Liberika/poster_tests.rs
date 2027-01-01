@@ -233,12 +233,24 @@ async fn check_interrupted_read(interrupt: Interrupt, error: Option<MediaError>)
     assert_eq!(result.err(), Some(error.unwrap_or(MediaError::Backend)));
 }
 
-struct Synthetic(Vec<u8>);
+struct Synthetic {
+    data: Vec<u8>,
+    furthest: AtomicUsize,
+}
+
+impl Synthetic {
+    fn new(data: Vec<u8>) -> Arc<Self> {
+        Arc::new(Self {
+            data,
+            furthest: AtomicUsize::new(0),
+        })
+    }
+}
 
 impl MediaSource for Synthetic {
     fn descriptor(&self) -> SourceDescriptor {
         SourceDescriptor {
-            size: self.0.len() as u64,
+            size: self.data.len() as u64,
             ..HeldRead::default().descriptor()
         }
     }
@@ -251,9 +263,10 @@ impl MediaSource for Synthetic {
     ) -> BoxFuture<'_, MediaResult<SourceRead>> {
         Box::pin(async move {
             let start = offset as usize;
+            self.furthest.fetch_max(start + len, Ordering::Relaxed);
             Ok(SourceRead {
                 source: self.descriptor(),
-                bytes: self.0[start..start + len].to_vec().into(),
+                bytes: self.data[start..start + len].to_vec().into(),
             })
         })
     }
@@ -266,7 +279,7 @@ impl MediaSource for Synthetic {
 #[tokio::test]
 async fn controlled_reads_share_the_limit_with_the_probe() {
     use crate::erika::source::{ByteRange, source_from_uri};
-    let session = MediaSession::open(Arc::new(Synthetic(vec![0; READ_BLOCK_BYTES]))).unwrap();
+    let session = MediaSession::open(Synthetic::new(vec![0; READ_BLOCK_BYTES])).unwrap();
     let failure = Arc::new(OnceLock::new());
     let input = registration(
         session.clone(),
@@ -405,7 +418,7 @@ async fn synthetic_video_posters() {
         .chain(["rotate.mp4", "mirror.mov", "long.ts"])
     {
         let session =
-            MediaSession::open(Arc::new(Synthetic(fs::read(root.join(name)).unwrap()))).unwrap();
+            MediaSession::open(Synthetic::new(fs::read(root.join(name)).unwrap())).unwrap();
         let result = prepare(
             session.clone(),
             session.snapshot().generation,
@@ -448,7 +461,7 @@ async fn check_black_lead(name: &str, duration: &str, black_frames: usize, visib
 }
 
 #[cfg(target_os = "macos")]
-async fn lead_poster(name: &str, filter: &str) -> Vec<u8> {
+fn encode_lead(name: &str, filter: &str, options: &[&str]) -> Vec<u8> {
     use std::{fs, process::Command};
     let path = std::env::var_os("WEFT_JOB_SCRATCH")
         .map(std::path::PathBuf::from)
@@ -479,6 +492,7 @@ async fn lead_poster(name: &str, filter: &str) -> Vec<u8> {
                 "-bf",
                 if name.ends_with(".ts") { "0" } else { "2" },
             ])
+            .args(options)
             .arg(&path)
             .status()
             .unwrap()
@@ -486,7 +500,18 @@ async fn lead_poster(name: &str, filter: &str) -> Vec<u8> {
     );
     let bytes = fs::read(&path).unwrap();
     fs::remove_file(path).unwrap();
-    let session = MediaSession::open(Arc::new(Synthetic(bytes))).unwrap();
+    bytes
+}
+
+#[cfg(target_os = "macos")]
+async fn lead_poster(name: &str, filter: &str) -> Vec<u8> {
+    let data = Synthetic::new(encode_lead(name, filter, &[]));
+    lead_pixels(data).await
+}
+
+#[cfg(target_os = "macos")]
+async fn lead_pixels(data: Arc<Synthetic>) -> Vec<u8> {
+    let session = MediaSession::open(data).unwrap();
     let raster = prepare(
         session.clone(),
         session.snapshot().generation,
@@ -501,6 +526,44 @@ async fn lead_poster(name: &str, filter: &str) -> Vec<u8> {
     drop(raster);
     assert_eq!(session.close().await.unwrap(), MediaCloseResult::default());
     pixels
+}
+
+#[cfg(target_os = "macos")]
+#[tokio::test]
+async fn poster_skips_unneeded_media_boxes_after_the_movie_index() {
+    let mut bytes = encode_lead(
+        "many.mp4",
+        "color=red:s=128x72:r=30:d=1",
+        &["-movflags", "+faststart"],
+    );
+    assert!(bytes.len() < READ_BLOCK_BYTES);
+    // All required samples are in the first mdat. Walking every subsequent
+    // box would force a separate range request for each header.
+    for _ in 0..8 {
+        bytes.extend_from_slice(&(READ_BLOCK_BYTES as u32).to_be_bytes());
+        bytes.extend_from_slice(b"mdat");
+        bytes.resize(bytes.len() + READ_BLOCK_BYTES - 8, 0);
+    }
+    let data = Synthetic::new(bytes);
+    assert!(lead_pixels(data.clone()).await[0] > 200);
+    let end = data.furthest.load(Ordering::Relaxed);
+    assert!(end <= READ_BLOCK_BYTES, "read through byte {end}");
+}
+
+#[cfg(target_os = "macos")]
+#[tokio::test]
+async fn fragmented_poster_uses_the_full_timeline_past_a_black_first_fragment() {
+    let bytes = encode_lead(
+        "fragmented.mp4",
+        "color=red:s=128x72:r=30:d=160,drawbox=t=fill:c=black:enable='lt(t,10)'",
+        &[
+            "-movflags",
+            "+frag_keyframe+empty_moov+default_base_moof",
+            "-bf",
+            "0",
+        ],
+    );
+    assert!(lead_pixels(Synthetic::new(bytes)).await[0] > 200);
 }
 
 #[cfg(target_os = "macos")]
