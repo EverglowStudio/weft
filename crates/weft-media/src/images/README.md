@@ -8,7 +8,7 @@ paint event.
 ## Frozen integration surface
 
 1. `is_image_source(&MediaSession).await` reads at most 24 source bytes to
-   dispatch PNG/JPEG/GIF/TIFF and still WebP/AVIF before attaching any backend.
+   dispatch PNG/JPEG/GIF/TIFF/BMP and still WebP/AVIF before attaching any backend.
    `ImageSession::open(Arc<MediaSession>) -> MediaResult<Arc<ImageSession>>`.
    An archive page enters through its own `MediaSource`: immutable archive
    identity/version + entry ID, exact encoded size, bounded cancellable reads.
@@ -16,8 +16,10 @@ paint event.
    are charged separately. Aggregate archive/page sessions are not a single
    global memory pool.
 2. `probe().await -> ImageState` reads at most 256 KiB in 64 KiB ranges. `imagesize 0.14`
-   identifies PNG/JPEG/GIF/TIFF and still WebP/AVIF dimensions; `tiff 0.11.3` (all codec features off)
-   inspects actual TIFF tile/strip tags without decoding pixels. Sparse Read/Seek
+   identifies PNG/JPEG/GIF/TIFF/BMP and still WebP/AVIF dimensions; `tiff 0.11.3` (all codec features off)
+   inspects actual TIFF tile/strip tags without decoding pixels. BMP accepts
+   uncompressed Windows BI_RGB with 40/52/56/108/124-byte DIB headers and
+   normalizes top-down heights before applying the same decode limits. Sparse Read/Seek
    requests are fulfilled through media session; the synthetic media corpus tiled TIFF's IFD is at byte
    201326600, so metadata may be near the end, not in a prefix. These are new
    manifest dependencies; the integration owner generates the lock file.
@@ -72,7 +74,7 @@ Image session does not currently emit local derivative ROIs or assemble produced
 
 Only a platform metadata report can establish orientation-adjusted dimensions
 and animation count. Animated GIF is supported by the adapters; PNG/APNG, JPEG,
-TIFF, WebP, and AVIF are single-image paths in this stage. Other formats, HDR/wide-gamut
+TIFF, BMP, WebP, and AVIF are single-image paths in this stage. Other formats, HDR/wide-gamut
 fidelity, metadata beyond the bounded probe, actual tile decoding, automatic derived output,
 and decoder-internal frame cache bounds are not implemented. At most 10,000 GIF
 frames are admitted; delays below 11 ms or absent/invalid delays use 100 ms.

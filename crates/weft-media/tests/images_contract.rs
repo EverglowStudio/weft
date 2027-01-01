@@ -54,6 +54,92 @@ fn header_source(bytes: &[u8]) -> Arc<MediaSession> {
     .unwrap()
 }
 
+fn bmp(width: i32, height: i32, dib: u32) -> Vec<u8> {
+    let mut bytes = vec![0; 54];
+    bytes[..2].copy_from_slice(b"BM");
+    bytes[10..14].copy_from_slice(&(14 + dib).to_le_bytes());
+    bytes[14..18].copy_from_slice(&dib.to_le_bytes());
+    bytes[18..22].copy_from_slice(&width.to_le_bytes());
+    bytes[22..26].copy_from_slice(&height.to_le_bytes());
+    bytes[26..28].copy_from_slice(&1u16.to_le_bytes());
+    bytes[28..30].copy_from_slice(&24u16.to_le_bytes());
+    bytes
+}
+
+#[tokio::test]
+async fn windows_bmp_dispatches_and_normalizes_top_down_height_before_admission() {
+    for (dib, height) in [(40, 1707), (40, -1707), (108, 1707), (124, -1707)] {
+        let media = MediaSession::open(Arc::new(HeaderSource {
+            bytes: bmp(1280, height, dib),
+            size: 6_554_934 + u64::from(dib - 40),
+        }))
+        .unwrap();
+        assert!(is_image_source(&media).await.unwrap());
+        let image = ImageSession::open(media).unwrap();
+        let state = image.probe().await.unwrap();
+        assert_eq!(state.phase, ImagePhase::AwaitingMetadata);
+        assert_eq!(
+            state.header.unwrap(),
+            ImageHeader {
+                format: ImageFormat::Bmp,
+                stored_width: 1280,
+                stored_height: 1707,
+                layout: ImageLayout::WholeImage,
+            }
+        );
+        image.close().await.unwrap();
+    }
+    for (height, reason) in [
+        (-2400, ImageDerivativeReason::EncodedInputLimit),
+        (-3400, ImageDerivativeReason::WholeDecodeLimit),
+    ] {
+        let media = MediaSession::open(Arc::new(HeaderSource {
+            bytes: bmp(1280, height, 40),
+            size: 54 + 3840 * u64::from(height.unsigned_abs()),
+        }))
+        .unwrap();
+        let image = ImageSession::open(media).unwrap();
+        assert_eq!(
+            image.probe().await.unwrap().derivative.unwrap().reason,
+            reason
+        );
+        image.close().await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn bmp_rejects_unknown_dib_invalid_geometry_and_truncated_rows() {
+    for dib in [12, 16, 64, 125] {
+        let media = header_source(&bmp(1, 1, dib));
+        assert!(!is_image_source(&media).await.unwrap());
+        let image = ImageSession::open(media).unwrap();
+        assert!(matches!(image.probe().await, Err(MediaError::Unsupported)));
+        image.close().await.unwrap();
+    }
+    for (width, height, field, value) in [
+        (0, 1, 26, 1),
+        (-1, 1, 26, 1),
+        (1, 0, 26, 1),
+        (1, i32::MIN, 26, 1),
+        (1, 1, 26, 2),
+        (1, 1, 10, 53),
+        (1, 1, 28, 0),
+        (1, -1, 30, 1),
+    ] {
+        let mut bytes = bmp(width, height, 40);
+        bytes.resize(58, 0);
+        bytes[field] = value;
+        let image = ImageSession::open(header_source(&bytes)).unwrap();
+        assert!(image.probe().await.is_err());
+        image.close().await.unwrap();
+    }
+    let mut bytes = bmp(1, 1, 40);
+    bytes.resize(57, 0); // Missing the fourth byte of the padded scanline.
+    let image = ImageSession::open(header_source(&bytes)).unwrap();
+    assert!(matches!(image.probe().await, Err(MediaError::Integrity)));
+    image.close().await.unwrap();
+}
+
 // Container headers only. The AVIF property chain is meta/iprp/ipco/ispe.
 const AVIF: &[u8] = b"\0\0\0\x18ftypavif\0\0\0\0avifmif1\
     \0\0\0\x30meta\0\0\0\0\0\0\0\x24iprp\0\0\0\x1cipco\

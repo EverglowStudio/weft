@@ -18,6 +18,14 @@ pub(super) fn classify(bytes: &[u8]) -> Option<(imagesize::ImageType, ImageForma
         ImageType::Jpeg => ImageFormat::Jpeg,
         ImageType::Gif => ImageFormat::Gif,
         ImageType::Tiff => ImageFormat::Tiff,
+        ImageType::Bmp => {
+            // BM alone does not establish the Windows signed 32-bit DIB layout.
+            let dib = u32::from_le_bytes(bytes.get(14..18)?.try_into().ok()?);
+            if !matches!(dib, 40 | 52 | 56 | 108 | 124) {
+                return None;
+            }
+            ImageFormat::Bmp
+        }
         ImageType::Webp => match bytes.get(12..16)? {
             b"VP8 " | b"VP8L" => ImageFormat::Webp,
             b"VP8X" if bytes.get(20)? & 0x02 == 0 => ImageFormat::Webp,
@@ -150,13 +158,16 @@ fn parse(
                 .map_err(|_| MediaError::Integrity)?;
         }
         let dimensions = kind
-            .reader_size(&mut BufReader::new(reader))
+            .reader_size(&mut BufReader::new(&mut *reader))
             .map_err(|_| MediaError::Integrity)?;
-        (
-            u32::try_from(dimensions.width).map_err(|_| MediaError::InvalidInput)?,
-            u32::try_from(dimensions.height).map_err(|_| MediaError::InvalidInput)?,
-            ImageLayout::WholeImage,
-        )
+        let width = u32::try_from(dimensions.width).map_err(|_| MediaError::InvalidInput)?;
+        let mut height = u32::try_from(dimensions.height).map_err(|_| MediaError::InvalidInput)?;
+        if format == ImageFormat::Bmp {
+            // imagesize 0.14 returns both signed Windows fields as unsigned values.
+            height = (height as i32).checked_abs().ok_or(MediaError::Integrity)? as u32;
+            validate_bmp(reader.chunks[0].buffer.bytes()?, reader.size, width, height)?;
+        }
+        (width, height, ImageLayout::WholeImage)
     };
     if stored_width == 0 || stored_height == 0 {
         return Err(MediaError::Integrity);
@@ -167,6 +178,25 @@ fn parse(
         stored_height,
         layout,
     })
+}
+
+fn validate_bmp(bytes: &[u8], size: u64, width: u32, height: u32) -> MediaResult<()> {
+    let header = bytes.first_chunk::<34>().ok_or(MediaError::Integrity)?;
+    let offset = u32::from_le_bytes(header[10..14].try_into().unwrap());
+    let dib = u32::from_le_bytes(header[14..18].try_into().unwrap());
+    if width > i32::MAX as u32 || header[26..28] != [1, 0] || offset < 14 + dib {
+        return Err(MediaError::Integrity);
+    }
+    let bits = u16::from_le_bytes([header[28], header[29]]);
+    if !matches!(bits, 1 | 4 | 8 | 16 | 24 | 32) || header[30..34] != [0; 4] {
+        return Err(MediaError::Unsupported);
+    }
+    // BI_RGB rows are DWORD-aligned. Both dimensions fit positive i32.
+    let stride = (u64::from(width) * u64::from(bits)).div_ceil(32) * 4;
+    if u64::from(offset) + stride * u64::from(height) > size {
+        return Err(MediaError::Integrity);
+    }
+    Ok(())
 }
 
 fn tiff_header(reader: &mut ProbeReader<'_>) -> MediaResult<(u32, u32, ImageLayout)> {
