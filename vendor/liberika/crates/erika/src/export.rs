@@ -359,7 +359,7 @@ pub fn export_frame(options: &FrameExportOptions) -> Result<ExportedFrame> {
 }
 
 /// Select a picture in one decode pass, even without a presentation timestamp.
-/// Skip a black lead-in while retaining a valid picture for all-black inputs.
+/// Look past a fade-in while retaining a valid picture for dark inputs.
 /// The controlled reader owns the byte budget, deadline and cancellation.
 pub fn export_controlled_poster(
     input: &crate::source::controlled::Registration,
@@ -410,16 +410,21 @@ pub fn export_controlled_poster(
 
 fn poster_picture(demuxer: &mut Demuxer, decoder: &mut Decoder) -> Result<Frame> {
     const MAX_VIDEO_PACKETS: usize = 64;
-    let mut first_black = None;
+    let mut best: Option<(f32, Frame)> = None;
     let mut packets = 0;
     loop {
         match decoder.receive_frame().map_err(ffmpeg_error)? {
             DecoderOutputFrame::Frame(picture) => {
                 validate_poster_size(picture.width(), picture.height())?;
-                if !poster_is_black(&picture) {
+                let Some(score) = poster_visibility(&picture) else {
+                    return Ok(picture);
+                };
+                if score >= 1.0 {
                     return Ok(picture);
                 }
-                first_black.get_or_insert(picture);
+                if best.as_ref().is_none_or(|(prior, _)| score > *prior) {
+                    best = Some((score, picture));
+                }
             }
             DecoderOutputFrame::NeedMoreInput if !decoder.eof_sent() => {
                 if packets < MAX_VIDEO_PACKETS
@@ -435,20 +440,20 @@ fn poster_picture(demuxer: &mut Demuxer, decoder: &mut Decoder) -> Result<Frame>
             DecoderOutputFrame::NeedMoreInput | DecoderOutputFrame::EndOfStream => break,
         }
     }
-    first_black.ok_or(ExportError::NoPicture)
+    best.map(|(_, picture)| picture)
+        .ok_or(ExportError::NoPicture)
 }
 
-fn poster_is_black(picture: &Frame) -> bool {
-    // Sample the native plane before scaling or tone mapping. Only skip frames
-    // whose brightest sample is within 2% of black after range expansion.
+fn poster_visibility(picture: &Frame) -> Option<f32> {
+    // A small highlight or a broadly lit scene can end a fade-in. Compare
+    // progress toward either threshold before scaling or tone mapping.
     let full_range = matches!(
         picture.color_range(),
         crate::renderer::pipeline::ColorRange::Full
     );
-    picture
-        .luma_plane_view()
-        .and_then(|view| crate::luma_stats::measure_luma_plane_view(&view, full_range))
-        .is_some_and(|stats| stats.max_pq <= 0.02)
+    let plane = picture.luma_plane_view()?;
+    let stats = crate::luma_stats::measure_luma_plane_view(&plane, full_range)?;
+    Some((stats.max_pq / 0.40).max(stats.avg_pq / 0.16))
 }
 
 // libavutil/display.h maps (x, y) to (ax + cy, bx + dy) plus translation.

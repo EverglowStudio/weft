@@ -373,14 +373,20 @@ async fn synthetic_video_posters() {
 
 #[cfg(target_os = "macos")]
 async fn check_black_lead(name: &str, duration: &str, black_frames: usize, visible: bool) {
+    let filter = format!(
+        "color=white:s=128x72:r=10:d={duration},drawbox=color=black:t=fill:enable='lt(n,{black_frames})'"
+    );
+    let pixels = lead_poster(name, &filter).await;
+    assert_eq!(pixels[0] > 200, visible, "{name}");
+}
+
+#[cfg(target_os = "macos")]
+async fn lead_poster(name: &str, filter: &str) -> Vec<u8> {
     use std::{fs, process::Command};
     let path = std::env::var_os("WEFT_JOB_SCRATCH")
         .map(std::path::PathBuf::from)
         .unwrap_or_else(std::env::temp_dir)
         .join(format!("weft-{}-{name}", std::process::id()));
-    let filter = format!(
-        "color=white:s=128x72:r=10:d={duration},drawbox=color=black:t=fill:enable='lt(n,{black_frames})'"
-    );
     assert!(
         Command::new("ffmpeg")
             .args([
@@ -390,13 +396,15 @@ async fn check_black_lead(name: &str, duration: &str, black_frames: usize, visib
                 "-f",
                 "lavfi",
                 "-i",
-                &filter,
+                filter,
                 "-c:v",
                 "libx264",
                 "-threads",
                 "1",
+                "-preset",
+                "ultrafast",
                 "-g",
-                "50",
+                "150",
                 "-sc_threshold",
                 "0",
                 // Keep TS frame and packet order identical for the exact
@@ -421,9 +429,11 @@ async fn check_black_lead(name: &str, duration: &str, black_frames: usize, visib
     .await
     .unwrap();
     assert_eq!((raster.width, raster.height), (64, 36));
-    assert_eq!(raster.rgba[0] > 200, visible, "{name}");
+    let mut pixels = vec![0; 64 * 36 * 4];
+    raster.copy_into(&mut pixels).unwrap();
     drop(raster);
     assert_eq!(session.close().await.unwrap(), MediaCloseResult::default());
+    pixels
 }
 
 #[cfg(target_os = "macos")]
@@ -445,4 +455,43 @@ async fn black_frames_remain_valid_at_eof_and_at_the_packet_limit() {
     check_black_lead("single.mp4", "0.1", 1, false).await;
     check_black_lead("last.ts", "10", 63, true).await;
     check_black_lead("beyond.ts", "10", 64, false).await;
+}
+
+#[cfg(target_os = "macos")]
+#[tokio::test]
+async fn poster_finds_visible_content_during_a_two_second_fade_in() {
+    let pixels = lead_poster(
+        "fade.ts",
+        "color=0x505050:s=1920x1080:r=60:d=2,drawbox=w=192:h=1080:color=white:t=fill,fade=in:d=2",
+    )
+    .await;
+    let reds = pixels.as_chunks::<4>().0.iter().map(|pixel| pixel[0]);
+    let peak = reds.clone().max().unwrap();
+    let lit = reds.filter(|&value| value > 21).count();
+    assert!(
+        peak >= 90 && lit * 100 >= 95 * 64 * 36,
+        "peak={peak}, lit={lit}"
+    );
+}
+
+#[cfg(target_os = "macos")]
+#[tokio::test]
+async fn poster_keeps_the_brightest_dark_frame_during_drain() {
+    let pixels = lead_poster(
+        "dim.ts",
+        "color=0x202020:s=128x72:r=10:d=1,fade=in:d=0.4,fade=out:st=0.5:d=0.4",
+    )
+    .await;
+    assert!((28..=36).contains(&pixels[0]), "red={}", pixels[0]);
+}
+
+#[cfg(target_os = "macos")]
+#[tokio::test]
+async fn poster_keeps_the_first_picture_without_a_sampleable_plane() {
+    let pixels = lead_poster(
+        "no-plane.ts",
+        "color=white:s=128x72:r=10:d=1,format=yuv444p,fade=in:d=0.5",
+    )
+    .await;
+    assert!(pixels[0] < 5, "red={}", pixels[0]);
 }

@@ -33,12 +33,14 @@ a nonzero timeline origin or less than one second of video start at the
 beginning to preserve empty edits and short clips. MPEG-TS always starts
 at the beginning to avoid playback's seek scan. Unknown durations never seek.
 
-Within that single pass, the decoder skips frames whose sampled peak luma
-is at most 2% of the native range. It keeps the first black picture if no
-brighter one appears before normal drain. Only the selected picture is
-rendered, even without PTS. Quarter turns and reflections from the track
-display matrix apply to the scaled RGBA picture. Exact frame export and
-playback timing are unchanged. Both stream and frame
+Within that single pass, the decoder samples the native luma plane until
+peak luma reaches 40% or mean luma reaches 16% of the expanded range.
+During a fade-in it retains one candidate, ranked by the larger fraction
+of either threshold reached. Normal drain returns that candidate even for
+all-black footage. Frames without a sampleable plane are accepted directly.
+Only the selected picture is rendered, even without PTS. Quarter turns and
+reflections from the track display matrix apply to the scaled RGBA picture.
+Exact frame export and playback timing are unchanged. Both stream and frame
 dimensions must be positive, at most 8192 per side and 16,777,216 pixels
 in total. RGBA output is limited to 640 per side without upscaling.
 
