@@ -5545,6 +5545,10 @@ impl VideoPlaybackEngine {
         self.state == PlaybackRunState::Paused && self.paused_seek_frame_pending
     }
 
+    pub(crate) fn seek_preroll_drops(&self) -> u64 {
+        self.video_seek_preroll_dropped_frames
+    }
+
     pub(crate) fn video_exhausted(&self) -> bool {
         !self.session.video_decode_suspended
             && self.session.is_eof()

@@ -2642,11 +2642,17 @@ fn run_playback_worker(
     let mut buffering = PlaybackBufferingTracker::default();
     let mut eof_published = false;
     let mut loop_count = 0u64;
+    let mut resume_preroll = false;
     trace::log(format!(
         "[erika-playback-trace] stage=worker_start state={:?} generation={} poll_ms={} uptime_ms={:.3}",
         engine.state(),
         playback_generation,
-        playback_poll_interval(engine.state(), engine.has_pending_paused_seek_frame()).as_millis(),
+        playback_poll_interval(
+            engine.state(),
+            engine.has_pending_paused_seek_frame(),
+            false
+        )
+        .as_millis(),
         worker_started.elapsed().as_secs_f64() * 1000.0,
     ));
     loop {
@@ -2658,6 +2664,7 @@ fn run_playback_worker(
             // A quiesced output cannot present the pending preview frame, so
             // fast polling for it would never terminate.
             engine.has_pending_paused_seek_frame() && !frame_output_quiesced,
+            std::mem::take(&mut resume_preroll),
         )) {
             Ok(command) => {
                 command_count += 1;
@@ -2725,6 +2732,7 @@ fn run_playback_worker(
         let mut produced_video_frame = false;
         if !frame_output_quiesced {
             let preview_pending = engine.has_pending_paused_seek_frame();
+            let dropped = engine.seek_preroll_drops();
             match engine.tick() {
                 Ok(Some(frame)) => {
                     produced_video_frame = true;
@@ -2770,7 +2778,11 @@ fn run_playback_worker(
                         shared.seek_preview_eof_generation = Some(playback_generation);
                     }
                 }
-                Ok(None) => {}
+                Ok(None) => {
+                    // Yield to commands and audio after each bounded decode burst.
+                    // Only skip the next sleep if we actually advanced toward the target.
+                    resume_preroll = engine.seek_preroll_drops() > dropped;
+                }
                 Err(error) => {
                     trace::log(format!(
                         "[erika-playback-trace] stage=video_tick_error gen={} loop={} commands={} error={}",
@@ -3941,11 +3953,19 @@ fn worker_clock_generation_is_stale(shared_generation: u64, worker_generation: u
     shared_generation.max(1) > worker_generation.max(1)
 }
 
-fn playback_poll_interval(state: PlaybackRunState, paused_seek_frame_pending: bool) -> Duration {
+fn playback_poll_interval(
+    state: PlaybackRunState,
+    paused_seek_frame_pending: bool,
+    resume_preroll: bool,
+) -> Duration {
     if state == PlaybackRunState::Playing
         || (state == PlaybackRunState::Paused && paused_seek_frame_pending)
     {
-        Duration::from_millis(2)
+        if resume_preroll {
+            Duration::ZERO
+        } else {
+            Duration::from_millis(2)
+        }
     } else {
         Duration::from_millis(50)
     }
@@ -6126,6 +6146,24 @@ mod tests {
         assert!(worker_clock_generation_is_stale(8, 7));
         assert!(!worker_clock_generation_is_stale(8, 8));
         assert!(!worker_clock_generation_is_stale(7, 8));
+    }
+
+    #[test]
+    fn seek_preroll_only_repolls_without_sleep_for_active_progress() {
+        use PlaybackRunState::{Ended, Paused, Playing};
+        for (state, preview) in [(Playing, false), (Paused, true)] {
+            assert_eq!(playback_poll_interval(state, preview, true), Duration::ZERO);
+            assert_eq!(
+                playback_poll_interval(state, preview, false),
+                Duration::from_millis(2)
+            );
+        }
+        for (state, preview) in [(Ended, true), (Paused, false)] {
+            assert_eq!(
+                playback_poll_interval(state, preview, true),
+                Duration::from_millis(50)
+            );
+        }
     }
 
     #[test]
