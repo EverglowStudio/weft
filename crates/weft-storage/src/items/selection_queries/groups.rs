@@ -238,26 +238,67 @@ fn reverse_property_candidates(
         .expr_as(owner_ref.key(), "owner_key")
         .expr_as(owner_ref.uuid(), "owner_uuid")
         .distinct();
-    // Drive the three physical EAV tables by owner index from the small
+    Ok(Some((owners, property_candidates(input, key, path)?)))
+}
+
+fn unit_property_candidates(
+    plan: &plan::Plan,
+    selector: &ItemGroupSelector,
+) -> ItemResult<Option<(SelectStatement, SelectStatement)>> {
+    let ItemGroupSelector::Property {
+        source: DateSourceSelector::Unit,
+        path,
+    } = selector
+    else {
+        return Ok(None);
+    };
+    if plan.input.backend() != DbBackend::Sqlite
+        || !matches!(plan.unit_key, date_queries::UnitKey::Item)
+        || !matches!(plan.scope.selection, ItemSelection::Query { .. })
+        || !plan.scope.groups.is_empty()
+    {
+        return Ok(None);
+    }
+    // constrain_units already resolved each live item's local key and UUID.
+    let owners = rows("selection_units", "u")
+        .column(("u", "unit_id"))
+        .expr_as(plan.input.dictionary_space(&plan.key), "owner_space")
+        .expr_as(col("u", "unit_key"), "owner_key")
+        .expr_as(col("u", "unit_id"), "owner_uuid")
+        .take();
+    Ok(Some((
+        owners,
+        property_candidates(&plan.input, &plan.key, path)?,
+    )))
+}
+
+fn property_candidates(
+    input: &QuerySource,
+    key: &ItemSpaceKey,
+    path: &[String],
+) -> ItemResult<SelectStatement> {
+    // Drive the three physical EAV tables by owner index from the
     // materialized owner set so SQLite never materializes the entire path slice.
     let path_id = physical_keys::path_expr(input.dictionary_space(key), path)?;
+    let owner = query_source::OwnerRef::projected(
+        physical_keys::OwnerKind::Item,
+        col("o", "owner_space"),
+        col("o", "owner_key"),
+        col("o", "owner_uuid"),
+    );
     let mut union: Option<SelectStatement> = None;
     for table in eav::TABLES {
         let (kind, data, anchor) = query_dsl::tuple_data(input.backend(), table, "v");
         let mut arm = Query::select();
         arm.from_as("selection_group_owners", "o")
             .cross_join(input.table_as(table, "v"))
-            .and_where(col("v", "space_id").eq(col("o", "owner_space")))
-            .and_where(col("v", "owner_kind").eq(Expr::Constant(
-                physical_keys::OwnerKind::Item.as_i64().into(),
-            )))
-            .and_where(col("v", "owner_key").eq(col("o", "owner_key")))
+            .cond_where(input.scalar_owner_match("v", &owner))
             .and_where(col("v", "path_id").eq(path_id.clone()))
             .column(("o", "unit_id"))
             .expr_as(kind, "group_kind")
             .expr_as(data, "group_data")
-            .expr_as(Expr::Constant(witness.name().into()), "anchor_kind")
-            .expr_as(col("o", "owner_uuid"), "anchor_owner")
+            .expr_as(Expr::Constant("item".into()), "anchor_kind")
+            .expr_as(owner.uuid(), "anchor_owner")
             .expr_as(anchor, "anchor_entry");
         match &mut union {
             Some(first) => {
@@ -266,8 +307,7 @@ fn reverse_property_candidates(
             None => union = Some(arm),
         }
     }
-    let candidates = union.ok_or(ItemError::Schema)?;
-    Ok(Some((owners, candidates)))
+    union.ok_or(ItemError::Schema)
 }
 
 fn values(
@@ -447,19 +487,23 @@ pub(super) fn select(
     after: Option<&Position>,
     limit: u32,
 ) -> ItemResult<SelectStatement> {
-    if let Some(reverse) = reverse_property_candidates(
+    if let Some(candidates) = reverse_property_candidates(
         plan,
         selector,
         after.is_none().then_some((direction, limit)),
-    )? {
-        let statement = build_select(plan, selector, direction, after, limit, Some(reverse))?;
+    )?
+    .or(unit_property_candidates(plan, selector)?)
+    {
+        let statement = build_select(plan, selector, direction, after, limit, Some(candidates))?;
         // Budget the complete composed query (including `selection_units` read by
-        // the missing-group probe and any cursor witness) before selecting reverse.
+        // the missing-group probe and any cursor witness) before selecting an owner driver.
         if graph_queries::require_bindings(plan.input.backend(), &statement).is_ok() {
             return Ok(statement);
         }
-        // Fall back to the forward plan with materialized `selection_units` so
-        // SQLite retains unit-first traversal when reverse exceeds bind budget.
+        if plan.reverse_group_driver.is_none() {
+            return build_select(plan, selector, direction, after, limit, None);
+        }
+        // Reverse plans left selection_units unmaterialized for the missing probe.
         let forward =
             plan::Plan::for_groups_materialized(&plan.input, &plan.key, &plan.scope, selector)?;
         return build_select(&forward, selector, direction, after, limit, None);
@@ -473,11 +517,11 @@ fn build_select(
     direction: ItemSortDirection,
     after: Option<&Position>,
     limit: u32,
-    reverse: Option<(SelectStatement, SelectStatement)>,
+    owner_candidates: Option<(SelectStatement, SelectStatement)>,
 ) -> ItemResult<SelectStatement> {
     let backend = plan.input.backend();
     let mut with = plan.with.clone();
-    if let Some((owners_cte, candidates)) = reverse {
+    if let Some((owners_cte, candidates)) = owner_candidates {
         with.materialize("selection_group_owners", owners_cte);
         with.materialize("selection_group_candidates", candidates);
     } else {
@@ -682,8 +726,7 @@ mod tests {
     use super::*;
     use sea_orm::sea_query::{PostgresQueryBuilder, SqliteQueryBuilder};
 
-    #[test]
-    fn reverse_property_candidates_builds_valid_sql_and_constant_anchor_on_sqlite_and_postgres() {
+    fn work_scope() -> (ItemSpaceKey, ItemSelectionScope) {
         let key = ItemSpaceKey {
             app_id: "test-app".into(),
             workspace_id: "test-ws".into(),
@@ -702,6 +745,44 @@ mod tests {
             unit_predicate: ItemPredicate::default(),
             generation: "pg-shape".into(),
         };
+        (key, scope)
+    }
+
+    #[test]
+    fn unit_property_driver_respects_the_complete_group_binding_limit() {
+        let (key, scope) = work_scope();
+        let backend = DbBackend::Sqlite;
+        let input = QuerySource::current_for_backend(backend);
+        let selector = ItemGroupSelector::Property {
+            source: DateSourceSelector::Unit,
+            path: vec!["category".into()],
+        };
+        let mut plan =
+            plan::Plan::for_groups_materialized(&input, &key, &scope, &selector).unwrap();
+        let direction = ItemSortDirection::Asc;
+        let forward =
+            |plan: &plan::Plan| build_select(plan, &selector, direction, None, 1, None).unwrap();
+        let count = |query: &SelectStatement| graph_queries::binding_count(backend, query).unwrap();
+        let ordinary = count(&forward(&plan));
+        assert!(count(&select(&plan, &selector, direction, None, 1).unwrap()) > ordinary);
+
+        // Leave exactly enough bindings for the original single-path statement.
+        let mut padding = Query::select();
+        for _ in ordinary..graph_queries::MAX_BINDINGS {
+            padding.expr(Expr::val(1));
+        }
+        plan.with.define("padding", padding);
+        let chosen = select(&plan, &selector, direction, None, 1).unwrap();
+        assert_eq!(count(&chosen), graph_queries::MAX_BINDINGS);
+        assert_eq!(
+            chosen.to_string(SqliteQueryBuilder),
+            forward(&plan).to_string(SqliteQueryBuilder)
+        );
+    }
+
+    #[test]
+    fn reverse_property_candidates_builds_valid_sql_and_constant_anchor_on_sqlite_and_postgres() {
+        let (key, scope) = work_scope();
         let selector = ItemGroupSelector::Property {
             source: DateSourceSelector::Related {
                 steps: vec![DateRelationStep {

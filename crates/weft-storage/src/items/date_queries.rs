@@ -12,7 +12,7 @@ pub(in crate::items) use group_source::{GroupCorrelation, GroupValue};
 #[cfg(test)]
 mod plan_tests;
 mod seek;
-pub(in crate::items) use seek::target_group_owners;
+pub(in crate::items) use seek::{group_owners, target_group_owners};
 mod selection;
 mod sql;
 

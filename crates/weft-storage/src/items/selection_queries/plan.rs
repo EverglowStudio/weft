@@ -3,6 +3,7 @@ use super::*;
 pub(in crate::items) use query_dsl::cte;
 
 enum Driver<'a> {
+    UnitGroup,
     Step(&'a [DateRelationStep], SelectStatement),
     #[cfg(not(target_arch = "wasm32"))]
     Day(SelectStatement),
@@ -39,6 +40,14 @@ impl Plan {
         scope: &ItemSelectionScope,
     ) -> ItemResult<Self> {
         Self::build(input, key, scope, None, false, None)
+    }
+
+    pub(super) fn for_group_members(
+        input: &QuerySource,
+        key: &ItemSpaceKey,
+        scope: &ItemSelectionScope,
+    ) -> ItemResult<Self> {
+        Self::build(input, key, scope, None, false, Some(Driver::UnitGroup))
     }
 
     pub fn for_groups(
@@ -115,7 +124,13 @@ impl Plan {
             (Some(date), _, Some(Driver::Day(source))) => date.members_on_candidates(source)?,
             (Some(date), _, _) => date.select_with_groups(&scope.groups)?,
             (None, Some(matching), driver) => {
-                if let Some(driven) = target_driven_units(input, key, matching, &scope.groups)? {
+                let unit_group = matches!(driver, Some(Driver::UnitGroup));
+                if let Some(driven) =
+                    group_driven_units(input, key, matching, &scope.groups, unit_group)?
+                {
+                    // Share the step driver's complete-statement budget retry. The
+                    // retry disables UnitGroup but keeps any existing target driver.
+                    used_step_driver = unit_group;
                     driven
                 } else if let Some(Driver::Step(steps, target_driver)) = driver
                     && let Some(driven) = step_driven_units(
@@ -228,7 +243,7 @@ impl Plan {
         let (matching, unit) = date.candidate_selection();
         let candidates = if matches!(unit, DateUnitSelector::Identity)
             && let Some(driven) =
-                target_driven_units(&self.input, &self.key, matching, &self.scope.groups)?
+                group_driven_units(&self.input, &self.key, matching, &self.scope.groups, false)?
         {
             driven
         } else if require_target {
@@ -733,18 +748,24 @@ fn step_driven_units(
     }
 }
 
-fn target_driven_units(
+fn group_driven_units(
     input: &QuerySource,
     key: &ItemSpaceKey,
     matching: &ItemQuery,
     groups: &[ItemGroupConstraint],
+    allow_unit_property: bool,
 ) -> ItemResult<Option<SelectStatement>> {
     if !matches!(matching.scope, ItemQueryScope::All)
         || graph_queries::predicates::has_ids(&matching.predicate)
     {
         return Ok(None);
     }
-    let Some(owners) = date_queries::target_group_owners(input, key, groups)? else {
+    let owners = if allow_unit_property {
+        date_queries::group_owners(input, key, groups)?
+    } else {
+        date_queries::target_group_owners(input, key, groups)?
+    };
+    let Some(owners) = owners else {
         return Ok(None);
     };
     let mut driven = Query::select();

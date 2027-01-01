@@ -279,7 +279,7 @@ pub(super) fn member_candidates(
         );
     }
     let mut candidates = None;
-    if let Some(group) = group_owners(plan, groups)? {
+    if let Some(group) = group_owners(&plan.input, &plan.key, groups)? {
         let (with, owners) = scoped_paths(group, seek.paths.clone());
         seek.with = with;
         candidates = Some(owners);
@@ -379,11 +379,11 @@ pub(in crate::items) fn target_group_owners(
 /// necessary condition already checked by the consumer. Missing groups cannot
 /// use it. Prefer the shortest positive relation traversal because a single
 /// work or creator target is narrower than a broad property bucket.
-fn group_owners(
-    plan: &selection::Selection,
+pub(in crate::items) fn group_owners(
+    input: &QuerySource,
+    key: &ItemSpaceKey,
     groups: &[ItemGroupConstraint],
 ) -> ItemResult<Option<SelectStatement>> {
-    let (input, key) = (&plan.input, &plan.key);
     if let Some(query) = target_group_owners(input, key, groups)? {
         return Ok(Some(query));
     }

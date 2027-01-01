@@ -215,3 +215,92 @@ async fn sqlite_related_string_groups_bound_only_proven_prefixes() {
     }
     store.close().await.unwrap();
 }
+
+#[tokio::test]
+async fn sqlite_unit_property_groups_and_members_seek_by_owner_and_value() {
+    use selection_support::*;
+    use serde_json::json;
+    let store = Store::open("sqlite::memory:").await.unwrap();
+    let key = space("unit-property");
+    store
+        .item_mutate(
+            &key,
+            "seed",
+            None,
+            &[
+                index("category"),
+                create("a", "work", json!({"category": ["A", "B", "A"]})),
+                create("b", "work", json!({"category": "A"})),
+                create("empty", "work", json!({})),
+                create("excluded", "work", json!({"category": ["A", "D"]})),
+                create("other", "other", json!({"category": ["A", "C"]})),
+            ],
+        )
+        .await
+        .unwrap();
+    let selector = property(DateSourceSelector::Unit, "category");
+    let mut base = scope("work");
+    base.unit_predicate = ItemPredicate::Not {
+        predicate: Box::new(ItemPredicate::Title {
+            value: "excluded".into(),
+            prefix: false,
+        }),
+    };
+    let request = groups(base.clone(), selector.clone(), 1);
+    let grouped = store
+        .item_selection_explain(
+            &key,
+            &ItemSelectionExplainRequest::Groups {
+                request: request.clone(),
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        group_pages(&store, &key, request).await,
+        [scalar("A"), scalar("B"), ItemGroupKey::Missing]
+    );
+
+    let mut request = members(base, 1);
+    request.scope.groups.push(ItemGroupConstraint {
+        selector,
+        key: scalar("A"),
+    });
+    let selected = store
+        .item_selection_explain(
+            &key,
+            &ItemSelectionExplainRequest::Members {
+                request: request.clone(),
+            },
+        )
+        .await
+        .unwrap();
+    for (title, more) in [("a", true), ("b", false)] {
+        let page = store.item_selection_members(&key, &request).await.unwrap();
+        assert_eq!(page.entries.len(), 1);
+        assert_eq!(page.entries[0].title, title);
+        assert_eq!(page.has_more, more);
+        request.after = page.through;
+    }
+    assert!(
+        grouped
+            .iter()
+            .all(|s| !s.contains("MATERIALIZE gp") && !s.contains("w_start")),
+        "{grouped:#?}"
+    );
+    assert_eq!(
+        grouped
+            .iter()
+            .filter(|s| s.contains("SEARCH v ") && s.contains("owner_key=?"))
+            .count(),
+        3,
+        "{grouped:#?}"
+    );
+    assert!(
+        selected
+            .iter()
+            .any(|s| s.contains("SEARCH group_prop ") && s.contains("value_key=?")),
+        "{selected:#?}"
+    );
+    store.close().await.unwrap();
+}

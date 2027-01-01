@@ -143,6 +143,11 @@ impl<'a> Scope<'a> {
                     };
                     plan.add_selector(selector)?;
                     plan
+                } else if allow_reverse_driver
+                    && input.backend() == DbBackend::Sqlite
+                    && !scope.groups.is_empty()
+                {
+                    plan::Plan::for_group_members(input, key, scope)?
                 } else {
                     plan::Plan::new(input, key, scope)?
                 };
