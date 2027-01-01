@@ -66,6 +66,10 @@ impl Registration {
             .clone())
     }
 
+    pub(crate) fn is_cancelled(&self) -> bool {
+        self.input.stop.is_cancelled()
+    }
+
     pub fn cancel(&self) {
         self.input.stop.cancel();
     }

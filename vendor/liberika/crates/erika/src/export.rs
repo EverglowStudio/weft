@@ -21,7 +21,7 @@ use crate::export_color::SdrRendition;
 use crate::ffmpeg::{
     Decoder, DecoderOutputFrame, Demuxer, Frame, PosterContainer, StreamSelection,
 };
-use crate::source::source_from_uri_with_options;
+use crate::source::{SourceError, controlled::Registration, source_from_uri_with_options};
 
 const AVERROR_EOF: i32 = -541_478_725;
 
@@ -362,7 +362,7 @@ pub fn export_frame(options: &FrameExportOptions) -> Result<ExportedFrame> {
 /// Look past a fade-in while retaining a valid picture for dark inputs.
 /// The controlled reader owns the byte budget, deadline and cancellation.
 pub fn export_controlled_poster(
-    input: &crate::source::controlled::Registration,
+    input: &Registration,
     container: PosterContainer,
     max_edge: u32,
 ) -> Result<ExportedFrame> {
@@ -394,13 +394,14 @@ pub fn export_controlled_poster(
     let matrix = parameters.display_matrix();
     let mut decoder = Decoder::open_poster(parameters).map_err(ffmpeg_error)?;
 
-    let picture = poster_picture(&mut demuxer, &mut decoder)?;
+    let picture = poster_picture(input, &mut demuxer, &mut decoder)?;
     let request = FrameRequest {
         position,
         max_width: max_edge.min(picture.width()),
         max_height: max_edge.min(picture.height()),
         format: FrameExportFormat::Rgba,
     };
+    check_poster_input(input)?;
     let mut poster = render_picture(&picture, &request, duration)?;
     if let Some(matrix) = matrix {
         orient_poster(&mut poster, matrix);
@@ -408,11 +409,24 @@ pub fn export_controlled_poster(
     Ok(poster)
 }
 
-fn poster_picture(demuxer: &mut Demuxer, decoder: &mut Decoder) -> Result<Frame> {
+fn check_poster_input(input: &Registration) -> Result<()> {
+    if input.is_cancelled() {
+        return Err(ExportError::Source(SourceError::Cancelled.to_string()));
+    }
+    Ok(())
+}
+
+fn poster_picture(
+    input: &Registration,
+    demuxer: &mut Demuxer,
+    decoder: &mut Decoder,
+) -> Result<Frame> {
     const MAX_VIDEO_PACKETS: usize = 64;
     let mut best: Option<(f32, Frame)> = None;
     let mut packets = 0;
     loop {
+        // A full GOP can already be buffered without another AVIO callback.
+        check_poster_input(input)?;
         match decoder.receive_frame().map_err(ffmpeg_error)? {
             DecoderOutputFrame::Frame(picture) => {
                 validate_poster_size(picture.width(), picture.height())?;
@@ -430,6 +444,7 @@ fn poster_picture(demuxer: &mut Demuxer, decoder: &mut Decoder) -> Result<Frame>
                 if packets < MAX_VIDEO_PACKETS
                     && let Some(packet) = demuxer.read_packet().map_err(ffmpeg_error)?
                 {
+                    check_poster_input(input)?;
                     decoder.send_packet(&packet).map_err(ffmpeg_error)?;
                     packets += 1;
                 } else {
@@ -1577,6 +1592,62 @@ mod tests {
         assert_eq!(poster.timestamp, Duration::ZERO);
         assert_eq!((poster.width, poster.height), (160, 90));
         assert_eq!(poster.data.len(), 160 * 90 * 4);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn poster_cancellation_stops_selection_with_a_buffered_picture() {
+        let clip = std::process::Command::new("ffmpeg")
+            .args([
+                "-nostdin",
+                "-v",
+                "error",
+                "-f",
+                "lavfi",
+                "-i",
+                "color=black:s=128x72:r=30:d=3",
+                "-c:v",
+                "libx264",
+                "-threads",
+                "1",
+                "-bf",
+                "0",
+                "-g",
+                "90",
+                "-f",
+                "mpegts",
+                "pipe:1",
+            ])
+            .output()
+            .unwrap();
+        assert!(clip.status.success());
+        let bytes = clip.stdout;
+        assert!(bytes.len() < 64 * 1024);
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        let input = crate::source::controlled::Registration::new(
+            runtime.handle().clone(),
+            bytes.len() as u64,
+            move |offset, len, _| {
+                let start = offset as usize;
+                std::future::ready(Ok(bytes[start..start + len].to_vec()))
+            },
+        );
+        let mut demuxer = Demuxer::open_poster(&input, PosterContainer::MpegTs).unwrap();
+        let mut decoder = Decoder::open_poster(demuxer.codec_parameters(0).unwrap()).unwrap();
+        let packet = demuxer.read_packet().unwrap().unwrap();
+        decoder.send_packet(&packet).unwrap();
+        input.cancel();
+        assert!(matches!(
+            poster_picture(&input, &mut demuxer, &mut decoder),
+            Err(ExportError::Source(message)) if message == SourceError::Cancelled.to_string()
+        ));
+        // Cancellation must leave the queued frame unconsumed.
+        assert!(matches!(
+            decoder.receive_frame().unwrap(),
+            DecoderOutputFrame::Frame(_)
+        ));
     }
 
     #[test]
