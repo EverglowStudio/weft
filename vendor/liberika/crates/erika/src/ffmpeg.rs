@@ -288,6 +288,13 @@ pub enum PosterContainer {
     MpegTs,
 }
 
+#[derive(Clone, Copy)]
+enum SourcePurpose {
+    General,
+    ControlledPlayback,
+    Poster(PosterContainer),
+}
+
 pub struct Demuxer {
     context: FormatContext,
     probe: MediaProbe,
@@ -319,11 +326,18 @@ impl Demuxer {
     }
 
     pub fn open_source(source: Box<dyn MediaSource>) -> Result<Self> {
-        Self::open_source_with_options(source, true, None)
+        Self::open_source_with_options(source, true, SourcePurpose::General)
+    }
+
+    pub(crate) fn open_playback(source: Box<dyn MediaSource>) -> Result<Self> {
+        if !source.uri().starts_with(crate::source::controlled::PREFIX) {
+            return Self::open_source(source);
+        }
+        Self::open_source_with_options(source, true, SourcePurpose::ControlledPlayback)
     }
 
     pub(crate) fn open_source_without_fonts(source: Box<dyn MediaSource>) -> Result<Self> {
-        Self::open_source_with_options(source, false, None)
+        Self::open_source_with_options(source, false, SourcePurpose::General)
     }
 
     pub(crate) fn open_poster(
@@ -332,16 +346,16 @@ impl Demuxer {
     ) -> Result<Self> {
         let source = crate::source::source_from_uri(input.uri())
             .map_err(|error| FfmpegError::Source(error.to_string()))?;
-        Self::open_source_with_options(source, false, Some(container))
+        Self::open_source_with_options(source, false, SourcePurpose::Poster(container))
     }
 
     fn open_source_with_options(
         source: Box<dyn MediaSource>,
         extract_fonts: bool,
-        poster: Option<PosterContainer>,
+        purpose: SourcePurpose,
     ) -> Result<Self> {
         let uri = source.uri().to_string();
-        let mut context = open_source_format_context(source, poster)?;
+        let mut context = open_source_format_context(source, purpose)?;
         find_stream_info(&mut context)?;
         let timeline_origin_micros = format_timeline_origin_micros(context.as_ptr());
         trace_timeline_origin(timeline_origin_micros);
@@ -367,7 +381,7 @@ impl Demuxer {
         known_timeline_origin_micros: Option<i64>,
     ) -> Result<Self> {
         let uri = source.uri().to_string();
-        let mut context = open_source_format_context(source, None)?;
+        let mut context = open_source_format_context(source, SourcePurpose::General)?;
         let header_ready = stream_header_ready(context.as_ptr(), stream_index);
         if !header_ready {
             find_stream_info(&mut context)?;
@@ -664,14 +678,7 @@ impl Demuxer {
 
     fn check_source_result(&self) -> Result<()> {
         if let Some(avio) = self.context.avio.as_ref() {
-            if avio.read_cancelled {
-                return Err(FfmpegError::SourceCancelled);
-            }
-            if let Some((offset, reason)) = &avio.last_read_failure {
-                return Err(FfmpegError::Source(format!(
-                    "custom AVIO read at offset {offset} failed: {reason}"
-                )));
-            }
+            avio.check_source_result()?;
         }
         Ok(())
     }
@@ -4871,6 +4878,18 @@ impl CustomAvio {
         self.context
     }
 
+    fn check_source_result(&self) -> Result<()> {
+        if self.read_cancelled {
+            return Err(FfmpegError::SourceCancelled);
+        }
+        if let Some((offset, reason)) = &self.last_read_failure {
+            return Err(FfmpegError::Source(format!(
+                "custom AVIO read at offset {offset} failed: {reason}"
+            )));
+        }
+        Ok(())
+    }
+
     fn clear_terminal_error(&mut self) {
         self.last_error = None;
         self.last_read_failure = None;
@@ -5056,10 +5075,22 @@ unsafe extern "C" fn deny_poster_io(
     av_error(libc::EACCES)
 }
 
+fn has_ftyp(prefix: &[u8]) -> bool {
+    if prefix.len() < 16 || &prefix[4..8] != b"ftyp" {
+        return false;
+    }
+    let size = u32::from_be_bytes(prefix[..4].try_into().unwrap()) as usize;
+    (16..=prefix.len()).contains(&size) && size.is_multiple_of(4)
+}
+
 // MOV normally scans every top-level mdat, even when the complete sample
 // tables precede them. A fragmented movie needs that scan for its timeline.
 // Only recognize a plain fast-start movie. Other layouts stay with libavformat.
-fn indexed_mov_poster(source: &mut dyn MediaSource, prefix: &[u8]) -> crate::source::Result<bool> {
+fn indexed_mov(
+    source: &mut dyn MediaSource,
+    prefix: &[u8],
+    playback: bool,
+) -> crate::source::Result<bool> {
     let Some(size) = source.len()? else {
         return Ok(false);
     };
@@ -5073,7 +5104,7 @@ fn indexed_mov_poster(source: &mut dyn MediaSource, prefix: &[u8]) -> crate::sou
         if end - pos < 8 {
             return Ok(false);
         }
-        let extra;
+        let mut extra;
         let header = if pos + 8 <= prefix.len() as u64 {
             &prefix[pos as usize..pos as usize + 8]
         } else {
@@ -5081,6 +5112,14 @@ fn indexed_mov_poster(source: &mut dyn MediaSource, prefix: &[u8]) -> crate::sou
                 start: pos,
                 length: Some(8),
             })?;
+            // Controlled reads stop at a cache block boundary, even mid-header.
+            if playback && (1..8).contains(&extra.len()) {
+                let n = extra.len() as u64;
+                extra.extend(source.read_range(ByteRange {
+                    start: pos + n,
+                    length: Some(8 - n),
+                })?);
+            }
             if extra.len() != 8 {
                 return Ok(false);
             }
@@ -5113,12 +5152,12 @@ fn indexed_mov_poster(source: &mut dyn MediaSource, prefix: &[u8]) -> crate::sou
 
 fn open_source_format_context(
     source: Box<dyn MediaSource>,
-    poster: Option<PosterContainer>,
+    purpose: SourcePurpose,
 ) -> Result<FormatContext> {
     install_ffmpeg_log_capture();
-    let input_format = match poster {
-        None => ptr::null(),
-        Some(kind) => {
+    let mut input_format = match purpose {
+        SourcePurpose::General | SourcePurpose::ControlledPlayback => ptr::null(),
+        SourcePurpose::Poster(kind) => {
             let name = match kind {
                 PosterContainer::Mov => c"mov",
                 PosterContainer::Matroska => c"matroska",
@@ -5143,28 +5182,55 @@ fn open_source_format_context(
     };
     let uri = CString::new(name).map_err(|_| FfmpegError::InteriorNul)?;
     let mut avio = CustomAvio::new(source)?;
-    let indexed = if matches!(poster, Some(PosterContainer::Mov)) {
-        // Share the first AVIO buffer with the demuxer instead of issuing a
-        // second range request for every movie in the grid.
+    let indexed = if matches!(
+        purpose,
+        SourcePurpose::Poster(PosterContainer::Mov) | SourcePurpose::ControlledPlayback
+    ) {
+        // Share the initial AVIO buffer with the demuxer.
+        let playback = matches!(purpose, SourcePurpose::ControlledPlayback);
         let mut prefix = vec![0; CustomAvio::BUFFER_SIZE];
         let context = avio.context();
         // SAFETY: The unopened, read-only AVIO context belongs to this thread.
         // The buffer is writable for exactly the requested number of bytes.
         let read =
             unsafe { sys::avio_read_partial(context, prefix.as_mut_ptr(), prefix.len() as c_int) };
-        check(read, "avio_read_partial(poster)")?;
+        if playback {
+            avio.check_source_result()?;
+        }
+        check(read, "avio_read_partial")?;
         // SAFETY: The same context is live. Rewind within its initial buffer.
         if unsafe { sys::avio_seek(context, 0, SEEK_SET) } != 0 {
-            return Err(FfmpegError::Source("cannot rewind poster input".into()));
+            return Err(FfmpegError::Source("cannot rewind input".into()));
         }
-        indexed_mov_poster(avio.source.as_mut(), &prefix[..read as usize]).map_err(|error| {
-            match error {
+        let prefix = &prefix[..read as usize];
+        (!playback || has_ftyp(prefix))
+            && indexed_mov(avio.source.as_mut(), prefix, playback).map_err(|error| match error {
                 SourceError::Cancelled => FfmpegError::SourceCancelled,
                 error => FfmpegError::Source(error.to_string()),
-            }
-        })?
+            })?
     } else {
         false
+    };
+    let indexed = if indexed && matches!(purpose, SourcePurpose::ControlledPlayback) {
+        // Do the normal custom-IO format probe here so IGNIDX is only set for
+        // MOV. Pass the detected format to open_input to avoid probing twice.
+        // SAFETY: FFmpeg probes and rewinds the same live, unopened AVIO.
+        let score = unsafe {
+            sys::av_probe_input_buffer2(
+                avio.context(),
+                &mut input_format,
+                uri.as_ptr(),
+                ptr::null_mut(),
+                0,
+                0,
+            )
+        };
+        avio.check_source_result()?;
+        check(score, "av_probe_input_buffer2")?;
+        !input_format.is_null()
+            && input_format == unsafe { sys::av_find_input_format(c"mov".as_ptr()) }
+    } else {
+        indexed
     };
     let format_context = unsafe { sys::avformat_alloc_context() };
     if format_context.is_null() {
@@ -5173,12 +5239,12 @@ fn open_source_format_context(
     unsafe {
         (*format_context).pb = avio.context();
         (*format_context).flags |= sys::AVFMT_FLAG_CUSTOM_IO as c_int;
-        if poster.is_some() {
+        if matches!(purpose, SourcePurpose::Poster(_)) {
             // A poster has exactly one authorized byte source.
             (*format_context).io_open = Some(deny_poster_io);
-            if indexed {
-                (*format_context).flags |= sys::AVFMT_FLAG_IGNIDX as c_int;
-            }
+        }
+        if indexed {
+            (*format_context).flags |= sys::AVFMT_FLAG_IGNIDX as c_int;
         }
     }
 

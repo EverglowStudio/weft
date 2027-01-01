@@ -1,5 +1,7 @@
 #![cfg(target_vendor = "apple")]
 pub use erika;
+#[cfg(test)]
+mod playback_tests;
 mod windows;
 // The owner pins one revision and generation per decoder instance.
 #[cfg(target_vendor = "apple")]

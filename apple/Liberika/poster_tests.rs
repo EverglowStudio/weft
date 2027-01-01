@@ -1,4 +1,5 @@
 use super::*;
+use crate::playback_tests::Synthetic;
 use tokio::{sync::Notify, time::timeout};
 use weft_media::*;
 
@@ -231,52 +232,6 @@ async fn check_interrupted_read(interrupt: Interrupt, error: Option<MediaError>)
     assert_eq!(session.close().await.unwrap().first_error, error);
     assert_eq!(session.snapshot().budget, BudgetUsage::default());
     assert_eq!(result.err(), Some(error.unwrap_or(MediaError::Backend)));
-}
-
-struct Synthetic {
-    data: Vec<u8>,
-    furthest: AtomicUsize,
-    reads: AtomicUsize,
-}
-
-impl Synthetic {
-    fn new(data: Vec<u8>) -> Arc<Self> {
-        Arc::new(Self {
-            data,
-            furthest: AtomicUsize::new(0),
-            reads: AtomicUsize::new(0),
-        })
-    }
-}
-
-impl MediaSource for Synthetic {
-    fn descriptor(&self) -> SourceDescriptor {
-        SourceDescriptor {
-            size: self.data.len() as u64,
-            ..HeldRead::default().descriptor()
-        }
-    }
-
-    fn read_at(
-        &self,
-        offset: u64,
-        len: usize,
-        _: CancellationToken,
-    ) -> BoxFuture<'_, MediaResult<SourceRead>> {
-        Box::pin(async move {
-            let start = offset as usize;
-            self.reads.fetch_add(1, Ordering::Relaxed);
-            self.furthest.fetch_max(start + len, Ordering::Relaxed);
-            Ok(SourceRead {
-                source: self.descriptor(),
-                bytes: self.data[start..start + len].to_vec().into(),
-            })
-        })
-    }
-
-    fn close(&self) -> BoxFuture<'_, MediaResult<()>> {
-        Box::pin(async { Ok(()) })
-    }
 }
 
 #[tokio::test]

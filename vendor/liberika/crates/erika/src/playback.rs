@@ -1044,7 +1044,7 @@ impl PlaybackSession {
             request.http_proxy.as_deref(),
         )?;
         source.set_cold_open_cancellation(cancellation);
-        let mut demuxer = Demuxer::open_source(source)?;
+        let mut demuxer = Demuxer::open_playback(source)?;
         let timeline_origin_micros = demuxer.timeline_origin_micros();
         let mut probe = demuxer.probe().clone();
         let subtitle_fonts = probe.subtitle_fonts.clone();

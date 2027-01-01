@@ -61,7 +61,7 @@ impl Registration {
     }
 
     pub fn probe(&self) -> crate::playback::Result<crate::ffmpeg::MediaProbe> {
-        Ok(crate::ffmpeg::Demuxer::open_source(open(self.uri())?)?
+        Ok(crate::ffmpeg::Demuxer::open_playback(open(self.uri())?)?
             .probe()
             .clone())
     }
