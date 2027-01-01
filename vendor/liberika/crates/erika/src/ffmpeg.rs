@@ -279,6 +279,13 @@ impl StreamSelection {
     }
 }
 
+/// The two single-file demuxers permitted for a controlled poster request.
+#[derive(Clone, Copy, Debug)]
+pub enum PosterContainer {
+    Matroska,
+    Avi,
+}
+
 pub struct Demuxer {
     context: FormatContext,
     probe: MediaProbe,
@@ -310,16 +317,29 @@ impl Demuxer {
     }
 
     pub fn open_source(source: Box<dyn MediaSource>) -> Result<Self> {
-        Self::open_source_with_options(source, true)
+        Self::open_source_with_options(source, true, None)
     }
 
     pub(crate) fn open_source_without_fonts(source: Box<dyn MediaSource>) -> Result<Self> {
-        Self::open_source_with_options(source, false)
+        Self::open_source_with_options(source, false, None)
     }
 
-    fn open_source_with_options(source: Box<dyn MediaSource>, extract_fonts: bool) -> Result<Self> {
+    pub(crate) fn open_poster(
+        input: &crate::source::controlled::Registration,
+        container: PosterContainer,
+    ) -> Result<Self> {
+        let source = crate::source::source_from_uri(input.uri())
+            .map_err(|error| FfmpegError::Source(error.to_string()))?;
+        Self::open_source_with_options(source, false, Some(container))
+    }
+
+    fn open_source_with_options(
+        source: Box<dyn MediaSource>,
+        extract_fonts: bool,
+        poster: Option<PosterContainer>,
+    ) -> Result<Self> {
         let uri = source.uri().to_string();
-        let mut context = open_source_format_context(source)?;
+        let mut context = open_source_format_context(source, poster)?;
         find_stream_info(&mut context)?;
         let timeline_origin_micros = format_timeline_origin_micros(context.as_ptr());
         trace_timeline_origin(timeline_origin_micros);
@@ -345,7 +365,7 @@ impl Demuxer {
         known_timeline_origin_micros: Option<i64>,
     ) -> Result<Self> {
         let uri = source.uri().to_string();
-        let mut context = open_source_format_context(source)?;
+        let mut context = open_source_format_context(source, None)?;
         let header_ready = stream_header_ready(context.as_ptr(), stream_index);
         if !header_ready {
             find_stream_info(&mut context)?;
@@ -1242,6 +1262,12 @@ struct OhosFrameColorProperties {
 
 unsafe impl Send for Decoder {}
 
+enum DecodeUse {
+    Playback,
+    ThreadedExport,
+    Poster,
+}
+
 impl Decoder {
     pub fn open(parameters: CodecParameters<'_>) -> Result<Self> {
         Self::open_with_config(parameters, DecoderConfig::default())
@@ -1295,12 +1321,22 @@ impl Decoder {
     /// video decoders opened for playback follow
     /// [`software_video_decode_threads`].
     pub fn open_software_threaded(parameters: CodecParameters<'_>) -> Result<Self> {
-        Self::open_raw_with_threads(
+        Self::open_for(
             parameters.ptr,
             parameters.stream_index,
             parameters.time_base,
             DecoderConfig::software(),
-            Some(0),
+            DecodeUse::ThreadedExport,
+        )
+    }
+
+    pub(crate) fn open_poster(parameters: CodecParameters<'_>) -> Result<Self> {
+        Self::open_for(
+            parameters.ptr,
+            parameters.stream_index,
+            parameters.time_base,
+            DecoderConfig::software(),
+            DecodeUse::Poster,
         )
     }
 
@@ -1310,17 +1346,21 @@ impl Decoder {
         time_base: TimeBase,
         config: DecoderConfig,
     ) -> Result<Self> {
-        Self::open_raw_with_threads(parameters_ptr, stream_index, time_base, config, None)
+        Self::open_for(
+            parameters_ptr,
+            stream_index,
+            time_base,
+            config,
+            DecodeUse::Playback,
+        )
     }
 
-    /// `threads`: the codec context's thread count; `None` keeps FFmpeg's
-    /// default of one.
-    fn open_raw_with_threads(
+    fn open_for(
         parameters_ptr: *const sys::AVCodecParameters,
         stream_index: i32,
         time_base: TimeBase,
         config: DecoderConfig,
-        threads: Option<i32>,
+        usage: DecodeUse,
     ) -> Result<Self> {
         configure_ffmpeg_debug_logging();
         let codec_id = unsafe { (*parameters_ptr).codec_id };
@@ -1392,12 +1432,21 @@ impl Decoder {
         unsafe {
             (*decoder.context).pkt_timebase = time_base.to_av_rational();
         }
-        let threads = threads.or_else(|| {
-            let video =
-                unsafe { (*parameters_ptr).codec_type } == sys::AVMediaType_AVMEDIA_TYPE_VIDEO;
-            (video && config.backend == DecoderBackend::Software)
-                .then(software_video_decode_threads)
-        });
+        let threads = match usage {
+            DecodeUse::Playback => {
+                let video =
+                    unsafe { (*parameters_ptr).codec_type } == sys::AVMediaType_AVMEDIA_TYPE_VIDEO;
+                (video && config.backend == DecoderBackend::Software)
+                    .then(software_video_decode_threads)
+            }
+            DecodeUse::ThreadedExport => Some(0),
+            DecodeUse::Poster => {
+                // A grid can open several posters at once. Bound decoded
+                // dimensions even if the bitstream changes after the header.
+                unsafe { (*decoder.context).max_pixels = 16_777_216 };
+                Some(1)
+            }
+        };
         if let Some(threads) = threads {
             // 0: as many threads as FFmpeg finds useful for this codec.
             unsafe { (*decoder.context).thread_count = threads };
@@ -4977,8 +5026,35 @@ fn open_format_context(uri: &str) -> Result<FormatContext> {
     FormatContext::new(format_context)
 }
 
-fn open_source_format_context(source: Box<dyn MediaSource>) -> Result<FormatContext> {
+unsafe extern "C" fn deny_poster_io(
+    _: *mut sys::AVFormatContext,
+    _: *mut *mut sys::AVIOContext,
+    _: *const c_char,
+    _: c_int,
+    _: *mut *mut sys::AVDictionary,
+) -> c_int {
+    av_error(libc::EACCES)
+}
+
+fn open_source_format_context(
+    source: Box<dyn MediaSource>,
+    poster: Option<PosterContainer>,
+) -> Result<FormatContext> {
     install_ffmpeg_log_capture();
+    let input_format = match poster {
+        None => ptr::null(),
+        Some(kind) => {
+            let name = match kind {
+                PosterContainer::Matroska => c"matroska",
+                PosterContainer::Avi => c"avi",
+            };
+            let format = unsafe { sys::av_find_input_format(name.as_ptr()) };
+            if format.is_null() {
+                return Err(FfmpegError::NullPointer("av_find_input_format(poster)"));
+            }
+            format
+        }
+    };
     // A controlled cursor is an anonymous seekable byte stream. Keep its
     // registration key in the Rust probe only. MOV treats an unknown URL
     // scheme as network I/O and can grow both the AVIO buffer and forward
@@ -4997,6 +5073,10 @@ fn open_source_format_context(source: Box<dyn MediaSource>) -> Result<FormatCont
     unsafe {
         (*format_context).pb = avio.context();
         (*format_context).flags |= sys::AVFMT_FLAG_CUSTOM_IO as c_int;
+        if poster.is_some() {
+            // A poster has exactly one authorized byte source.
+            (*format_context).io_open = Some(deny_poster_io);
+        }
     }
 
     let mut opened_context = format_context;
@@ -5005,7 +5085,7 @@ fn open_source_format_context(source: Box<dyn MediaSource>) -> Result<FormatCont
             sys::avformat_open_input(
                 &mut opened_context,
                 uri.as_ptr(),
-                ptr::null_mut(),
+                input_format,
                 ptr::null_mut(),
             )
         },
