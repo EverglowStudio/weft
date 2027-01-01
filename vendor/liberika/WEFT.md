@@ -27,15 +27,18 @@ single block. Open-ended subtitle reads still return the entire sidecar.
 
 Controlled MP4, QuickTime, Matroska, AVI and MPEG-TS posters use a single-threaded
 software decoder and read at most 64 selected video packets after opening.
-The anonymous input rejects secondary opens. MP4 and QuickTime use the MOV
-demuxer from the beginning, honoring edit lists even with a long empty
-lead-in. Quarter turns and reflections from the track display matrix are
-applied to the scaled RGBA picture. MPEG-TS starts
-at the beginning to avoid playback's seek scan and reach the first independent
-picture within that budget. Matroska and AVI seek backward from 10% of
-the duration (up to 15 seconds) when known and start at the beginning
-otherwise. Export renders the first decoded picture even without PTS, leaving
-exact frame export and playback timing unchanged. Both stream and frame
+The anonymous input rejects secondary opens. MOV/MP4, Matroska and AVI seek
+backward from 10% of the known duration, capped at 15 seconds. MOV/MP4 with
+a nonzero timeline origin or less than one second of video start at the
+beginning to preserve empty edits and short clips. MPEG-TS always starts
+at the beginning to avoid playback's seek scan. Unknown durations never seek.
+
+Within that single pass, the decoder skips frames whose sampled peak luma
+is at most 2% of the native range. It keeps the first black picture if no
+brighter one appears before normal drain. Only the selected picture is
+rendered, even without PTS. Quarter turns and reflections from the track
+display matrix apply to the scaled RGBA picture. Exact frame export and
+playback timing are unchanged. Both stream and frame
 dimensions must be positive, at most 8192 per side and 16,777,216 pixels
 in total. RGBA output is limited to 640 per side without upscaling.
 

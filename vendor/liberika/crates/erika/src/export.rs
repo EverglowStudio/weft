@@ -328,7 +328,7 @@ pub struct ExportedFrame {
     pub data: Vec<u8>,
     /// Presentation time of the picture: the last frame at or before the
     /// requested position (the first frame when the position precedes it).
-    /// A poster reports the first decoded picture's time, or zero without PTS.
+    /// A poster reports the selected picture's time, or zero without PTS.
     pub timestamp: Duration,
     /// The video's decoded size.
     pub source_width: u32,
@@ -358,9 +358,8 @@ pub fn export_frame(options: &FrameExportOptions) -> Result<ExportedFrame> {
     })
 }
 
-/// Returns the first decoded picture, even without a presentation timestamp.
-/// MOV, MP4, MPEG-TS and inputs of unknown duration start at the beginning. Other
-/// inputs seek backward from 10% of the duration, capped at 15 seconds.
+/// Select a picture in one decode pass, even without a presentation timestamp.
+/// Skip a black lead-in while retaining a valid picture for all-black inputs.
 /// The controlled reader owns the byte budget, deadline and cancellation.
 pub fn export_controlled_poster(
     input: &crate::source::controlled::Registration,
@@ -385,7 +384,7 @@ pub fn export_controlled_poster(
     demuxer
         .set_stream_selection(StreamSelection::only([stream_index]))
         .map_err(ffmpeg_error)?;
-    let position = poster_position(container, duration);
+    let position = poster_position(container, duration, demuxer.timeline_origin_micros());
     if !position.is_zero() {
         demuxer.seek(position).map_err(ffmpeg_error)?;
     }
@@ -395,36 +394,61 @@ pub fn export_controlled_poster(
     let matrix = parameters.display_matrix();
     let mut decoder = Decoder::open_poster(parameters).map_err(ffmpeg_error)?;
 
-    // Drain delayed pictures at either physical EOF or the packet limit.
+    let picture = poster_picture(&mut demuxer, &mut decoder)?;
+    let request = FrameRequest {
+        position,
+        max_width: max_edge.min(picture.width()),
+        max_height: max_edge.min(picture.height()),
+        format: FrameExportFormat::Rgba,
+    };
+    let mut poster = render_picture(&picture, &request, duration)?;
+    if let Some(matrix) = matrix {
+        orient_poster(&mut poster, matrix);
+    }
+    Ok(poster)
+}
+
+fn poster_picture(demuxer: &mut Demuxer, decoder: &mut Decoder) -> Result<Frame> {
     const MAX_VIDEO_PACKETS: usize = 64;
-    for index in 0..=MAX_VIDEO_PACKETS {
-        if index < MAX_VIDEO_PACKETS
-            && let Some(packet) = demuxer.read_packet().map_err(ffmpeg_error)?
-        {
-            decoder.send_packet(&packet).map_err(ffmpeg_error)?;
-        } else {
-            decoder.send_eof().map_err(ffmpeg_error)?;
-        }
+    let mut first_black = None;
+    let mut packets = 0;
+    loop {
         match decoder.receive_frame().map_err(ffmpeg_error)? {
             DecoderOutputFrame::Frame(picture) => {
                 validate_poster_size(picture.width(), picture.height())?;
-                let request = FrameRequest {
-                    position,
-                    max_width: max_edge.min(picture.width()),
-                    max_height: max_edge.min(picture.height()),
-                    format: FrameExportFormat::Rgba,
-                };
-                let mut poster = render_picture(&picture, &request, duration)?;
-                if let Some(matrix) = matrix {
-                    orient_poster(&mut poster, matrix);
+                if !poster_is_black(&picture) {
+                    return Ok(picture);
                 }
-                return Ok(poster);
+                first_black.get_or_insert(picture);
             }
-            DecoderOutputFrame::NeedMoreInput if !decoder.eof_sent() => continue,
+            DecoderOutputFrame::NeedMoreInput if !decoder.eof_sent() => {
+                if packets < MAX_VIDEO_PACKETS
+                    && let Some(packet) = demuxer.read_packet().map_err(ffmpeg_error)?
+                {
+                    decoder.send_packet(&packet).map_err(ffmpeg_error)?;
+                    packets += 1;
+                } else {
+                    // Drain reordered pictures at physical EOF and the packet limit.
+                    decoder.send_eof().map_err(ffmpeg_error)?;
+                }
+            }
             DecoderOutputFrame::NeedMoreInput | DecoderOutputFrame::EndOfStream => break,
         }
     }
-    Err(ExportError::NoPicture)
+    first_black.ok_or(ExportError::NoPicture)
+}
+
+fn poster_is_black(picture: &Frame) -> bool {
+    // Sample the native plane before scaling or tone mapping. Only skip frames
+    // whose brightest sample is within 2% of black after range expansion.
+    let full_range = matches!(
+        picture.color_range(),
+        crate::renderer::pipeline::ColorRange::Full
+    );
+    picture
+        .luma_plane_view()
+        .and_then(|view| crate::luma_stats::measure_luma_plane_view(&view, full_range))
+        .is_some_and(|stats| stats.max_pq <= 0.02)
 }
 
 // libavutil/display.h maps (x, y) to (ax + cy, bx + dy) plus translation.
@@ -454,15 +478,21 @@ fn orient_poster(poster: &mut ExportedFrame, [a, b, _, c, d, ..]: [i32; 9]) {
     poster.data = output;
 }
 
-fn poster_position(container: PosterContainer, duration: Option<Duration>) -> Duration {
+fn poster_position(
+    container: PosterContainer,
+    duration: Option<Duration>,
+    origin_micros: i64,
+) -> Duration {
+    let duration = duration.unwrap_or_default();
     match container {
-        // Playback scans TS packets for a seek window that can still start
-        // more than 64 video packets before the next random-access picture.
-        // MOV can start with an empty edit longer than the actual video.
-        // Let the demuxer apply the edit list from the first sample.
-        PosterContainer::Mov | PosterContainer::MpegTs => Duration::ZERO,
-        PosterContainer::Matroska | PosterContainer::Avi => {
-            (duration.unwrap_or_default() / 10).min(Duration::from_secs(15))
+        // TS seek scans can exhaust the packet budget before a keyframe.
+        PosterContainer::MpegTs => Duration::ZERO,
+        // Avoid seeking past very short tracks or into an initial empty edit.
+        PosterContainer::Mov if origin_micros != 0 || duration < Duration::from_secs(1) => {
+            Duration::ZERO
+        }
+        PosterContainer::Mov | PosterContainer::Matroska | PosterContainer::Avi => {
+            (duration / 10).min(Duration::from_secs(15))
         }
     }
 }
@@ -1555,29 +1585,35 @@ mod tests {
     }
 
     #[test]
-    fn poster_position_only_seeks_for_avi_and_matroska_with_known_duration() {
+    fn poster_position_respects_format_origin_and_duration() {
         use PosterContainer::{Avi, Matroska, Mov, MpegTs};
 
         for container in [Avi, Matroska, Mov, MpegTs] {
-            assert_eq!(poster_position(container, None), Duration::ZERO);
+            assert_eq!(poster_position(container, None, 0), Duration::ZERO);
             assert_eq!(
-                poster_position(container, Some(Duration::ZERO)),
+                poster_position(container, Some(Duration::ZERO), 0),
                 Duration::ZERO
             );
         }
-        for container in [Mov, MpegTs] {
+        assert_eq!(
+            poster_position(MpegTs, Some(Duration::from_secs(160)), 0),
+            Duration::ZERO
+        );
+        assert_eq!(
+            poster_position(Mov, Some(Duration::from_secs(14)), 13_000_000),
+            Duration::ZERO
+        );
+        assert_eq!(
+            poster_position(Mov, Some(Duration::from_millis(300)), 0),
+            Duration::ZERO
+        );
+        for container in [Avi, Matroska, Mov] {
             assert_eq!(
-                poster_position(container, Some(Duration::from_secs(160))),
-                Duration::ZERO
-            );
-        }
-        for container in [Avi, Matroska] {
-            assert_eq!(
-                poster_position(container, Some(Duration::from_secs(8))),
+                poster_position(container, Some(Duration::from_secs(8)), 0),
                 Duration::from_millis(800)
             );
             assert_eq!(
-                poster_position(container, Some(Duration::MAX)),
+                poster_position(container, Some(Duration::MAX), 0),
                 Duration::from_secs(15)
             );
         }

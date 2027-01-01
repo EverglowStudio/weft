@@ -370,3 +370,79 @@ async fn synthetic_video_posters() {
     }
     fs::remove_dir_all(root).unwrap();
 }
+
+#[cfg(target_os = "macos")]
+async fn check_black_lead(name: &str, duration: &str, black_frames: usize, visible: bool) {
+    use std::{fs, process::Command};
+    let path = std::env::var_os("WEFT_JOB_SCRATCH")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(std::env::temp_dir)
+        .join(format!("weft-{}-{name}", std::process::id()));
+    let filter = format!(
+        "color=white:s=128x72:r=10:d={duration},drawbox=color=black:t=fill:enable='lt(n,{black_frames})'"
+    );
+    assert!(
+        Command::new("ffmpeg")
+            .args([
+                "-nostdin",
+                "-v",
+                "error",
+                "-f",
+                "lavfi",
+                "-i",
+                &filter,
+                "-c:v",
+                "libx264",
+                "-threads",
+                "1",
+                "-g",
+                "50",
+                "-sc_threshold",
+                "0",
+                // Keep TS frame and packet order identical for the exact
+                // budget boundary. The MOV case exercises delayed output.
+                "-bf",
+                if name.ends_with(".ts") { "0" } else { "2" },
+            ])
+            .arg(&path)
+            .status()
+            .unwrap()
+            .success()
+    );
+    let bytes = fs::read(&path).unwrap();
+    fs::remove_file(path).unwrap();
+    let session = MediaSession::open(Arc::new(Synthetic(bytes))).unwrap();
+    let raster = prepare(
+        session.clone(),
+        session.snapshot().generation,
+        64,
+        &CancellationToken::new(),
+    )
+    .await
+    .unwrap();
+    assert_eq!((raster.width, raster.height), (64, 36));
+    assert_eq!(raster.rgba[0] > 200, visible, "{name}");
+    drop(raster);
+    assert_eq!(session.close().await.unwrap(), MediaCloseResult::default());
+}
+
+#[cfg(target_os = "macos")]
+#[tokio::test]
+async fn long_mp4_seeks_past_a_black_intro_longer_than_the_packet_budget() {
+    check_black_lead("intro.mp4", "160", 150, true).await;
+}
+
+#[cfg(target_os = "macos")]
+#[tokio::test]
+async fn black_lead_yields_to_a_visible_frame_even_during_decoder_drain() {
+    check_black_lead("intro.ts", "1.2", 11, true).await;
+    check_black_lead("short.mov", "0.3", 2, true).await;
+}
+
+#[cfg(target_os = "macos")]
+#[tokio::test]
+async fn black_frames_remain_valid_at_eof_and_at_the_packet_limit() {
+    check_black_lead("single.mp4", "0.1", 1, false).await;
+    check_black_lead("last.ts", "10", 63, true).await;
+    check_black_lead("beyond.ts", "10", 64, false).await;
+}
