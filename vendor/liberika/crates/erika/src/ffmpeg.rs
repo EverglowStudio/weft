@@ -4949,9 +4949,13 @@ impl CustomAvio {
         }
         let mut length = buffer_size as u64;
         if let Some(start) = self.sequential_start {
-            // Count delivered bytes, including short reads at block edges.
-            let limit = if self.offset - start < 2 * MAX_READ as u64 {
+            // Grow in two stages based on bytes delivered since the last
+            // position change, counting short reads at block edges exactly.
+            let delivered = self.offset - start;
+            let limit = if delivered < 384 * 1024 {
                 Self::BUFFER_SIZE
+            } else if delivered < 1024 * 1024 {
+                128 * 1024
             } else {
                 MAX_READ
             };
