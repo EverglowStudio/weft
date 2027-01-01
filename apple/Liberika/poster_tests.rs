@@ -45,6 +45,7 @@ fn transport_stream_requires_five_aligned_headers() {
 struct HeldRead {
     header: [u8; 12],
     fail: bool,
+    drain_error: Option<MediaError>,
     started: Notify,
     cancelled: Notify,
     release: Notify,
@@ -85,7 +86,7 @@ impl MediaSource for HeldRead {
             stop.cancelled().await;
             self.cancelled.notify_one();
             self.release.notified().await;
-            Err(MediaError::Cancelled)
+            Err(self.drain_error.clone().unwrap_or(MediaError::Cancelled))
         })
     }
 
@@ -164,6 +165,72 @@ async fn iso_preserves_the_first_read_error() {
         session.close().await.unwrap().first_error,
         Some(MediaError::Io)
     );
+}
+
+#[tokio::test]
+async fn poster_preserves_source_changed_after_close() {
+    check_interrupted_read(Interrupt::Close, Some(MediaError::SourceChanged)).await;
+}
+
+#[tokio::test]
+async fn poster_preserves_io_after_close() {
+    check_interrupted_read(Interrupt::Close, Some(MediaError::Io)).await;
+}
+
+#[tokio::test]
+async fn poster_preserves_io_during_explicit_cancellation() {
+    check_interrupted_read(Interrupt::Cancel, Some(MediaError::Io)).await;
+}
+
+#[tokio::test]
+async fn poster_deadline_interrupts_but_waits_for_physical_drain() {
+    check_interrupted_read(Interrupt::Deadline, None).await;
+}
+
+enum Interrupt {
+    Close,
+    Cancel,
+    Deadline,
+}
+
+async fn check_interrupted_read(interrupt: Interrupt, error: Option<MediaError>) {
+    let source = Arc::new(HeldRead {
+        header: *b"\0\0\0\x18ftypisom",
+        drain_error: error.clone(),
+        ..Default::default()
+    });
+    let session = MediaSession::open(source.clone()).unwrap();
+    let media = session.clone();
+    let generation = session.snapshot().generation;
+    let stop = CancellationToken::new();
+    let trigger = stop.clone();
+    let started = tokio::time::Instant::now();
+    let mut job = tokio::spawn(async move { prepare(media, generation, 160, &trigger).await });
+    source.started.notified().await;
+    match interrupt {
+        Interrupt::Close => {
+            session.command(MediaCommand::Close).unwrap();
+        }
+        Interrupt::Cancel => stop.cancel(),
+        Interrupt::Deadline => {}
+    }
+    let interrupted = timeout(Duration::from_secs(10), source.cancelled.notified()).await;
+    let elapsed = started.elapsed();
+    let pending = timeout(Duration::from_millis(30), &mut job).await.is_err();
+    let draining = session.snapshot();
+    source.release.notify_one();
+
+    interrupted.unwrap();
+    if matches!(interrupt, Interrupt::Deadline) {
+        assert!(elapsed >= Duration::from_secs(8));
+    }
+    assert!(pending);
+    assert_eq!(draining.error, None);
+    assert!(draining.budget.decoded_bytes > 0 && draining.budget.compressed_bytes > 0);
+    let result = job.await.unwrap();
+    assert_eq!(session.close().await.unwrap().first_error, error);
+    assert_eq!(session.snapshot().budget, BudgetUsage::default());
+    assert_eq!(result.err(), Some(error.unwrap_or(MediaError::Backend)));
 }
 
 struct Synthetic(Vec<u8>);

@@ -100,13 +100,11 @@ pub async fn prepare(
         biased;
         _ = stop.cancelled() => {
             cancel.cancel();
-            let _ = read.await;
-            return Err(MediaError::Cancelled);
+            return Err(interrupted(MediaError::Cancelled, read.await.err()));
         }
         _ = tokio::time::sleep_until(deadline) => {
             cancel.cancel();
-            let _ = read.await;
-            return Err(MediaError::Backend);
+            return Err(interrupted(MediaError::Backend, read.await.err()));
         }
         result = &mut read => result?,
     };
@@ -134,11 +132,12 @@ pub async fn prepare(
         failure.clone(),
     )));
     let worker_input = input.0.clone();
+    let worker_failure = failure.clone();
     let mut worker = tokio::task::spawn_blocking(move || {
         let _scratch = scratch;
         lease.ensure_current()?;
         let decoded = export_controlled_poster(&worker_input, container, max_edge);
-        if let Some(error) = failure.get() {
+        if let Some(error) = worker_failure.get() {
             return Err(error.clone());
         }
         let frame = decoded.map_err(|_| MediaError::Backend)?;
@@ -159,15 +158,23 @@ pub async fn prepare(
     let error = tokio::select! {
         biased;
         _ = stop.cancelled() => MediaError::Cancelled,
-        // A failed source read publishes its error and retires the generation
-        // before the worker receives the read result.
-        _ = retired.cancelled() => session.snapshot().error.unwrap_or(MediaError::Cancelled),
+        _ = retired.cancelled() => MediaError::Cancelled,
         _ = tokio::time::sleep_until(deadline) => MediaError::Backend,
         result = &mut worker => return result.map_err(|_| MediaError::Worker)?,
     };
     drop(input);
-    let _ = worker.await;
-    Err(error)
+    let _ = worker.await.map_err(|_| MediaError::Worker)?;
+    // A source may retire its generation before reporting why it closed.
+    // Read its final state only after the decoder and its callbacks drain.
+    let cause = session.snapshot().error.or_else(|| failure.get().cloned());
+    Err(interrupted(error, cause))
+}
+
+fn interrupted(reason: MediaError, cause: Option<MediaError>) -> MediaError {
+    match cause {
+        None | Some(MediaError::Cancelled | MediaError::Closed | MediaError::Stale) => reason,
+        Some(error) => error,
+    }
 }
 
 fn registration(
@@ -206,8 +213,7 @@ fn registration(
                         biased;
                         _ = stop.cancelled() => {
                             cancel.cancel();
-                            let _ = read.await;
-                            return Err(MediaError::Cancelled);
+                            return Err(interrupted(MediaError::Cancelled, read.await.err()));
                         }
                         result = &mut read => result?,
                     };
