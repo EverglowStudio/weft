@@ -69,7 +69,9 @@ fn route(header: &[u8]) -> MediaResult<Route> {
     // Require recurring packet sync and a valid adaptation-field control.
     if header.len() == PROBE_BYTES
         && header
-            .chunks_exact(TS_PACKET)
+            .as_chunks::<TS_PACKET>()
+            .0
+            .iter()
             .all(|packet| packet[0] == 0x47 && packet[3] & 0x30 != 0)
     {
         return Ok(Route::Controlled(PosterContainer::MpegTs));

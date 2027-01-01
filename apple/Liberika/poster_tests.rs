@@ -28,7 +28,7 @@ fn routing_uses_file_signatures_only() {
 #[test]
 fn transport_stream_requires_five_aligned_headers() {
     let mut bytes = [0; PROBE_BYTES];
-    for p in bytes.chunks_exact_mut(TS_PACKET) {
+    for p in bytes.as_chunks_mut::<TS_PACKET>().0 {
         p[0] = 0x47;
         p[3] = 0x10;
     }
