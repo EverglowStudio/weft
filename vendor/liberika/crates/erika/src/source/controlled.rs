@@ -124,6 +124,17 @@ impl MediaSource for Cursor {
     fn read_range(&mut self, range: ByteRange) -> Result<Vec<u8>> {
         let input = &self.input;
         let interrupt = self.interrupt.token();
+        let cancelled = |stop: &CancellationToken| {
+            if !stop.is_cancelled() && !interrupt.is_cancelled() {
+                return false;
+            }
+            // Demux observes the cursor handle. Only registration revocation
+            // is permanent here; a seek can resume its own interrupt.
+            if input.stop.is_cancelled() {
+                self.interrupt.cancel();
+            }
+            true
+        };
         let remaining = input.length.saturating_sub(range.start);
         // Open-ended requests are for small text sidecars only.
         let size = match range.length {
@@ -140,7 +151,7 @@ impl MediaSource for Cursor {
         while bytes.len() < size {
             let len = (size - bytes.len()).min(MAX_READ);
             let stop = input.stop.child_token();
-            if stop.is_cancelled() || interrupt.is_cancelled() {
+            if cancelled(&stop) {
                 return Err(SourceError::Cancelled);
             }
             let offset = range.start + bytes.len() as u64;
@@ -153,18 +164,20 @@ impl MediaSource for Cursor {
                         biased;
                         _ = interrupt.cancelled() => {
                             stop.cancel();
-                            let _ = read.await;
-                            Err(SourceError::Cancelled)
+                            read.await
                         }
                         result = &mut read => result,
                     }
                 })
             }))
             .map_err(|_| SourceError::Io("controlled reader panicked".into()))?;
-            if stop.is_cancelled() || interrupt.is_cancelled() {
+            // Record revocation even on failure. Preserve drain errors and
+            // discard only bytes that arrived after cancellation.
+            let was_cancelled = cancelled(&stop);
+            let chunk = chunk?;
+            if was_cancelled {
                 return Err(SourceError::Cancelled);
             }
-            let chunk = chunk?;
             if chunk.len() != len {
                 return Err(SourceError::Io("incorrect read length".into()));
             }
