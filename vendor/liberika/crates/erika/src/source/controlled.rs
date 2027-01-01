@@ -124,7 +124,12 @@ impl MediaSource for Cursor {
         let remaining = input.length.saturating_sub(range.start);
         // Open-ended requests are for small text sidecars only.
         let size = match range.length {
-            Some(len) => len.min(remaining).min(MAX_READ as u64),
+            Some(len) => {
+                // A short AVIO read is valid. After an unaligned seek, stop at the
+                // cache boundary so one read never waits for two different blocks.
+                let block = MAX_READ as u64;
+                len.min(remaining).min(block - range.start % block)
+            }
             None if remaining <= 8 * 1024 * 1024 => remaining,
             None => return Err(SourceError::Io("oversized sidecar".into())),
         } as usize;
@@ -166,5 +171,34 @@ impl MediaSource for Cursor {
             bytes.extend_from_slice(&chunk);
         }
         Ok(bytes)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn controlled_avio_stops_at_block_edges_without_truncating_sidecars() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        let block = MAX_READ as u64;
+        let length = 2 * block + 9;
+        let owner = Registration::new(
+            runtime.handle().clone(),
+            length,
+            |offset, len, _| async move { Ok(vec![(offset / MAX_READ as u64) as u8; len]) },
+        );
+        let mut cursor = open(owner.uri()).unwrap();
+        let mut packet = |start, length| cursor.read_range(ByteRange { start, length }).unwrap();
+        assert_eq!(packet(block - 3, Some(65536)), [0; 3]);
+        assert_eq!(packet(block, Some(65536)), vec![1; 65536]);
+        assert_eq!(packet(2 * block, Some(block)), [2; 9]);
+        assert!(packet(length, Some(block)).is_empty());
+        let text = packet(0, None);
+        assert_eq!(text.len() as u64, length);
+        assert_eq!(&text[MAX_READ..][..3], [1; 3]);
+        assert_eq!(&text[MAX_READ * 2..], [2; 9]);
     }
 }

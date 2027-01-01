@@ -21,7 +21,9 @@ UIKit (including Catalyst), local transactions for headless macOS, GPU
 submission draining on detach, collision-free packing
 for simultaneous scrolling comments, display headroom and surround layout
 selection. During seek preroll, the player polls commands without an idle
-wait while it continues to discard frames before the target.
+wait while it continues to discard frames before the target. Controlled AVIO
+reads end at cache block boundaries, keeping a post-seek request within a
+single block. Open-ended subtitle reads still return the entire sidecar.
 
 Controlled Matroska, AVI and MPEG-TS poster export uses a dedicated software decoder
 and reads at most 64 selected video packets. It seeks backward from 10% of
