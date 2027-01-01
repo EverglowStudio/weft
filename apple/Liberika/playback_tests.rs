@@ -463,6 +463,24 @@ async fn registration_probe_preserves_initial_io_error() {
 #[tokio::test]
 async fn registration_probe_cancels_and_drains_initial_read() {
     use erika::{ffmpeg::FfmpegError, playback::PlaybackError};
+    assert!(matches!(
+        cancelled_probe_error(MediaError::Cancelled).await,
+        PlaybackError::Ffmpeg(FfmpegError::SourceCancelled)
+    ));
+}
+
+#[tokio::test]
+async fn controlled_cancel_preserves_source_changed_during_probe() {
+    use erika::{ffmpeg::FfmpegError, playback::PlaybackError};
+    let error = cancelled_probe_error(MediaError::SourceChanged).await;
+    assert!(
+        matches!(&error, PlaybackError::Ffmpeg(FfmpegError::Source(reason))
+            if reason.contains(&MediaError::SourceChanged.to_string())),
+        "{error}"
+    );
+}
+
+async fn cancelled_probe_error(error: MediaError) -> erika::playback::PlaybackError {
     use tokio::sync::Notify;
     #[derive(Default)]
     struct Read {
@@ -477,12 +495,13 @@ async fn registration_probe_cancels_and_drains_initial_read() {
         65536,
         move |_, _, stop| {
             let read = worker_read.clone();
+            let error = error.clone();
             async move {
                 read.started.notify_one();
                 stop.cancelled().await;
                 read.cancelled.notify_one();
                 read.release.notified().await;
-                Err(SourceError::Cancelled)
+                Err(read_error(error))
             }
         },
     ));
@@ -498,8 +517,5 @@ async fn registration_probe_cancels_and_drains_initial_read() {
     input.cancel();
     read.release.notify_one();
     assert!(pending.unwrap());
-    assert!(matches!(
-        probe.await.unwrap(),
-        Err(PlaybackError::Ffmpeg(FfmpegError::SourceCancelled))
-    ));
+    probe.await.unwrap().unwrap_err()
 }

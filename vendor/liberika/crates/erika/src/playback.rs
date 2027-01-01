@@ -7295,6 +7295,106 @@ mod tests {
         )
     }
 
+    fn cancel_controlled_demux(seek: bool) {
+        use source::controlled::Registration;
+
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        let data = Arc::new(fs::read(playback_fixture_path()).unwrap());
+        let armed = Arc::new(AtomicBool::new(false));
+        let (started, wait_started) = bounded(1);
+        let (drained, wait_drained) = bounded(1);
+        let input = Registration::new(runtime.handle().clone(), data.len() as u64, {
+            let data = data.clone();
+            let armed = armed.clone();
+            move |offset, len, stop| {
+                let data = data.clone();
+                let block = armed.swap(false, Ordering::SeqCst);
+                let started = started.clone();
+                let drained = drained.clone();
+                async move {
+                    if block {
+                        started.send(()).unwrap();
+                        stop.cancelled().await;
+                        drained.send(()).unwrap();
+                        return Err(source::SourceError::Cancelled);
+                    }
+                    let at = offset as usize;
+                    Ok(data[at..at + len].to_vec())
+                }
+            }
+        });
+        let demuxer =
+            Demuxer::open_playback(source::source_from_uri(input.uri()).unwrap()).unwrap();
+        let cancellation = demuxer.source_cancellation().unwrap();
+        let (packet_sender, packets) = unbounded();
+        let (commands, command_receiver) = unbounded();
+        let generation = if seek { 2 } else { 1 };
+        if seek {
+            commands
+                .send(DemuxCommand::Seek {
+                    generation,
+                    position: Duration::from_secs(4),
+                    io_generation: Some(cancellation.interrupt()),
+                })
+                .unwrap();
+        }
+        armed.store(true, Ordering::SeqCst);
+        commands.send(DemuxCommand::Start { generation }).unwrap();
+        let worker = thread::spawn(move || {
+            run_demux_worker(demuxer, packet_sender, command_receiver);
+        });
+        wait_started.recv_timeout(FIXTURE_WAIT_TIMEOUT).unwrap();
+        assert!(!cancellation.is_cancelled());
+        // Revoke the registration while the worker still owns the current generation.
+        input.cancel();
+        wait_drained.recv_timeout(FIXTURE_WAIT_TIMEOUT).unwrap();
+        drop(commands);
+        worker.join().unwrap();
+        for message in packets.try_iter() {
+            match message {
+                DemuxMessage::Packet { .. } => {}
+                DemuxMessage::Error { message, .. } => panic!("{message}"),
+                DemuxMessage::Eof { .. } => panic!("registration cancellation became EOF"),
+            }
+        }
+        let next = cancellation.interrupt();
+        cancellation.resume(next);
+        assert!(cancellation.is_cancelled());
+
+        let replacement = Registration::new(
+            runtime.handle().clone(),
+            data.len() as u64,
+            move |offset, len, _| {
+                let at = offset as usize;
+                let bytes = data[at..at + len].to_vec();
+                async move { Ok(bytes) }
+            },
+        );
+        let mut engine = VideoPlaybackEngine::open(
+            &replacement.request(),
+            PlaybackSessionConfig {
+                video_decode: VideoDecodePreference::Software,
+                ..PlaybackSessionConfig::default()
+            },
+        )
+        .unwrap();
+        let now = Instant::now();
+        engine.play_at(now);
+        next_fixture_video_at(&mut engine, now);
+    }
+
+    #[test]
+    fn controlled_cancel_during_demux_read() {
+        cancel_controlled_demux(false);
+    }
+
+    #[test]
+    fn controlled_cancel_on_deferred_seek_start() {
+        cancel_controlled_demux(true);
+    }
+
     #[test]
     fn demux_worker_does_not_publish_a_cancelled_read_as_error_or_eof() {
         let (demuxer, control) = cancellable_fixture_demuxer();

@@ -182,6 +182,101 @@ mod tests {
     use super::*;
 
     #[test]
+    fn controlled_cancel_before_read_is_permanent() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        let input = Registration::new(runtime.handle().clone(), 1, |_, _, _| async {
+            panic!("revoked input started a read")
+        });
+        let mut cursor = open(input.uri()).unwrap();
+        let interrupt = cursor.cancellation().unwrap();
+        let generation = interrupt.interrupt();
+        input.cancel();
+        assert!(matches!(
+            cursor.read_range(ByteRange::suffix_from(0)),
+            Err(SourceError::Cancelled)
+        ));
+        interrupt.resume(generation);
+        assert!(interrupt.is_cancelled());
+    }
+
+    fn assert_drain_result(revoke: bool, fail: bool) {
+        use std::time::Duration;
+
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        let (started, wait_started) = crossbeam_channel::bounded(1);
+        let (draining, wait_draining) = crossbeam_channel::bounded(1);
+        let release = Arc::new(tokio::sync::Notify::new());
+        let input = Registration::new(runtime.handle().clone(), 1, {
+            let release = release.clone();
+            move |_, _, stop| {
+                let started = started.clone();
+                let draining = draining.clone();
+                let release = release.clone();
+                async move {
+                    started.send(()).unwrap();
+                    stop.cancelled().await;
+                    draining.send(()).unwrap();
+                    release.notified().await;
+                    if fail {
+                        Err(SourceError::Io("pinned source changed".into()))
+                    } else {
+                        Ok(vec![42])
+                    }
+                }
+            }
+        });
+        let mut cursor = open(input.uri()).unwrap();
+        let interrupt = cursor.cancellation().unwrap();
+        let worker = std::thread::spawn(move || cursor.read_range(ByteRange::suffix_from(0)));
+        let timeout = Duration::from_secs(5);
+        wait_started.recv_timeout(timeout).unwrap();
+        let generation = if revoke {
+            input.cancel();
+            None
+        } else {
+            Some(interrupt.interrupt())
+        };
+        wait_draining.recv_timeout(timeout).unwrap();
+        assert!(!worker.is_finished());
+        release.notify_one();
+        let result = worker.join().unwrap();
+        if fail {
+            assert!(
+                matches!(&result, Err(SourceError::Io(reason)) if reason == "pinned source changed"),
+                "{result:?}"
+            );
+        } else {
+            assert!(matches!(result, Err(SourceError::Cancelled)));
+        }
+        if let Some(generation) = generation {
+            interrupt.resume(generation);
+            assert!(!interrupt.is_cancelled());
+        } else {
+            assert!(interrupt.is_cancelled());
+        }
+    }
+
+    #[test]
+    fn controlled_cancel_registration_preserves_drain_error() {
+        assert_drain_result(true, true);
+    }
+
+    #[test]
+    fn controlled_cancel_interrupt_preserves_drain_error() {
+        assert_drain_result(false, true);
+    }
+
+    #[test]
+    fn controlled_cancel_discards_late_success() {
+        assert_drain_result(false, false);
+        assert_drain_result(true, false);
+    }
+
+    #[test]
     fn controlled_avio_stops_at_block_edges_without_truncating_sidecars() {
         let runtime = tokio::runtime::Builder::new_current_thread()
             .build()
