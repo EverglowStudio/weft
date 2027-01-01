@@ -1475,6 +1475,43 @@ mod tests {
             .into_owned()
     }
 
+    fn transport_stream_poster(bytes: Vec<u8>) -> Result<ExportedFrame> {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        let input = crate::source::controlled::Registration::new(
+            runtime.handle().clone(),
+            bytes.len() as u64,
+            move |offset, len, _| {
+                let start = offset as usize;
+                std::future::ready(Ok(bytes[start..start + len].to_vec()))
+            },
+        );
+        export_controlled_poster(&input, crate::ffmpeg::PosterContainer::MpegTs, 160)
+    }
+
+    #[test]
+    #[ignore = "set ERIKA_LONG_GOP_TS to the synthetic transport stream described in WEFT.md"]
+    fn poster_decodes_first_picture_of_long_gop_transport_stream() {
+        let bytes = fs::read(std::env::var_os("ERIKA_LONG_GOP_TS").unwrap()).unwrap();
+        assert!(bytes.chunks(188).all(|p| p.len() == 188 && p[0] == 0x47));
+        let poster = transport_stream_poster(bytes).unwrap();
+        assert!(poster.duration.unwrap() >= Duration::from_secs(150));
+        assert_eq!(poster.timestamp, Duration::ZERO);
+        assert_eq!((poster.width, poster.height), (160, 90));
+        assert_eq!(poster.data.len(), 160 * 90 * 4);
+    }
+
+    #[test]
+    fn poster_rejects_transport_stream_with_only_null_packets() {
+        let mut packet = [0xff; 188];
+        packet[..4].copy_from_slice(&[0x47, 0x1f, 0xff, 0x10]);
+        assert!(matches!(
+            transport_stream_poster(packet.repeat(128)),
+            Err(ExportError::NoVideoTrack | ExportError::Ffmpeg(_))
+        ));
+    }
+
     #[test]
     fn poster_position_uses_a_tenth_of_the_duration_up_to_fifteen_seconds() {
         assert_eq!(poster_position(None), Duration::ZERO);
