@@ -18,7 +18,9 @@ use thiserror::Error;
 
 use crate::core::{MediaRequest, TrackKind};
 use crate::export_color::SdrRendition;
-use crate::ffmpeg::{Decoder, DecoderOutputFrame, Demuxer, Frame, StreamSelection};
+use crate::ffmpeg::{
+    Decoder, DecoderOutputFrame, Demuxer, Frame, PosterContainer, StreamSelection,
+};
 use crate::source::source_from_uri_with_options;
 
 const AVERROR_EOF: i32 = -541_478_725;
@@ -356,12 +358,13 @@ pub fn export_frame(options: &FrameExportOptions) -> Result<ExportedFrame> {
     })
 }
 
-/// Returns the first picture after a backward keyframe seek. Unlike exact
-/// frame export, a poster accepts pictures without presentation timestamps.
+/// Returns the first decoded picture, even without a presentation timestamp.
+/// MPEG-TS and inputs of unknown duration start at the beginning. Other
+/// inputs seek backward from 10% of the duration, capped at 15 seconds.
 /// The controlled reader owns the byte budget, deadline and cancellation.
 pub fn export_controlled_poster(
     input: &crate::source::controlled::Registration,
-    container: crate::ffmpeg::PosterContainer,
+    container: PosterContainer,
     max_edge: u32,
 ) -> Result<ExportedFrame> {
     if !(1..=640).contains(&max_edge) {
@@ -382,7 +385,7 @@ pub fn export_controlled_poster(
     demuxer
         .set_stream_selection(StreamSelection::only([stream_index]))
         .map_err(ffmpeg_error)?;
-    let position = poster_position(duration);
+    let position = poster_position(container, duration);
     if !position.is_zero() {
         demuxer.seek(position).map_err(ffmpeg_error)?;
     }
@@ -421,8 +424,15 @@ pub fn export_controlled_poster(
     Err(ExportError::NoPicture)
 }
 
-fn poster_position(duration: Option<Duration>) -> Duration {
-    (duration.unwrap_or_default() / 10).min(Duration::from_secs(15))
+fn poster_position(container: PosterContainer, duration: Option<Duration>) -> Duration {
+    match container {
+        // Playback scans TS packets for a seek window that can still start
+        // more than 64 video packets before the next random-access picture.
+        PosterContainer::MpegTs => Duration::ZERO,
+        PosterContainer::Matroska | PosterContainer::Avi => {
+            (duration.unwrap_or_default() / 10).min(Duration::from_secs(15))
+        }
+    }
 }
 
 fn validate_poster_size(width: u32, height: u32) -> Result<()> {
@@ -1487,7 +1497,7 @@ mod tests {
                 std::future::ready(Ok(bytes[start..start + len].to_vec()))
             },
         );
-        export_controlled_poster(&input, crate::ffmpeg::PosterContainer::MpegTs, 160)
+        export_controlled_poster(&input, PosterContainer::MpegTs, 160)
     }
 
     #[test]
@@ -1513,22 +1523,34 @@ mod tests {
     }
 
     #[test]
-    fn poster_position_uses_a_tenth_of_the_duration_up_to_fifteen_seconds() {
-        assert_eq!(poster_position(None), Duration::ZERO);
-        assert_eq!(poster_position(Some(Duration::ZERO)), Duration::ZERO);
+    fn poster_position_skips_seeking_for_transport_streams_and_unknown_durations() {
+        use PosterContainer::{Avi, Matroska, MpegTs};
+
+        for container in [Avi, Matroska, MpegTs] {
+            assert_eq!(poster_position(container, None), Duration::ZERO);
+            assert_eq!(
+                poster_position(container, Some(Duration::ZERO)),
+                Duration::ZERO
+            );
+        }
         assert_eq!(
-            poster_position(Some(Duration::from_secs(8))),
-            Duration::from_millis(800)
+            poster_position(MpegTs, Some(Duration::from_secs(160))),
+            Duration::ZERO
         );
-        assert_eq!(
-            poster_position(Some(Duration::MAX)),
-            Duration::from_secs(15)
-        );
+        for container in [Avi, Matroska] {
+            assert_eq!(
+                poster_position(container, Some(Duration::from_secs(8))),
+                Duration::from_millis(800)
+            );
+            assert_eq!(
+                poster_position(container, Some(Duration::MAX)),
+                Duration::from_secs(15)
+            );
+        }
     }
 
     #[test]
     fn poster_rejects_invalid_edges_before_opening_the_input() {
-        use crate::ffmpeg::PosterContainer;
         use crate::source::controlled::Registration;
 
         let runtime = tokio::runtime::Builder::new_current_thread()

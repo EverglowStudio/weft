@@ -26,12 +26,24 @@ reads end at cache block boundaries, keeping a post-seek request within a
 single block. Open-ended subtitle reads still return the entire sidecar.
 
 Controlled Matroska, AVI and MPEG-TS poster export uses a dedicated software decoder
-and reads at most 64 selected video packets. It seeks backward from 10% of
-the duration (up to 15 seconds) or starts at the beginning for unknown
-durations. It renders the first decoded picture even without PTS, leaving
+and reads at most 64 selected video packets after opening. MPEG-TS starts
+at the beginning to avoid playback's seek scan and reach the first independent
+picture within that budget. Matroska and AVI seek backward from 10% of
+the duration (up to 15 seconds) when known and start at the beginning
+otherwise. Export renders the first decoded picture even without PTS, leaving
 exact frame export and playback timing unchanged. Both stream and frame
 dimensions must be positive, at most 8192 per side and 16,777,216 pixels
 in total. RGBA output is limited to 640 per side without upscaling.
+
+For the ignored long-GOP poster regression, set `ERIKA_LONG_GOP_TS` to a
+synthetic MPEG-TS file with 188-byte packets outside the checkout. Run the
+erika library tests with `--include-ignored --exact export::tests::poster_decodes_first_picture_of_long_gop_transport_stream`.
+
+```sh
+ffmpeg -f lavfi -i 'testsrc2=size=320x180:rate=30:duration=160' \
+  -c:v libx264 -preset ultrafast -threads 2 -g 300 -bf 0 \
+  -x264-params 'open-gop=0:scenecut=0' -f mpegts "$ERIKA_LONG_GOP_TS"
+```
 
 XML identifiers use format terminology. The build scripts use
 system FFmpeg for macOS and select verified target-specific libraries for
