@@ -6,6 +6,7 @@ mod windows;
 pub mod display_criteria;
 #[cfg(target_vendor = "apple")]
 pub mod live;
+pub mod poster;
 use erika::source::{SourceError, controlled::Registration};
 use std::sync::Arc;
 use tokio::runtime::Handle;
