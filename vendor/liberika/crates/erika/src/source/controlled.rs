@@ -61,9 +61,8 @@ impl Registration {
     }
 
     pub fn probe(&self) -> crate::playback::Result<crate::ffmpeg::MediaProbe> {
-        Ok(crate::ffmpeg::Demuxer::open_playback(open(self.uri())?)?
-            .probe()
-            .clone())
+        let demuxer = crate::ffmpeg::Demuxer::open_controlled_probe(open(self.uri())?)?;
+        Ok(demuxer.probe().clone())
     }
 
     pub(crate) fn is_cancelled(&self) -> bool {

@@ -23,7 +23,10 @@ for simultaneous scrolling comments, display headroom and surround layout
 selection. During seek preroll, the player polls commands without an idle
 wait while it continues to discard frames before the target. Controlled AVIO
 reads end at cache block boundaries, keeping a post-seek request within a
-single block. Open-ended subtitle reads still return the entire sidecar.
+single block. Controlled playback starts with 64 KiB reads and allows up
+to 256 KiB per read after 512 KiB of contiguous input. A change in source
+position restarts the short reads. Registration probes keep their 64 KiB
+buffer. Open-ended subtitle reads still return the entire sidecar.
 
 Controlled MP4, QuickTime, Matroska, AVI and MPEG-TS posters use a single-threaded
 software decoder and read at most 64 selected video packets after opening.

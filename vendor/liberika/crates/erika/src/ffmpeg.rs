@@ -21,7 +21,7 @@ use crate::renderer::pipeline::{
     DoviSourceMetadata, HdrMetadata, MasteringDisplayMetadata, MatrixCoefficients, RgbMatrix,
 };
 use crate::renderer::pipeline::{DOVI_MAX_MMR_ORDER, DOVI_MAX_PIECES};
-use crate::source::{ByteRange, MediaSource, SourceError};
+use crate::source::{ByteRange, MediaSource, SourceError, controlled::MAX_READ};
 use crate::subtitle::{
     AssTrackResources, DecodedSubtitleFrame, SubtitleBitmapPlane, SubtitleFontAttachment,
     SubtitleTextFormat, SubtitleTextSegment, SubtitleTrackConfig,
@@ -291,6 +291,7 @@ pub enum PosterContainer {
 #[derive(Clone, Copy)]
 enum SourcePurpose {
     General,
+    ControlledProbe,
     ControlledPlayback,
     Poster(PosterContainer),
 }
@@ -327,6 +328,10 @@ impl Demuxer {
 
     pub fn open_source(source: Box<dyn MediaSource>) -> Result<Self> {
         Self::open_source_with_options(source, true, SourcePurpose::General)
+    }
+
+    pub(crate) fn open_controlled_probe(source: Box<dyn MediaSource>) -> Result<Self> {
+        Self::open_source_with_options(source, true, SourcePurpose::ControlledProbe)
     }
 
     pub(crate) fn open_playback(source: Box<dyn MediaSource>) -> Result<Self> {
@@ -4824,6 +4829,8 @@ struct CustomAvio {
     context: *mut sys::AVIOContext,
     source: Box<dyn MediaSource>,
     offset: u64,
+    // Start of the current contiguous source range, only for controlled playback.
+    sequential_start: Option<u64>,
     last_error: Option<String>,
     read_cancelled: bool,
     /// First failed byte range since opening or the last explicit seek.
@@ -4841,8 +4848,14 @@ fn normalize_avio_seek_whence(whence: c_int) -> c_int {
 impl CustomAvio {
     const BUFFER_SIZE: usize = 64 * 1024;
 
-    fn new(source: Box<dyn MediaSource>) -> Result<Box<Self>> {
-        let buffer = unsafe { sys::av_malloc(Self::BUFFER_SIZE) }.cast::<u8>();
+    fn new(source: Box<dyn MediaSource>, purpose: SourcePurpose) -> Result<Box<Self>> {
+        let playback = matches!(purpose, SourcePurpose::ControlledPlayback);
+        let capacity = if playback {
+            MAX_READ
+        } else {
+            Self::BUFFER_SIZE
+        };
+        let buffer = unsafe { sys::av_malloc(capacity) }.cast::<u8>();
         if buffer.is_null() {
             return Err(FfmpegError::NullPointer("av_malloc(avio buffer)"));
         }
@@ -4851,6 +4864,7 @@ impl CustomAvio {
             context: ptr::null_mut(),
             source,
             offset: 0,
+            sequential_start: playback.then_some(0),
             last_error: None,
             read_cancelled: false,
             last_read_failure: None,
@@ -4858,7 +4872,7 @@ impl CustomAvio {
         let context = unsafe {
             sys::avio_alloc_context(
                 buffer,
-                Self::BUFFER_SIZE as c_int,
+                capacity as c_int,
                 0,
                 (&mut *avio) as *mut CustomAvio as *mut c_void,
                 Some(custom_avio_read_packet),
@@ -4869,6 +4883,13 @@ impl CustomAvio {
         if context.is_null() {
             unsafe { sys::av_free(buffer.cast::<c_void>()) };
             return Err(FfmpegError::NullPointer("avio_alloc_context"));
+        }
+        if playback {
+            // Keep FFmpeg from appending a refill into the unused tail after
+            // a short read. Each refill can use the whole allocated buffer.
+            // SAFETY: Allocation succeeded and this thread exclusively owns
+            // the new context. Its buffer was allocated for exactly this size.
+            unsafe { (*context).max_packet_size = capacity as c_int };
         }
         avio.context = context;
         Ok(avio)
@@ -4926,7 +4947,16 @@ impl CustomAvio {
         if buffer.is_null() || buffer_size <= 0 {
             return av_error(EINVAL);
         }
-        let length = buffer_size as u64;
+        let mut length = buffer_size as u64;
+        if let Some(start) = self.sequential_start {
+            // Count delivered bytes, including short reads at block edges.
+            let limit = if self.offset - start < 2 * MAX_READ as u64 {
+                Self::BUFFER_SIZE
+            } else {
+                MAX_READ
+            };
+            length = length.min(limit as u64);
+        }
         match self.source.read_range(ByteRange {
             start: self.offset,
             length: Some(length),
@@ -5008,6 +5038,11 @@ impl CustomAvio {
         };
         if target < 0 {
             return av_error(EINVAL) as i64;
+        }
+        if let Some(start) = &mut self.sequential_start
+            && target as u64 != self.offset
+        {
+            *start = target as u64;
         }
         self.offset = target as u64;
         self.last_error = None;
@@ -5156,7 +5191,9 @@ fn open_source_format_context(
 ) -> Result<FormatContext> {
     install_ffmpeg_log_capture();
     let mut input_format = match purpose {
-        SourcePurpose::General | SourcePurpose::ControlledPlayback => ptr::null(),
+        SourcePurpose::General
+        | SourcePurpose::ControlledProbe
+        | SourcePurpose::ControlledPlayback => ptr::null(),
         SourcePurpose::Poster(kind) => {
             let name = match kind {
                 PosterContainer::Mov => c"mov",
@@ -5181,13 +5218,13 @@ fn open_source_format_context(
         source.uri()
     };
     let uri = CString::new(name).map_err(|_| FfmpegError::InteriorNul)?;
-    let mut avio = CustomAvio::new(source)?;
-    let indexed = if matches!(
+    let mut avio = CustomAvio::new(source, purpose)?;
+    let playback = matches!(
         purpose,
-        SourcePurpose::Poster(PosterContainer::Mov) | SourcePurpose::ControlledPlayback
-    ) {
+        SourcePurpose::ControlledProbe | SourcePurpose::ControlledPlayback
+    );
+    let indexed = if playback || matches!(purpose, SourcePurpose::Poster(PosterContainer::Mov)) {
         // Share the initial AVIO buffer with the demuxer.
-        let playback = matches!(purpose, SourcePurpose::ControlledPlayback);
         let mut prefix = vec![0; CustomAvio::BUFFER_SIZE];
         let context = avio.context();
         // SAFETY: The unopened, read-only AVIO context belongs to this thread.
@@ -5211,7 +5248,7 @@ fn open_source_format_context(
     } else {
         false
     };
-    let indexed = if indexed && matches!(purpose, SourcePurpose::ControlledPlayback) {
+    let indexed = if indexed && playback {
         // Do the normal custom-IO format probe here so IGNIDX is only set for
         // MOV. Pass the detected format to open_input to avoid probing twice.
         // SAFETY: FFmpeg probes and rewinds the same live, unopened AVIO.
