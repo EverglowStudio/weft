@@ -304,9 +304,10 @@ impl Player {
                 autoreleasepool(|_| pump(&owner, surface, inputs, sidecars, config))
             }))
             .unwrap_or(Err(MediaError::Worker));
-            // The blocking presenter worker has no run loop. Flush any
-            // implicit work left by presentation or teardown before reporting
-            // close, never on the caller that created or exported the layer.
+            // Only headless native macOS needs a worker flush. UIKit layer
+            // transactions finish on the main queue, whose run loop owns any
+            // enclosing transaction. Never force layout here during close.
+            #[cfg(target_os = "macos")]
             autoreleasepool(|_| CATransaction::flush());
             let result = task.unwrap_or_else(|error| renderer_result(Err(error), [Ok(()), Ok(())]));
             if let Ok(close) = owner.command(MediaCommand::Close) {

@@ -16,8 +16,9 @@ correction for transport streams, bounded EOF draining to preserve seek
 targets in reordered video, generation-scoped seek preview EOF reporting
 to resume tail audio without a picture, foreground PCM replenishment during
 display link gaps, CoreAudio device preparation before the playback clock
-starts, bounded decoded PCM headroom, balanced worker transactions on
-layer changes, GPU submission draining on detach, collision-free packing
+starts, bounded decoded PCM headroom, main-queue Metal layer transactions on
+UIKit (including Catalyst), local transactions for headless macOS, GPU
+submission draining on detach, collision-free packing
 for simultaneous scrolling comments, display headroom and surround layout
 selection. During seek preroll, the player polls commands without an idle
 wait while it continues to discard frames before the target.

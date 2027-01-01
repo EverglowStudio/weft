@@ -314,8 +314,8 @@ pub fn probe_default_upscalers() -> UpscalerCapabilities {
     capabilities_for_device(&device)
 }
 
-// Layer setters can run on a worker without a run loop. Balance only our
-// own transaction, including on unwind, and leave any host transaction intact.
+// Balance only our own transaction, including on unwind. Committing it can
+// synchronously lay out the host view, so begin and commit beside the setters.
 struct LayerTransaction;
 
 impl LayerTransaction {
@@ -329,6 +329,48 @@ impl Drop for LayerTransaction {
     fn drop(&mut self) {
         CATransaction::commit();
     }
+}
+
+fn update_layer<F: Fn(&CAMetalLayer) + Send>(layer: &CAMetalLayer, update: F) {
+    // UIKit (including Catalyst) may already have mounted this layer. Never
+    // wait for the main queue from itself. Native macOS also runs headless
+    // without a main run loop, so keep its explicit worker transaction local.
+    #[cfg(any(target_os = "ios", target_os = "tvos"))]
+    if objc2::MainThreadMarker::new().is_none() {
+        unsafe extern "C" {
+            // dispatch_get_main_queue() is an inline accessor for this object.
+            static _dispatch_main_q: [u8; 0];
+            fn dispatch_sync_f(
+                queue: *const c_void,
+                context: *mut c_void,
+                work: extern "C" fn(*mut c_void),
+            );
+        }
+
+        extern "C" fn apply<F: Fn(&CAMetalLayer) + Send>(context: *mut c_void) {
+            // SAFETY: dispatch_sync_f passes back the caller's exact stack
+            // slot once, with exclusive access until this callback returns.
+            let (layer, update) = unsafe { &mut *context.cast::<(&CAMetalLayer, F)>() };
+            let _transaction = LayerTransaction::begin();
+            update(layer);
+        }
+
+        let mut context = (layer, update);
+        // SAFETY: the renderer retains the layer and suspends its own access
+        // until synchronous dispatch returns. Only the layer and Send inputs
+        // cross to UIKit, never the renderer, GPU waits or a pending transaction.
+        unsafe {
+            dispatch_sync_f(
+                (&raw const _dispatch_main_q).cast(),
+                (&raw mut context).cast(),
+                apply::<F>,
+            );
+        }
+        return;
+    }
+
+    let _transaction = LayerTransaction::begin();
+    update(layer);
 }
 
 impl Drop for MetalRendererImpl {
@@ -401,16 +443,9 @@ impl MetalRendererImpl {
         let layer: Retained<CAMetalLayer> = unsafe { Retained::retain(layer.cast()) }
             .ok_or_else(|| PlayerError::Renderer("failed to retain CAMetalLayer".to_string()))?;
         self.detach_surface();
-        let _transaction = LayerTransaction::begin();
-        // CAMetalLayer defaults to true. Restore a finite wait if a host-owned
-        // layer disabled it: nextDrawable can wait up to one second, then return
-        // nil, instead of waiting indefinitely. This is not a nonblocking call;
-        // nil maps to RendererBackpressure.
-        layer.setAllowsNextDrawableTimeout(true);
-        layer.setDevice(Some(&*self.device));
-        self.configure_layer_output(&layer);
+        let size = self.record_drawable_size(metrics);
+        self.configure_layer_output(&layer, Some(size));
         self.layer = Some(layer);
-        self.resize_surface(metrics);
         Ok(())
     }
 
@@ -469,16 +504,17 @@ impl MetalRendererImpl {
         self.flutter_texture = None;
     }
 
-    pub fn resize_surface(&mut self, metrics: SurfaceMetrics) {
+    fn record_drawable_size(&mut self, metrics: SurfaceMetrics) -> CGSize {
         let (width, height) = metrics.physical_size();
-        let drawable_width = width as f64;
-        let drawable_height = height as f64;
-        self.stats.drawable_width = drawable_width.round() as u32;
-        self.stats.drawable_height = drawable_height.round() as u32;
+        self.stats.drawable_width = width;
+        self.stats.drawable_height = height;
+        CGSize::new(width as f64, height as f64)
+    }
+
+    pub fn resize_surface(&mut self, metrics: SurfaceMetrics) {
+        let size = self.record_drawable_size(metrics);
         if let Some(layer) = &self.layer {
-            let size = CGSize::new(drawable_width, drawable_height);
-            let _transaction = LayerTransaction::begin();
-            layer.setDrawableSize(size);
+            update_layer(layer, |layer| layer.setDrawableSize(size));
         }
         if self.flutter_texture_attached {
             self.flutter_texture = None;
@@ -650,9 +686,11 @@ impl MetalRendererImpl {
         self.output_mode = output_mode;
         self.stats.output_mode_switches = self.stats.output_mode_switches.saturating_add(1);
         self.logged_first_video_frame = false;
-        if let Some(layer) = self.layer.as_ref().cloned() {
-            let _transaction = LayerTransaction::begin();
-            self.configure_layer_output(&layer);
+        // Display headroom can vary every frame without changing the layer.
+        if previous.is_edr() != output_mode.is_edr()
+            && let Some(layer) = self.layer.as_ref().cloned()
+        {
+            self.configure_layer_output(&layer, None);
         }
         if hdr_debug_enabled() {
             eprintln!(
@@ -662,18 +700,33 @@ impl MetalRendererImpl {
         }
     }
 
-    fn configure_layer_output(&mut self, layer: &CAMetalLayer) {
+    fn configure_layer_output(&mut self, layer: &CAMetalLayer, attach_size: Option<CGSize>) {
         self.drawable_pixel_format = metal_drawable_pixel_format(self.output_mode);
-        layer.setPixelFormat(metal_pixel_format(self.drawable_pixel_format));
-        configure_layer_dynamic_range(layer, self.output_mode.is_edr());
-        let (color_space_name, color_space_label) = if self.output_mode.is_edr() {
+        let format = metal_pixel_format(self.drawable_pixel_format);
+        let edr = self.output_mode.is_edr();
+        let (color_space_name, color_space_label) = if edr {
             edr_layer_color_space(None)
         } else {
             (Some(unsafe { kCGColorSpaceSRGB }), "srgb")
         };
-        if let Some(color_space) = CGColorSpace::with_name(color_space_name) {
-            layer.setColorspace(Some(&color_space));
-        }
+        let color_space = CGColorSpace::with_name(color_space_name);
+        let device = &*self.device;
+        update_layer(layer, |layer| {
+            if attach_size.is_some() {
+                // Restore a finite nextDrawable wait on host-owned layers.
+                // A timeout maps to RendererBackpressure on the worker.
+                layer.setAllowsNextDrawableTimeout(true);
+                layer.setDevice(Some(device));
+            }
+            layer.setPixelFormat(format);
+            configure_layer_dynamic_range(layer, edr);
+            if let Some(space) = color_space.as_deref() {
+                layer.setColorspace(Some(space));
+            }
+            if let Some(size) = attach_size {
+                layer.setDrawableSize(size);
+            }
+        });
         self.overlay_alpha_atlas_cache = None;
         self.danmaku_vertex_buffers.clear();
         self.danmaku_vertex_buffer_cursor = 0;
@@ -713,8 +766,7 @@ impl MetalRendererImpl {
                 return;
             }
             if let Some(color_space) = CGColorSpace::with_name(color_space_name) {
-                let _transaction = LayerTransaction::begin();
-                layer.setColorspace(Some(&color_space));
+                update_layer(layer, |layer| layer.setColorspace(Some(&color_space)));
                 self.layer_color_space_label = color_space_label;
                 if hdr_debug_enabled() {
                     eprintln!(
@@ -4898,6 +4950,41 @@ mod tests {
     use crate::renderer::metal::MetalDrawablePixelFormat;
     use crate::renderer::pipeline::TargetColorState;
     use objc2_metal::MTLPixelFormat;
+
+    // UIKit runs this in a hosted test with a servicing main queue. Native
+    // macOS must complete on the test worker without any main run loop.
+    #[test]
+    fn layer_updates_are_synchronous_and_reentrant_on_the_presentation_thread() {
+        use super::{CAMetalLayer, CGSize, LayerTransaction, update_layer};
+        use std::sync::OnceLock;
+        use std::thread;
+
+        objc2::rc::autoreleasepool(|_| {
+            let layer = {
+                let _transaction = LayerTransaction::begin();
+                CAMetalLayer::new()
+            };
+            let observed = OnceLock::new();
+            let size = CGSize::new(320.0, 180.0);
+            update_layer(&layer, |layer| {
+                update_layer(layer, |layer| {
+                    layer.setDrawableSize(size);
+                    let _ = observed.set((
+                        thread::current().id(),
+                        objc2::MainThreadMarker::new().is_some(),
+                        layer.drawableSize(),
+                    ));
+                });
+            });
+            let (thread_id, on_main, applied) = observed.into_inner().unwrap();
+            assert_eq!(applied, size);
+            if cfg!(target_os = "macos") {
+                assert_eq!(thread_id, thread::current().id());
+            } else {
+                assert!(on_main);
+            }
+        });
+    }
 
     #[test]
     fn video_shader_has_bit_depth_aware_range_expansion() {
