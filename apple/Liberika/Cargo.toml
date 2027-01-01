@@ -41,6 +41,7 @@ objc2-quartz-core = "0.3"
 erika = { path = "../../vendor/liberika/crates/erika", default-features = false }
 
 [target.'cfg(any(target_os = "ios", target_os = "tvos"))'.dependencies]
+dispatch2 = { version = "0.3.1", default-features = false, features = ["std", "objc2"] }
 erika = { path = "../../vendor/liberika/crates/erika", default-features = false, features = ["libass", "embedded-fallback-font"] }
 
 [build-dependencies]

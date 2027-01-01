@@ -23,12 +23,25 @@ use tokio::{
 use weft_media::*;
 
 // Own exactly one +1 reference. Private so no caller can supply or replace a pointer.
-// Layer construction, retain and release do not touch UIView or its backing layer.
 struct Layer(usize);
 impl Layer {
     fn new() -> Self {
-        // CAMetalLayer.init changes its contents. A UniFFI polling thread may
-        // exit without running a run loop, so commit before exporting the layer.
+        // Even an unmounted layer's commit can trigger UIKit layout. Dispatch
+        // before attaching the backend, with no session state in the callback.
+        #[cfg(any(target_os = "ios", target_os = "tvos"))]
+        {
+            dispatch2::run_on_main(Self::create)
+        }
+        // Headless macOS playback has no main run loop to service dispatch.
+        #[cfg(not(any(target_os = "ios", target_os = "tvos")))]
+        {
+            Self::create()
+        }
+    }
+
+    fn create(
+        #[cfg(any(target_os = "ios", target_os = "tvos"))] _mtm: objc2::MainThreadMarker,
+    ) -> Self {
         autoreleasepool(|_| {
             CATransaction::begin();
             let layer = CAMetalLayer::new();

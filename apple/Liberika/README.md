@@ -42,6 +42,18 @@ blocked reads independently. Acknowledge close after reads, decoders, audio,
 GPU resources and source leases have drained. Preserve the first error and
 cleanup errors. No short-lived source URL crosses into a display object.
 
+On iOS, tvOS and Mac Catalyst, even the initial transaction for an unmounted
+Metal layer can trigger UIKit layout. Attach creates and commits the layer
+synchronously on the main thread, running inline when already there. Await
+attach without blocking the main run loop or holding a lock needed by UI
+callbacks. Native macOS keeps this transaction on the calling thread so
+headless playback works without a main run loop.
+
+To verify on Catalyst, alternate a large image and muted video in the same
+window at 62 ms intervals. Check first presentation, repeated replacement
+and final close for layout exceptions or stalls. A headless macOS run cannot
+exercise UIKit layout.
+
 ## Reproduce the desktop checks
 
 Set `FIXTURES` to the absolute path of the two-episode catalog. Its 12-second
