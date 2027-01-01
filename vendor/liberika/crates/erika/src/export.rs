@@ -359,7 +359,7 @@ pub fn export_frame(options: &FrameExportOptions) -> Result<ExportedFrame> {
 }
 
 /// Returns the first decoded picture, even without a presentation timestamp.
-/// MPEG-TS and inputs of unknown duration start at the beginning. Other
+/// MOV, MP4, MPEG-TS and inputs of unknown duration start at the beginning. Other
 /// inputs seek backward from 10% of the duration, capped at 15 seconds.
 /// The controlled reader owns the byte budget, deadline and cancellation.
 pub fn export_controlled_poster(
@@ -389,12 +389,11 @@ pub fn export_controlled_poster(
     if !position.is_zero() {
         demuxer.seek(position).map_err(ffmpeg_error)?;
     }
-    let mut decoder = Decoder::open_poster(
-        demuxer
-            .codec_parameters(stream_index)
-            .map_err(ffmpeg_error)?,
-    )
-    .map_err(ffmpeg_error)?;
+    let parameters = demuxer
+        .codec_parameters(stream_index)
+        .map_err(ffmpeg_error)?;
+    let matrix = parameters.display_matrix();
+    let mut decoder = Decoder::open_poster(parameters).map_err(ffmpeg_error)?;
 
     // Drain delayed pictures at either physical EOF or the packet limit.
     const MAX_VIDEO_PACKETS: usize = 64;
@@ -415,7 +414,11 @@ pub fn export_controlled_poster(
                     max_height: max_edge.min(picture.height()),
                     format: FrameExportFormat::Rgba,
                 };
-                return render_picture(&picture, &request, duration);
+                let mut poster = render_picture(&picture, &request, duration)?;
+                if let Some(matrix) = matrix {
+                    orient_poster(&mut poster, matrix);
+                }
+                return Ok(poster);
             }
             DecoderOutputFrame::NeedMoreInput if !decoder.eof_sent() => continue,
             DecoderOutputFrame::NeedMoreInput | DecoderOutputFrame::EndOfStream => break,
@@ -424,11 +427,40 @@ pub fn export_controlled_poster(
     Err(ExportError::NoPicture)
 }
 
+// libavutil/display.h maps (x, y) to (ax + cy, bx + dy) plus translation.
+// For quarter turns and reflections, rebasing to the output rectangle
+// removes translation and each output axis uses exactly one source axis.
+fn orient_poster(poster: &mut ExportedFrame, [a, b, _, c, d, ..]: [i32; 9]) {
+    let (flip_x, flip_y) = match (a, b, c, d) {
+        (0, b, c, 0) if b != 0 && c != 0 => (c < 0, b < 0),
+        (a, 0, 0, d) if a != 0 && d != 0 && (a < 0 || d < 0) => (a < 0, d < 0),
+        _ => return,
+    };
+    let transpose = a == 0;
+    let source_width = poster.width as usize;
+    if transpose {
+        std::mem::swap(&mut poster.width, &mut poster.height);
+    }
+    let (width, height) = (poster.width as usize, poster.height as usize);
+    let mut output = vec![0; poster.data.len()];
+    for (index, pixel) in poster.data.chunks_exact(4).enumerate() {
+        let (x, y) = (index % source_width, index / source_width);
+        let (x, y) = if transpose { (y, x) } else { (x, y) };
+        let x = if flip_x { width - 1 - x } else { x };
+        let y = if flip_y { height - 1 - y } else { y };
+        let offset = 4 * (y * width + x);
+        output[offset..offset + 4].copy_from_slice(pixel);
+    }
+    poster.data = output;
+}
+
 fn poster_position(container: PosterContainer, duration: Option<Duration>) -> Duration {
     match container {
         // Playback scans TS packets for a seek window that can still start
         // more than 64 video packets before the next random-access picture.
-        PosterContainer::MpegTs => Duration::ZERO,
+        // MOV can start with an empty edit longer than the actual video.
+        // Let the demuxer apply the edit list from the first sample.
+        PosterContainer::Mov | PosterContainer::MpegTs => Duration::ZERO,
         PosterContainer::Matroska | PosterContainer::Avi => {
             (duration.unwrap_or_default() / 10).min(Duration::from_secs(15))
         }
@@ -1523,20 +1555,22 @@ mod tests {
     }
 
     #[test]
-    fn poster_position_skips_seeking_for_transport_streams_and_unknown_durations() {
-        use PosterContainer::{Avi, Matroska, MpegTs};
+    fn poster_position_only_seeks_for_avi_and_matroska_with_known_duration() {
+        use PosterContainer::{Avi, Matroska, Mov, MpegTs};
 
-        for container in [Avi, Matroska, MpegTs] {
+        for container in [Avi, Matroska, Mov, MpegTs] {
             assert_eq!(poster_position(container, None), Duration::ZERO);
             assert_eq!(
                 poster_position(container, Some(Duration::ZERO)),
                 Duration::ZERO
             );
         }
-        assert_eq!(
-            poster_position(MpegTs, Some(Duration::from_secs(160))),
-            Duration::ZERO
-        );
+        for container in [Mov, MpegTs] {
+            assert_eq!(
+                poster_position(container, Some(Duration::from_secs(160))),
+                Duration::ZERO
+            );
+        }
         for container in [Avi, Matroska] {
             assert_eq!(
                 poster_position(container, Some(Duration::from_secs(8))),

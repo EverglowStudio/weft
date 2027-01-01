@@ -18,20 +18,11 @@ use weft_media::{
 const TS_PACKET: usize = 188;
 const PROBE_BYTES: usize = 5 * TS_PACKET;
 const READ_LIMIT: usize = 16 * 1024 * 1024;
-/// Upper bound on additional input after container detection.
-pub const APPLE_READ_BUDGET: u32 = (READ_LIMIT - PROBE_BYTES) as u32;
 const DEADLINE: Duration = Duration::from_secs(8);
 
 #[cfg(test)]
 #[path = "poster_tests.rs"]
 mod tests;
-
-/// AVFoundation applies the preferred track transform for ISO BMFF movies.
-pub enum Poster {
-    Mp4,
-    QuickTime,
-    Image(Raster),
-}
 
 pub struct Raster {
     pub width: u32,
@@ -51,20 +42,15 @@ impl Raster {
     }
 }
 
-enum Route {
-    Apple(Poster),
-    Controlled(PosterContainer),
-}
-
-fn route(header: &[u8]) -> MediaResult<Route> {
+fn route(header: &[u8]) -> MediaResult<PosterContainer> {
     if header.len() < 12 {
         return Err(MediaError::InvalidInput);
     }
     if header.starts_with(&[0x1a, 0x45, 0xdf, 0xa3]) {
-        return Ok(Route::Controlled(PosterContainer::Matroska));
+        return Ok(PosterContainer::Matroska);
     }
     if header.starts_with(b"RIFF") && &header[8..12] == b"AVI " {
-        return Ok(Route::Controlled(PosterContainer::Avi));
+        return Ok(PosterContainer::Avi);
     }
     // Require recurring packet sync and a valid adaptation-field control.
     if header.len() == PROBE_BYTES
@@ -74,13 +60,10 @@ fn route(header: &[u8]) -> MediaResult<Route> {
             .iter()
             .all(|packet| packet[0] == 0x47 && packet[3] & 0x30 != 0)
     {
-        return Ok(Route::Controlled(PosterContainer::MpegTs));
+        return Ok(PosterContainer::MpegTs);
     }
     match &header[4..8] {
-        b"ftyp" if &header[8..12] != b"qt  " => Ok(Route::Apple(Poster::Mp4)),
-        b"ftyp" | b"moov" | b"mdat" | b"wide" | b"free" | b"skip" => {
-            Ok(Route::Apple(Poster::QuickTime))
-        }
+        b"ftyp" | b"moov" | b"mdat" | b"wide" | b"free" | b"skip" => Ok(PosterContainer::Mov),
         _ => Err(MediaError::Unsupported),
     }
 }
@@ -100,7 +83,7 @@ pub async fn prepare(
     generation: Generation,
     max_edge: u32,
     stop: &CancellationToken,
-) -> MediaResult<Poster> {
+) -> MediaResult<Raster> {
     let probe = session.snapshot().source.size.min(PROBE_BYTES as u64) as usize;
     if !(1..=640).contains(&max_edge) || probe < 12 {
         return Err(MediaError::InvalidInput);
@@ -127,10 +110,7 @@ pub async fn prepare(
         }
         result = &mut read => result?,
     };
-    let container = match route(buf.bytes()?)? {
-        Route::Apple(poster) => return Ok(poster),
-        Route::Controlled(kind) => kind,
-    };
+    let container = route(buf.bytes()?)?;
     drop(buf);
     // Input copy and AVIO staging. FFmpeg's internal buffers are separate.
     let scratch = session.reserve_resource(
@@ -148,7 +128,11 @@ pub async fn prepare(
     )?;
     let retired = lease.cancellation();
     let failure = Arc::new(OnceLock::new());
-    let input = DecodeGuard(Arc::new(registration(session, generation, failure.clone())));
+    let input = DecodeGuard(Arc::new(registration(
+        session.clone(),
+        generation,
+        failure.clone(),
+    )));
     let worker_input = input.0.clone();
     let mut worker = tokio::task::spawn_blocking(move || {
         let _scratch = scratch;
@@ -165,17 +149,19 @@ pub async fn prepare(
             return Err(MediaError::Integrity);
         }
         lease.finish()?;
-        Ok(Poster::Image(Raster {
+        Ok(Raster {
             width: frame.width,
             height: frame.height,
             rgba: frame.data,
             lease,
-        }))
+        })
     });
     let error = tokio::select! {
         biased;
         _ = stop.cancelled() => MediaError::Cancelled,
-        _ = retired.cancelled() => MediaError::Cancelled,
+        // A failed source read publishes its error and retires the generation
+        // before the worker receives the read result.
+        _ = retired.cancelled() => session.snapshot().error.unwrap_or(MediaError::Cancelled),
         _ = tokio::time::sleep_until(deadline) => MediaError::Backend,
         result = &mut worker => return result.map_err(|_| MediaError::Worker)?,
     };

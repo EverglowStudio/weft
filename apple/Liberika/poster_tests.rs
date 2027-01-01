@@ -6,18 +6,15 @@ use weft_media::*;
 fn routing_uses_file_signatures_only() {
     assert!(matches!(
         route(b"\0\0\0\x18ftypisom"),
-        Ok(Route::Apple(Poster::Mp4))
+        Ok(PosterContainer::Mov)
     ));
     for header in [b"\0\0\0\x18ftypqt  ", b"\0\0\0\x18moovabcd"] {
-        assert!(matches!(route(header), Ok(Route::Apple(Poster::QuickTime))));
+        assert!(matches!(route(header), Ok(PosterContainer::Mov)));
     }
-    assert!(matches!(
-        route(b"RIFFxxxxAVI "),
-        Ok(Route::Controlled(PosterContainer::Avi))
-    ));
+    assert!(matches!(route(b"RIFFxxxxAVI "), Ok(PosterContainer::Avi)));
     assert!(matches!(
         route(b"\x1a\x45\xdf\xa3abcdefgh"),
-        Ok(Route::Controlled(PosterContainer::Matroska))
+        Ok(PosterContainer::Matroska)
     ));
     for header in [b"RIFFxxxxWAVE", b"#EXTM3U\nfile"] {
         assert!(matches!(route(header), Err(MediaError::Unsupported)));
@@ -32,10 +29,7 @@ fn transport_stream_requires_five_aligned_headers() {
         p[0] = 0x47;
         p[3] = 0x10;
     }
-    assert!(matches!(
-        route(&bytes),
-        Ok(Route::Controlled(PosterContainer::MpegTs))
-    ));
+    assert!(matches!(route(&bytes), Ok(PosterContainer::MpegTs)));
     assert!(matches!(
         route(&bytes[..PROBE_BYTES - 1]),
         Err(MediaError::Unsupported)
@@ -49,6 +43,8 @@ fn transport_stream_requires_five_aligned_headers() {
 
 #[derive(Default)]
 struct HeldRead {
+    header: [u8; 12],
+    fail: bool,
     started: Notify,
     cancelled: Notify,
     release: Notify,
@@ -76,11 +72,14 @@ impl MediaSource for HeldRead {
         Box::pin(async move {
             if offset == 0 && len == PROBE_BYTES {
                 let mut bytes = vec![0; len];
-                bytes[..12].copy_from_slice(b"RIFFxxxxAVI ");
+                bytes[..12].copy_from_slice(&self.header);
                 return Ok(SourceRead {
                     source: self.descriptor(),
                     bytes: bytes.into(),
                 });
+            }
+            if self.fail {
+                return Err(MediaError::Io);
             }
             self.started.notify_one();
             stop.cancelled().await;
@@ -98,43 +97,276 @@ impl MediaSource for HeldRead {
 #[tokio::test]
 async fn cancelled_or_abandoned_poster_keeps_the_session_until_physical_drain() {
     timeout(Duration::from_secs(10), async {
-        for abandon in [false, true] {
-            let source = Arc::new(HeldRead::default());
-            let session = MediaSession::open(source.clone()).unwrap();
-            let gen_id = session.snapshot().generation;
-            let stop = CancellationToken::new();
-            let trigger = stop.clone();
-            let media = session.clone();
-            let job = tokio::spawn(async move { prepare(media, gen_id, 160, &trigger).await });
-            source.started.notified().await;
-            if abandon {
-                job.abort();
-            } else {
-                stop.cancel();
+        for header in [*b"RIFFxxxxAVI ", *b"\0\0\0\x18ftypisom"] {
+            for abandon in [false, true] {
+                let source = Arc::new(HeldRead {
+                    header,
+                    ..Default::default()
+                });
+                let session = MediaSession::open(source.clone()).unwrap();
+                let gen_id = session.snapshot().generation;
+                let stop = CancellationToken::new();
+                let trigger = stop.clone();
+                let media = session.clone();
+                let job = tokio::spawn(async move { prepare(media, gen_id, 160, &trigger).await });
+                source.started.notified().await;
+                if abandon {
+                    job.abort();
+                } else {
+                    stop.cancel();
+                }
+                source.cancelled.notified().await;
+                assert!(session.snapshot().budget.decoded_bytes > 0);
+                if !abandon {
+                    assert!(!job.is_finished());
+                }
+                let close = session.close();
+                tokio::pin!(close);
+                assert!(
+                    timeout(Duration::from_millis(30), &mut close)
+                        .await
+                        .is_err()
+                );
+                assert!(session.snapshot().budget.compressed_bytes > 0);
+                source.release.notify_one();
+                if abandon {
+                    assert!(job.await.err().is_some_and(|e| e.is_cancelled()));
+                } else {
+                    assert!(matches!(job.await.unwrap(), Err(MediaError::Cancelled)));
+                }
+                assert_eq!(close.await.unwrap(), MediaCloseResult::default());
+                assert_eq!(session.snapshot().budget, BudgetUsage::default());
             }
-            source.cancelled.notified().await;
-            assert!(session.snapshot().budget.decoded_bytes > 0);
-            if !abandon {
-                assert!(!job.is_finished());
-            }
-            let close = session.close();
-            tokio::pin!(close);
-            assert!(
-                timeout(Duration::from_millis(30), &mut close)
-                    .await
-                    .is_err()
-            );
-            assert!(session.snapshot().budget.compressed_bytes > 0);
-            source.release.notify_one();
-            if abandon {
-                assert!(job.await.err().is_some_and(|e| e.is_cancelled()));
-            } else {
-                assert!(matches!(job.await.unwrap(), Err(MediaError::Cancelled)));
-            }
-            assert_eq!(close.await.unwrap(), MediaCloseResult::default());
-            assert_eq!(session.snapshot().budget, BudgetUsage::default());
         }
     })
     .await
     .unwrap();
+}
+
+#[tokio::test]
+async fn iso_preserves_the_first_read_error() {
+    let session = MediaSession::open(Arc::new(HeldRead {
+        header: *b"\0\0\0\x18ftypisom",
+        fail: true,
+        ..Default::default()
+    }))
+    .unwrap();
+    let result = prepare(
+        session.clone(),
+        session.snapshot().generation,
+        160,
+        &CancellationToken::new(),
+    )
+    .await;
+    assert_eq!(result.err(), Some(MediaError::Io));
+    assert_eq!(session.snapshot().budget, BudgetUsage::default());
+    assert_eq!(
+        session.close().await.unwrap().first_error,
+        Some(MediaError::Io)
+    );
+}
+
+struct Synthetic(Vec<u8>);
+
+impl MediaSource for Synthetic {
+    fn descriptor(&self) -> SourceDescriptor {
+        SourceDescriptor {
+            size: self.0.len() as u64,
+            ..HeldRead::default().descriptor()
+        }
+    }
+
+    fn read_at(
+        &self,
+        offset: u64,
+        len: usize,
+        _: CancellationToken,
+    ) -> BoxFuture<'_, MediaResult<SourceRead>> {
+        Box::pin(async move {
+            let start = offset as usize;
+            Ok(SourceRead {
+                source: self.descriptor(),
+                bytes: self.0[start..start + len].to_vec().into(),
+            })
+        })
+    }
+
+    fn close(&self) -> BoxFuture<'_, MediaResult<()>> {
+        Box::pin(async { Ok(()) })
+    }
+}
+
+#[tokio::test]
+async fn controlled_reads_share_the_limit_with_the_probe() {
+    use crate::erika::source::{ByteRange, source_from_uri};
+    let session = MediaSession::open(Arc::new(Synthetic(vec![0; READ_BLOCK_BYTES]))).unwrap();
+    let failure = Arc::new(OnceLock::new());
+    let input = registration(
+        session.clone(),
+        session.snapshot().generation,
+        failure.clone(),
+    );
+    tokio::task::spawn_blocking(move || {
+        let mut source = source_from_uri(input.uri()).unwrap();
+        let mut remaining = READ_LIMIT - PROBE_BYTES;
+        while remaining > 0 {
+            let len = READ_BLOCK_BYTES.min(remaining);
+            let range = ByteRange {
+                start: 0,
+                length: Some(len as u64),
+            };
+            assert_eq!(source.read_range(range).unwrap().len(), len);
+            remaining -= len;
+        }
+        assert!(
+            source
+                .read_range(ByteRange {
+                    start: 0,
+                    length: Some(1)
+                })
+                .is_err()
+        );
+    })
+    .await
+    .unwrap();
+    assert_eq!(failure.get(), Some(&MediaError::Unsupported));
+    assert_eq!(session.close().await.unwrap(), MediaCloseResult::default());
+}
+
+#[cfg(target_os = "macos")]
+#[tokio::test]
+async fn synthetic_video_posters() {
+    use std::{fs, process::Command};
+
+    let root = std::env::var_os("WEFT_JOB_SCRATCH")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(std::env::temp_dir)
+        .join(format!("weft-posters-{}", std::process::id()));
+    fs::create_dir(&root).unwrap();
+    let generate = |name: &str, args: &[&str]| {
+        assert!(
+            Command::new("ffmpeg")
+                .current_dir(&root)
+                .args(["-nostdin", "-v", "error"])
+                .args(args)
+                .arg(name)
+                .status()
+                .unwrap()
+                .success(),
+            "{name}"
+        );
+    };
+    let cases: &[(&str, &[&str])] = &[
+        ("plain.mp4", &["-c:v", "libx264"]),
+        ("one.mp4", &["-c:v", "libx264", "-frames:v", "1"]),
+        ("three.mov", &["-c:v", "libx264", "-frames:v", "3"]),
+        (
+            "empty.mp4",
+            &[
+                "-c:v",
+                "libx264",
+                "-output_ts_offset",
+                "13",
+                "-use_editlist",
+                "1",
+            ],
+        ),
+        (
+            "hevc.mp4",
+            &[
+                "-c:v",
+                "libx265",
+                "-vf",
+                "scale=1024:768,setsar=1",
+                "-x265-params",
+                "pools=none:log-level=error",
+                "-tag:v",
+                "hev1",
+            ],
+        ),
+        (
+            "wide.mp4",
+            &["-c:v", "libx264", "-s", "8208x16", "-frames:v", "1"],
+        ),
+        ("sample.avi", &["-c:v", "mpeg4"]),
+        ("sample.webm", &["-c:v", "libvpx-vp9"]),
+    ];
+    for (name, options) in cases {
+        let mut args = vec![
+            "-f",
+            "lavfi",
+            "-i",
+            "color=red:s=128x72:r=12:d=1,drawbox=x=64:y=0:w=64:h=72:color=blue:t=fill",
+            "-threads",
+            "1",
+        ];
+        args.extend_from_slice(options);
+        generate(name, &args);
+    }
+    generate(
+        "long.ts",
+        &[
+            "-f",
+            "lavfi",
+            "-i",
+            "color=red:s=128x72:r=30:d=160,drawbox=x=64:y=0:w=64:h=72:color=blue:t=fill",
+            "-c:v",
+            "libx264",
+            "-threads",
+            "1",
+            "-preset",
+            "ultrafast",
+            "-g",
+            "300",
+            "-bf",
+            "0",
+            "-x264-params",
+            "open-gop=0:scenecut=0",
+        ],
+    );
+    generate(
+        "rotate.mp4",
+        &["-display_rotation", "90", "-i", "plain.mp4", "-c", "copy"],
+    );
+    generate(
+        "mirror.mov",
+        &["-display_hflip", "-i", "plain.mp4", "-c", "copy"],
+    );
+    for name in cases
+        .iter()
+        .map(|c| c.0)
+        .chain(["rotate.mp4", "mirror.mov", "long.ts"])
+    {
+        let session =
+            MediaSession::open(Arc::new(Synthetic(fs::read(root.join(name)).unwrap()))).unwrap();
+        let result = prepare(
+            session.clone(),
+            session.snapshot().generation,
+            64,
+            &CancellationToken::new(),
+        )
+        .await;
+        if name == "wide.mp4" {
+            assert_eq!(result.err(), Some(MediaError::Backend));
+            assert_eq!(session.close().await.unwrap(), MediaCloseResult::default());
+            continue;
+        }
+        let raster = result.unwrap_or_else(|error| panic!("{name}: {error}"));
+        let expected = match name {
+            "rotate.mp4" => (36, 64),
+            "hevc.mp4" => (64, 48),
+            _ => (64, 36),
+        };
+        assert_eq!((raster.width, raster.height), expected, "{name}");
+        let mut pixels = vec![0; (raster.width * raster.height * 4) as usize];
+        raster.copy_into(&mut pixels).unwrap();
+        let first = &pixels[..4];
+        let last = &pixels[pixels.len() - 4..];
+        let reversed = matches!(name, "rotate.mp4" | "mirror.mov");
+        assert_eq!(first[2] > first[0], reversed, "{name}");
+        assert_eq!(last[0] > last[2], reversed, "{name}");
+        drop(raster);
+        assert_eq!(session.close().await.unwrap(), MediaCloseResult::default());
+    }
+    fs::remove_dir_all(root).unwrap();
 }

@@ -25,8 +25,12 @@ wait while it continues to discard frames before the target. Controlled AVIO
 reads end at cache block boundaries, keeping a post-seek request within a
 single block. Open-ended subtitle reads still return the entire sidecar.
 
-Controlled Matroska, AVI and MPEG-TS poster export uses a dedicated software decoder
-and reads at most 64 selected video packets after opening. MPEG-TS starts
+Controlled MP4, QuickTime, Matroska, AVI and MPEG-TS posters use a single-threaded
+software decoder and read at most 64 selected video packets after opening.
+The anonymous input rejects secondary opens. MP4 and QuickTime use the MOV
+demuxer from the beginning, honoring edit lists even with a long empty
+lead-in. Quarter turns and reflections from the track display matrix are
+applied to the scaled RGBA picture. MPEG-TS starts
 at the beginning to avoid playback's seek scan and reach the first independent
 picture within that budget. Matroska and AVI seek backward from 10% of
 the duration (up to 15 seconds) when known and start at the beginning

@@ -282,6 +282,7 @@ impl StreamSelection {
 /// The single-file demuxers permitted for a controlled poster request.
 #[derive(Clone, Copy, Debug)]
 pub enum PosterContainer {
+    Mov,
     Matroska,
     Avi,
     MpegTs,
@@ -772,6 +773,24 @@ impl CodecParameters<'_> {
 
     pub fn kind(self) -> Option<TrackKind> {
         unsafe { track_kind((*self.ptr).codec_type) }
+    }
+
+    pub(crate) fn display_matrix(self) -> Option<[i32; 9]> {
+        // SAFETY: the borrowed codec parameters retain their coded side data.
+        // AV_PKT_DATA_DISPLAYMATRIX contains nine native-endian i32 values.
+        // Copy them before releasing the borrow, without assuming alignment.
+        unsafe {
+            let side = sys::av_packet_side_data_get(
+                (*self.ptr).coded_side_data,
+                (*self.ptr).nb_coded_side_data,
+                sys::AVPacketSideDataType_AV_PKT_DATA_DISPLAYMATRIX,
+            )
+            .as_ref()?;
+            if side.data.is_null() || side.size < mem::size_of::<[i32; 9]>() {
+                return None;
+            }
+            Some(side.data.cast::<[i32; 9]>().read_unaligned())
+        }
     }
 
     /// Container-signalled Dolby Vision configuration profile (`dvcC`/`dvvC`
@@ -5046,6 +5065,7 @@ fn open_source_format_context(
         None => ptr::null(),
         Some(kind) => {
             let name = match kind {
+                PosterContainer::Mov => c"mov",
                 PosterContainer::Matroska => c"matroska",
                 PosterContainer::Avi => c"avi",
                 PosterContainer::MpegTs => c"mpegts",
