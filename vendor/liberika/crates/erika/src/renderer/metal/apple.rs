@@ -351,16 +351,6 @@ impl OwnedMetalLayer {
         created.expect("synchronous layer creation")
     }
 
-    /// Keep this owner alive until the presenter detaches the surface.
-    pub fn surface(&self, width: u32, height: u32, scale: f64) -> crate::core::MetalSurfaceHandle {
-        crate::core::MetalSurfaceHandle::new(
-            Retained::as_ptr(&self.layer) as u64,
-            width,
-            height,
-            scale,
-        )
-    }
-
     /// Transfer a distinct +1 to the host for takeRetainedValue.
     pub fn export_retained(&self) -> u64 {
         Retained::into_raw(self.layer.clone()) as u64
@@ -5059,9 +5049,8 @@ mod tests {
         use super::{CAMetalLayer, CGSize, OwnedMetalLayer, Retained, update_layer};
 
         let owner = OwnedMetalLayer::create();
-        let surface = owner.surface(320, 180, 1.0);
         let exports = [owner.export_retained(), owner.export_retained()];
-        assert_eq!(exports, [surface.raw_layer; 2]);
+        assert_eq!(exports, [Retained::as_ptr(&owner.layer) as u64; 2]);
         drop(owner);
 
         // SAFETY: consume each independent +1 exactly once, as the UI does.

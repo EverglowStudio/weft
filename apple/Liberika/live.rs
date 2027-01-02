@@ -5,7 +5,7 @@
 mod pip;
 use crate::{register_session, report};
 use erika::{
-    core::PlatformSurface,
+    core::{MetalSurfaceHandle, PlatformSurface},
     presenter::{PresenterConfig, PresenterRuntime},
     renderer::metal::OwnedMetalLayer as Layer,
     source::controlled::Registration,
@@ -501,6 +501,24 @@ fn backend<T, E>(result: Result<T, E>) -> MediaResult<T> {
     result.map_err(|_| MediaError::Backend)
 }
 
+fn retain_layer(layer: &Layer) -> Retained<objc2_quartz_core::CAMetalLayer> {
+    // SAFETY: consume exactly the independent +1 supplied by this export.
+    unsafe { Retained::from_raw(layer.export_retained() as *mut objc2_quartz_core::CAMetalLayer) }
+        .expect("owned Metal layer")
+}
+
+// Keep both the presenter and its SurfaceAttached event stream private. The
+// renderer retains synchronously and rolls back if the player rejects attach.
+fn attach_layer(
+    runtime: &mut PresenterRuntime,
+    layer: &Layer,
+    (width, height, scale): (u32, u32, f64),
+) -> MediaResult<()> {
+    let retained = retain_layer(layer);
+    let metal = MetalSurfaceHandle::new(Retained::as_ptr(&retained) as u64, width, height, scale);
+    backend(runtime.attach_surface(PlatformSurface::Metal(metal)))
+}
+
 fn resume_position(target: &PlaybackTarget, observed: Option<u64>) -> Option<u64> {
     target.seek_us.or(observed)
 }
@@ -520,9 +538,11 @@ impl Renderer {
             Some(format) => format,
             None => source.insert(SourceFormat::inspect(&reg)?),
         };
-        let metal = layer.surface(screen.width, screen.height, screen.scale);
-        // The layer owner remains live until after runtime.close and detach_surface.
-        backend(runtime.attach_surface(PlatformSurface::Metal(metal)))?;
+        attach_layer(
+            &mut runtime,
+            layer,
+            (screen.width, screen.height, screen.scale),
+        )?;
         backend(runtime.open(reg.request()))?;
         let subtitle = sidecars.subtitle.clone().map(subtitle_reader);
         // Each open assigns a fresh native ID to the same single sidecar.
@@ -668,8 +688,7 @@ impl Renderer {
             backend(self.runtime.detach_surface())?;
             self.detached = true;
         } else if output.is_none() && self.detached {
-            let metal = layer.surface(size.0, size.1, size.2);
-            backend(self.runtime.attach_surface(PlatformSurface::Metal(metal)))?;
+            attach_layer(&mut self.runtime, layer, size)?;
             self.detached = false;
             self.size = size;
         } else if !self.detached && size != self.size {
@@ -1147,6 +1166,37 @@ mod tests {
             player.draw(640, 360, 1., 1. / 60.).unwrap();
             sleep(Duration::from_millis(12)).await;
         }
+    }
+
+    #[test]
+    #[ignore = "requires Metal"]
+    fn renderer_retains_attached_layer_and_releases_failed_attach() {
+        autoreleasepool(|_| {
+            let mut runtime = PresenterRuntime::new(PresenterConfig::default()).unwrap();
+            let attach = |runtime: &mut PresenterRuntime| {
+                let owner = Layer::create();
+                let sibling = retain_layer(&owner);
+                let weak = objc2::rc::Weak::from_retained(&sibling);
+                let result = attach_layer(runtime, &owner, (320, 180, 1.0));
+                (weak, result)
+            };
+
+            let (layer, result) = attach(&mut runtime);
+            result.unwrap();
+            assert!(layer.load().is_some());
+            runtime.resize_surface(640, 360, 1.0).unwrap();
+            let size = layer.load().unwrap().drawableSize();
+            assert_eq!((size.width, size.height), (640.0, 360.0));
+            runtime.detach_surface().unwrap();
+            CATransaction::flush();
+            assert!(layer.load().is_none());
+
+            runtime.close().unwrap();
+            let (rejected, result) = attach(&mut runtime);
+            assert_eq!(result, Err(MediaError::Backend));
+            CATransaction::flush();
+            assert!(rejected.load().is_none());
+        });
     }
 
     #[test]

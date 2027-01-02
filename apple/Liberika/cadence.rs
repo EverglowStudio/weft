@@ -1,6 +1,7 @@
 //! Host-side timing probe. Count successful new picture uploads separately
 //! from repeat draws. Neither the physical display nor speaker is observed.
 use super::*;
+use objc2_quartz_core::CAMetalLayer;
 use std::{fmt::Write, path::Path};
 use tokio::time::{MissedTickBehavior, interval, timeout};
 
