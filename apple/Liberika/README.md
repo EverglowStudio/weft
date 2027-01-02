@@ -43,8 +43,9 @@ GPU resources and source leases have drained. Preserve the first error and
 cleanup errors. No short-lived source URL crosses into a display object.
 
 On iOS, tvOS and Mac Catalyst, even the initial transaction for an unmounted
-Metal layer can trigger UIKit layout. Attach creates and commits the layer
-synchronously on the main thread, running inline when already there. Await
+Metal layer can trigger UIKit layout. Attach holds an erika `OwnedMetalLayer`
+through presenter detach. The renderer creates and updates the layer in
+synchronous main-thread transactions, running inline when already there. Await
 attach without blocking the main run loop or holding a lock needed by UI
 callbacks. Native macOS keeps this transaction on the calling thread so
 headless playback works without a main run loop.

@@ -24,6 +24,8 @@ use crate::renderer::output::{
 #[cfg(any(target_os = "macos", target_os = "ios", target_os = "tvos"))]
 mod apple;
 #[cfg(any(target_os = "macos", target_os = "ios", target_os = "tvos"))]
+pub use apple::OwnedMetalLayer;
+#[cfg(any(target_os = "macos", target_os = "ios", target_os = "tvos"))]
 mod post_process;
 // Public for integration tests (numeric verification against ONNX
 // references); not part of the stable API surface.

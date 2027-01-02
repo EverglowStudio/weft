@@ -5451,7 +5451,6 @@ name = "weft-liberika"
 version = "0.1.0"
 dependencies = [
  "cc",
- "dispatch2",
  "erika",
  "futures-util",
  "objc2",

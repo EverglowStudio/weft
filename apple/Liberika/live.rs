@@ -5,13 +5,15 @@
 mod pip;
 use crate::{register_session, report};
 use erika::{
-    core::{MetalSurfaceHandle, PlatformSurface},
+    core::PlatformSurface,
     presenter::{PresenterConfig, PresenterRuntime},
+    renderer::metal::OwnedMetalLayer as Layer,
     source::controlled::Registration,
 };
 use futures_util::StreamExt;
 use objc2::rc::{Retained, autoreleasepool};
-use objc2_quartz_core::{CAMetalLayer, CATransaction};
+#[cfg(target_os = "macos")]
+use objc2_quartz_core::CATransaction;
 use std::{
     sync::Arc,
     time::{Duration, Instant},
@@ -21,49 +23,6 @@ use tokio::{
     sync::{mpsc, oneshot, watch},
 };
 use weft_media::*;
-
-// Own exactly one +1 reference. Private so no caller can supply or replace a pointer.
-struct Layer(usize);
-impl Layer {
-    fn new() -> Self {
-        // Even an unmounted layer's commit can trigger UIKit layout. Dispatch
-        // before attaching the backend, with no session state in the callback.
-        #[cfg(any(target_os = "ios", target_os = "tvos"))]
-        {
-            dispatch2::run_on_main(Self::create)
-        }
-        // Headless macOS playback has no main run loop to service dispatch.
-        #[cfg(not(any(target_os = "ios", target_os = "tvos")))]
-        {
-            Self::create()
-        }
-    }
-
-    fn create(
-        #[cfg(any(target_os = "ios", target_os = "tvos"))] _mtm: objc2::MainThreadMarker,
-    ) -> Self {
-        autoreleasepool(|_| {
-            CATransaction::begin();
-            let layer = CAMetalLayer::new();
-            CATransaction::commit();
-            Self(Retained::into_raw(layer) as usize)
-        })
-    }
-
-    fn export(&self) -> u64 {
-        // SAFETY: self holds the original +1 until Drop. Transfer a distinct +1
-        // to the UI for takeRetainedValue. No mutable reference crosses threads.
-        let copy = unsafe { Retained::retain(self.0 as *mut CAMetalLayer) }.expect("owned layer");
-        Retained::into_raw(copy) as u64
-    }
-}
-impl Drop for Layer {
-    fn drop(&mut self) {
-        // SAFETY: balances Layer::new once. Both the worker and the frontend hold an
-        // Arc until they stop accessing this reference. Exported copies are independent.
-        drop(unsafe { Retained::from_raw(self.0 as *mut CAMetalLayer) });
-    }
-}
 
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Observations {
@@ -263,7 +222,7 @@ impl Player {
         let (comments, timelines) = watch::channel(sidecars.comments_xml.take().map(Arc::new));
         let (stats, observations) = watch::channel(Observations::default());
         let (updates, changes) = watch::channel(None);
-        let layer = Arc::new(Layer::new());
+        let layer = Arc::new(Layer::create());
         let mut requests = session.attach_backend()?;
         let control = session.clone();
         handle.spawn(async move {
@@ -341,7 +300,7 @@ impl Player {
 
     /// Returns a distinct +1 native CAMetalLayer reference per call.
     pub fn retained_layer(&self) -> u64 {
-        self.layer.export()
+        self.layer.export_retained()
     }
 
     fn pip_sink(&self) -> MediaResult<Arc<pip::Sink>> {
@@ -561,8 +520,7 @@ impl Renderer {
             Some(format) => format,
             None => source.insert(SourceFormat::inspect(&reg)?),
         };
-        let metal =
-            MetalSurfaceHandle::new(layer.0 as u64, screen.width, screen.height, screen.scale);
+        let metal = layer.surface(screen.width, screen.height, screen.scale);
         // The layer owner remains live until after runtime.close and detach_surface.
         backend(runtime.attach_surface(PlatformSurface::Metal(metal)))?;
         backend(runtime.open(reg.request()))?;
@@ -710,7 +668,7 @@ impl Renderer {
             backend(self.runtime.detach_surface())?;
             self.detached = true;
         } else if output.is_none() && self.detached {
-            let metal = MetalSurfaceHandle::new(layer.0 as u64, size.0, size.1, size.2);
+            let metal = layer.surface(size.0, size.1, size.2);
             backend(self.runtime.attach_surface(PlatformSurface::Metal(metal)))?;
             self.detached = false;
             self.size = size;

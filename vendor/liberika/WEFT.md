@@ -16,18 +16,23 @@ correction for transport streams, bounded EOF draining to preserve seek
 targets in reordered video, generation-scoped seek preview EOF reporting
 to resume tail audio without a picture, foreground PCM replenishment during
 display link gaps, CoreAudio device preparation before the playback clock
-starts, bounded decoded PCM headroom, main-queue Metal layer transactions on
-UIKit (including Catalyst), local transactions for headless macOS, GPU
-submission draining on detach, collision-free packing
-for simultaneous scrolling comments, display headroom and surround layout
-selection. During seek preroll, the player polls commands without an idle
-wait while it continues to discard frames before the target. Controlled AVIO
+starts, bounded decoded PCM headroom, GPU submission draining on detach,
+collision-free packing for simultaneous scrolling comments, display headroom
+and surround layout selection. During seek preroll, the player polls commands
+without an idle wait while it continues to discard frames before the target. Controlled AVIO
 reads end at cache block boundaries, keeping a post-seek request within a
 single block. Controlled playback caps reads at 64 KiB until it has received
 384 KiB of contiguous input. The cap then rises to 128 KiB and reaches
 256 KiB at 1 MiB of contiguous input. A change in source position resets
 the count. Registration probes keep their 64 KiB buffer. Open-ended subtitle
 reads still return the entire sidecar.
+
+The Apple renderer owns one private synchronous transaction path for Metal
+layer creation and updates. UIKit (including Catalyst and tvOS) runs the
+entire transaction on the main thread, with inline reentry. Native macOS
+runs it on the caller for headless playback. The host shares an opaque
+`OwnedMetalLayer` through detach and exports an independent retain per UI
+request. It cannot provide a layer pointer or queue callback to the factory.
 
 Controlled MP4, QuickTime, Matroska, AVI and MPEG-TS posters use a single-threaded
 software decoder and read at most 64 selected video packets after opening.

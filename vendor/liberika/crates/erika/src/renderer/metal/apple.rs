@@ -331,46 +331,113 @@ impl Drop for LayerTransaction {
     }
 }
 
-fn update_layer<F: Fn(&CAMetalLayer) + Send>(layer: &CAMetalLayer, update: F) {
-    // UIKit (including Catalyst) may already have mounted this layer. Never
-    // wait for the main queue from itself. Native macOS also runs headless
-    // without a main run loop, so keep its explicit worker transaction local.
-    #[cfg(any(target_os = "ios", target_os = "tvos"))]
-    if objc2::MainThreadMarker::new().is_none() {
-        unsafe extern "C" {
-            // dispatch_get_main_queue() is an inline accessor for this object.
-            static _dispatch_main_q: [u8; 0];
-            fn dispatch_sync_f(
-                queue: *const c_void,
-                context: *mut c_void,
-                work: extern "C" fn(*mut c_void),
-            );
-        }
+/// Owns one layer reference for the lifetime of the host and its presenter.
+pub struct OwnedMetalLayer {
+    layer: Retained<CAMetalLayer>,
+    #[cfg(test)]
+    created_on: std::thread::ThreadId,
+}
 
-        extern "C" fn apply<F: Fn(&CAMetalLayer) + Send>(context: *mut c_void) {
-            // SAFETY: dispatch_sync_f passes back the caller's exact stack
-            // slot once, with exclusive access until this callback returns.
-            let (layer, update) = unsafe { &mut *context.cast::<(&CAMetalLayer, F)>() };
-            let _transaction = LayerTransaction::begin();
-            update(layer);
-        }
+// SAFETY: the private reference only supports thread-safe retain/release and
+// address export. No Rust layer reference or setter is exposed to the host.
+unsafe impl Send for OwnedMetalLayer {}
+unsafe impl Sync for OwnedMetalLayer {}
 
-        let mut context = (layer, update);
-        // SAFETY: the renderer retains the layer and suspends its own access
-        // until synchronous dispatch returns. Only the layer and Send inputs
-        // cross to UIKit, never the renderer, GPU waits or a pending transaction.
-        unsafe {
-            dispatch_sync_f(
-                (&raw const _dispatch_main_q).cast(),
-                (&raw mut context).cast(),
-                apply::<F>,
-            );
-        }
-        return;
+impl OwnedMetalLayer {
+    /// Synchronous. UIKit callers must leave the main queue free to run.
+    pub fn create() -> Self {
+        let mut created = None;
+        LayerOperation::Create(&mut created).run();
+        created.expect("synchronous layer creation")
     }
 
-    let _transaction = LayerTransaction::begin();
-    update(layer);
+    /// Keep this owner alive until the presenter detaches the surface.
+    pub fn surface(&self, width: u32, height: u32, scale: f64) -> crate::core::MetalSurfaceHandle {
+        crate::core::MetalSurfaceHandle::new(
+            Retained::as_ptr(&self.layer) as u64,
+            width,
+            height,
+            scale,
+        )
+    }
+
+    /// Transfer a distinct +1 to the host for takeRetainedValue.
+    pub fn export_retained(&self) -> u64 {
+        Retained::into_raw(self.layer.clone()) as u64
+    }
+}
+
+fn update_layer(layer: &CAMetalLayer, mut update: impl FnMut(&CAMetalLayer) + Send) {
+    LayerOperation::Update(layer, &mut update).run();
+}
+
+enum LayerOperation<'a> {
+    Create(&'a mut Option<OwnedMetalLayer>),
+    Update(
+        &'a CAMetalLayer,
+        &'a mut (dyn FnMut(&CAMetalLayer) + Send + 'a),
+    ),
+}
+
+impl LayerOperation<'_> {
+    fn apply(&mut self) {
+        objc2::rc::autoreleasepool(|_| {
+            let _transaction = LayerTransaction::begin();
+            match self {
+                Self::Create(slot) => {
+                    **slot = Some(OwnedMetalLayer {
+                        layer: CAMetalLayer::new(),
+                        #[cfg(test)]
+                        created_on: std::thread::current().id(),
+                    });
+                }
+                Self::Update(layer, update) => update(layer),
+            }
+        });
+    }
+
+    fn run(mut self) {
+        // UIKit can lay out views even when committing an unmounted layer.
+        // Run inline on main for reentry and on headless macOS without a run loop.
+        #[cfg(any(target_os = "ios", target_os = "tvos"))]
+        if objc2::MainThreadMarker::new().is_none() {
+            unsafe extern "C" {
+                // dispatch_get_main_queue() is an inline accessor for this object.
+                static _dispatch_main_q: [u8; 0];
+                fn dispatch_sync_f(
+                    queue: *const c_void,
+                    context: *mut c_void,
+                    work: extern "C" fn(*mut c_void),
+                );
+            }
+
+            type Context<'a> = (LayerOperation<'a>, std::thread::Result<()>);
+
+            extern "C" fn apply(context: *mut c_void) {
+                // SAFETY: synchronous dispatch lends this exact stack slot once.
+                let (operation, outcome) = unsafe { &mut *context.cast::<Context<'_>>() };
+                *outcome =
+                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| operation.apply()));
+            }
+
+            let mut context: Context<'_> = (self, Ok(()));
+            // SAFETY: the caller suspends access until dispatch returns. Only
+            // a fresh owner slot or a retained layer and Send setter cross to
+            // UIKit. The transaction starts and ends entirely in apply.
+            unsafe {
+                dispatch_sync_f(
+                    (&raw const _dispatch_main_q).cast(),
+                    (&raw mut context).cast(),
+                    apply,
+                );
+            }
+            if let Err(payload) = context.1 {
+                std::panic::resume_unwind(payload);
+            }
+            return;
+        }
+        self.apply();
+    }
 }
 
 impl Drop for MetalRendererImpl {
@@ -4955,34 +5022,56 @@ mod tests {
     // macOS must complete on the test worker without any main run loop.
     #[test]
     fn layer_updates_are_synchronous_and_reentrant_on_the_presentation_thread() {
-        use super::{CAMetalLayer, CGSize, LayerTransaction, update_layer};
-        use std::sync::OnceLock;
+        use super::{CGSize, OwnedMetalLayer, update_layer};
         use std::thread;
 
         objc2::rc::autoreleasepool(|_| {
-            let layer = {
-                let _transaction = LayerTransaction::begin();
-                CAMetalLayer::new()
-            };
-            let observed = OnceLock::new();
+            let owner = OwnedMetalLayer::create();
+            let mut observed = None;
             let size = CGSize::new(320.0, 180.0);
-            update_layer(&layer, |layer| {
+            update_layer(&owner.layer, |layer| {
+                let nested = OwnedMetalLayer::create();
+                let created_on = nested.created_on;
                 update_layer(layer, |layer| {
                     layer.setDrawableSize(size);
-                    let _ = observed.set((
+                    observed = Some((
+                        created_on,
                         thread::current().id(),
                         objc2::MainThreadMarker::new().is_some(),
                         layer.drawableSize(),
                     ));
                 });
             });
-            let (thread_id, on_main, applied) = observed.into_inner().unwrap();
+            let (nested_thread, thread_id, on_main, applied) = observed.unwrap();
+            assert_eq!(owner.created_on, thread_id);
+            assert_eq!(nested_thread, thread_id);
             assert_eq!(applied, size);
             if cfg!(target_os = "macos") {
                 assert_eq!(thread_id, thread::current().id());
             } else {
                 assert!(on_main);
             }
+        });
+    }
+
+    #[test]
+    fn layer_exports_survive_owner_and_sibling_release() {
+        use super::{CAMetalLayer, CGSize, OwnedMetalLayer, Retained, update_layer};
+
+        let owner = OwnedMetalLayer::create();
+        let surface = owner.surface(320, 180, 1.0);
+        let exports = [owner.export_retained(), owner.export_retained()];
+        assert_eq!(exports, [surface.raw_layer; 2]);
+        drop(owner);
+
+        // SAFETY: consume each independent +1 exactly once, as the UI does.
+        let [first, second] =
+            exports.map(|raw| unsafe { Retained::from_raw(raw as *mut CAMetalLayer).unwrap() });
+        drop(first);
+        let size = CGSize::new(320.0, 180.0);
+        update_layer(&second, |layer| {
+            layer.setDrawableSize(size);
+            assert_eq!(layer.drawableSize(), size);
         });
     }
 
